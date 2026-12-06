@@ -1,0 +1,582 @@
+//! Site directives: one compile function each. To add a directive, add its
+//! name to [`SITE_DIRECTIVES`], a match arm in [`compile_site`], a function
+//! here, and tests (see "Adding a Caphfile directive" in ARCHITECTURE.md).
+
+use crate::{
+    ConfigError,
+    compile::one_arg,
+    lexer::Token,
+    matcher::{PathMatcher, Template},
+    model::{Coding, Encode, FilesSpec, Handler, HeaderAction, HeaderOp, Route, Site, SiteTls},
+    names,
+    parse::{Directive, SiteBlock},
+    values,
+};
+
+pub(crate) const SITE_DIRECTIVES: names::Keywords = names::SITE;
+
+pub fn compile_site(site: &SiteBlock) -> Result<Site, ConfigError> {
+    let mut routes = Vec::new();
+    let mut response_headers = Vec::new();
+    let mut tls = None;
+    let mut encode = None;
+    let mut cache = None;
+    let mut hsts = true;
+    for d in &site.directives {
+        match SITE_DIRECTIVES.resolve(&d.name.text) {
+            "proxy" => routes.push(crate::proxy::proxy(d)?),
+            "respond" => routes.push(respond(d)?),
+            "rewrite" => routes.push(rewrite(d)?),
+            "redirect" => routes.push(redirect(d)?),
+            "header" => response_headers.extend(header(d)?),
+            "tls" => {
+                if tls.is_some() {
+                    return Err(ConfigError::at(
+                        &d.name.pos,
+                        "`tls` is set twice in this site",
+                    ));
+                }
+                tls = Some(tls_files(d)?);
+            }
+            "files" => routes.push(files(d)?),
+            "encode" => {
+                if encode.is_some() {
+                    return Err(ConfigError::at(
+                        &d.name.pos,
+                        "compression is set twice in this site; use one `compress` line",
+                    ));
+                }
+                encode = Some(self::encode(d)?);
+            }
+            "cache" => {
+                if cache.is_some() {
+                    return Err(ConfigError::at(
+                        &d.name.pos,
+                        "`cache` is set twice in this site",
+                    ));
+                }
+                cache = Some(crate::cache::cache(d)?);
+            }
+            "hsts" => match d.args.as_slice() {
+                [off] if off.text == "off" && d.block.is_none() => hsts = false,
+                _ => {
+                    return Err(ConfigError::at(&d.name.pos, "`hsts` only takes `off`").with_hint(
+                        "HTTPS sites send `Strict-Transport-Security: max-age=31536000`; for another value use `header Strict-Transport-Security \"...\"`",
+                    ));
+                }
+            },
+            "import" => {
+                return Err(ConfigError::at(
+                    &d.name.pos,
+                    "`import` goes at the top level of the Caphfile, outside any site",
+                ));
+            }
+            _ => return Err(SITE_DIRECTIVES.unknown(&d.name, "directive")),
+        }
+    }
+    Ok(Site {
+        name: site.addresses[0].text.clone(),
+        routes,
+        response_headers,
+        tls,
+        tls_names: Vec::new(),
+        encode,
+        cache,
+        hsts,
+    })
+}
+
+/// `encode [zstd|br|gzip|deflate ...] [{ minimum_length <bytes> }]`, applying
+/// to every response of the site. The list is the server's preference order;
+/// without one, Caddy's default `zstd gzip`.
+fn encode(d: &Directive) -> Result<Encode, ConfigError> {
+    let mut codings = Vec::new();
+    for arg in &d.args {
+        let coding = Coding::parse(arg.text.as_bytes()).ok_or_else(|| {
+            ConfigError::at(
+                &arg.pos,
+                format!("unsupported compression format `{}`", arg.text),
+            )
+            .with_hint("formats: zstd, br, gzip, deflate")
+        })?;
+        if codings.contains(&coding) {
+            return Err(ConfigError::at(
+                &arg.pos,
+                format!("`{}` is listed twice", arg.text),
+            ));
+        }
+        codings.push(coding);
+    }
+    if codings.is_empty() {
+        codings = vec![Coding::Zstd, Coding::Gzip];
+    }
+    let mut settings = Encode {
+        codings,
+        minimum_length: 512,
+    };
+    for option in d.block.as_deref().unwrap_or_default() {
+        match names::COMPRESS.resolve(&option.name.text) {
+            "minimum_length" => {
+                let arg = one_arg(option)?;
+                settings.minimum_length = arg.text.parse().map_err(|_| {
+                    ConfigError::at(&arg.pos, "minimumSize takes a number of bytes")
+                })?;
+            }
+            _ => return Err(names::COMPRESS.unknown(&option.name, "compression option")),
+        }
+    }
+    Ok(settings)
+}
+
+/// `tls cert.pem key.pem`: certificate chain and private key in PEM files.
+fn tls_files(d: &Directive) -> Result<SiteTls, ConfigError> {
+    match d.args.as_slice() {
+        [cert, key] => Ok(SiteTls::Files {
+            cert: cert.text.clone().into(),
+            key: key.text.clone().into(),
+        }),
+        _ => Err(
+            ConfigError::at(&d.name.pos, "`tls` takes a certificate file and a key file")
+                .with_hint("like: tls /etc/caph/example.pem /etc/caph/example.key"),
+        ),
+    }
+}
+
+/// Leading unquoted arguments that look like path patterns (`/...` or `*...`).
+pub(crate) fn split_paths(args: &[Token]) -> (&[Token], &[Token]) {
+    let n = args
+        .iter()
+        .take_while(|t| !t.quoted && (t.text.starts_with('/') || t.text.starts_with('*')))
+        .count();
+    args.split_at(n)
+}
+
+pub(crate) fn matcher(paths: &[Token]) -> Result<PathMatcher, ConfigError> {
+    PathMatcher::parse(
+        &paths
+            .iter()
+            .map(|t| (t.text.as_str(), &t.pos))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `files [paths...] <root> [{ try ... index ... }]`: the last argument is the
+/// root, since patterns and roots both start with `/`.
+fn files(d: &Directive) -> Result<Route, ConfigError> {
+    let Some((root, paths)) = d.args.split_last() else {
+        return Err(
+            ConfigError::at(&d.name.pos, "`serveFiles` needs the website folder")
+                .with_hint("like: serveFiles /srv/my-website"),
+        );
+    };
+    let path = std::path::PathBuf::from(&root.text);
+    if !path.is_absolute() {
+        return Err(ConfigError::at(
+            &root.pos,
+            "the website folder must be an absolute path starting with /",
+        )
+        .with_hint("like: serveFiles /srv/my-website"));
+    }
+    let mut spec = FilesSpec {
+        root: path,
+        try_files: Vec::new(),
+        index: vec!["index.html".to_owned()],
+    };
+    for option in d.block.as_deref().unwrap_or_default() {
+        match names::FILES.resolve(&option.name.text) {
+            "try" => {
+                if option.args.is_empty() {
+                    return Err(ConfigError::at(&option.name.pos, "`try` needs candidates")
+                        .with_hint("like: try {path} {path}.html {path}/index.html"));
+                }
+                for candidate in &option.args {
+                    let text = &candidate.text;
+                    let without = text.replace("{path}", "");
+                    if !(text.starts_with('/') || text.starts_with("{path}"))
+                        || without.contains(['{', '}'])
+                        || without.split('/').any(|s| s == "..")
+                    {
+                        return Err(ConfigError::at(
+                            &candidate.pos,
+                            format!("invalid try candidate `{text}`"),
+                        )
+                        .with_hint(
+                            "candidates start with {path} or /, and {path} is the only placeholder",
+                        ));
+                    }
+                    spec.try_files.push(text.clone());
+                }
+            }
+            "index" => {
+                if option.args.is_empty() {
+                    return Err(ConfigError::at(
+                        &option.name.pos,
+                        "`index` needs file names",
+                    ));
+                }
+                spec.index = Vec::new();
+                for name in &option.args {
+                    if name.text.is_empty() || name.text.contains('/') || name.text == ".." {
+                        return Err(ConfigError::at(
+                            &name.pos,
+                            format!("invalid index file name `{}`", name.text),
+                        ));
+                    }
+                    spec.index.push(name.text.clone());
+                }
+            }
+            _ => return Err(names::FILES.unknown(&option.name, "file-serving option")),
+        }
+    }
+    Ok(Route {
+        paths: matcher(paths)?,
+        handler: Handler::Files(spec),
+        pos: d.name.pos.clone(),
+    })
+}
+
+/// `respond [paths...] <status> [body]` or `respond [paths...] <body> [status]`
+fn respond(d: &Directive) -> Result<Route, ConfigError> {
+    let (paths, rest) = split_paths(&d.args);
+    let is_status =
+        |t: &Token| !t.quoted && t.text.len() == 3 && t.text.bytes().all(|b| b.is_ascii_digit());
+    let (status, body) = match rest {
+        [s] if is_status(s) => (values::status(s)?, Template::literal("")),
+        [s, body] if is_status(s) => (values::status(s)?, Template::parse_body(&body.text)),
+        [body] => (200, Template::parse_body(&body.text)),
+        [body, s] if is_status(s) => (values::status(s)?, Template::parse_body(&body.text)),
+        [] => {
+            return Err(ConfigError::at(
+                &d.name.pos,
+                "`reply` needs a message or an HTTP status code",
+            )
+            .with_hint("like: reply \"Hello\", or reply /api/* 404 \"Not found\""));
+        }
+        [_, extra, ..] => {
+            return Err(
+                ConfigError::at(&extra.pos, "unexpected argument to `reply`")
+                    .with_hint("quote a body that contains spaces"),
+            );
+        }
+    };
+    Ok(Route {
+        paths: matcher(paths)?,
+        handler: Handler::Respond { status, body },
+        pos: d.name.pos.clone(),
+    })
+}
+
+/// `rewrite [paths...] <new-path>`: rewrites the request path and keeps routing.
+fn rewrite(d: &Directive) -> Result<Route, ConfigError> {
+    let Some((to, paths)) = d.args.split_last() else {
+        return Err(ConfigError::at(&d.name.pos, "`rewrite` needs a new path")
+            .with_hint("like: rewrite /login /"));
+    };
+    if !to.text.starts_with('/') {
+        return Err(ConfigError::at(
+            &to.pos,
+            "a rewrite target is a path starting with /",
+        ));
+    }
+    Ok(Route {
+        paths: matcher(paths)?,
+        handler: Handler::Rewrite {
+            to: Template::parse(&to.text, &to.pos)?,
+        },
+        pos: d.name.pos.clone(),
+    })
+}
+
+/// `redirect [paths...] <to> [permanent|temporary|<3xx>]`
+fn redirect(d: &Directive) -> Result<Route, ConfigError> {
+    let mut args = d.args.as_slice();
+    let mut status = 302;
+    if let Some((last, rest)) = args.split_last() {
+        let code = match last.text.as_str() {
+            "permanent" => Some(301),
+            "temporary" => Some(302),
+            text if text.len() == 3 && text.starts_with('3') && !last.quoted => {
+                Some(values::status(last)?)
+            }
+            _ => None,
+        };
+        if let Some(code) = code {
+            status = code;
+            args = rest;
+        }
+    }
+    let Some((to, paths)) = args.split_last() else {
+        return Err(ConfigError::at(&d.name.pos, "`redirect` needs a target")
+            .with_hint("like: redirect https://example.com{uri} permanent"));
+    };
+    Ok(Route {
+        paths: matcher(paths)?,
+        handler: Handler::Redirect {
+            to: Template::parse(&to.text, &to.pos)?,
+            status,
+        },
+        pos: d.name.pos.clone(),
+    })
+}
+
+/// `header Name value`, `header +Name value`, `header -Name`, or a block of those.
+fn header(d: &Directive) -> Result<Vec<HeaderOp>, ConfigError> {
+    match &d.block {
+        Some(lines) => lines
+            .iter()
+            .map(|line| {
+                let mut args = vec![line.name.clone()];
+                args.extend(line.args.iter().cloned());
+                header_op(line, &args)
+            })
+            .collect(),
+        None => Ok(vec![header_op(d, &d.args)?]),
+    }
+}
+
+/// Fields the protocol layer writes (message framing, RFC 9112 section 6)
+/// or that only describe one connection (RFC 9110 section 7.6.1). A header
+/// rule setting one would add a second copy next to ours: two framings are
+/// a request-smuggling shape and a compliant peer answers 400.
+pub(crate) fn is_protocol_field(name: &str) -> bool {
+    [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "upgrade",
+        "te",
+        "trailer",
+    ]
+    .iter()
+    .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+pub(crate) fn header_op(d: &Directive, args: &[Token]) -> Result<HeaderOp, ConfigError> {
+    let Some((name, value)) = args.split_first() else {
+        return Err(ConfigError::at(
+            &d.name.pos,
+            "a header rule needs a field name",
+        ));
+    };
+    let (action, field) = match name.text.as_bytes().first() {
+        Some(b'-') => (HeaderAction::Remove, &name.text[1..]),
+        Some(b'+') => (HeaderAction::Add, &name.text[1..]),
+        Some(b'?') => (HeaderAction::Default, &name.text[1..]),
+        _ => (HeaderAction::Set, name.text.as_str()),
+    };
+    if !values::is_token(field) {
+        return Err(ConfigError::at(
+            &name.pos,
+            format!("invalid header name `{field}`"),
+        ));
+    }
+    if is_protocol_field(field) {
+        return Err(ConfigError::at(
+            &name.pos,
+            format!("`{field}` is written by Caph for each connection and message"),
+        )
+        .with_hint("header rules cannot set framing or connection fields; remove this rule"));
+    }
+    let value = match (action, value) {
+        (HeaderAction::Remove, []) => Template::literal(""),
+        (HeaderAction::Remove, [extra, ..]) => {
+            return Err(ConfigError::at(
+                &extra.pos,
+                "removing a header takes no value",
+            ));
+        }
+        (_, [value]) => Template::parse(&value.text, &value.pos)?,
+        (_, []) => {
+            return Err(ConfigError::at(
+                &name.pos,
+                format!("header `{field}` needs a value"),
+            ));
+        }
+        (_, [_, extra, ..]) => {
+            return Err(ConfigError::at(
+                &extra.pos,
+                "quote a header value that contains spaces",
+            ));
+        }
+    };
+    Ok(HeaderOp {
+        action,
+        name: field.to_owned(),
+        value,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{load_str, model::*};
+
+    fn site(body: &str) -> Result<Site, crate::ConfigError> {
+        let mut config = load_str(
+            "Caphfile",
+            &format!("http://a.com {{\n{body}\n}}\n"),
+            &|_| None,
+        )?;
+        Ok(config.sites.remove(0))
+    }
+
+    #[test]
+    fn translates_a_production_site() {
+        let s = site(concat!(
+            "  header {\n    X-Content-Type-Options nosniff\n    Strict-Transport-Security \"max-age=31536000\"\n  }\n",
+            "  proxy /api/cvr/* /api/waitlist 127.0.0.1:8081\n",
+            "  respond /api/* 404 \"Not found\"\n",
+            "  rewrite /login /\n",
+            "  redirect https://example.org{uri} permanent\n",
+        ))
+        .unwrap();
+        assert_eq!(s.response_headers.len(), 2);
+        assert_eq!(
+            s.response_headers[1].name, "Strict-Transport-Security",
+            "written case is kept"
+        );
+        assert_eq!(s.routes.len(), 4);
+        let Handler::Proxy(p) = &s.routes[0].handler else {
+            panic!("proxy")
+        };
+        assert_eq!(p.upstreams[0].authority(), "127.0.0.1:8081");
+        assert!(s.routes[0].paths.matches(b"/api/cvr/1") && !s.routes[0].paths.matches(b"/other"));
+        assert!(
+            matches!(&s.routes[1].handler, Handler::Respond { status: 404, body } if body.as_literal() == Some("Not found"))
+        );
+        assert!(matches!(&s.routes[2].handler, Handler::Rewrite { .. }));
+        assert!(matches!(
+            &s.routes[3].handler,
+            Handler::Redirect { status: 301, .. }
+        ));
+        assert!(s.routes[3].paths.is_any());
+    }
+
+    #[test]
+    fn proxy_options() {
+        let s = site("  proxy 10.0.0.2:8080 10.0.0.3:8080 {\n    balance least_conn\n    retry 2\n    timeout {\n      connect 2s\n    }\n    header_up X-Tenant a\n    header_down -Server\n  }").unwrap();
+        let Handler::Proxy(p) = &s.routes[0].handler else {
+            panic!()
+        };
+        assert_eq!(p.upstreams.len(), 2);
+        assert_eq!(p.balance, Balance::LeastConn);
+        assert_eq!(p.retries, Some(2));
+        assert_eq!(p.timeouts.connect.as_secs(), 2);
+        assert_eq!(p.header_down[0].action, HeaderAction::Remove);
+    }
+
+    #[test]
+    fn directive_errors_are_specific() {
+        let e = site("  prox 127.0.0.1:1").unwrap_err();
+        assert_eq!(e.hint.as_deref(), Some("did you mean `reverseProxy`?"));
+        let e = site("  proxy 127.0.0.1:1 {\n    balance fastest\n  }").unwrap_err();
+        assert!(e.hint.unwrap().contains("roundRobin"));
+        assert!(site("  proxy /only/paths").is_err());
+        assert!(site("  respond").is_err());
+        assert!(site("  respond /a 404 too many").is_err());
+        assert!(site("  rewrite /a b").is_err());
+        assert!(site("  header Bad:Name x").is_err());
+        assert!(site("  header X-A two words").is_err());
+    }
+
+    #[test]
+    fn header_rules_cannot_set_framing_or_connection_fields() {
+        // A second Content-Length or Transfer-Encoding next to ours is a
+        // request-smuggling shape (RFC 9112 section 6.3).
+        for rule in [
+            "header_up Content-Length 0",
+            "header_up +Transfer-Encoding chunked",
+            "header_down Connection close",
+            "header_up TE trailers",
+        ] {
+            let e = site(&format!("  proxy 10.0.0.2:8080 {{\n    {rule}\n  }}")).unwrap_err();
+            assert!(
+                e.message.contains("written by Caph"),
+                "{rule}: {}",
+                e.message
+            );
+        }
+        let e = site("  header -Keep-Alive").unwrap_err();
+        assert!(e.hint.unwrap().contains("framing or connection"));
+        assert!(site("  proxy 10.0.0.2:8080 {\n    header_up Host internal.test\n  }").is_ok());
+    }
+
+    #[test]
+    fn encode_forms() {
+        let s = site("  encode gzip").unwrap();
+        assert_eq!(
+            s.encode,
+            Some(Encode {
+                codings: vec![Coding::Gzip],
+                minimum_length: 512
+            })
+        );
+        let s = site("  encode").unwrap();
+        assert_eq!(
+            s.encode.unwrap().codings,
+            [Coding::Zstd, Coding::Gzip],
+            "Caddy's default"
+        );
+        let s = site("  encode br zstd gzip deflate {\n    minimum_length 1024\n  }").unwrap();
+        let encode = s.encode.unwrap();
+        assert_eq!(
+            encode.codings,
+            [Coding::Br, Coding::Zstd, Coding::Gzip, Coding::Deflate]
+        );
+        assert_eq!(encode.minimum_length, 1024);
+        for bad in [
+            "  encode compress",
+            "  encode gzip gzip",
+            "  encode gzip\n  encode gzip",
+            "  encode gzip {\n    level 9\n  }",
+        ] {
+            assert!(site(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn files_forms() {
+        let s = site("  files /srv/www\n  files /static/* *.css /srv/assets {\n    try {path} {path}.html {path}/index.html\n    index index.html index.htm\n  }").unwrap();
+        let Handler::Files(spec) = &s.routes[0].handler else {
+            panic!("expected files");
+        };
+        assert_eq!(spec.root, std::path::Path::new("/srv/www"));
+        assert_eq!(spec.index, ["index.html"]);
+        assert!(spec.try_files.is_empty());
+        let Handler::Files(spec) = &s.routes[1].handler else {
+            panic!("expected files");
+        };
+        assert_eq!(
+            spec.try_files,
+            ["{path}", "{path}.html", "{path}/index.html"]
+        );
+        assert_eq!(spec.index, ["index.html", "index.htm"]);
+        assert!(s.routes[1].paths.matches(b"/static/app.js"));
+        assert!(s.routes[1].paths.matches(b"/x/site.css"));
+        assert!(!s.routes[1].paths.matches(b"/other"));
+        for bad in [
+            "  files",
+            "  files relative/dir",
+            "  files /srv {\n    try {uri}\n  }",
+            "  files /srv {\n    try ../{path}\n  }",
+            "  files /srv {\n    try {path}/../x\n  }",
+            "  files /srv {\n    index ../secret\n  }",
+            "  files /srv {\n    hide .git\n  }",
+        ] {
+            assert!(site(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn respond_forms() {
+        let s = site("  respond \"hello\"\n  respond /teapot \"short and stout\" 418").unwrap();
+        assert!(
+            matches!(&s.routes[0].handler, Handler::Respond { status: 200, body } if body.as_literal() == Some("hello"))
+        );
+        assert!(matches!(
+            &s.routes[1].handler,
+            Handler::Respond { status: 418, .. }
+        ));
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "caph-proxy"
+description = "Router, upstream pools, load balancing, health, retries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+rustls.workspace = true
+caph-acme.workspace = true
+caph-cache.workspace = true
+caph-codec.workspace = true
+caph-config.workspace = true
+caph-dns.workspace = true
+caph-files.workspace = true
+caph-http.workspace = true
+caph-obs.workspace = true
+caph-quic.workspace = true
+caph-sys.workspace = true
+caph-tls.workspace = true
+aws-lc-rs.workspace = true
+
+[dev-dependencies]
+caph-obs = { workspace = true, features = ["debug-panics"] }
+caph-dns = { workspace = true, features = ["testing"] }
+
+[features]
+idle-profile = ["caph-http/idle-profile", "caph-sys/idle-profile"]
+# Fault injection: `caph_obs::tasks::inject_panic` (tests, soak builds only).
+debug-panics = ["caph-obs/debug-panics"]
+
+[lints]
+workspace = true
+

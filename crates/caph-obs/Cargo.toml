@@ -1,0 +1,20 @@
+[package]
+name = "caph-obs"
+description = "Logging, access logs, metrics and the admin API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+caph-codec.workspace = true
+
+[features]
+# Lets tests and fault-injection builds make a supervised task panic
+# (`tasks::inject_panic`). Never enabled in release builds.
+debug-panics = []
+
+[lints]
+workspace = true

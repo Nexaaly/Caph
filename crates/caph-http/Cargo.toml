@@ -1,0 +1,19 @@
+[package]
+name = "caph-http"
+description = "HTTP/1.1, HTTP/2 and HTTP/3 codecs, HPACK/QPACK, server and client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+caph-obs.workspace = true
+
+[features]
+idle-profile = []
+
+[lints]
+workspace = true

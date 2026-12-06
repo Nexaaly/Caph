@@ -1,0 +1,22 @@
+[package]
+name = "caph-acme"
+description = "ACME client: JWS, CSR, ARI, issuers, storage, renewal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio.workspace = true
+rustls.workspace = true
+aws-lc-rs.workspace = true
+caph-codec.workspace = true
+caph-dns.workspace = true
+caph-http.workspace = true
+caph-obs.workspace = true
+caph-tls.workspace = true
+
+[lints]
+workspace = true

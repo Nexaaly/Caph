@@ -1,0 +1,6 @@
+# API requests go to the app; other requests look for website files.
+example.com {
+    compress
+    reverseProxy /api/* localhost:9000
+    serveFiles /srv/my-website
+}

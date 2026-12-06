@@ -1,0 +1,366 @@
+//! Which header fields cross the proxy, and how.
+//!
+//! Upstream-bound requests: hop-by-hop fields and fields named by `Connection`
+//! are dropped (RFC 9110 section 7.6.1), `X-Forwarded-*` are overwritten
+//! unless the peer is a trusted proxy, other claims about the client's
+//! address or scheme are dropped from untrusted peers, names with `_` and
+//! `Proxy` never pass, `Via` gets our hop, framing is written by us, and
+//! `header_up` rules apply (a `Host` rule replaces ours). Client-bound responses: the same
+//! hop-by-hop filtering, then `header_down` rules, then the site's `header`
+//! rules (a site rule wins over a proxy rule for the same field).
+
+use caph_config::{HeaderAction, HeaderOp, RequestVars};
+use caph_http::h1::{Framing, write};
+
+use crate::downstream::FieldSink;
+
+/// Our hop in `Via` (RFC 9110 section 7.6.3), a pseudonym rather than a version.
+const VIA: &[u8] = b"1.1 caph";
+
+/// Fields we always generate ourselves on requests to upstreams.
+const REGENERATED_UP: &[&[u8]] = &[
+    b"host",
+    b"x-forwarded-for",
+    b"x-forwarded-proto",
+    b"x-forwarded-host",
+    b"via",
+    b"expect",
+];
+
+/// Client-sent fields that claim to describe the client or its connection
+/// (address, scheme, port). Frameworks trust them as if a proxy had set them
+/// (Rack, Spring's ForwardedHeaderFilter, gunicorn's secure scheme headers),
+/// so from anyone but a trusted proxy they are forgeries: our own
+/// `X-Forwarded-*` are then the only such facts the upstream sees.
+const CLIENT_CLAIMS: &[&[u8]] = &[
+    b"forwarded", // RFC 7239
+    b"forwarded-for",
+    b"x-forwarded",
+    b"x-forwarded-ssl",
+    b"x-forwarded-scheme",
+    b"x-forwarded-port",
+    b"x-forwarded-server",
+    b"x-original-forwarded-for",
+    b"x-url-scheme",
+    b"front-end-https",
+    b"x-real-ip",
+    b"x-client-ip",
+    b"client-ip",
+    b"true-client-ip",
+    b"x-cluster-client-ip",
+    b"cf-connecting-ip",
+    b"fastly-client-ip",
+];
+
+/// Whether a client field never reaches an upstream, trusted peer or not.
+/// `Proxy` is httpoxy (CVE-2016-5385: CGI turns it into HTTP_PROXY). A name
+/// with `_` collides with its `-` spelling in CGI and WSGI environments
+/// (`X_Forwarded_For` and `X-Forwarded-For` both become
+/// HTTP_X_FORWARDED_FOR), so it could shadow a field we set; nginx drops
+/// these by default for the same reason.
+fn never_forwarded(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"proxy") || name.contains(&b'_')
+}
+
+/// Header rules in application order; later rules override earlier ones.
+pub struct Rules<'a> {
+    sets: [&'a [HeaderOp]; 2],
+}
+
+impl<'a> Rules<'a> {
+    pub fn new(first: &'a [HeaderOp], second: &'a [HeaderOp]) -> Rules<'a> {
+        Rules {
+            sets: [first, second],
+        }
+    }
+
+    fn ops(&self) -> impl Iterator<Item = &'a HeaderOp> {
+        self.sets.into_iter().flatten()
+    }
+
+    /// True when a Set or Remove rule replaces every incoming field of this name.
+    fn overrides(&self, name: &[u8]) -> bool {
+        self.ops().any(|op| {
+            matches!(op.action, HeaderAction::Set | HeaderAction::Remove)
+                && name.eq_ignore_ascii_case(op.name.as_bytes())
+        })
+    }
+
+    /// Marks the `?Name` rules whose field the message already carries (bit
+    /// `i` for the `i`th rule), so [`Self::write`] leaves them out.
+    fn mark_present(&self, name: &[u8], present: &mut u64) {
+        for (i, op) in self.ops().enumerate().take(64) {
+            if op.action == HeaderAction::Default && name.eq_ignore_ascii_case(op.name.as_bytes()) {
+                *present |= 1 << i;
+            }
+        }
+    }
+
+    /// Writes the rules' own fields: the last Set per name, every Add, and a
+    /// `?Name` field only where the message and the other rules have none.
+    fn write(
+        &self,
+        out: &mut dyn FieldSink,
+        vars: &RequestVars<'_>,
+        scratch: &mut String,
+        present: u64,
+    ) {
+        let ops: Vec<&HeaderOp> = self.ops().collect();
+        for (i, op) in ops.iter().enumerate() {
+            let same = |other: &&&HeaderOp| other.name.eq_ignore_ascii_case(&op.name);
+            let skip = match op.action {
+                HeaderAction::Remove => true,
+                HeaderAction::Set => ops[i + 1..]
+                    .iter()
+                    .filter(same)
+                    .any(|later| matches!(later.action, HeaderAction::Set | HeaderAction::Remove)),
+                HeaderAction::Add => false,
+                HeaderAction::Default => {
+                    i >= 64
+                        || present & (1 << i) != 0
+                        || ops
+                            .iter()
+                            .filter(same)
+                            .any(|other| other.action != HeaderAction::Default)
+                        || ops[i + 1..].iter().any(|later| same(&later))
+                }
+            };
+            if skip {
+                continue;
+            }
+            scratch.clear();
+            op.value.render(vars, scratch);
+            out.field(op.name.as_bytes(), scratch.as_bytes());
+        }
+    }
+}
+
+/// HTTP/1 header lines into a buffer.
+pub struct Lines<'a>(pub &'a mut Vec<u8>);
+
+impl FieldSink for Lines<'_> {
+    fn field(&mut self, name: &[u8], value: &[u8]) {
+        write::header(self.0, name, value);
+    }
+}
+
+/// Where an upstream request head goes: HTTP/1.1 bytes ([`Lines`]) or
+/// HTTP/2 fields (`crate::h2up::RequestFields`). The `Host` field arrives
+/// through [`FieldSink::field`] like any other; HTTP/2 turns it into
+/// `:authority`.
+pub trait RequestSink: FieldSink {
+    fn request_line(&mut self, method: &[u8], target: &[u8]);
+    /// The body's framing, which each protocol expresses its own way.
+    fn framing(&mut self, framing: Framing);
+    /// `Connection: upgrade` and `Upgrade: websocket` (HTTP/1.1 only).
+    fn websocket(&mut self);
+    fn end(&mut self);
+}
+
+impl RequestSink for Lines<'_> {
+    fn request_line(&mut self, method: &[u8], target: &[u8]) {
+        write::request_line(self.0, method, target);
+    }
+
+    fn framing(&mut self, framing: Framing) {
+        match framing {
+            Framing::Length(n) => write::content_length(self.0, n),
+            Framing::Chunked => write::header(self.0, b"Transfer-Encoding", b"chunked"),
+            Framing::None | Framing::UntilClose => {}
+        }
+    }
+
+    fn websocket(&mut self) {
+        write::header(self.0, b"Connection", b"upgrade");
+        write::header(self.0, b"Upgrade", b"websocket");
+    }
+
+    fn end(&mut self) {
+        write::end_head(self.0);
+    }
+}
+
+pub struct UpstreamRequest<'a> {
+    pub method: &'a [u8],
+    /// Encoded canonical path plus query.
+    pub target: &'a str,
+    /// Host header value to send (the client's, port included).
+    pub host: &'a [u8],
+    pub client_ip: &'a str,
+    pub scheme: &'a str,
+    /// Whether the peer is a trusted proxy whose forwarding headers we extend.
+    pub trusted: bool,
+    pub framing: Framing,
+    /// Send `Connection: upgrade` and `Upgrade: websocket`.
+    pub websocket: bool,
+    /// A `Sec-WebSocket-Key` of ours, for a client whose protocol has none
+    /// (an HTTP/2 or HTTP/3 extended CONNECT); replaces any it sent.
+    pub websocket_key: Option<&'a [u8]>,
+}
+
+/// Writes the request head for the upstream from the client's head.
+pub fn write_upstream_request<'h, S: RequestSink>(
+    out: &mut S,
+    request: &UpstreamRequest<'_>,
+    client_headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
+    is_hop_by_hop: impl Fn(&[u8]) -> bool,
+    rules: &Rules<'_>,
+    vars: &RequestVars<'_>,
+) {
+    out.request_line(request.method, request.target.as_bytes());
+    let mut present = 0;
+    // A `header_up Host` rule's value is written with the rules below.
+    write_unless_overridden(out, rules, b"Host", request.host, &mut present);
+    let existing = |name: &'static [u8]| values(client_headers.clone(), name);
+    for (name, value) in client_headers.clone() {
+        if is_hop_by_hop(name)
+            || never_forwarded(name)
+            || REGENERATED_UP.iter().any(|r| name.eq_ignore_ascii_case(r))
+            || (!request.trusted && CLIENT_CLAIMS.iter().any(|c| name.eq_ignore_ascii_case(c)))
+            || (request.websocket_key.is_some() && name.eq_ignore_ascii_case(b"sec-websocket-key"))
+            || rules.overrides(name)
+        {
+            continue;
+        }
+        // Only headers actually forwarded count as present for `?Name default`
+        // rules, so untrusted clients cannot suppress defaults via Connection:.
+        rules.mark_present(name, &mut present);
+        out.field(name, value);
+    }
+
+    // X-Forwarded-For: extend a trusted proxy's chain, otherwise start fresh
+    // so clients cannot forge their address (the upstream trusts this field).
+    let mut forwarded_for = Vec::new();
+    if request.trusted && existing(b"x-forwarded-for").next().is_some() {
+        for value in existing(b"x-forwarded-for") {
+            forwarded_for.extend_from_slice(value);
+            forwarded_for.extend_from_slice(b", ");
+        }
+        forwarded_for.extend_from_slice(request.client_ip.as_bytes());
+        write_unless_overridden(out, rules, b"X-Forwarded-For", &forwarded_for, &mut present);
+    } else {
+        write_unless_overridden(
+            out,
+            rules,
+            b"X-Forwarded-For",
+            request.client_ip.as_bytes(),
+            &mut present,
+        );
+    }
+    let proto = if request.trusted {
+        existing(b"x-forwarded-proto").next()
+    } else {
+        None
+    };
+    write_unless_overridden(
+        out,
+        rules,
+        b"X-Forwarded-Proto",
+        proto.unwrap_or(request.scheme.as_bytes()),
+        &mut present,
+    );
+    let forwarded_host = if request.trusted {
+        existing(b"x-forwarded-host").next()
+    } else {
+        None
+    };
+    write_unless_overridden(
+        out,
+        rules,
+        b"X-Forwarded-Host",
+        forwarded_host.unwrap_or(request.host),
+        &mut present,
+    );
+
+    let mut via = Vec::new();
+    for value in existing(b"via") {
+        via.extend_from_slice(value);
+        via.extend_from_slice(b", ");
+    }
+    rules.mark_present(b"Via", &mut present);
+    if via.is_empty() {
+        out.field(b"Via", VIA);
+    } else {
+        via.extend_from_slice(VIA);
+        out.field(b"Via", &via);
+    }
+
+    if request.websocket {
+        out.websocket();
+        if let Some(key) = request.websocket_key {
+            out.field(b"Sec-WebSocket-Key", key);
+        }
+    }
+    out.framing(request.framing);
+    rules.write(out, vars, &mut String::new(), present);
+    out.end();
+}
+
+/// Values of every field named `name` (case-insensitive), in order.
+fn values<'h>(
+    headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
+    name: &'static [u8],
+) -> impl Iterator<Item = &'h [u8]> {
+    headers
+        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+fn write_unless_overridden(
+    out: &mut dyn FieldSink,
+    rules: &Rules<'_>,
+    name: &[u8],
+    value: &[u8],
+    present: &mut u64,
+) {
+    if !rules.overrides(name) {
+        rules.mark_present(name, present);
+        out.field(name, value);
+    }
+}
+
+/// Writes the fields of a client-bound response, whatever the protocol:
+/// upstream fields minus hop-by-hop ones and those a rule replaces, our `Via`
+/// hop when relaying, then the rules' own fields. Framing and connection
+/// fields are the protocol's job (`Downstream::start`).
+pub fn response_fields<'h>(
+    out: &mut dyn FieldSink,
+    via: bool,
+    upstream_headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
+    is_hop_by_hop: impl Fn(&[u8]) -> bool,
+    rules: &Rules<'_>,
+    vars: &RequestVars<'_>,
+) {
+    let mut chain = Vec::new();
+    let mut present = 0;
+    for (name, value) in upstream_headers {
+        if via && name.eq_ignore_ascii_case(b"via") {
+            chain.extend_from_slice(value);
+            chain.extend_from_slice(b", ");
+            rules.mark_present(name, &mut present);
+            continue;
+        }
+        // An upstream's Alt-Svc advertises the upstream's own endpoints, not
+        // ours (RFC 7838); we add our own HTTP/3 advertisement per port.
+        if is_hop_by_hop(name)
+            || rules.overrides(name)
+            || (via && name.eq_ignore_ascii_case(b"alt-svc"))
+        {
+            continue;
+        }
+        rules.mark_present(name, &mut present);
+        out.field(name, value);
+    }
+    if via {
+        if chain.is_empty() {
+            out.field(b"Via", VIA);
+        } else {
+            chain.extend_from_slice(VIA);
+            out.field(b"Via", &chain);
+        }
+    }
+    rules.write(out, vars, &mut String::new(), present);
+}
+
+#[cfg(test)]
+mod tests;

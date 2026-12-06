@@ -1,0 +1,4 @@
+# Replace the domain and app port with yours.
+example.com {
+    reverseProxy localhost:9000
+}

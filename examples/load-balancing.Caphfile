@@ -1,0 +1,7 @@
+# Both apps must be running and answer /health successfully.
+example.com {
+    reverseProxy localhost:9000, localhost:9001 {
+        loadBalance leastBusy
+        healthCheck /health
+    }
+}

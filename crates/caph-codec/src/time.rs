@@ -1,0 +1,332 @@
+//! Calendar conversion on std only: HTTP dates (RFC 9110 section 5.6.7) and
+//! RFC 3339 timestamps (written for logs, read from ACME objects).
+//!
+//! The day-count arithmetic is Howard Hinnant's `civil_from_days` and
+//! `days_from_civil`, valid for the full proleptic Gregorian range we need.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DAY_NAMES: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]; // 1970-01-01 was a Thursday
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Civil {
+    pub year: i64,
+    pub month: u32, // 1..=12
+    pub day: u32,   // 1..=31
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(before) => -(before.duration().as_secs() as i64),
+    }
+}
+
+pub fn civil_from_unix(seconds: i64) -> Civil {
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    Civil {
+        year,
+        month,
+        day,
+        hour: rem / 3600,
+        minute: rem / 60 % 60,
+        second: rem % 60,
+    }
+}
+
+pub fn unix_from_civil(c: &Civil) -> i64 {
+    let year = c.year - i64::from(c.month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let month = i64::from(c.month);
+    let doy =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(c.day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60 + i64::from(c.second)
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format a sender may generate.
+pub fn http_date(time: SystemTime) -> String {
+    let seconds = unix_seconds(time);
+    let c = civil_from_unix(seconds);
+    let weekday = DAY_NAMES[seconds.div_euclid(86_400).rem_euclid(7) as usize];
+    format!(
+        "{weekday}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        c.day,
+        MONTH_NAMES[c.month as usize - 1],
+        c.year,
+        c.hour,
+        c.minute,
+        c.second
+    )
+}
+
+/// Parses IMF-fixdate. The obsolete RFC 850 and asctime forms are rejected:
+/// they only matter for conditional requests, where a miss is harmless.
+pub fn parse_http_date(text: &str) -> Option<SystemTime> {
+    let b = text.as_bytes();
+    if b.len() != 29 || &b[3..5] != b", " || &b[25..] != b" GMT" {
+        return None;
+    }
+    if !DAY_NAMES.iter().any(|d| d.as_bytes() == &b[..3]) {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        let mut v = 0u32;
+        for &d in &b[range] {
+            if !d.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + u32::from(d - b'0');
+        }
+        Some(v)
+    };
+    if b[7] != b' ' || b[11] != b' ' || b[16] != b' ' || b[19] != b':' || b[22] != b':' {
+        return None;
+    }
+    let month = MONTH_NAMES.iter().position(|m| m.as_bytes() == &b[8..11])? as u32 + 1;
+    let civil = Civil {
+        day: num(5..7)?,
+        month,
+        year: i64::from(num(12..16)?),
+        hour: num(17..19)?,
+        minute: num(20..22)?,
+        second: num(23..25)?,
+    };
+    if civil.day == 0 || civil.day > 31 || civil.hour > 23 || civil.minute > 59 || civil.second > 60
+    {
+        return None;
+    }
+    // RFC 9110 section 5.6.7 allows leap second 60; validate the calendar date
+    // at second 59 (matching parse_rfc3339) so 23:59:60 does not fail the day check.
+    let seconds = unix_from_civil(&Civil {
+        second: civil.second.min(59),
+        ..civil
+    });
+    if civil_from_unix(seconds).day != civil.day {
+        return None; // e.g. 31 Feb
+    }
+    let seconds = seconds + i64::from(civil.second == 60);
+    u64::try_from(seconds)
+        .ok()
+        .map(|s| UNIX_EPOCH + Duration::from_secs(s))
+}
+
+/// `2026-09-28T19:58:21.123Z`, millisecond precision in UTC.
+pub fn rfc3339_millis(time: SystemTime) -> String {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let c = civil_from_unix(since.as_secs() as i64);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        c.year,
+        c.month,
+        c.day,
+        c.hour,
+        c.minute,
+        c.second,
+        since.subsec_millis()
+    )
+}
+
+/// Parses an RFC 3339 `date-time` (section 5.6): `2026-10-02T17:32:49Z`,
+/// with optional fractional seconds and a `Z` or `+hh:mm`/`-hh:mm` offset.
+/// `T` and `Z` may be lowercase (the section 5.6 note). A leap second (`:60`)
+/// counts as the first second of the next minute. Times before 1970 are
+/// rejected: nothing we read (ACME windows, expiry dates) predates it.
+pub fn parse_rfc3339(text: &str) -> Option<SystemTime> {
+    let b = text.as_bytes();
+    let num = |range: std::ops::Range<usize>| -> Option<u32> {
+        b.get(range)?.iter().try_fold(0u32, |n, &d| {
+            d.is_ascii_digit().then(|| n * 10 + u32::from(d - b'0'))
+        })
+    };
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let civil = Civil {
+        year: i64::from(num(0..4)?),
+        month: num(5..7)?,
+        day: num(8..10)?,
+        hour: num(11..13)?,
+        minute: num(14..16)?,
+        second: num(17..19)?,
+    };
+    if !(1..=12).contains(&civil.month)
+        || civil.day == 0
+        || civil.hour > 23
+        || civil.minute > 59
+        || civil.second > 60
+    {
+        return None;
+    }
+    let mut rest = &b[19..];
+    let mut nanos = 0u32;
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let digits = fraction.iter().take_while(|d| d.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        for (i, &d) in fraction[..digits].iter().enumerate().take(9) {
+            nanos += u32::from(d - b'0') * 10u32.pow(8 - i as u32);
+        }
+        rest = &fraction[digits..];
+    }
+    let offset: i64 = match rest {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let two = |a: u8, b: u8| {
+                (a.is_ascii_digit() && b.is_ascii_digit())
+                    .then(|| i64::from(a - b'0') * 10 + i64::from(b - b'0'))
+            };
+            let (hours, minutes) = (two(*h1, *h2)?, two(*m1, *m2)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let offset = hours * 3600 + minutes * 60;
+            if *sign == b'-' { -offset } else { offset }
+        }
+        _ => return None,
+    };
+    let local = unix_from_civil(&Civil {
+        second: civil.second.min(59),
+        ..civil
+    });
+    if civil_from_unix(local).day != civil.day {
+        return None; // e.g. February 30th
+    }
+    let seconds = local + i64::from(civil.second == 60) - offset;
+    u64::try_from(seconds)
+        .ok()
+        .map(|s| UNIX_EPOCH + Duration::new(s, nanos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn formats_the_rfc_9110_example() {
+        assert_eq!(http_date(at(784_111_777)), "Sun, 06 Nov 1994 08:49:37 GMT");
+    }
+
+    #[test]
+    fn round_trips_across_leap_years_and_centuries() {
+        for seconds in [
+            0,
+            951_782_400,
+            4_107_542_400,
+            1_790_000_000,
+            253_402_300_799,
+        ] {
+            let text = http_date(at(seconds));
+            assert_eq!(parse_http_date(&text), Some(at(seconds)), "{text}");
+        }
+        assert_eq!(http_date(at(951_782_400)), "Tue, 29 Feb 2000 00:00:00 GMT");
+    }
+
+    #[test]
+    fn rejects_malformed_dates() {
+        for bad in [
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 31 Feb 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 25:49:37 GMT",
+            "Xyz, 06 Nov 1994 08:49:37 GMT",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_http_date("Mon, 31 Dec 1990 23:59:60 GMT"),
+            parse_http_date("Tue, 01 Jan 1991 00:00:00 GMT"),
+            "leap second"
+        );
+    }
+
+    #[test]
+    fn formats_rfc3339_with_millis() {
+        let t = at(1_790_000_000) + Duration::from_millis(42);
+        assert_eq!(rfc3339_millis(t), "2026-09-21T14:13:20.042Z");
+        assert_eq!(parse_rfc3339("2026-09-21T14:13:20.042Z"), Some(t));
+    }
+
+    #[test]
+    fn parses_the_rfc_3339_examples() {
+        // RFC 3339 section 5.8.
+        assert_eq!(
+            parse_rfc3339("1985-04-12T23:20:50.52Z"),
+            Some(at(482_196_050) + Duration::from_millis(520))
+        );
+        assert_eq!(
+            parse_rfc3339("1996-12-19T16:39:57-08:00"),
+            parse_rfc3339("1996-12-20T00:39:57Z")
+        );
+        assert_eq!(
+            parse_rfc3339("1990-12-31T23:59:60Z"),
+            parse_rfc3339("1991-01-01T00:00:00Z"),
+            "leap second"
+        );
+        assert_eq!(
+            parse_rfc3339("1990-12-31T15:59:60-08:00"),
+            parse_rfc3339("1991-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-10-02t17:32:49z"),
+            Some(at(1_790_962_369)),
+            "lowercase t and z"
+        );
+        assert_eq!(
+            parse_rfc3339("2026-10-02T17:32:49.123456789123Z"),
+            Some(at(1_790_962_369) + Duration::from_nanos(123_456_789)),
+            "digits past nanoseconds are dropped"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_rfc3339() {
+        for bad in [
+            "",
+            "2026-10-02",
+            "2026-10-02 17:32:49Z",
+            "2026-10-02T17:32:49",
+            "2026-10-02T17:32:49.Z",
+            "2026-10-02T17:32:49+0200",
+            "2026-10-02T17:32:49+24:00",
+            "2026-02-30T17:32:49Z",
+            "2026-13-02T17:32:49Z",
+            "2026-10-02T24:00:00Z",
+            "2026-10-02T17:32:49Zjunk",
+            "1969-12-31T23:59:59Z",
+            "+026-10-02T17:32:49Z",
+        ] {
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+}

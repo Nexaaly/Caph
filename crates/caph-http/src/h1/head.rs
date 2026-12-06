@@ -1,0 +1,1143 @@
+//! HTTP/1.1 message heads: the request line or status line plus the header
+//! section, parsed strictly per RFC 9112.
+//!
+//! A head is parsed once into a reusable [`RequestHead`] / [`ResponseHead`]
+//! whose buffer and vectors are recycled across keep-alive requests, so the
+//! hot path does not allocate after warm-up. Field names and values are
+//! [`Span`]s into the head's own copy of the bytes.
+//!
+//! Security posture: a reverse proxy is only safe if it and the upstream agree
+//! on where each message ends, so everything ambiguous is rejected rather than
+//! repaired (RFC 9112 section 11.2): bare CR or LF, obs-fold, whitespace before
+//! a colon, conflicting Content-Length values, Transfer-Encoding with
+//! Content-Length, a non-final `chunked`, and Transfer-Encoding on HTTP/1.0.
+
+use super::HeadError;
+
+/// Caps on untrusted input. Exceeding one maps to 414 or 431, never to a crash.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_head_bytes: usize,
+    pub max_headers: usize,
+    pub max_target_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_head_bytes: 64 * 1024,
+            max_headers: 128,
+            max_target_bytes: 8 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    Http10,
+    Http11,
+}
+
+impl Version {
+    pub fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Version::Http10 => b"HTTP/1.0",
+            Version::Http11 => b"HTTP/1.1",
+        }
+    }
+}
+
+/// Byte range into a head's buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    fn new(start: usize, end: usize) -> Span {
+        // Heads are capped far below 4 GiB by `Limits::max_head_bytes`.
+        Span {
+            start: start as u32,
+            end: end as u32,
+        }
+    }
+
+    fn get(self, buf: &[u8]) -> &[u8] {
+        &buf[self.start as usize..self.end as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Header {
+    pub name: Span,
+    pub value: Span,
+}
+
+/// How the message body is delimited (RFC 9112 section 6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    None,
+    Length(u64),
+    Chunked,
+    /// Only for responses: the body ends when the upstream closes.
+    UntilClose,
+}
+
+/// Header names that belong to one connection and are never forwarded
+/// (RFC 9110 section 7.6.1). `content-length` is re-derived by us instead.
+const HOP_BY_HOP: &[&[u8]] = &[
+    b"connection",
+    b"keep-alive",
+    b"proxy-connection",
+    b"te",
+    b"trailer",
+    b"transfer-encoding",
+    b"upgrade",
+    b"content-length",
+];
+
+/// Names a `Connection` header may never remove (RFC 9110 section 7.6.1 lets
+/// senders list only hop-by-hop fields; honouring these would drop framing).
+const PROTECTED: &[&[u8]] = &[b"host", b"content-length", b"transfer-encoding"];
+
+/// Fields common to requests and responses.
+#[derive(Clone, Debug, Default)]
+struct Fields {
+    buf: Vec<u8>,
+    headers: Vec<Header>,
+    connection_tokens: Vec<Span>,
+    content_length: Option<u64>,
+    transfer_encoding: bool,
+    chunked_final: bool,
+    /// A transfer coding other than `chunked` (gzip, deflate, ...), which we
+    /// cannot decode and therefore never forward.
+    other_coding: bool,
+    close: bool,
+    keep_alive: bool,
+    upgrade_token: bool,
+    upgrade: Option<Span>,
+    keep_alive_timeout: Option<u64>,
+}
+
+impl Fields {
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.headers.clear();
+        self.connection_tokens.clear();
+        self.content_length = None;
+        self.transfer_encoding = false;
+        self.chunked_final = false;
+        self.other_coding = false;
+        self.close = false;
+        self.keep_alive = false;
+        self.upgrade_token = false;
+        self.upgrade = None;
+        self.keep_alive_timeout = None;
+    }
+
+    fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.headers
+            .iter()
+            .find(|h| h.name.get(&self.buf).eq_ignore_ascii_case(name))
+            .map(|h| h.value.get(&self.buf))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        self.headers
+            .iter()
+            .map(|h| (h.name.get(&self.buf), h.value.get(&self.buf)))
+    }
+
+    fn is_hop_by_hop(&self, name: &[u8]) -> bool {
+        HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+            || self
+                .connection_tokens
+                .iter()
+                .any(|t| t.get(&self.buf).eq_ignore_ascii_case(name))
+    }
+}
+
+/// Clone copies the head's own buffer: a cache's background revalidation
+/// keeps the request after its client is answered.
+#[derive(Clone, Debug, Default)]
+pub struct RequestHead {
+    fields: Fields,
+    /// Bytes of the pending input already validated by `find_head_end`, so a
+    /// client dripping one byte at a time costs O(n), not O(n^2).
+    scanned: usize,
+    method: Span,
+    target: Span,
+    version: Option<Version>,
+    host: Option<Span>,
+    expect_continue: bool,
+    framing: Option<Framing>,
+}
+
+impl RequestHead {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses a complete request head from the start of `input`.
+    ///
+    /// Returns `Ok(None)` when more bytes are needed, or the number of bytes the
+    /// head occupied (including any skipped leading empty lines).
+    ///
+    /// Call it again with the same, grown input after `Ok(None)`; validation
+    /// resumes where it stopped. After `Ok(Some(_))` the next call starts fresh.
+    pub fn parse(&mut self, input: &[u8], limits: &Limits) -> Result<Option<usize>, HeadError> {
+        // RFC 9112 section 2.2: ignore at least one empty line before the request-line.
+        let mut skip = 0;
+        while input[skip..].starts_with(b"\r\n") && skip < 8 {
+            skip += 2;
+        }
+        let resume = self.scanned.saturating_sub(skip);
+        let found = find_head_end(&input[skip..], resume, limits);
+        self.scanned = skip + input[skip..].len();
+        let Some(end) = found? else { return Ok(None) };
+        *self = RequestHead {
+            fields: std::mem::take(&mut self.fields),
+            ..Default::default()
+        };
+        self.fields.clear();
+        self.fields.buf.extend_from_slice(&input[skip..skip + end]);
+        let buf = &self.fields.buf;
+
+        let line_end = find_crlf(buf, 0).ok_or(HeadError::bad("missing request line"))?;
+        let line = &buf[..line_end];
+        let method_end = line
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or(HeadError::bad("malformed request line"))?;
+        if method_end == 0 || !line[..method_end].iter().all(|&b| is_tchar(b)) {
+            return Err(HeadError::bad("invalid method"));
+        }
+        let rest = &line[method_end + 1..];
+        let target_len = rest
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or(HeadError::bad("malformed request line"))?;
+        if target_len == 0 {
+            return Err(HeadError::bad("empty request target"));
+        }
+        if target_len > limits.max_target_bytes {
+            return Err(HeadError::new(414, "request target too long"));
+        }
+        let target = &rest[..target_len];
+        if !target.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
+            return Err(HeadError::bad("invalid byte in request target"));
+        }
+        let version = match &rest[target_len + 1..] {
+            b"HTTP/1.1" => Version::Http11,
+            b"HTTP/1.0" => Version::Http10,
+            v if v.starts_with(b"HTTP/")
+                && v.len() == 8
+                && v[5].is_ascii_digit()
+                && v[6] == b'.'
+                && v[7].is_ascii_digit() =>
+            {
+                return Err(HeadError::new(505, "HTTP version not supported"));
+            }
+            _ => return Err(HeadError::bad("invalid HTTP version")),
+        };
+        self.method = Span::new(0, method_end);
+        self.target = Span::new(method_end + 1, method_end + 1 + target_len);
+        self.version = Some(version);
+
+        let mut host_count = 0;
+        let mut host = None;
+        let mut expect_continue = false;
+        let mut expect_other = false;
+        parse_fields(
+            &mut self.fields,
+            line_end + 2,
+            limits,
+            &mut |fields, name, value| {
+                let name = name.get(&fields.buf);
+                if name.eq_ignore_ascii_case(b"host") {
+                    host_count += 1;
+                    host = Some(value);
+                    if !valid_host(value.get(&fields.buf)) {
+                        return Err(HeadError::bad("invalid Host header"));
+                    }
+                } else if name.eq_ignore_ascii_case(b"expect") {
+                    if value.get(&fields.buf).eq_ignore_ascii_case(b"100-continue") {
+                        expect_continue = true;
+                    } else {
+                        expect_other = true;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        self.host = host;
+        self.expect_continue = expect_continue;
+
+        let f = &self.fields;
+        if expect_other {
+            // RFC 9110 section 10.1.1: unknown expectations may be refused with 417.
+            return Err(HeadError::new(417, "unsupported expectation"));
+        }
+        if host_count > 1 {
+            return Err(HeadError::bad("multiple Host headers"));
+        }
+        if version == Version::Http11 && host_count == 0 {
+            // RFC 9112 section 3.2: a server MUST respond 400 to HTTP/1.1 without Host.
+            return Err(HeadError::bad("missing Host header"));
+        }
+        self.framing = Some(if f.transfer_encoding {
+            if f.content_length.is_some() {
+                // RFC 9112 section 6.3 (3): both present is a smuggling attempt.
+                return Err(HeadError::bad("Transfer-Encoding with Content-Length"));
+            }
+            if version == Version::Http10 {
+                // RFC 9112 section 6.1: Transfer-Encoding on HTTP/1.0 is faulty.
+                return Err(HeadError::bad("Transfer-Encoding on HTTP/1.0"));
+            }
+            if f.other_coding && f.chunked_final {
+                // RFC 9112 section 6.1: a coding we do not understand gets 501.
+                // Forwarding it re-chunked would hand the upstream coded bytes
+                // with no Transfer-Encoding to say so.
+                return Err(HeadError::new(501, "unsupported transfer coding"));
+            }
+            if !f.chunked_final {
+                // RFC 9112 section 6.3 (4): a request whose final coding is not
+                // chunked cannot be delimited.
+                return Err(HeadError::bad("final transfer coding is not chunked"));
+            }
+            Framing::Chunked
+        } else if let Some(length) = f.content_length {
+            Framing::Length(length)
+        } else {
+            Framing::None
+        });
+        Ok(Some(skip + end))
+    }
+
+    pub fn method(&self) -> &[u8] {
+        self.method.get(&self.fields.buf)
+    }
+
+    pub fn target(&self) -> &[u8] {
+        self.target.get(&self.fields.buf)
+    }
+
+    pub fn version(&self) -> Version {
+        self.version.unwrap_or(Version::Http11)
+    }
+
+    pub fn host(&self) -> Option<&[u8]> {
+        self.host.map(|s| s.get(&self.fields.buf))
+    }
+
+    pub fn framing(&self) -> Framing {
+        self.framing.unwrap_or(Framing::None)
+    }
+
+    pub fn expect_continue(&self) -> bool {
+        self.expect_continue
+    }
+
+    /// Whether the client allows reusing the connection after this exchange.
+    pub fn keep_alive(&self) -> bool {
+        match self.version() {
+            Version::Http11 => !self.fields.close,
+            Version::Http10 => self.fields.keep_alive && !self.fields.close,
+        }
+    }
+
+    /// The `Upgrade` value, only when `Connection` also carries the `upgrade`
+    /// token (RFC 9110 section 7.8).
+    pub fn upgrade(&self) -> Option<&[u8]> {
+        if self.fields.upgrade_token {
+            self.fields.upgrade.map(|s| s.get(&self.fields.buf))
+        } else {
+            None
+        }
+    }
+
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.fields.header(name)
+    }
+
+    pub fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        self.fields.iter()
+    }
+
+    /// True for fields that must not be forwarded: the static hop-by-hop set,
+    /// Content-Length (re-derived), and names listed in `Connection`.
+    pub fn is_hop_by_hop(&self, name: &[u8]) -> bool {
+        self.fields.is_hop_by_hop(name)
+    }
+
+    /// Safe methods plus PUT, DELETE and QUERY (RFC 9110 section 9.2.2, RFC 10008).
+    pub fn is_idempotent(&self) -> bool {
+        matches!(
+            self.method(),
+            b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE" | b"PUT" | b"DELETE" | b"QUERY"
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ResponseHead {
+    fields: Fields,
+    scanned: usize,
+    status: u16,
+    reason: Span,
+    version: Option<Version>,
+}
+
+impl ResponseHead {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parses a complete response head; see [`RequestHead::parse`].
+    pub fn parse(&mut self, input: &[u8], limits: &Limits) -> Result<Option<usize>, HeadError> {
+        let found = find_head_end(input, self.scanned, limits);
+        self.scanned = input.len();
+        let Some(end) = found? else { return Ok(None) };
+        *self = ResponseHead {
+            fields: std::mem::take(&mut self.fields),
+            ..Default::default()
+        };
+        self.fields.clear();
+        self.fields.buf.extend_from_slice(&input[..end]);
+        let buf = &self.fields.buf;
+        let line_end = find_crlf(buf, 0).ok_or(HeadError::bad("missing status line"))?;
+        let line = &buf[..line_end];
+        let version = match line.get(..9) {
+            Some(b"HTTP/1.1 ") => Version::Http11,
+            Some(b"HTTP/1.0 ") => Version::Http10,
+            _ => return Err(HeadError::bad("invalid status line")),
+        };
+        let code = line
+            .get(9..12)
+            .ok_or(HeadError::bad("invalid status code"))?;
+        if !code.iter().all(u8::is_ascii_digit) || code[0] == b'0' {
+            return Err(HeadError::bad("invalid status code"));
+        }
+        self.status = code
+            .iter()
+            .fold(0u16, |acc, d| acc * 10 + u16::from(d - b'0'));
+        // RFC 9112 section 4: `SP [ reason-phrase ]`; tolerate a missing SP when
+        // the reason is empty, since some servers omit it.
+        let reason_start = match line.get(12) {
+            None => 12,
+            Some(b' ') => 13,
+            Some(_) => return Err(HeadError::bad("invalid status line")),
+        };
+        if !line[reason_start..].iter().all(|&b| is_field_vchar(b)) {
+            return Err(HeadError::bad("invalid reason phrase"));
+        }
+        self.reason = Span::new(reason_start, line_end);
+        self.version = Some(version);
+        parse_fields(
+            &mut self.fields,
+            line_end + 2,
+            limits,
+            &mut |_, _, _| Ok(()),
+        )?;
+        Ok(Some(end))
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn reason(&self) -> &[u8] {
+        self.reason.get(&self.fields.buf)
+    }
+
+    pub fn version(&self) -> Version {
+        self.version.unwrap_or(Version::Http11)
+    }
+
+    /// Body framing, which depends on the request (RFC 9112 section 6.3).
+    pub fn framing(&self, request_method: &[u8]) -> Result<Framing, HeadError> {
+        let f = &self.fields;
+        if request_method == b"HEAD"
+            || (100..200).contains(&self.status)
+            || self.status == 204
+            || self.status == 304
+        {
+            return Ok(Framing::None);
+        }
+        if f.transfer_encoding {
+            if f.other_coding && f.chunked_final {
+                // We would strip the coding while re-chunking; refuse instead.
+                return Err(HeadError::new(
+                    502,
+                    "unsupported transfer coding from upstream",
+                ));
+            }
+            // A response with a non-chunked final coding runs until close; a
+            // Content-Length alongside Transfer-Encoding is ignored.
+            return Ok(if f.chunked_final {
+                Framing::Chunked
+            } else {
+                Framing::UntilClose
+            });
+        }
+        Ok(match f.content_length {
+            Some(length) => Framing::Length(length),
+            None => Framing::UntilClose,
+        })
+    }
+
+    /// Whether the upstream connection may be pooled after this response.
+    pub fn keep_alive(&self) -> bool {
+        let f = &self.fields;
+        let reusable = match self.version() {
+            Version::Http11 => !f.close,
+            Version::Http10 => f.keep_alive && !f.close,
+        };
+        // Transfer-Encoding with Content-Length is a sign of a confused peer.
+        reusable && !(f.transfer_encoding && f.content_length.is_some())
+    }
+
+    /// `timeout=N` from a `Keep-Alive` header: how long the upstream keeps an
+    /// idle connection. The pool stays below it to avoid stale-connection races.
+    pub fn keep_alive_timeout(&self) -> Option<u64> {
+        self.fields.keep_alive_timeout
+    }
+
+    pub fn upgrade(&self) -> Option<&[u8]> {
+        if self.fields.upgrade_token {
+            self.fields.upgrade.map(|s| s.get(&self.fields.buf))
+        } else {
+            None
+        }
+    }
+
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.fields.header(name)
+    }
+
+    pub fn headers(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        self.fields.iter()
+    }
+
+    pub fn is_hop_by_hop(&self, name: &[u8]) -> bool {
+        self.fields.is_hop_by_hop(name)
+    }
+}
+
+/// Finds the end of the head (the index just past the blank line), validating
+/// line endings as it goes so malformed input fails early instead of waiting
+/// for the size limit.
+fn find_head_end(input: &[u8], resume: usize, limits: &Limits) -> Result<Option<usize>, HeadError> {
+    let scan = input.len().min(limits.max_head_bytes);
+    // Back up three bytes so a CRLFCRLF split across reads is still seen.
+    for i in resume.saturating_sub(3)..scan {
+        match input[i] {
+            b'\n' => {
+                if i == 0 || input[i - 1] != b'\r' {
+                    return Err(HeadError::bad("bare LF"));
+                }
+                if i >= 3 && &input[i - 3..=i] == b"\r\n\r\n" {
+                    return Ok(Some(i + 1));
+                }
+            }
+            b'\r' if i + 1 < input.len() && input[i + 1] != b'\n' => {
+                return Err(HeadError::bad("bare CR"));
+            }
+            0 => return Err(HeadError::bad("NUL in head")),
+            _ => {}
+        }
+    }
+    if input.len() >= limits.max_head_bytes {
+        return Err(HeadError::new(431, "header section too large"));
+    }
+    Ok(None)
+}
+
+fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
+    buf[from..]
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .map(|p| from + p)
+}
+
+/// Parses header lines starting at `pos` until the terminating blank line,
+/// recording the fields every message shares and calling `extra` for each.
+fn parse_fields(
+    fields: &mut Fields,
+    mut pos: usize,
+    limits: &Limits,
+    extra: &mut dyn FnMut(&Fields, Span, Span) -> Result<(), HeadError>,
+) -> Result<(), HeadError> {
+    loop {
+        let line_end = find_crlf(&fields.buf, pos).ok_or(HeadError::bad("unterminated header"))?;
+        if line_end == pos {
+            return Ok(());
+        }
+        let line = &fields.buf[pos..line_end];
+        if line[0] == b' ' || line[0] == b'\t' {
+            // RFC 9112 section 5.2: obs-fold; a proxy must reject or unfold it.
+            return Err(HeadError::bad("obsolete line folding"));
+        }
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or(HeadError::bad("header without colon"))?;
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            // RFC 9112 section 5.1: whitespace between name and colon MUST be rejected.
+            return Err(HeadError::bad("invalid header name"));
+        }
+        let mut value_start = colon + 1;
+        let mut value_end = line.len();
+        while value_start < value_end && matches!(line[value_start], b' ' | b'\t') {
+            value_start += 1;
+        }
+        while value_end > value_start && matches!(line[value_end - 1], b' ' | b'\t') {
+            value_end -= 1;
+        }
+        if !line[value_start..value_end]
+            .iter()
+            .all(|&b| is_field_vchar(b))
+        {
+            return Err(HeadError::bad("invalid byte in header value"));
+        }
+        if fields.headers.len() == limits.max_headers {
+            return Err(HeadError::new(431, "too many headers"));
+        }
+        let name_span = Span::new(pos, pos + colon);
+        let value_span = Span::new(pos + value_start, pos + value_end);
+        fields.headers.push(Header {
+            name: name_span,
+            value: value_span,
+        });
+        record_framing(fields, name_span, value_span)?;
+        extra(fields, name_span, value_span)?;
+        pos = line_end + 2;
+    }
+}
+
+fn record_framing(fields: &mut Fields, name: Span, value: Span) -> Result<(), HeadError> {
+    let name_bytes = name.get(&fields.buf);
+    let value_bytes = value.get(&fields.buf);
+    if name_bytes.eq_ignore_ascii_case(b"content-length") {
+        // RFC 9110 section 8.6: a list of identical values may be collapsed;
+        // anything else is invalid.
+        for item in value_bytes.split(|&b| b == b',') {
+            let length =
+                parse_decimal(trim_ows(item)).ok_or(HeadError::bad("invalid Content-Length"))?;
+            match fields.content_length {
+                Some(existing) if existing != length => {
+                    return Err(HeadError::bad("conflicting Content-Length"));
+                }
+                _ => fields.content_length = Some(length),
+            }
+        }
+    } else if name_bytes.eq_ignore_ascii_case(b"transfer-encoding") {
+        fields.transfer_encoding = true;
+        for coding in value_bytes.split(|&b| b == b',') {
+            let coding = trim_ows(coding);
+            if coding.is_empty() {
+                continue;
+            }
+            if fields.chunked_final {
+                // RFC 9112 section 7.1: chunked is applied once and must be last.
+                return Err(HeadError::bad("coding after chunked"));
+            }
+            if coding.eq_ignore_ascii_case(b"chunked") {
+                fields.chunked_final = true;
+            } else if !coding.iter().all(|&b| is_tchar(b)) {
+                return Err(HeadError::bad("invalid transfer coding"));
+            } else {
+                // A coding we cannot decode (gzip, deflate, ...): see the 501
+                // in `RequestHead::parse` and the fallbacks in `ResponseHead::framing`.
+                fields.other_coding = true;
+            }
+        }
+    } else if name_bytes.eq_ignore_ascii_case(b"connection") {
+        for token in value_bytes.split(|&b| b == b',') {
+            let token = trim_ows(token);
+            if token.is_empty() {
+                continue;
+            }
+            if !token.iter().all(|&b| is_tchar(b)) {
+                return Err(HeadError::bad("invalid Connection token"));
+            }
+            if token.eq_ignore_ascii_case(b"close") {
+                fields.close = true;
+            } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                fields.keep_alive = true;
+            } else if token.eq_ignore_ascii_case(b"upgrade") {
+                fields.upgrade_token = true;
+            } else if !PROTECTED.iter().any(|p| token.eq_ignore_ascii_case(p)) {
+                let offset = token.as_ptr() as usize - fields.buf.as_ptr() as usize;
+                fields
+                    .connection_tokens
+                    .push(Span::new(offset, offset + token.len()));
+            }
+        }
+    } else if name_bytes.eq_ignore_ascii_case(b"upgrade") {
+        fields.upgrade = Some(value);
+    } else if name_bytes.eq_ignore_ascii_case(b"keep-alive") {
+        for param in value_bytes.split(|&b| b == b',') {
+            let param = trim_ows(param);
+            if param.len() > 8 && param[..8].eq_ignore_ascii_case(b"timeout=") {
+                fields.keep_alive_timeout = parse_decimal(&param[8..]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strict decimal: DIGITs only (no sign, no whitespace), no overflow.
+/// `str::parse` would accept a leading `+`, which peers may disagree on.
+pub fn parse_decimal(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 19 {
+        return None;
+    }
+    bytes.iter().try_fold(0u64, |acc, &b| {
+        if b.is_ascii_digit() {
+            acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = bytes {
+        bytes = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = bytes {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// RFC 9110 section 5.6.2 `tchar`.
+pub fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// Bytes allowed inside a field value: VCHAR, obs-text, SP and HTAB. Excludes
+/// every control character, so CR, LF and NUL can never be smuggled through.
+pub fn is_field_vchar(b: u8) -> bool {
+    b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80
+}
+
+/// `uri-host [ ":" port ]` with a conservative character set: registered
+/// names, IPv4, and bracketed IPv6. Anything else could confuse routing.
+pub(crate) fn valid_host(host: &[u8]) -> bool {
+    if host.is_empty() || host.len() > 255 {
+        return false;
+    }
+    let (name, port) = if host[0] == b'[' {
+        let Some(close) = host.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        if close <= 1
+            || !host[1..close]
+                .iter()
+                .all(|&b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        (&host[..=close], &host[close + 1..])
+    } else {
+        match host.iter().position(|&b| b == b':') {
+            Some(colon) => (&host[..colon], &host[colon..]),
+            None => (host, &host[host.len()..]),
+        }
+    };
+    if name.is_empty()
+        || (name[0] != b'['
+            && !name
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'))
+    {
+        return false;
+    }
+    match port {
+        [] => true,
+        [b':', digits @ ..] => {
+            !digits.is_empty()
+                && digits.len() <= 5
+                && digits.iter().all(u8::is_ascii_digit)
+                && digits
+                    .iter()
+                    .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0'))
+                    <= u32::from(u16::MAX)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(text: &str) -> Result<RequestHead, HeadError> {
+        let mut head = RequestHead::new();
+        match head.parse(text.as_bytes(), &Limits::default())? {
+            Some(n) => {
+                assert_eq!(n, text.len(), "head length");
+                Ok(head)
+            }
+            None => panic!("incomplete: {text:?}"),
+        }
+    }
+
+    fn rejects(text: &str, status: u16) {
+        match request(text) {
+            Err(e) => assert_eq!(e.status, status, "{text:?}: {}", e.reason),
+            Ok(_) => panic!("accepted {text:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_a_simple_get() {
+        let head =
+            request("GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n").unwrap();
+        assert_eq!(head.method(), b"GET");
+        assert_eq!(head.target(), b"/a?b=c");
+        assert_eq!(head.version(), Version::Http11);
+        assert_eq!(head.host(), Some(&b"example.com"[..]));
+        assert_eq!(head.framing(), Framing::None);
+        assert!(head.keep_alive());
+        assert_eq!(head.header(b"ACCEPT"), Some(&b"*/*"[..]));
+    }
+
+    #[test]
+    fn waits_for_the_blank_line() {
+        let mut head = RequestHead::new();
+        assert_eq!(
+            head.parse(b"GET / HTTP/1.1\r\nHost: a\r\n", &Limits::default())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            head.parse(b"GET / HTTP/1.1\r\nHost: a\r\n\r", &Limits::default())
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn skips_leading_empty_lines() {
+        let mut head = RequestHead::new();
+        let text = b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n";
+        assert_eq!(
+            head.parse(text, &Limits::default()).unwrap(),
+            Some(text.len())
+        );
+    }
+
+    #[test]
+    fn trims_optional_whitespace_around_values() {
+        let head = request("GET / HTTP/1.1\r\nHost:  a  \r\nX-Test:\tv \t\r\n\r\n").unwrap();
+        assert_eq!(head.host(), Some(&b"a"[..]));
+        assert_eq!(head.header(b"x-test"), Some(&b"v"[..]));
+    }
+
+    #[test]
+    fn content_length_and_chunked_framing() {
+        let head = request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\n\r\n").unwrap();
+        assert_eq!(head.framing(), Framing::Length(42));
+        let head =
+            request("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        assert_eq!(head.framing(), Framing::Chunked);
+        let head = request("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n").unwrap();
+        assert_eq!(head.framing(), Framing::Length(5));
+    }
+
+    // One test per smuggling vector, so a regression names the attack.
+
+    #[test]
+    fn smuggling_te_with_cl() {
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            400,
+        );
+    }
+
+    #[test]
+    fn smuggling_conflicting_content_length() {
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4, 5\r\n\r\n",
+            400,
+        );
+    }
+
+    #[test]
+    fn smuggling_signed_or_spaced_content_length() {
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +4\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4 4\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x4\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n",
+            400,
+        );
+    }
+
+    #[test]
+    fn smuggling_non_final_chunked() {
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            400,
+        );
+    }
+
+    #[test]
+    fn smuggling_obfuscated_transfer_encoding() {
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n",
+            400,
+        );
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n x\r\n\r\n",
+            400,
+        );
+    }
+
+    #[test]
+    fn unsupported_transfer_coding_is_501() {
+        rejects(
+            "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            501,
+        );
+    }
+
+    #[test]
+    fn drip_fed_head_resumes_scanning() {
+        let text = b"GET /slow HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\n";
+        let mut head = RequestHead::new();
+        for end in 1..text.len() {
+            assert_eq!(
+                head.parse(&text[..end], &Limits::default()).unwrap(),
+                None,
+                "at {end}"
+            );
+        }
+        assert_eq!(
+            head.parse(text, &Limits::default()).unwrap(),
+            Some(text.len())
+        );
+        assert_eq!(head.target(), b"/slow");
+        // The next request on the connection starts a fresh scan.
+        let next = b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n";
+        assert_eq!(
+            head.parse(next, &Limits::default()).unwrap(),
+            Some(next.len())
+        );
+    }
+
+    #[test]
+    fn smuggling_te_on_http10() {
+        rejects("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400);
+    }
+
+    #[test]
+    fn smuggling_bare_line_endings() {
+        rejects("GET / HTTP/1.1\nHost: a\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a\r\nX: b\n\r\n", 400);
+    }
+
+    #[test]
+    fn smuggling_obs_fold() {
+        rejects("GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n c\r\n\r\n", 400);
+    }
+
+    #[test]
+    fn smuggling_control_bytes_in_values() {
+        rejects("GET / HTTP/1.1\r\nHost: a\r\nX: b\x00c\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a\r\nX: b\x7fc\r\n\r\n", 400);
+    }
+
+    #[test]
+    fn host_rules() {
+        rejects("GET / HTTP/1.1\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: a:99999x\r\n\r\n", 400);
+        assert!(request("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n").is_ok());
+        assert!(request("GET / HTTP/1.0\r\n\r\n").is_ok());
+    }
+
+    #[test]
+    fn request_line_rules() {
+        rejects("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1 \r\nHost: a\r\n\r\n", 400);
+        rejects("G(T / HTTP/1.1\r\nHost: a\r\n\r\n", 400);
+        let mut head = RequestHead::new();
+        let err = head
+            .parse(b"GET /\x80 HTTP/1.1\r\nHost: a\r\n\r\n", &Limits::default())
+            .unwrap_err();
+        assert_eq!(err.status, 400);
+        rejects("GET / HTTP/2.0\r\nHost: a\r\n\r\n", 505);
+        rejects("GET / FOO/1.1\r\nHost: a\r\n\r\n", 400);
+    }
+
+    #[test]
+    fn limits_map_to_414_and_431() {
+        let long_target = format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "a".repeat(9000));
+        rejects(&long_target, 414);
+        let many = format!(
+            "GET / HTTP/1.1\r\nHost: a\r\n{}\r\n",
+            "X: y\r\n".repeat(200)
+        );
+        rejects(&many, 431);
+        let mut head = RequestHead::new();
+        let huge = format!("GET / HTTP/1.1\r\nHost: a\r\nX: {}", "y".repeat(70_000));
+        assert_eq!(
+            head.parse(huge.as_bytes(), &Limits::default())
+                .unwrap_err()
+                .status,
+            431
+        );
+    }
+
+    #[test]
+    fn expectations() {
+        let head = request(
+            "PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+        )
+        .unwrap();
+        assert!(head.expect_continue());
+        rejects("PUT / HTTP/1.1\r\nHost: a\r\nExpect: magic\r\n\r\n", 417);
+    }
+
+    #[test]
+    fn connection_tokens_and_keep_alive() {
+        let head = request(
+            "GET / HTTP/1.1\r\nHost: a\r\nConnection: close, X-Secret, Host\r\nX-Secret: 1\r\n\r\n",
+        )
+        .unwrap();
+        assert!(!head.keep_alive());
+        assert!(head.is_hop_by_hop(b"x-secret"));
+        assert!(head.is_hop_by_hop(b"Transfer-Encoding"));
+        assert!(
+            !head.is_hop_by_hop(b"host"),
+            "Connection must not remove Host"
+        );
+        let head = request("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").unwrap();
+        assert!(head.keep_alive());
+        let head = request("GET / HTTP/1.0\r\n\r\n").unwrap();
+        assert!(!head.keep_alive());
+    }
+
+    #[test]
+    fn upgrade_requires_the_connection_token() {
+        let head = request(
+            "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(head.upgrade(), Some(&b"websocket"[..]));
+        let head = request("GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n").unwrap();
+        assert_eq!(head.upgrade(), None);
+    }
+
+    #[test]
+    fn reuses_buffers_across_requests() {
+        let mut head = RequestHead::new();
+        head.parse(
+            b"GET /one HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\n",
+            &Limits::default(),
+        )
+        .unwrap();
+        head.parse(b"GET /two HTTP/1.1\r\nHost: b\r\n\r\n", &Limits::default())
+            .unwrap();
+        assert_eq!(head.target(), b"/two");
+        assert_eq!(head.header(b"x"), None);
+    }
+
+    fn response(text: &str) -> ResponseHead {
+        let mut head = ResponseHead::new();
+        assert_eq!(
+            head.parse(text.as_bytes(), &Limits::default()).unwrap(),
+            Some(text.len())
+        );
+        head
+    }
+
+    #[test]
+    fn response_framing_follows_rfc_9112_section_6_3() {
+        let head = response("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::Length(3));
+        assert_eq!(head.framing(b"HEAD").unwrap(), Framing::None);
+        let head = response("HTTP/1.1 204 No Content\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::None);
+        let head = response("HTTP/1.1 200 OK\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::UntilClose);
+        let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::UntilClose);
+        let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
+        let head =
+            response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 9\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::Chunked);
+        assert!(!head.keep_alive(), "a confused upstream is never pooled");
+    }
+
+    #[test]
+    fn response_status_line_variants() {
+        let head = response("HTTP/1.1 404\r\n\r\n");
+        assert_eq!(head.status(), 404);
+        assert_eq!(head.reason(), b"");
+        let head =
+            response("HTTP/1.1 503 Service Unavailable\r\nKeep-Alive: timeout=5, max=100\r\n\r\n");
+        assert_eq!(head.keep_alive_timeout(), Some(5));
+        let mut head = ResponseHead::new();
+        assert!(
+            head.parse(b"HTTP/1.1 20 OK\r\n\r\n", &Limits::default())
+                .is_err()
+        );
+        assert!(
+            head.parse(b"HTTP/1.1 200OK\r\n\r\n", &Limits::default())
+                .is_err()
+        );
+        assert!(
+            head.parse(b"ICY 200 OK\r\n\r\n", &Limits::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_decimal() {
+        assert_eq!(parse_decimal(b"0"), Some(0));
+        assert_eq!(parse_decimal(b"18446744073709551615"), None); // 20 digits
+        assert_eq!(parse_decimal(b"9223372036854775807"), Some(i64::MAX as u64));
+        assert_eq!(parse_decimal(b"+1"), None);
+        assert_eq!(parse_decimal(b""), None);
+    }
+}

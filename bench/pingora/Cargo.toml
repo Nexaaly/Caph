@@ -1,0 +1,26 @@
+[package]
+name = "pingora-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Minimal Pingora reverse proxy, the Pingora entrant of the Caph proxy benchmark"
+
+# Its own workspace, not a member of the Caph workspace one directory up.
+[workspace]
+
+[dependencies]
+pingora = { version = "=0.9.0", default-features = false, features = ["proxy", "rustls"] }
+async-trait = "=0.1.92"
+env_logger = { version = "=0.11.11", default-features = false }
+# Same rustls line as Caph's workspace Cargo.toml. Pingora already depends
+# on rustls 0.23 (with ring); adding aws_lc_rs here lets main() install
+# aws-lc-rs as the process-wide provider, so TLS runs on the same crypto as
+# Caph.
+rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+
+# Same release profile as Caph, so neither side gets a compiler advantage.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

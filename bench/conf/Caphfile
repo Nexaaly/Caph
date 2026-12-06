@@ -1,0 +1,20 @@
+# Access log off like every other entrant, and no per-client cap: the load
+# generator is one client.
+{
+    admin /tmp/caph-admin.sock
+    access_log off
+    max_connections_per_ip off
+    http_port 8005
+    https_port 8445
+}
+
+http://bench.local:8005 {
+    proxy 127.0.0.1:9000
+}
+
+https://bench.local:8445 {
+    tls /certs/bench.local.pem /certs/bench.local.key
+    # No other entrant sends Strict-Transport-Security: same response bytes.
+    hsts off
+    proxy 127.0.0.1:9000
+}

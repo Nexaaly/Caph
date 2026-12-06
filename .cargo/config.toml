@@ -1,0 +1,4 @@
+# Tune ARM64 Linux builds for Neoverse-N1 (Ampere Altra, ARMv8.2 with LSE atomics).
+# Scoped to the target so host build scripts keep generic flags.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=neoverse-n1"]

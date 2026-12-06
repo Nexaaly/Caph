@@ -1,0 +1,11 @@
+{
+    admin off
+    auto_https off
+}
+:8002 {
+    reverse_proxy 127.0.0.1:9000
+}
+https://bench.local:8442 {
+    tls /certs/bench.local.pem /certs/bench.local.key
+    reverse_proxy 127.0.0.1:9000
+}

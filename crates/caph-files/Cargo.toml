@@ -1,0 +1,15 @@
+[package]
+name = "caph-files"
+description = "Static files: path resolution, MIME types, ETag, conditional and range requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+caph-codec.workspace = true
+
+[lints]
+workspace = true

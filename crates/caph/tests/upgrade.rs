@@ -1,0 +1,496 @@
+//! Process handover tests: a real `caph` upgraded under load, and the
+//! failures that must leave the old process serving. They need loopback TCP
+//! and subprocesses, like the rest of the suite.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const BINARY: &str = env!("CARGO_BIN_EXE_caph");
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct Upstream {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Upstream {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ending = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !ending.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut input = Vec::new();
+                            let mut byte = [0];
+                            while let Ok(1) = stream.read(&mut byte) {
+                                input.push(byte[0]);
+                                if input.ends_with(b"\r\n\r\n") {
+                                    if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok").is_err() { break; }
+                                    input.clear();
+                                }
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("upstream accept: {e}"),
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+
+struct Server {
+    dir: PathBuf,
+    config: PathBuf,
+    port: u16,
+    old: Child,
+    replacement: Option<u32>,
+}
+
+impl Server {
+    fn start(origin: u16) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "caph-upgrade-{}-{}",
+            std::process::id(),
+            free_port()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("Caphfile");
+        let port = free_port();
+        fs::write(&config, caphfile(&dir, port, origin, None)).unwrap();
+        let old = Command::new(BINARY)
+            .arg("run")
+            .arg("--config")
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let server = Self {
+            dir,
+            config,
+            port,
+            old,
+            replacement: None,
+        };
+        server.wait_status();
+        server
+    }
+
+    fn cli(&self, args: &[&str]) -> Output {
+        Command::new(BINARY)
+            .args(args)
+            .arg("--config")
+            .arg(&self.config)
+            .output()
+            .unwrap()
+    }
+
+    fn status(&self) -> Option<String> {
+        let output = self.cli(&["status"]);
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).unwrap())
+    }
+
+    fn wait_status(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if self.status().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("caph did not start");
+    }
+
+    fn upgrade(&self, binary: Option<&Path>) -> Output {
+        let mut command = Command::new(BINARY);
+        command.arg("upgrade").arg("--config").arg(&self.config);
+        if let Some(binary) = binary {
+            command.arg("--binary").arg(binary);
+        }
+        command.output().unwrap()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(pid) = self.replacement {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(pid.to_string())
+                .status();
+        }
+        let _ = self.old.kill();
+        let _ = self.old.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn caphfile(dir: &Path, port: u16, origin: u16, extra: Option<u16>) -> String {
+    let extra = extra.map_or(String::new(), |port| {
+        format!("http://localhost:{port} {{\n  respond \"extra\"\n}}\n")
+    });
+    format!(
+        "{{\n  admin {}/admin.sock\n  timeouts {{\n    grace 2s\n  }}\n}}\nhttp://localhost:{port} {{\n  proxy 127.0.0.1:{origin}\n}}\n{extra}",
+        dir.display()
+    )
+}
+
+fn pid(status: &str) -> u32 {
+    status
+        .split("\"pid\":")
+        .nth(1)
+        .unwrap()
+        .trim_start()
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn request(stream: &mut TcpStream) -> std::io::Result<bool> {
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")?;
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte)?;
+        head.push(byte[0]);
+        if head.len() > 8192 {
+            return Err(std::io::Error::other("large response head"));
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    if !text.starts_with("HTTP/1.1 200") {
+        return Err(std::io::Error::other("non-200 response"));
+    }
+    let len = text
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+        })
+        .ok_or_else(|| std::io::Error::other("no content length"))?;
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body)?;
+    if body != b"ok" {
+        return Err(std::io::Error::other("wrong response body"));
+    }
+    Ok(!text.to_ascii_lowercase().contains("connection: close"))
+}
+
+/// Runs keep-alive and new-connection load against `port` while `upgrade`
+/// runs, and returns what it printed. Asserts no request failed and no
+/// connection was refused.
+fn under_load(port: u16, upgrade: impl FnOnce() -> Output) -> Output {
+    let stop = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let mut loads = Vec::new();
+    for persistent in [true, true, true, false, false, false] {
+        let (stop, failed, refused, completed) = (
+            Arc::clone(&stop),
+            Arc::clone(&failed),
+            Arc::clone(&refused),
+            Arc::clone(&completed),
+        );
+        loads.push(thread::spawn(move || {
+            let mut stream = None;
+            while !stop.load(Ordering::Relaxed) {
+                if stream.is_none() {
+                    match TcpStream::connect_timeout(
+                        &format!("127.0.0.1:{port}").parse().unwrap(),
+                        Duration::from_secs(2),
+                    ) {
+                        Ok(s) => stream = Some(s),
+                        Err(e) => {
+                            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                                refused.fetch_add(1, Ordering::Relaxed);
+                            }
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                }
+                match request(stream.as_mut().unwrap()) {
+                    Ok(keep) => {
+                        completed.fetch_add(1, Ordering::Relaxed);
+                        if !persistent || !keep {
+                            stream = None;
+                        }
+                    }
+                    Err(_) => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        stream = None;
+                    }
+                }
+            }
+        }));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let output = upgrade();
+    thread::sleep(Duration::from_millis(500));
+    stop.store(true, Ordering::Relaxed);
+    for load in loads {
+        load.join().unwrap();
+    }
+    assert!(completed.load(Ordering::Relaxed) > 100, "too few requests");
+    assert_eq!(
+        refused.load(Ordering::Relaxed),
+        0,
+        "connection refused during upgrade"
+    );
+    assert_eq!(
+        failed.load(Ordering::Relaxed),
+        0,
+        "request failed during upgrade"
+    );
+    output
+}
+
+/// Whether `pid` runs; a zombie waiting for its reaper counts as exited.
+fn alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| Some(stat[stat.rfind(')')? + 2..].starts_with('Z')))
+        .is_some_and(|zombie| !zombie)
+}
+
+fn wait_exit(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn live_upgrade_keeps_new_and_keepalive_requests_served() {
+    let upstream = Upstream::start();
+    let mut server = Server::start(upstream.port);
+    let old_pid = pid(&server.status().unwrap());
+    assert_eq!(old_pid, server.old.id());
+    let output = under_load(server.port, || server.upgrade(None));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first = pid(&String::from_utf8_lossy(&output.stdout));
+    server.replacement = Some(first);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.old.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        server.old.try_wait().unwrap().is_some(),
+        "old process did not exit"
+    );
+    let status = server.status().expect("new process status");
+    assert_eq!(pid(&status), first);
+    assert_ne!(first, old_pid);
+    assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
+
+    // A process that was itself handed its sockets hands them on again.
+    let output = under_load(server.port, || server.upgrade(None));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let second = pid(&String::from_utf8_lossy(&output.stdout));
+    server.replacement = Some(second);
+    wait_exit(first);
+    assert!(!alive(first), "first replacement did not exit");
+    assert_eq!(pid(&server.status().expect("status")), second);
+    assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
+}
+
+#[test]
+fn failed_check_keeps_old_process_serving() {
+    let upstream = Upstream::start();
+    let mut server = Server::start(upstream.port);
+    let script = server.dir.join("failed-check");
+    fs::write(&script, "#!/bin/sh\nexit 42\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = server.upgrade(Some(&script));
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("replacement check failed"));
+    assert!(server.old.try_wait().unwrap().is_none());
+    assert_eq!(pid(&server.status().unwrap()), server.old.id());
+    assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
+}
+
+#[test]
+fn child_bind_failure_keeps_old_process_serving() {
+    let upstream = Upstream::start();
+    let mut server = Server::start(upstream.port);
+    let holder = TcpListener::bind("127.0.0.1:0").unwrap();
+    let blocked = holder.local_addr().unwrap().port();
+    fs::write(
+        &server.config,
+        caphfile(&server.dir, server.port, upstream.port, Some(blocked)),
+    )
+    .unwrap();
+    let output = server.upgrade(None);
+    assert!(!output.status.success(), "{:?}", output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("did not become ready"));
+    assert!(server.old.try_wait().unwrap().is_none());
+    assert_eq!(pid(&server.status().unwrap()), server.old.id());
+    assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
+}
+
+/// The `acme_dns` port is not in the handover: the replacement waits for the
+/// old process to let go, says why (at info, as `status` shows), then binds.
+#[test]
+fn upgrade_takes_over_the_acme_dns_port_after_the_old_process() {
+    let upstream = Upstream::start();
+    let mut server = Server::start(upstream.port);
+    let dns = free_port();
+    let base = caphfile(&server.dir, server.port, upstream.port, None);
+    fs::write(
+        &server.config,
+        base.replacen(
+            "  timeouts {",
+            &format!(
+                "  acme_dns acme.test ns acme-ns.test {{\n    port {dns}\n    listen 127.0.0.1\n  }}\n  timeouts {{"
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    let output = server.cli(&["reload"]);
+    assert!(output.status.success(), "{output:?}");
+    let listening = |status: &str| {
+        status
+            .split("\"listening\":")
+            .nth(1)
+            .map(|rest| rest.trim_start().split('"').nth(1).unwrap_or("").to_owned())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while listening(&server.status().unwrap()).as_deref() != Some(&format!("port {dns}"))
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let status = server.status().unwrap();
+    assert_eq!(
+        listening(&status).as_deref(),
+        Some(format!("port {dns}").as_str()),
+        "{status}"
+    );
+
+    let output = server.upgrade(None);
+    assert!(output.status.success(), "{output:?}");
+    server.replacement = Some(pid(&String::from_utf8_lossy(&output.stdout)));
+    let status = server.status().expect("status");
+    let waiting = listening(&status).unwrap();
+    assert!(
+        waiting.contains("still held by the previous process"),
+        "{waiting} from pid {} (old {}, new {:?})",
+        pid(&status),
+        server.old.id(),
+        server.replacement
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut now = waiting;
+    while now != format!("port {dns}") && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        now = listening(&server.status().expect("status")).unwrap();
+    }
+    assert_eq!(now, format!("port {dns}"), "the replacement took the port");
+    assert!(
+        server.old.try_wait().unwrap().is_some(),
+        "the old one exited"
+    );
+}
+
+#[test]
+fn upgrade_closes_parked_sockets_without_waiting_for_grace() {
+    let upstream = Upstream::start();
+    let mut server = Server::start(upstream.port);
+    fs::write(
+        &server.config,
+        caphfile(&server.dir, server.port, upstream.port, None).replace("grace 2s", "grace 10s"),
+    )
+    .unwrap();
+    assert!(server.cli(&["reload"]).status.success());
+    let mut sockets = Vec::new();
+    for _ in 0..64 {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        assert!(request(&mut stream).unwrap());
+        sockets.push(stream);
+    }
+    thread::sleep(Duration::from_millis(400));
+    let started = Instant::now();
+    let output = server.upgrade(None);
+    assert!(output.status.success(), "{output:?}");
+    server.replacement = Some(pid(&String::from_utf8_lossy(&output.stdout)));
+    let deadline = started + Duration::from_secs(3);
+    while server.old.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        server.old.try_wait().unwrap().is_some(),
+        "old process waited for its 10s grace with only idle sockets"
+    );
+    for stream in &mut sockets {
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        assert_eq!(
+            stream.read(&mut [0]).unwrap(),
+            0,
+            "parked socket still open after upgrade"
+        );
+    }
+    assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
+}

@@ -1,0 +1,578 @@
+//! The listening sockets: one set per configured port (plus the QUIC
+//! endpoint on TLS ports), reconciled on reload. Each accept loop runs under
+//! [`supervise`](crate::supervise), so a panicking loop is restarted on the
+//! same bound socket instead of leaving its port unanswered.
+//!
+//! With [`Workers`], a port has one `SO_REUSEPORT` socket and accept loop
+//! per worker, each registered on that worker's runtime; without, one socket
+//! and loop on the current runtime (tests, `caph proxy`).
+
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    net::{Ipv6Addr, SocketAddr},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::watch,
+    task::JoinHandle,
+};
+
+use crate::{
+    runtime::Shared,
+    server::accept_on,
+    supervise::{LOOP_BUDGET, supervise},
+    workers::Workers,
+};
+
+/// Binds `[::]:port` accepting both IPv4 and IPv6.
+pub fn bind(port: u16) -> io::Result<TcpListener> {
+    bind_with(port, false)
+}
+
+fn bind_with(port: u16, reuse_port: bool) -> io::Result<TcpListener> {
+    let socket = dual_stack(port, reuse_port)?;
+    socket.listen(4096)
+}
+
+fn dual_stack(port: u16, reuse_port: bool) -> io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v6()?;
+    caph_sys::set_ipv6_only(socket.as_raw_fd(), false)?;
+    socket.set_reuseaddr(true)?;
+    if reuse_port {
+        socket.set_reuseport(true)?;
+    }
+    socket.set_nodelay(true)?;
+    socket.bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+    Ok(socket)
+}
+
+/// One `SO_REUSEPORT` listener per worker, each registered on its worker's
+/// runtime. A plain bind comes first: `SO_REUSEPORT` would otherwise let
+/// this process silently share the port with another one already listening
+/// there (say an old instance still running), instead of failing.
+fn bind_workers(port: u16, workers: &Workers) -> io::Result<Vec<Arc<TcpListener>>> {
+    drop(dual_stack(port, false)?);
+    workers
+        .handles()
+        .map(|handle| {
+            let _runtime = handle.enter();
+            bind_with(port, true).map(Arc::new)
+        })
+        .collect()
+}
+
+/// UDP receive buffer we ask for per QUIC socket (the kernel may cap it).
+const QUIC_RECEIVE_BUFFER: i32 = 4 << 20;
+
+/// One running port: its bound socket, the mode it serves, its stop switch,
+/// the TCP accept loop, and for TLS ports the QUIC endpoint on the same UDP
+/// port.
+struct Active {
+    tls: bool,
+    /// One per worker, or one without workers.
+    listeners: Vec<Arc<TcpListener>>,
+    stop: watch::Sender<bool>,
+    tcp: Vec<JoinHandle<()>>,
+    quic: Option<JoinHandle<()>>,
+    udp: Option<Arc<tokio::net::UdpSocket>>,
+    quic_handover: watch::Sender<bool>,
+}
+
+/// Descriptors received from the previous process. Each TCP port has one
+/// socket per worker; UDP has one socket per TLS port when QUIC was available.
+pub struct InheritedSockets {
+    pub tcp: Vec<(u16, usize, OwnedFd)>,
+    pub udp: Vec<(u16, OwnedFd)>,
+    pub workers: usize,
+}
+
+/// Validates the old port set and classifies the new Caphfile's ports before
+/// any inherited socket is registered. A changed Caphfile may add or drop
+/// ports; every retained TCP port still needs all worker sockets.
+fn match_ports(
+    workers: usize,
+    tcp: &[(u16, usize)],
+    udp: &[u16],
+    wanted: &[u16],
+) -> io::Result<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if workers == 0 {
+        return Err(io::Error::other("no inherited workers"));
+    }
+    let mut slots = HashSet::new();
+    let mut old = HashSet::new();
+    for &(port, index) in tcp {
+        if index >= workers || !slots.insert((port, index)) {
+            return Err(io::Error::other(
+                "invalid or duplicate inherited TCP worker",
+            ));
+        }
+        old.insert(port);
+    }
+    if old
+        .iter()
+        .any(|port| (0..workers).any(|index| !slots.contains(&(*port, index))))
+    {
+        return Err(io::Error::other("incomplete inherited TCP worker set"));
+    }
+    let mut udp_set = HashSet::new();
+    for &port in udp {
+        if !old.contains(&port) || !udp_set.insert(port) {
+            return Err(io::Error::other("invalid or duplicate inherited UDP port"));
+        }
+    }
+    let wanted: HashSet<u16> = wanted.iter().copied().collect();
+    let mut retained: Vec<_> = wanted.intersection(&old).copied().collect();
+    let mut added: Vec<_> = wanted.difference(&old).copied().collect();
+    let mut dropped: Vec<_> = old.difference(&wanted).copied().collect();
+    retained.sort_unstable();
+    added.sort_unstable();
+    dropped.sort_unstable();
+    Ok((retained, added, dropped))
+}
+
+/// Sockets a new config needs, bound before it goes live.
+pub struct Prepared {
+    wanted: Vec<(u16, bool)>,
+    bound: HashMap<u16, Vec<Arc<TcpListener>>>,
+}
+
+/// The running accept loops, per port.
+#[derive(Default)]
+pub struct Listeners {
+    active: HashMap<u16, Active>,
+    workers: Option<Arc<Workers>>,
+    quic_gate: Option<watch::Receiver<bool>>,
+}
+
+impl Listeners {
+    /// Listeners whose accept loops run on `workers`, one per worker.
+    pub fn with_workers(workers: Arc<Workers>) -> Listeners {
+        Listeners {
+            active: HashMap::new(),
+            workers: Some(workers),
+            quic_gate: None,
+        }
+    }
+
+    /// Delay inherited UDP reads until the parent has stopped its endpoint.
+    pub fn gate_quic(&mut self, gate: watch::Receiver<bool>) {
+        self.quic_gate = Some(gate);
+    }
+
+    fn bind_port(&self, port: u16) -> io::Result<Vec<Arc<TcpListener>>> {
+        match &self.workers {
+            Some(workers) => bind_workers(port, workers),
+            None => Ok(vec![Arc::new(bind(port)?)]),
+        }
+    }
+
+    /// Binds every port `config` needs that is not open yet. On failure
+    /// nothing has changed: the sockets bound so far close again. A port
+    /// switching between plain HTTP and TLS keeps its socket, so the switch
+    /// never races the old loop for the address.
+    pub fn prepare(&self, config: &caph_config::Config) -> io::Result<Prepared> {
+        let wanted: Vec<(u16, bool)> = config.listeners.iter().map(|l| (l.port, l.tls)).collect();
+        let mut bound = HashMap::new();
+        for &(port, _) in &wanted {
+            if !self.active.contains_key(&port) {
+                let listeners = self.bind_port(port).map_err(|e| {
+                    io::Error::new(e.kind(), format!("port {port}: {}", bind_hint(&e)))
+                })?;
+                bound.insert(port, listeners);
+            }
+        }
+        Ok(Prepared { wanted, bound })
+    }
+
+    /// Makes the running ports match the prepared config, which must already
+    /// be live in `shared`: stops removed ports (their open connections finish
+    /// normally), restarts ports whose mode changed on the same socket, and
+    /// starts new ones.
+    pub async fn apply(&mut self, shared: &Arc<Shared>, mut prepared: Prepared) {
+        let removed: Vec<u16> = self
+            .active
+            .keys()
+            .filter(|port| !prepared.wanted.iter().any(|(p, _)| p == *port))
+            .copied()
+            .collect();
+        for port in removed {
+            if let Some(active) = self.active.remove(&port) {
+                active.stop.send_replace(true);
+                if active.quic.is_some() {
+                    shared.set_alt_svc(port, None);
+                }
+            }
+        }
+        for (port, tls) in prepared.wanted.clone() {
+            let listeners = match self.active.remove(&port) {
+                Some(active) if active.tls == tls => {
+                    self.active.insert(port, active);
+                    continue;
+                }
+                Some(active) => {
+                    // Mode switch: stop the old loop and let it return before
+                    // the new one accepts on the same socket, so no connection
+                    // is served in the old mode.
+                    active.stop.send_replace(true);
+                    if active.quic.is_some() {
+                        shared.set_alt_svc(port, None);
+                    }
+                    for tcp in active.tcp {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), tcp).await;
+                    }
+                    active.listeners
+                }
+                None => prepared
+                    .bound
+                    .remove(&port)
+                    .expect("prepared binds new ports"),
+            };
+            self.start(shared, port, tls, listeners, None);
+        }
+    }
+
+    /// Binds and starts what the config in `shared` needs (startup).
+    pub async fn reconcile(&mut self, shared: &Arc<Shared>) -> io::Result<()> {
+        let prepared = self.prepare(&shared.current().config)?;
+        self.apply(shared, prepared).await;
+        Ok(())
+    }
+
+    /// Starts on inherited sockets. Added ports are bound normally; dropped
+    /// ports close as `inherited` is consumed. The whole descriptor set is
+    /// validated before any inherited accept loop starts.
+    pub async fn reconcile_inherited(
+        &mut self,
+        shared: &Arc<Shared>,
+        inherited: InheritedSockets,
+    ) -> io::Result<()> {
+        let workers = Arc::clone(
+            self.workers
+                .as_ref()
+                .ok_or_else(|| io::Error::other("workers required"))?,
+        );
+        if inherited.workers != workers.len() || inherited.workers == 0 {
+            return Err(io::Error::other("inherited worker count differs"));
+        }
+        let current = shared.current();
+        match_ports(
+            inherited.workers,
+            &inherited
+                .tcp
+                .iter()
+                .map(|(p, i, _)| (*p, *i))
+                .collect::<Vec<_>>(),
+            &inherited.udp.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            &current
+                .config
+                .listeners
+                .iter()
+                .map(|l| l.port)
+                .collect::<Vec<_>>(),
+        )?;
+        let mut tcp: HashMap<u16, Vec<Option<OwnedFd>>> = HashMap::new();
+        for (port, index, fd) in inherited.tcp {
+            if index >= inherited.workers {
+                return Err(io::Error::other("inherited worker index out of range"));
+            }
+            let socket = std::net::TcpListener::from(fd);
+            let addr = socket.local_addr()?;
+            if addr.port() != port || !addr.is_ipv6() || !addr.ip().is_unspecified() {
+                return Err(io::Error::other("inherited TCP port mismatch"));
+            }
+            let fd = OwnedFd::from(socket);
+            let slots = tcp
+                .entry(port)
+                .or_insert_with(|| (0..inherited.workers).map(|_| None).collect());
+            if slots[index].replace(fd).is_some() {
+                return Err(io::Error::other("duplicate inherited TCP socket"));
+            }
+        }
+        for slots in tcp.values() {
+            if slots.iter().any(Option::is_none) {
+                return Err(io::Error::other("incomplete inherited TCP worker set"));
+            }
+        }
+        let mut udp = HashMap::new();
+        for (port, fd) in inherited.udp {
+            let socket = std::net::UdpSocket::from(fd);
+            let addr = socket.local_addr()?;
+            if addr.port() != port
+                || !addr.is_ipv6()
+                || !addr.ip().is_unspecified()
+                || udp.insert(port, socket).is_some()
+            {
+                return Err(io::Error::other("inherited UDP port mismatch or duplicate"));
+            }
+        }
+        if udp.keys().any(|port| !tcp.contains_key(port)) {
+            return Err(io::Error::other("inherited UDP has no TCP port"));
+        }
+        let config = &current.config;
+        let mut bound = HashMap::new();
+        for listener in &config.listeners {
+            if !tcp.contains_key(&listener.port) {
+                bound.insert(listener.port, self.bind_port(listener.port)?);
+            }
+        }
+        let mut prepared = Vec::with_capacity(config.listeners.len());
+        for listener in &config.listeners {
+            let port = listener.port;
+            let sockets = if let Some(slots) = tcp.remove(&port) {
+                let mut sockets = Vec::with_capacity(inherited.workers);
+                for (index, fd) in slots.into_iter().enumerate() {
+                    let _runtime = workers.handles().nth(index).expect("worker index").enter();
+                    sockets.push(Arc::new(TcpListener::from_std(
+                        std::net::TcpListener::from(fd.expect("validated socket set")),
+                    )?));
+                }
+                sockets
+            } else {
+                bound.remove(&port).expect("new port bound")
+            };
+            let udp_socket = if listener.tls {
+                udp.remove(&port)
+                    .map(tokio::net::UdpSocket::from_std)
+                    .transpose()?
+            } else {
+                None
+            };
+            prepared.push((port, listener.tls, sockets, udp_socket));
+        }
+        // No conversion or new-port bind remains that could fail after an
+        // inherited accept loop begins serving requests.
+        for (port, tls, sockets, udp_socket) in prepared {
+            self.start(shared, port, tls, sockets, udp_socket);
+        }
+        Ok(())
+    }
+
+    /// The stable descriptors to pass through exec. Only the child clears
+    /// FD_CLOEXEC; the parent retains ownership until handover.
+    pub fn socket_fds(&self) -> Vec<(u16, Option<usize>, RawFd)> {
+        let mut fds = Vec::new();
+        for (&port, active) in &self.active {
+            for (index, listener) in active.listeners.iter().enumerate() {
+                fds.push((port, Some(index), listener.as_raw_fd()));
+            }
+            if let Some(udp) = &active.udp {
+                fds.push((port, None, udp.as_raw_fd()));
+            }
+        }
+        fds.sort_unstable();
+        fds
+    }
+
+    /// Stop accepting and wait until supervised TCP and QUIC receiver tasks
+    /// exit. QUIC connection state cannot move to the new process, so the
+    /// endpoint receiver returns immediately instead of draining them.
+    pub async fn stop_for_handover(&mut self) {
+        let active = std::mem::take(&mut self.active);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for port in active.values() {
+            port.stop.send_replace(true);
+            port.quic_handover.send_replace(true);
+        }
+        for (_, mut port) in active {
+            if let Some(quic) = port.quic.take() {
+                await_handover_stop(quic, deadline).await;
+            }
+            for tcp in port.tcp {
+                await_handover_stop(tcp, deadline).await;
+            }
+        }
+    }
+
+    /// Reloads to `config` atomically: binds what it needs first, then makes
+    /// it live, then moves the listeners over. Any failure leaves the running
+    /// config and ports as they were. Returns the new generation.
+    pub async fn reload(
+        &mut self,
+        shared: &Arc<Shared>,
+        config: caph_config::Config,
+    ) -> Result<u64, String> {
+        let prepared = self
+            .prepare(&config)
+            .map_err(|e| format!("cannot bind {e}"))?;
+        // Loading certificate files and resolving upstream names block.
+        let live = Arc::clone(shared);
+        let generation = tokio::task::spawn_blocking(move || live.reload(config))
+            .await
+            .map_err(|e| e.to_string())??;
+        self.apply(shared, prepared).await;
+        Ok(generation)
+    }
+
+    fn start(
+        &mut self,
+        shared: &Arc<Shared>,
+        port: u16,
+        tls: bool,
+        listeners: Vec<Arc<TcpListener>>,
+        inherited_udp: Option<tokio::net::UdpSocket>,
+    ) {
+        caph_obs::info!(
+            "listening on port {port}{}",
+            if tls { " (TLS)" } else { "" }
+        );
+        let (stop, stopped) = watch::channel(false);
+        let (quic_handover, quic_handover_rx) = watch::channel(false);
+        // RFC 9114 section 3.1: HTTP/3 on the same port over UDP, found by
+        // clients through Alt-Svc. Without it TCP keeps serving.
+        let mut udp = None;
+        let quic = if tls {
+            match inherited_udp.map_or_else(|| bind_quic(port), Ok) {
+                Ok(socket) => {
+                    caph_obs::info!("listening on port {port} (QUIC, HTTP/3)");
+                    shared.set_alt_svc(port, Some(crate::h3::alt_svc(port)));
+                    let socket = Arc::new(socket);
+                    udp = Some(Arc::clone(&socket));
+                    let (shared, stopped) = (Arc::clone(shared), stopped.clone());
+                    let gate = self.quic_gate.clone();
+                    let handover = quic_handover_rx.clone();
+                    Some(supervise(
+                        format!("http3 :{port}"),
+                        LOOP_BUDGET,
+                        move |beat| {
+                            let mut gate = gate.clone();
+                            let shared = Arc::clone(&shared);
+                            let socket = Arc::clone(&socket);
+                            let stopped = stopped.clone();
+                            let handover = handover.clone();
+                            async move {
+                                if let Some(ref mut gate) = gate {
+                                    loop {
+                                        beat.beat();
+                                        if *gate.borrow_and_update() {
+                                            break;
+                                        }
+                                        if gate.changed().await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                crate::h3::serve_endpoint(
+                                    shared,
+                                    socket,
+                                    port,
+                                    stopped,
+                                    Some(handover),
+                                    beat,
+                                )
+                                .await
+                            }
+                        },
+                    ))
+                }
+                Err(e) => {
+                    caph_obs::warn!("HTTP/3 disabled on port {port}: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let tcp = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, listener)| {
+                let (shared, listener, stopped) =
+                    (Arc::clone(shared), Arc::clone(listener), stopped.clone());
+                let name = match &self.workers {
+                    Some(_) => format!("accept :{port} w{i}"),
+                    None => format!("accept :{port}"),
+                };
+                // On a worker, `supervise` spawns onto that worker's runtime.
+                let _runtime = self
+                    .workers
+                    .as_ref()
+                    .and_then(|workers| workers.handles().nth(i))
+                    .map(|handle| handle.enter());
+                supervise(name, LOOP_BUDGET, move |beat| {
+                    accept_on(
+                        Arc::clone(&shared),
+                        Arc::clone(&listener),
+                        port,
+                        tls,
+                        stopped.clone(),
+                        beat,
+                    )
+                })
+            })
+            .collect();
+        self.active.insert(
+            port,
+            Active {
+                tls,
+                listeners,
+                stop,
+                tcp,
+                quic,
+                udp,
+                quic_handover,
+            },
+        );
+    }
+
+    pub fn stop_all(&mut self) {
+        for active in self.active.values() {
+            active.stop.send_replace(true);
+        }
+        self.active.clear();
+    }
+}
+
+async fn await_handover_stop(mut task: JoinHandle<()>, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if tokio::time::timeout(remaining, &mut task).await.is_err() {
+        // A supervisor may be sleeping in crash backoff. Its inner loop has
+        // already received the stop signal; abort the outer supervisor so it
+        // cannot start another one after the child activates.
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+/// Operator-facing reason for a failed bind.
+fn bind_hint(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => {
+            format!("{e} (ports below 1024 need CAP_NET_BIND_SERVICE or root)")
+        }
+        io::ErrorKind::AddrInUse => format!("{e} (another process is listening there)"),
+        _ => e.to_string(),
+    }
+}
+
+/// Binds the UDP side of a TLS port for QUIC, dual stack like [`bind`].
+fn bind_quic(port: u16) -> io::Result<tokio::net::UdpSocket> {
+    let socket = caph_sys::bind_udp_dual_stack(port, QUIC_RECEIVE_BUFFER)?;
+    tokio::net::UdpSocket::from_std(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_ports;
+
+    #[test]
+    fn inherited_ports_can_be_retained_added_or_dropped() {
+        let old = [(80, 0), (80, 1), (443, 0), (443, 1)];
+        assert_eq!(
+            match_ports(2, &old, &[443], &[80, 8443]).unwrap(),
+            (vec![80], vec![8443], vec![443])
+        );
+    }
+
+    #[test]
+    fn incomplete_or_ambiguous_inherited_port_is_refused() {
+        assert!(match_ports(2, &[(80, 0)], &[], &[80]).is_err());
+        assert!(match_ports(2, &[(80, 0), (80, 0)], &[], &[80]).is_err());
+        assert!(match_ports(1, &[(80, 0)], &[443], &[80]).is_err());
+        assert!(match_ports(1, &[(80, 0)], &[80, 80], &[80]).is_err());
+    }
+}

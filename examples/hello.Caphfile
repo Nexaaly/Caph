@@ -1,0 +1,4 @@
+# For a quick check without a domain: http://localhost:8080
+:8080 {
+    reply "Hello from Caph"
+}

@@ -1,0 +1,271 @@
+//! Congestion control: NewReno as RFC 9002 section 7 and Appendix B
+//! describe it, plus a pacer (section 7.7) that spreads the window over the
+//! round trip instead of bursting it.
+
+use std::time::{Duration, Instant};
+
+/// Section 7.3: halve on loss.
+const LOSS_REDUCTION_DIVISOR: u64 = 2;
+/// Section 7.6.1.
+pub const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
+
+pub struct NewReno {
+    max_datagram_size: u64,
+    window: u64,
+    ssthresh: u64,
+    in_flight: u64,
+    /// Accumulated acknowledged bytes during congestion avoidance (RFC 9002
+    /// Appendix B.5), so windows above ~1.44 MB keep growing on single-MSS ACKs.
+    congestion_avoidance_bytes: u64,
+    /// Section 7.3.2: packets sent before this are part of the recovery
+    /// period already reacted to.
+    recovery_start: Option<Instant>,
+    /// Set by the connection when it stopped sending for lack of data or
+    /// flow control credit rather than window (section 7.8).
+    pub app_limited: bool,
+}
+
+impl NewReno {
+    pub fn new(max_datagram_size: u64) -> NewReno {
+        NewReno {
+            max_datagram_size,
+            window: initial_window(max_datagram_size),
+            ssthresh: u64::MAX,
+            in_flight: 0,
+            congestion_avoidance_bytes: 0,
+            recovery_start: None,
+            app_limited: false,
+        }
+    }
+
+    pub fn window(&self) -> u64 {
+        self.window
+    }
+
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight
+    }
+
+    /// Bytes that may be sent now.
+    pub fn available(&self) -> u64 {
+        self.window.saturating_sub(self.in_flight)
+    }
+
+    fn minimum_window(&self) -> u64 {
+        2 * self.max_datagram_size
+    }
+
+    fn in_recovery(&self, sent: Instant) -> bool {
+        self.recovery_start.is_some_and(|start| sent <= start)
+    }
+
+    pub fn on_sent(&mut self, bytes: u64) {
+        self.in_flight += bytes;
+    }
+
+    /// B.5, for one newly acknowledged in-flight packet.
+    pub fn on_acked(&mut self, bytes: u64, sent: Instant) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+        if self.app_limited || self.in_recovery(sent) {
+            return;
+        }
+        if self.window < self.ssthresh {
+            self.window += bytes;
+        } else {
+            self.congestion_avoidance_bytes = self.congestion_avoidance_bytes.saturating_add(bytes);
+            let prev = self.window.max(1);
+            let gain = self.congestion_avoidance_bytes / prev;
+            if gain > 0 {
+                self.congestion_avoidance_bytes -= gain * prev;
+                self.window = self
+                    .window
+                    .saturating_add(gain.saturating_mul(self.max_datagram_size));
+            }
+        }
+    }
+
+    /// B.6: a loss or ECN-CE mark for a packet sent at `sent`.
+    pub fn on_congestion_event(&mut self, sent: Instant, now: Instant) {
+        if self.in_recovery(sent) {
+            return;
+        }
+        self.recovery_start = Some(now);
+        self.ssthresh = self.window / LOSS_REDUCTION_DIVISOR;
+        self.window = self.ssthresh.max(self.minimum_window());
+        self.congestion_avoidance_bytes = 0;
+    }
+
+    /// B.8: in-flight bytes that were lost (the congestion event is
+    /// reported separately).
+    pub fn on_lost(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+    }
+
+    /// Section 7.6.2.
+    pub fn on_persistent_congestion(&mut self) {
+        self.window = self.minimum_window();
+        self.recovery_start = None;
+        self.congestion_avoidance_bytes = 0;
+    }
+
+    /// B.9: packets of a discarded space leave flight without a signal.
+    pub fn on_discarded(&mut self, bytes: u64) {
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+    }
+}
+
+/// Section 7.2: ten datagrams, capped at max(14720, 2 datagrams).
+pub fn initial_window(max_datagram_size: u64) -> u64 {
+    (10 * max_datagram_size).min((2 * max_datagram_size).max(14_720))
+}
+
+/// A leaky bucket filled at 1.25 * window / RTT (section 7.7), holding at
+/// most an initial window, so bursts never exceed what slow start begins
+/// with.
+pub struct Pacer {
+    tokens: u64,
+    capacity: u64,
+    last: Option<Instant>,
+}
+
+impl Pacer {
+    pub fn new(max_datagram_size: u64) -> Pacer {
+        let capacity = initial_window(max_datagram_size);
+        Pacer {
+            tokens: capacity,
+            capacity,
+            last: None,
+        }
+    }
+
+    /// When `bytes` may go out, or `None` for now. Refills first.
+    pub fn delay(
+        &mut self,
+        bytes: u64,
+        window: u64,
+        srtt: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
+        let window = window.max(1);
+        let rate_num = u128::from(window) * 5;
+        let rate_den = 4 * srtt.as_nanos().max(1);
+        if let Some(last) = self.last {
+            let elapsed = now.saturating_duration_since(last);
+            // tokens += 1.25 * window * elapsed / srtt, clamped before cast.
+            let refill_u128 = (rate_num.saturating_mul(elapsed.as_nanos()) / rate_den)
+                .min(u128::from(self.capacity));
+            let refill = refill_u128 as u64;
+            if refill > 0 {
+                self.tokens = self.tokens.saturating_add(refill).min(self.capacity);
+                if self.tokens == self.capacity {
+                    self.last = Some(now);
+                } else {
+                    // Advance `last` only by the time spent on whole tokens so
+                    // frequent polls never discard fractional refill credit.
+                    let used_nanos =
+                        (refill_u128.saturating_mul(rate_den) / rate_num).min(elapsed.as_nanos());
+                    let step = Duration::from_nanos(used_nanos.min(u128::from(u64::MAX)) as u64);
+                    self.last = Some(last.checked_add(step).unwrap_or(now).min(now));
+                }
+            } else if self.tokens >= self.capacity {
+                self.last = Some(now);
+            }
+        } else {
+            self.last = Some(now);
+        }
+        if self.tokens >= bytes {
+            return None;
+        }
+        let missing = bytes - self.tokens;
+        let wait_nanos = (u128::from(missing).saturating_mul(rate_den) / rate_num)
+            .max(1)
+            .min(u128::from(u64::MAX));
+        Some(now + Duration::from_nanos(wait_nanos as u64))
+    }
+
+    pub fn on_sent(&mut self, bytes: u64) {
+        self.tokens = self.tokens.saturating_sub(bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_start_then_avoidance_then_halving() {
+        let now = Instant::now();
+        let mut cc = NewReno::new(1200);
+        assert_eq!(cc.window(), 12_000);
+        cc.on_sent(1200);
+        cc.on_acked(1200, now);
+        assert_eq!(cc.window(), 13_200, "slow start grows by bytes acked");
+        cc.on_sent(1200);
+        cc.on_lost(1200);
+        cc.on_congestion_event(now, now + Duration::from_millis(10));
+        assert_eq!(cc.window(), 6_600);
+        // Packets sent before the recovery started do not grow the window
+        // or cause another reduction.
+        cc.on_congestion_event(now, now + Duration::from_millis(20));
+        cc.on_acked(0, now);
+        assert_eq!(cc.window(), 6_600);
+        // A later packet grows it by one datagram per window (avoidance).
+        cc.on_sent(6_600);
+        cc.on_acked(6_600, now + Duration::from_millis(30));
+        assert_eq!(cc.window(), 7_800);
+        cc.on_persistent_congestion();
+        assert_eq!(cc.window(), 2_400);
+        assert_eq!(initial_window(1500), 14_720);
+    }
+
+    #[test]
+    fn pacer_allows_one_burst_then_spreads() {
+        let now = Instant::now();
+        let srtt = Duration::from_millis(100);
+        let mut pacer = Pacer::new(1200);
+        for _ in 0..10 {
+            assert_eq!(pacer.delay(1200, 12_000, srtt, now), None);
+            pacer.on_sent(1200);
+        }
+        let at = pacer.delay(1200, 12_000, srtt, now).expect("bucket empty");
+        // 1200 bytes at 1.25 * 12000 / 100 ms = 8 ms.
+        assert_eq!(at - now, Duration::from_millis(8));
+        assert_eq!(pacer.delay(1200, 12_000, srtt, at), None);
+    }
+
+    #[test]
+    fn avoidance_grows_above_large_windows_and_pacer_does_not_starve() {
+        let now = Instant::now();
+        let mut cc = NewReno::new(1200);
+        // Push window past 1.5 MB (> 1200 * 1200) and enter avoidance.
+        for _ in 0..2600 {
+            cc.on_sent(1200);
+            cc.on_acked(1200, now);
+        }
+        cc.on_congestion_event(now, now + Duration::from_millis(1));
+        let after_loss = cc.window();
+        assert!(after_loss > 1_440_000);
+        let t1 = now + Duration::from_millis(2);
+        // Single-MSS ACKs must accumulate and grow the window.
+        for _ in 0..2000 {
+            cc.on_sent(1200);
+            cc.on_acked(1200, t1);
+        }
+        assert!(cc.window() > after_loss, "window stalled at {after_loss}");
+
+        // Frequent sub-token polls must not discard elapsed time.
+        let srtt = Duration::from_secs(1);
+        let mut pacer = Pacer::new(1200);
+        pacer.on_sent(12_000);
+        let mut t = now;
+        for _ in 0..500 {
+            t += Duration::from_micros(500);
+            let _ = pacer.delay(1200, 12_000, srtt, t);
+        }
+        assert_eq!(
+            pacer.delay(1200, 12_000, srtt, t),
+            None,
+            "250 ms at 15 KB/s must refill >1200 bytes despite 500 us polling"
+        );
+    }
+}

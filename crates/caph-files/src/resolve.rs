@@ -1,0 +1,371 @@
+//! Request path to an open file under a site root, Caddy-compatible:
+//! `try` candidates first (`try_files`), then index files for directories, and
+//! the canonical-URI redirects Caddy's `file_server` makes.
+//!
+//! Containment is checked on the file actually opened, not on a path string:
+//! after `open`, `/proc/self/fd/N` names the real file, and it must sit under
+//! the canonical root. A symlink swapped in between a check and the open (the
+//! classic TOCTOU escape) is caught this way. The request path reaching here
+//! is already canonical (`caph-http/src/uri.rs`: no `..`, no NUL, no encoded
+//! separators), so this is defense in depth, not the first line.
+//!
+//! All I/O here is blocking; callers run it on a blocking thread.
+
+use std::{
+    ffi::OsStr,
+    fs::{File, Metadata, OpenOptions},
+    io,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    },
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// Linux `O_NONBLOCK` so opening a FIFO or blocking device node under the site
+/// root never stalls a Tokio blocking thread before `meta.is_file()` rejects it.
+const O_NONBLOCK: i32 = 0o4000;
+
+pub struct Options<'a> {
+    pub root: &'a Path,
+    /// Candidates with `{path}` standing for the request path, tried in order;
+    /// one ending in `/` matches a directory, any other a regular file.
+    pub try_files: &'a [String],
+    /// File names served for a directory, in order.
+    pub index: &'a [String],
+}
+
+#[derive(Debug)]
+pub enum Resolution {
+    File(OpenFile),
+    /// Directory requested without its trailing slash: redirect to add it.
+    AddSlash,
+    /// File requested with a trailing slash: redirect to remove it.
+    RemoveSlash,
+    NotFound,
+}
+
+#[derive(Debug)]
+pub struct OpenFile {
+    pub file: File,
+    pub len: u64,
+    pub modified: SystemTime,
+    /// The file actually served, for the content type.
+    pub path: PathBuf,
+}
+
+/// Maps a canonical, decoded request path (`/docs/a b.html`) to a file.
+pub fn resolve(options: &Options<'_>, request_path: &[u8]) -> io::Result<Resolution> {
+    let root = options.root.canonicalize()?;
+    let mut effective = request_path.to_vec();
+    for candidate in options.try_files {
+        let candidate = expand(candidate, request_path);
+        let wants_dir = candidate.ends_with(b"/");
+        let candidate_path = join(&root, &candidate);
+        match std::fs::metadata(&candidate_path) {
+            Ok(meta)
+                if meta.is_dir() == wants_dir
+                    && (wants_dir || meta.is_file())
+                    && is_contained_path(&root, options.root, &candidate_path) =>
+            {
+                effective = candidate;
+                break;
+            }
+            _ => {}
+        }
+    }
+    // Caddy only redirects when the last path element was not rewritten, so
+    // a `try` rewrite never turns into a redirect loop (caddy#4205).
+    let rewritten = base_name(&effective) != base_name(request_path);
+    let slash = request_path.ends_with(b"/");
+
+    // `about.html/` must stat as `about.html` (ENOTDIR otherwise) so that
+    // the redirect below can remove the slash.
+    let path = join(&root, effective.strip_suffix(b"/").unwrap_or(&effective));
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if is_missing(&e) => return Ok(Resolution::NotFound),
+        Err(e) => return Err(e),
+    };
+    if meta.is_dir() {
+        for name in options.index {
+            let index = path.join(name);
+            if let Some(file) = open_contained(&root, options.root, &index)? {
+                if !rewritten && !slash {
+                    return Ok(Resolution::AddSlash);
+                }
+                return Ok(Resolution::File(file));
+            }
+        }
+        return Ok(Resolution::NotFound); // no directory listings
+    }
+    if !meta.is_file() {
+        return Ok(Resolution::NotFound);
+    }
+    let Some(file) = open_contained(&root, options.root, &path)? else {
+        return Ok(Resolution::NotFound);
+    };
+    if !rewritten && slash {
+        return Ok(Resolution::RemoveSlash);
+    }
+    Ok(Resolution::File(file))
+}
+
+/// Opens `path` if it is a regular file whose real location is under the root.
+fn open_contained(canonical_root: &Path, root: &Path, path: &Path) -> io::Result<Option<OpenFile>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let meta: Metadata = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let real = strip_deleted(&file, real);
+    if !is_under(&real, canonical_root, root) {
+        return Ok(None);
+    }
+    Ok(Some(OpenFile {
+        len: meta.len(),
+        modified: meta.modified()?,
+        path: real,
+        file,
+    }))
+}
+
+fn is_under(real: &Path, canonical_root: &Path, root: &Path) -> bool {
+    // A deploy may flip a `current` symlink between our two resolutions of
+    // the root; re-resolve once before refusing.
+    real.starts_with(canonical_root)
+        || root
+            .canonicalize()
+            .is_ok_and(|fresh| real.starts_with(fresh))
+}
+
+fn is_contained_path(canonical_root: &Path, root: &Path, path: &Path) -> bool {
+    path.canonicalize()
+        .is_ok_and(|real| is_under(&real, canonical_root, root))
+}
+
+/// Linux appends `" (deleted)"` to `/proc/self/fd/N` when a file's dentry is
+/// unlinked (for example by an atomic deploy) right after `open`; strip it
+/// when the inode has no links or no literal `"... (deleted)"` path exists so
+/// extension-based MIME lookup stays accurate even with other hard links.
+fn strip_deleted(file: &File, path: PathBuf) -> PathBuf {
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(trimmed) = bytes.strip_suffix(b" (deleted)")
+        && (file.metadata().is_ok_and(|m| m.nlink() == 0)
+            || std::fs::symlink_metadata(&path).is_err())
+    {
+        return PathBuf::from(OsStr::from_bytes(trimmed));
+    }
+    path
+}
+
+fn expand(candidate: &str, request_path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(candidate.len() + request_path.len());
+    let mut rest = candidate.as_bytes();
+    while let Some(i) = rest.windows(6).position(|w| w == b"{path}") {
+        out.extend_from_slice(&rest[..i]);
+        out.extend_from_slice(request_path);
+        rest = &rest[i + 6..];
+    }
+    out.extend_from_slice(rest);
+    // `{path}/index.html` for `/docs/` would otherwise give `//`.
+    let mut collapsed = Vec::with_capacity(out.len());
+    for &b in &out {
+        if !(b == b'/' && collapsed.last() == Some(&b'/')) {
+            collapsed.push(b);
+        }
+    }
+    collapsed
+}
+
+fn join(root: &Path, request_path: &[u8]) -> PathBuf {
+    let relative = request_path.strip_prefix(b"/").unwrap_or(request_path);
+    root.join(OsStr::from_bytes(relative))
+}
+
+fn base_name(path: &[u8]) -> &[u8] {
+    let trimmed = path.strip_suffix(b"/").unwrap_or(path);
+    trimmed.rsplit(|&b| b == b'/').next().unwrap_or(trimmed)
+}
+
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use super::*;
+
+    struct Site(PathBuf);
+
+    impl Site {
+        fn new(name: &str) -> Site {
+            let root =
+                std::env::temp_dir().join(format!("caph-files-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("docs")).unwrap();
+            fs::create_dir_all(root.join("empty")).unwrap();
+            fs::write(root.join("index.html"), "home").unwrap();
+            fs::write(root.join("about.html"), "about").unwrap();
+            fs::write(root.join("docs/index.html"), "docs").unwrap();
+            fs::write(root.join("a b.txt"), "spaced").unwrap();
+            Site(root)
+        }
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn body(resolution: Resolution) -> String {
+        match resolution {
+            Resolution::File(mut open) => {
+                let mut text = String::new();
+                io::Read::read_to_string(&mut open.file, &mut text).unwrap();
+                text
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    const TRY: &[&str] = &["{path}", "{path}.html", "{path}/index.html"];
+
+    fn resolve_with(site: &Site, try_files: &[&str], path: &str) -> Resolution {
+        let try_files: Vec<String> = try_files.iter().map(|s| s.to_string()).collect();
+        let index = vec!["index.html".to_owned()];
+        resolve(
+            &Options {
+                root: &site.0,
+                try_files: &try_files,
+                index: &index,
+            },
+            path.as_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn try_files_serves_pretty_urls_like_caddy() {
+        let site = Site::new("try");
+        assert_eq!(body(resolve_with(&site, TRY, "/")), "home");
+        assert_eq!(body(resolve_with(&site, TRY, "/about")), "about");
+        assert_eq!(body(resolve_with(&site, TRY, "/about.html")), "about");
+        assert_eq!(
+            body(resolve_with(&site, TRY, "/docs")),
+            "docs",
+            "rewritten, no redirect"
+        );
+        assert_eq!(body(resolve_with(&site, TRY, "/docs/")), "docs");
+        assert_eq!(body(resolve_with(&site, TRY, "/a b.txt")), "spaced");
+        assert!(matches!(
+            resolve_with(&site, TRY, "/missing"),
+            Resolution::NotFound
+        ));
+        assert!(
+            matches!(resolve_with(&site, TRY, "/empty/"), Resolution::NotFound),
+            "no listings"
+        );
+    }
+
+    #[test]
+    fn canonical_redirects_without_try() {
+        let site = Site::new("canonical");
+        assert!(matches!(
+            resolve_with(&site, &[], "/docs"),
+            Resolution::AddSlash
+        ));
+        assert_eq!(body(resolve_with(&site, &[], "/docs/")), "docs");
+        assert!(matches!(
+            resolve_with(&site, &[], "/about.html/"),
+            Resolution::RemoveSlash
+        ));
+        assert!(matches!(
+            resolve_with(&site, &[], "/about"),
+            Resolution::NotFound
+        ));
+    }
+
+    #[test]
+    fn symlinks_may_not_leave_the_root() {
+        let site = Site::new("symlink");
+        let outside = site.0.with_extension("outside");
+        fs::write(&outside, "secret").unwrap();
+        symlink(&outside, site.0.join("escape.txt")).unwrap();
+        symlink(site.0.join("about.html"), site.0.join("inside.txt")).unwrap();
+        assert!(matches!(
+            resolve_with(&site, TRY, "/escape.txt"),
+            Resolution::NotFound
+        ));
+        // An out-of-root symlink must neither trigger RemoveSlash nor block
+        // later try_files fallbacks.
+        assert!(matches!(
+            resolve_with(&site, &[], "/escape.txt/"),
+            Resolution::NotFound
+        ));
+        assert_eq!(
+            body(resolve_with(
+                &site,
+                &["{path}", "/index.html"],
+                "/escape.txt"
+            )),
+            "home"
+        );
+        assert_eq!(body(resolve_with(&site, TRY, "/inside.txt")), "about");
+        fs::remove_file(outside).unwrap();
+    }
+
+    #[test]
+    fn unlinked_file_strips_linux_deleted_suffix_for_mime() {
+        let site = Site::new("deleted");
+        let target = site.0.join("page.html");
+        fs::write(&target, "<p>hi</p>").unwrap();
+        let file = File::open(&target).unwrap();
+        fs::remove_file(&target).unwrap();
+        let raw = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        let cleaned = strip_deleted(&file, raw);
+        assert_eq!(
+            crate::mime::content_type(&cleaned),
+            "text/html; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_root_is_followed() {
+        let site = Site::new("rootlink");
+        let current = site.0.with_extension("current");
+        let _ = fs::remove_file(&current);
+        symlink(&site.0, &current).unwrap();
+        let index = vec!["index.html".to_owned()];
+        let found = resolve(
+            &Options {
+                root: &current,
+                try_files: &[],
+                index: &index,
+            },
+            b"/about.html",
+        )
+        .unwrap();
+        assert_eq!(body(found), "about");
+        fs::remove_file(current).unwrap();
+    }
+}

@@ -1,0 +1,4 @@
+# Put index.html, CSS, images and other website files in this folder.
+example.com {
+    serveFiles /srv/my-website
+}

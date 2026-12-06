@@ -1,0 +1,524 @@
+//! HTTP/3 connection tests over crafted stream bytes.
+
+use super::*;
+
+fn headers(fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut section = Vec::new();
+    qpack::encode(
+        fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())),
+        &mut section,
+    );
+    let mut out = Vec::new();
+    frame::write_headers(&mut out, &section);
+    out
+}
+
+fn data(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    data_header(bytes.len(), &mut out);
+    out.extend_from_slice(bytes);
+    out
+}
+
+const GET: &[(&str, &str)] = &[
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "a.test"),
+    (":path", "/"),
+];
+
+fn post(length: Option<&str>) -> Vec<u8> {
+    let mut fields = vec![
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "a.test"),
+        (":path", "/up"),
+    ];
+    if let Some(n) = length {
+        fields.push(("content-length", n));
+    }
+    headers(&fields)
+}
+
+fn events(conn: &mut Connection) -> Vec<Event> {
+    std::iter::from_fn(|| conn.poll_event()).collect()
+}
+
+fn actions(conn: &mut Connection) -> Vec<Action> {
+    std::iter::from_fn(|| conn.poll_action()).collect()
+}
+
+/// A client control stream (ID 2) with SETTINGS, so the connection is live.
+fn connection() -> Connection {
+    let mut conn = Connection::new(Config::default());
+    let mut control = vec![stream_type::CONTROL as u8];
+    frame::write_settings(
+        &mut control,
+        &[(setting::MAX_FIELD_SECTION_SIZE, 1 << 16), (0x21, 7)],
+    );
+    conn.recv(2, &control, false).unwrap();
+    conn
+}
+
+#[test]
+fn a_bodiless_request_ends_with_its_headers() {
+    let mut conn = connection();
+    conn.recv(0, &headers(GET), true).unwrap();
+    let events = events(&mut conn);
+    let [
+        Event::Request {
+            stream: 0,
+            request,
+            end_stream: true,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(request.head.method(), b"GET");
+    assert_eq!(request.head.target(), b"/");
+}
+
+#[test]
+fn a_body_streams_through_with_trailers() {
+    let mut conn = connection();
+    let mut bytes = post(None);
+    bytes.extend(data(b"hello "));
+    bytes.extend(data(b"world"));
+    bytes.extend(headers(&[("x-checksum", "abc")]));
+    // Byte by byte, then the end.
+    for b in &bytes {
+        conn.recv(0, &[*b], false).unwrap();
+    }
+    conn.recv(0, &[], true).unwrap();
+    let events = events(&mut conn);
+    assert!(matches!(
+        &events[0],
+        Event::Request {
+            end_stream: false,
+            ..
+        }
+    ));
+    let body: Vec<u8> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Data { data, .. } => Some(data.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(body, b"hello world");
+    assert!(
+        matches!(events.last(), Some(Event::End { trailers, .. }) if trailers == b"x-checksum: abc\r\n")
+    );
+}
+
+#[test]
+fn content_length_must_match_the_data() {
+    for (length, body) in [("3", &b"four"[..]), ("5", b"four")] {
+        let mut conn = connection();
+        let mut bytes = post(Some(length));
+        bytes.extend(data(body));
+        conn.recv(0, &bytes, true).unwrap();
+        assert_eq!(
+            actions(&mut conn),
+            [Action::Abort {
+                stream: 0,
+                code: code::MESSAGE_ERROR
+            }]
+        );
+        assert!(matches!(
+            events(&mut conn).last(),
+            Some(Event::Reset {
+                code: code::MESSAGE_ERROR,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn frame_order_violations_close_the_connection() {
+    let mut conn = connection();
+    assert_eq!(
+        conn.recv(0, &data(b"x"), false).unwrap_err().code,
+        code::FRAME_UNEXPECTED,
+        "DATA first"
+    );
+    let mut conn = connection();
+    let mut bytes = headers(GET);
+    bytes.extend(headers(&[("x-a", "1")]));
+    bytes.extend(headers(&[("x-b", "2")]));
+    assert_eq!(
+        conn.recv(0, &bytes, false).unwrap_err().code,
+        code::FRAME_UNEXPECTED,
+        "HEADERS after trailers"
+    );
+    let mut conn = connection();
+    let mut bytes = headers(GET);
+    frame::write_settings(&mut bytes, &[]);
+    assert_eq!(
+        conn.recv(0, &bytes, false).unwrap_err().code,
+        code::FRAME_UNEXPECTED,
+        "SETTINGS on a request"
+    );
+    let mut conn = connection();
+    let mut bytes = post(None);
+    bytes.extend_from_slice(&[kind::DATA as u8, 10, 1, 2]);
+    assert_eq!(
+        conn.recv(0, &bytes, true).unwrap_err().code,
+        code::FRAME_ERROR,
+        "truncated DATA"
+    );
+}
+
+#[test]
+fn incomplete_and_malformed_requests_are_stream_errors() {
+    let mut conn = connection();
+    conn.recv(0, &[], true).unwrap();
+    assert_eq!(
+        actions(&mut conn),
+        [Action::Abort {
+            stream: 0,
+            code: code::REQUEST_INCOMPLETE
+        }]
+    );
+    let mut conn = connection();
+    conn.recv(4, &headers(&[(":method", "GET"), (":path", "/")]), true)
+        .unwrap();
+    assert_eq!(
+        actions(&mut conn),
+        [Action::Abort {
+            stream: 4,
+            code: code::MESSAGE_ERROR
+        }],
+        "no :scheme"
+    );
+    let mut conn = connection();
+    conn.recv(
+        8,
+        &headers(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":path", "/"),
+            ("transfer-encoding", "chunked"),
+        ]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        actions(&mut conn),
+        [Action::Abort {
+            stream: 8,
+            code: code::MESSAGE_ERROR
+        }],
+        "connection-specific"
+    );
+    assert!(events(&mut conn).is_empty(), "nothing reached a handler");
+}
+
+#[test]
+fn oversized_field_sections_get_431() {
+    let mut conn = Connection::new(Config {
+        max_field_section_size: 200,
+    });
+    let long = "x".repeat(300);
+    let mut fields = GET.to_vec();
+    fields.push(("x-long", &long));
+    conn.recv(0, &headers(&fields), true).unwrap();
+    let actions = actions(&mut conn);
+    let Action::Write {
+        stream: 0,
+        data,
+        fin: true,
+    } = &actions[0]
+    else {
+        panic!("{actions:?}");
+    };
+    let mut reader = FrameReader::default();
+    reader.push(data);
+    let Some(Item::Frame {
+        ty: kind::HEADERS,
+        payload,
+    }) = reader.next(1024, H3Error::new(0, "")).unwrap()
+    else {
+        panic!()
+    };
+    let mut decoded = FieldList::default();
+    qpack::decode(&payload, 1024, &mut decoded).unwrap();
+    assert_eq!(decoded.iter().next(), Some((&b":status"[..], &b"431"[..])));
+    assert_eq!(
+        actions[1],
+        Action::StopReading {
+            stream: 0,
+            code: code::NO_ERROR
+        }
+    );
+}
+
+#[test]
+fn control_stream_rules() {
+    let settings = |extra: &[(u64, u64)]| {
+        let mut control = vec![stream_type::CONTROL as u8];
+        frame::write_settings(&mut control, extra);
+        control
+    };
+    let mut conn = Connection::new(Config::default());
+    let mut control = vec![stream_type::CONTROL as u8];
+    frame::write_goaway(&mut control, 0);
+    assert_eq!(
+        conn.recv(2, &control, false).unwrap_err().code,
+        code::MISSING_SETTINGS
+    );
+    let mut conn = Connection::new(Config::default());
+    let mut control = settings(&[]);
+    frame::write_settings(&mut control, &[]);
+    assert_eq!(
+        conn.recv(2, &control, false).unwrap_err().code,
+        code::FRAME_UNEXPECTED,
+        "second SETTINGS"
+    );
+    let mut conn = Connection::new(Config::default());
+    assert_eq!(
+        conn.recv(2, &settings(&[(6, 1), (6, 2)]), false)
+            .unwrap_err()
+            .code,
+        code::SETTINGS_ERROR
+    );
+    let mut conn = Connection::new(Config::default());
+    assert_eq!(
+        conn.recv(2, &settings(&[(0x4, 65_535)]), false)
+            .unwrap_err()
+            .code,
+        code::SETTINGS_ERROR,
+        "HTTP/2 setting"
+    );
+    let mut conn = connection();
+    assert_eq!(
+        conn.recv(6, &settings(&[]), false).unwrap_err().code,
+        code::STREAM_CREATION_ERROR,
+        "second control"
+    );
+    let mut conn = connection();
+    assert_eq!(
+        conn.recv(2, &[], true).unwrap_err().code,
+        code::CLOSED_CRITICAL_STREAM
+    );
+    let mut conn = connection();
+    assert_eq!(
+        conn.on_reset(2, 0, Instant::now()).unwrap_err().code,
+        code::CLOSED_CRITICAL_STREAM
+    );
+    let mut conn = connection();
+    let mut goaway = Vec::new();
+    frame::write_goaway(&mut goaway, 10);
+    frame::write_goaway(&mut goaway, 11);
+    assert_eq!(
+        conn.recv(2, &goaway, false).unwrap_err().code,
+        code::ID_ERROR,
+        "GOAWAY grew"
+    );
+}
+
+#[test]
+fn other_unidirectional_streams() {
+    let mut conn = connection();
+    conn.recv(6, &[0x21, 1, 2, 3], false).unwrap();
+    assert_eq!(
+        actions(&mut conn),
+        [Action::StopReading {
+            stream: 6,
+            code: code::STREAM_CREATION_ERROR
+        }]
+    );
+    conn.recv(6, &[4, 5], true).unwrap();
+    assert_eq!(
+        conn.recv(10, &[stream_type::PUSH as u8, 0], false)
+            .unwrap_err()
+            .code,
+        code::STREAM_CREATION_ERROR
+    );
+    let mut conn = connection();
+    conn.recv(10, &[stream_type::QPACK_ENCODER as u8, 0x20], false)
+        .unwrap();
+    conn.recv(14, &[stream_type::QPACK_DECODER as u8, 0x44], false)
+        .unwrap();
+    assert_eq!(
+        conn.recv(10, &[0xc1, 0x01, b'x'], false).unwrap_err().code,
+        qpack::code::ENCODER_STREAM_ERROR
+    );
+}
+
+#[test]
+fn goaway_rejects_later_requests() {
+    let mut conn = connection();
+    conn.open_control(3, 5);
+    let opened = actions(&mut conn);
+    let [
+        Action::Write {
+            stream: 3,
+            data,
+            fin: false,
+        },
+    ] = &opened[..]
+    else {
+        panic!("{opened:?}");
+    };
+    assert_eq!(data[0], stream_type::CONTROL as u8);
+    assert_eq!(data[1], kind::SETTINGS as u8);
+    conn.recv(0, &headers(GET), true).unwrap();
+    assert_eq!(conn.shutdown(), Some(4));
+    conn.recv(4, &headers(GET), true).unwrap();
+    let actions = actions(&mut conn);
+    assert!(
+        matches!(&actions[0], Action::Write { stream: 3, .. }),
+        "the GOAWAY frame"
+    );
+    assert_eq!(
+        actions[1],
+        Action::Abort {
+            stream: 4,
+            code: code::REQUEST_REJECTED
+        }
+    );
+    assert_eq!(conn.shutdown(), Some(4), "never grows");
+}
+
+#[test]
+fn stop_sending_cancels_a_running_handler() {
+    let mut conn = connection();
+    conn.recv(0, &headers(GET), true).unwrap();
+    events(&mut conn);
+    conn.on_stop_sending(0, code::REQUEST_CANCELLED, Instant::now())
+        .unwrap();
+    assert!(matches!(
+        events(&mut conn).as_slice(),
+        [Event::Reset {
+            stream: 0,
+            code: code::REQUEST_CANCELLED
+        }]
+    ));
+    conn.on_stop_sending(0, code::REQUEST_CANCELLED, Instant::now())
+        .unwrap();
+    assert!(events(&mut conn).is_empty(), "cancelled once");
+}
+
+#[test]
+fn a_request_stopped_before_it_is_read_never_starts() {
+    // STOP_SENDING and the request often arrive in one packet; the transport
+    // hands over the STOP_SENDING first.
+    let mut conn = connection();
+    conn.on_stop_sending(0, code::REQUEST_CANCELLED, Instant::now())
+        .unwrap();
+    conn.recv(0, &headers(GET), true).unwrap();
+    assert!(
+        events(&mut conn).is_empty(),
+        "no handler for an unwanted response"
+    );
+}
+
+#[test]
+fn rapid_cancelling_exhausts_the_budget() {
+    // CVE-2023-44487's pattern over HTTP/3: open, cancel, repeat.
+    let mut conn = connection();
+    let now = Instant::now();
+    let mut error = None;
+    for i in 0..(CANCEL_BURST as u64 + 1) {
+        let stream = i * 4;
+        if let Err(e) = conn.on_stop_sending(stream, code::REQUEST_CANCELLED, now) {
+            error = Some((i, e.code));
+            break;
+        }
+    }
+    assert_eq!(error, Some((CANCEL_BURST as u64, code::EXCESSIVE_LOAD)));
+    // An ordinary client cancelling within the rate never notices.
+    let mut conn = connection();
+    for i in 0..1000u64 {
+        conn.recv(i * 4, &headers(GET), true).unwrap();
+        let at = now + std::time::Duration::from_millis(i * 25); // 40 per second
+        conn.on_stop_sending(i * 4, code::REQUEST_CANCELLED, at)
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_reset_reaches_a_running_handler() {
+    let mut conn = connection();
+    conn.recv(0, &post(None), false).unwrap();
+    conn.on_reset(0, code::REQUEST_CANCELLED, Instant::now())
+        .unwrap();
+    let events = events(&mut conn);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Reset {
+            stream: 0,
+            code: code::REQUEST_CANCELLED
+        })
+    ));
+    conn.recv(0, &data(b"late"), true).unwrap();
+}
+
+#[test]
+fn responses_encode_with_lowercase_names_and_no_connection_fields() {
+    let mut out = Vec::new();
+    encode_response(
+        200,
+        [
+            (&b"Content-Type"[..], &b"text/plain"[..]),
+            (b"Connection", b"close"),
+        ],
+        &mut out,
+    );
+    let mut reader = FrameReader::default();
+    reader.push(&out);
+    let Some(Item::Frame { payload, .. }) = reader.next(1024, H3Error::new(0, "")).unwrap() else {
+        panic!()
+    };
+    let mut decoded = FieldList::default();
+    qpack::decode(&payload, 1024, &mut decoded).unwrap();
+    let fields: Vec<(&[u8], &[u8])> = decoded.iter().collect();
+    assert_eq!(
+        fields,
+        [
+            (&b":status"[..], &b"200"[..]),
+            (b"content-type", b"text/plain")
+        ]
+    );
+}
+
+#[test]
+fn trailing_headers_still_enforce_content_length() {
+    let mut conn = connection();
+    conn.recv(0, &post(Some("100")), false).unwrap();
+    events(&mut conn);
+    let mut body = data(b"short");
+    body.extend_from_slice(&headers(&[("x-t", "1")]));
+    conn.recv(0, &body, true).unwrap();
+    assert!(
+        actions(&mut conn).iter().any(|a| matches!(
+            a,
+            Action::Abort {
+                stream: 0,
+                code: code::MESSAGE_ERROR
+            }
+        )),
+        "trailing HEADERS must not bypass short Content-Length"
+    );
+}
+
+#[test]
+fn zero_length_data_frame_before_headers_is_unexpected() {
+    let mut conn = connection();
+    let err = conn.recv(0, &[0x00, 0x00], false).unwrap_err();
+    assert_eq!(err.code, code::FRAME_UNEXPECTED);
+}
+
+#[test]
+fn stopping_server_control_stream_is_critical_error() {
+    let mut conn = connection();
+    conn.open_control(3, 0);
+    let err = conn
+        .on_stop_sending(3, code::NO_ERROR, Instant::now())
+        .unwrap_err();
+    assert_eq!(err.code, code::CLOSED_CRITICAL_STREAM);
+}

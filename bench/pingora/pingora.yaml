@@ -1,0 +1,11 @@
+---
+version: 1
+# Foreground, like every other entrant (docker supervises it).
+daemon: false
+# The proxy gets 4 cores: one 4-worker tokio runtime for the proxy service.
+threads: 4
+work_stealing: true
+# Idle upstream keep-alive connections kept per worker thread (Pingora
+# multiplies this by `threads` for its single global pool), the same as
+# nginx's `keepalive 512` per worker process.
+upstream_keepalive_pool_size: 512

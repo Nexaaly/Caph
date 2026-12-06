@@ -1,0 +1,805 @@
+//! The server side of an HTTP/3 connection (RFC 9114), over stream bytes.
+//!
+//! Client-initiated bidirectional streams are requests (section 6.1): a
+//! HEADERS frame, DATA frames, optionally a trailing HEADERS frame, then
+//! the stream's end. Client unidirectional streams start with a type
+//! (section 6.2): one control stream whose first frame is SETTINGS, at most
+//! one QPACK encoder and one decoder stream (checked against our
+//! zero-capacity table), and unknown types, whose reading we stop.
+//!
+//! Errors come in two sizes (section 8): a stream error aborts one request
+//! ([`Action::Abort`], and [`Event::Reset`] if its handler is running); a
+//! connection error is returned as [`H3Error`] and closes the connection.
+//! A request state lingers in `Done` after it ends so late bytes on the
+//! same stream are ignored, until the transport says the stream is gone
+//! ([`Connection::forget`]).
+//!
+//! A client may cancel a request (RESET_STREAM on its side, STOP_SENDING on
+//! ours); a running handler is told with [`Event::Reset`], and a request not
+//! read yet is never started. Cancelling is budgeted like HTTP/2's resets:
+//! a client cancelling faster than [`CANCEL_RATE`] per second (after a burst
+//! of [`CANCEL_BURST`]) gets H3_EXCESSIVE_LOAD, since each cancelled request
+//! can cost a handler and an upstream connection (the "rapid reset" pattern).
+
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
+
+use super::{
+    H3Error, code,
+    frame::{self, FrameReader, Item, kind},
+    setting, stream_type,
+};
+use crate::{
+    fields::{self, Request},
+    hpack::FieldList,
+    limit::Bucket,
+    qpack::{self, QpackError},
+};
+
+/// Control-stream frames are small; this bounds what we buffer for one.
+const MAX_CONTROL_FRAME: u64 = 16 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// The largest decoded request field section, sent as
+    /// SETTINGS_MAX_FIELD_SECTION_SIZE (section 4.2.2); larger ones get 431.
+    pub max_field_section_size: usize,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            max_field_section_size: 64 * 1024,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Request {
+        stream: u64,
+        request: Request,
+        /// The stream ended with its HEADERS frame: no body follows.
+        end_stream: bool,
+    },
+    Data {
+        stream: u64,
+        data: Vec<u8>,
+    },
+    /// The request body ended; `trailers` are `name: value\r\n` lines.
+    End {
+        stream: u64,
+        trailers: Vec<u8>,
+    },
+    /// The request stream was reset or failed; its handler should stop.
+    Reset {
+        stream: u64,
+        code: u64,
+    },
+    /// The client is going away (section 5.2).
+    GoAway {
+        id: u64,
+    },
+}
+
+/// What the transport must do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Write {
+        stream: u64,
+        data: Vec<u8>,
+        fin: bool,
+    },
+    /// A stream error: reset our side and stop the client's (section 8).
+    Abort { stream: u64, code: u64 },
+    /// Stop reading the client's side (STOP_SENDING) only.
+    StopReading { stream: u64, code: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Headers,
+    Body {
+        content_length: Option<u64>,
+        received: u64,
+    },
+    /// Trailers arrived; only the stream's end may follow.
+    Trailers,
+    /// Ended, failed or rejected: further bytes are ignored.
+    Done,
+}
+
+struct RequestStream {
+    frames: FrameReader,
+    phase: Phase,
+    trailers: Vec<u8>,
+    /// A Request event went out, so a failure must reach its handler.
+    announced: bool,
+    /// The client cancelled it (counted once against the budget).
+    cancelled: bool,
+}
+
+enum Uni {
+    /// The stream type has not arrived yet.
+    Pending(Vec<u8>),
+    Control {
+        frames: FrameReader,
+        settings: bool,
+    },
+    Encoder(Vec<u8>),
+    Decoder(Vec<u8>),
+    Ignored,
+}
+
+/// Cancelled requests a client may burst, then sustain per second (the
+/// HTTP/2 reset budget).
+pub const CANCEL_BURST: f64 = 200.0;
+pub const CANCEL_RATE: f64 = 50.0;
+
+pub struct Connection {
+    config: Config,
+    cancels: Bucket,
+    requests: HashMap<u64, RequestStream>,
+    uni: HashMap<u64, Uni>,
+    have_control: bool,
+    have_encoder: bool,
+    have_decoder: bool,
+    /// The client's SETTINGS_MAX_FIELD_SECTION_SIZE, for our responses.
+    peer_max_field_section: Option<u64>,
+    peer_goaway: Option<u64>,
+    max_push_id: Option<u64>,
+    control: Option<u64>,
+    /// The GOAWAY we sent: requests at or above it are rejected.
+    goaway: Option<u64>,
+    /// One past the highest request stream seen (the GOAWAY boundary).
+    next_request: u64,
+    events: VecDeque<Event>,
+    actions: VecDeque<Action>,
+    fields: FieldList,
+    scratch: Vec<u8>,
+}
+
+impl Connection {
+    pub fn new(config: Config) -> Connection {
+        Connection {
+            config,
+            cancels: Bucket::new(CANCEL_BURST, CANCEL_RATE),
+            requests: HashMap::new(),
+            uni: HashMap::new(),
+            have_control: false,
+            have_encoder: false,
+            have_decoder: false,
+            peer_max_field_section: None,
+            peer_goaway: None,
+            max_push_id: None,
+            control: None,
+            goaway: None,
+            next_request: 0,
+            events: VecDeque::new(),
+            actions: VecDeque::new(),
+            fields: FieldList::default(),
+            scratch: Vec::new(),
+        }
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    pub fn poll_action(&mut self) -> Option<Action> {
+        self.actions.pop_front()
+    }
+
+    /// The client's limit on response field sections, if it set one.
+    pub fn peer_max_field_section(&self) -> Option<u64> {
+        self.peer_max_field_section
+    }
+
+    /// Our control stream was opened: its type and SETTINGS go first
+    /// (section 6.2.1), with one reserved setting to keep peers honest
+    /// (section 7.2.4.1).
+    pub fn open_control(&mut self, stream: u64, grease: u64) {
+        self.control = Some(stream);
+        let mut data = Vec::new();
+        frame::write_varint(&mut data, stream_type::CONTROL);
+        let reserved = 0x1f * (grease % 1000) + 0x21;
+        frame::write_settings(
+            &mut data,
+            &[
+                (
+                    setting::MAX_FIELD_SECTION_SIZE,
+                    self.config.max_field_section_size as u64,
+                ),
+                // RFC 9220: clients may open WebSockets as extended CONNECT.
+                (setting::ENABLE_CONNECT_PROTOCOL, 1),
+                (reserved, grease & 0xffff),
+            ],
+        );
+        self.actions.push_back(Action::Write {
+            stream,
+            data,
+            fin: false,
+        });
+    }
+
+    /// Section 5.2: stop accepting requests. Streams already seen finish;
+    /// later ones are rejected. Returns the GOAWAY identifier.
+    pub fn shutdown(&mut self) -> Option<u64> {
+        let control = self.control?;
+        let id = self.goaway.map_or(self.next_request, |previous| {
+            previous.min(self.next_request)
+        });
+        if self.goaway == Some(id) {
+            return Some(id);
+        }
+        self.goaway = Some(id);
+        let mut data = Vec::new();
+        frame::write_goaway(&mut data, id);
+        self.actions.push_back(Action::Write {
+            stream: control,
+            data,
+            fin: false,
+        });
+        Some(id)
+    }
+
+    /// Whether requests are still running (for a graceful shutdown).
+    pub fn active_requests(&self) -> usize {
+        self.requests
+            .values()
+            .filter(|r| r.phase != Phase::Done || r.announced)
+            .count()
+    }
+
+    /// The transport closed `stream` for good.
+    pub fn forget(&mut self, stream: u64) {
+        self.requests.remove(&stream);
+        self.uni.remove(&stream);
+    }
+
+    /// The handler of a request finished; its state may go once the
+    /// transport closes the stream.
+    pub fn request_done(&mut self, stream: u64) {
+        if let Some(request) = self.requests.get_mut(&stream) {
+            request.announced = false;
+        }
+    }
+
+    /// The client no longer wants a response (STOP_SENDING on a request
+    /// stream, section 4.1.1); the transport resets our side. A running
+    /// handler is cancelled rather than left fetching for nobody. A request
+    /// not read yet (STOP_SENDING often travels in the same packet as the
+    /// request itself) is never started.
+    pub fn on_stop_sending(&mut self, stream: u64, code: u64, now: Instant) -> Result<(), H3Error> {
+        // RFC 9114 section 6.2.1: closure of either control stream is fatal.
+        if self.control == Some(stream) {
+            return Err(H3Error::new(
+                code::CLOSED_CRITICAL_STREAM,
+                "control stream stopped",
+            ));
+        }
+        if stream & 0x3 != 0 {
+            return Ok(()); // only client bidirectional streams carry requests
+        }
+        self.open_request(stream);
+        let request = self.requests.get_mut(&stream).expect("opened");
+        if request.cancelled {
+            return Ok(());
+        }
+        request.phase = Phase::Done;
+        self.cancel(stream, code, now)
+    }
+
+    /// Marks a request cancelled once, tells a running handler, and spends
+    /// from the budget whether or not a handler ran (as HTTP/2 counts every
+    /// RST_STREAM): cancelled streams are churn either way.
+    fn cancel(&mut self, stream: u64, code: u64, now: Instant) -> Result<(), H3Error> {
+        let request = self.requests.get_mut(&stream).expect("known");
+        request.cancelled = true;
+        if request.announced {
+            self.events.push_back(Event::Reset { stream, code });
+        }
+        if self.cancels.take(now) {
+            Ok(())
+        } else {
+            Err(H3Error::new(
+                code::EXCESSIVE_LOAD,
+                "too many cancelled requests",
+            ))
+        }
+    }
+
+    /// Bytes arrived on a client stream; `fin` if it ended there.
+    pub fn recv(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        match stream & 0x3 {
+            0x0 => self.recv_request(stream, data, fin),
+            0x2 => self.recv_uni(stream, data, fin),
+            // Server-initiated IDs never carry client data (QUIC enforces).
+            _ => Ok(()),
+        }
+    }
+
+    /// The client reset its side of a stream (RESET_STREAM).
+    pub fn on_reset(&mut self, stream: u64, code: u64, now: Instant) -> Result<(), H3Error> {
+        if let Some(request) = self.requests.get_mut(&stream) {
+            // After the request ended, a reset of its side changes nothing.
+            if request.phase == Phase::Done || request.cancelled {
+                return Ok(());
+            }
+            request.phase = Phase::Done;
+            return self.cancel(stream, code, now);
+        }
+        match self.uni.get(&stream) {
+            // Sections 6.2.1 and RFC 9204 section 4.2.
+            Some(Uni::Control { .. } | Uni::Encoder(_) | Uni::Decoder(_)) => Err(H3Error::new(
+                code::CLOSED_CRITICAL_STREAM,
+                "critical stream reset",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// A request stream's state, created on first sight (data or a cancel).
+    fn open_request(&mut self, stream: u64) {
+        if !self.requests.contains_key(&stream) {
+            let rejected = self.goaway.is_some_and(|id| stream >= id);
+            self.next_request = self.next_request.max(stream + 4);
+            let phase = if rejected {
+                // Section 5.2: after our GOAWAY, nothing new is processed.
+                self.actions.push_back(Action::Abort {
+                    stream,
+                    code: code::REQUEST_REJECTED,
+                });
+                Phase::Done
+            } else {
+                Phase::Headers
+            };
+            self.requests.insert(
+                stream,
+                RequestStream {
+                    frames: FrameReader::default(),
+                    phase,
+                    trailers: Vec::new(),
+                    announced: false,
+                    cancelled: false,
+                },
+            );
+        }
+    }
+
+    fn recv_request(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        self.open_request(stream);
+        let Connection {
+            config,
+            requests,
+            events,
+            actions,
+            fields,
+            scratch,
+            ..
+        } = self;
+        let request = requests.get_mut(&stream).expect("inserted");
+        if request.phase == Phase::Done {
+            return Ok(());
+        }
+        request.frames.push(data);
+        let max_headers = 2 * config.max_field_section_size as u64;
+        let too_long = H3Error::new(code::EXCESSIVE_LOAD, "HEADERS frame too large");
+        while let Some(item) = request.frames.next(max_headers, too_long)? {
+            let failure = match item {
+                Item::Unknown => None,
+                Item::Frame {
+                    ty: kind::HEADERS,
+                    payload,
+                } => match request.phase {
+                    Phase::Headers => {
+                        let end_stream = fin && request.frames.at_boundary();
+                        match qpack::decode(&payload, config.max_field_section_size, fields) {
+                            Err(QpackError::Connection(code, reason)) => {
+                                return Err(H3Error::new(code, reason));
+                            }
+                            Err(QpackError::TooLarge) => {
+                                // RFC 9110 section 15.5.20, then stop reading
+                                // (section 4.1 allows a complete early response).
+                                let mut data = Vec::new();
+                                encode_response(
+                                    431,
+                                    [(&b"content-length"[..], &b"0"[..])],
+                                    &mut data,
+                                );
+                                actions.push_back(Action::Write {
+                                    stream,
+                                    data,
+                                    fin: true,
+                                });
+                                actions.push_back(Action::StopReading {
+                                    stream,
+                                    code: code::NO_ERROR,
+                                });
+                                request.phase = Phase::Done;
+                                return Ok(());
+                            }
+                            Ok(()) => {}
+                        }
+                        match fields::to_http1(fields, end_stream, true, scratch) {
+                            Ok(parsed) => {
+                                request.phase = if end_stream {
+                                    Phase::Done
+                                } else {
+                                    Phase::Body {
+                                        content_length: parsed.content_length,
+                                        received: 0,
+                                    }
+                                };
+                                request.announced = true;
+                                events.push_back(Event::Request {
+                                    stream,
+                                    request: parsed,
+                                    end_stream,
+                                });
+                                None
+                            }
+                            // Section 4.1.2: malformed is a stream error.
+                            Err(_) => Some(code::MESSAGE_ERROR),
+                        }
+                    }
+                    Phase::Body {
+                        content_length,
+                        received,
+                    } => {
+                        // RFC 9114 section 4.1.2: a trailing HEADERS ends the
+                        // body, so Content-Length must already match.
+                        if content_length.is_some_and(|n| received != n) {
+                            Some(code::MESSAGE_ERROR)
+                        } else {
+                            match qpack::decode(&payload, config.max_field_section_size, fields) {
+                                Err(QpackError::Connection(code, reason)) => {
+                                    return Err(H3Error::new(code, reason));
+                                }
+                                Err(QpackError::TooLarge) => Some(code::MESSAGE_ERROR),
+                                Ok(()) => match fields::trailers(fields, &mut request.trailers) {
+                                    Ok(()) => {
+                                        request.phase = Phase::Trailers;
+                                        None
+                                    }
+                                    Err(_) => Some(code::MESSAGE_ERROR),
+                                },
+                            }
+                        }
+                    }
+                    // Section 4.1: nothing after the trailers.
+                    Phase::Trailers | Phase::Done => {
+                        return Err(H3Error::new(
+                            code::FRAME_UNEXPECTED,
+                            "HEADERS after trailers",
+                        ));
+                    }
+                },
+                Item::Frame {
+                    ty: kind::PUSH_PROMISE,
+                    ..
+                } => {
+                    return Err(H3Error::new(
+                        code::FRAME_UNEXPECTED,
+                        "PUSH_PROMISE from a client",
+                    ));
+                }
+                Item::Frame { .. } => {
+                    return Err(H3Error::new(
+                        code::FRAME_UNEXPECTED,
+                        "control frame on a request stream",
+                    ));
+                }
+                Item::Data(data) => match request.phase {
+                    Phase::Body {
+                        content_length,
+                        ref mut received,
+                    } => {
+                        *received += data.len() as u64;
+                        if content_length.is_some_and(|n| *received > n) {
+                            Some(code::MESSAGE_ERROR)
+                        } else {
+                            if !data.is_empty() {
+                                events.push_back(Event::Data { stream, data });
+                            }
+                            None
+                        }
+                    }
+                    Phase::Headers => {
+                        return Err(H3Error::new(code::FRAME_UNEXPECTED, "DATA before HEADERS"));
+                    }
+                    Phase::Trailers | Phase::Done => {
+                        return Err(H3Error::new(code::FRAME_UNEXPECTED, "DATA after trailers"));
+                    }
+                },
+            };
+            if let Some(code) = failure {
+                fail(request, stream, code, events, actions);
+                return Ok(());
+            }
+            if request.phase == Phase::Done {
+                return Ok(());
+            }
+        }
+        if !fin {
+            return Ok(());
+        }
+        if !request.frames.at_boundary() {
+            return Err(H3Error::new(
+                code::FRAME_ERROR,
+                "stream ended inside a frame",
+            ));
+        }
+        match request.phase {
+            Phase::Headers => fail(request, stream, code::REQUEST_INCOMPLETE, events, actions),
+            Phase::Body {
+                content_length: Some(n),
+                received,
+            } if n != received => fail(request, stream, code::MESSAGE_ERROR, events, actions),
+            Phase::Body { .. } | Phase::Trailers => {
+                events.push_back(Event::End {
+                    stream,
+                    trailers: std::mem::take(&mut request.trailers),
+                });
+                request.phase = Phase::Done;
+            }
+            Phase::Done => {}
+        }
+        Ok(())
+    }
+
+    fn recv_uni(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        let entry = self
+            .uni
+            .entry(stream)
+            .or_insert_with(|| Uni::Pending(Vec::new()));
+        let Uni::Pending(buf) = entry else {
+            return self.feed_uni(stream, data, fin);
+        };
+        buf.extend_from_slice(data);
+        let Some((ty, used)) = frame::read_varint(buf) else {
+            // Section 6.2: a stream may end before its type; tolerate it.
+            return Ok(());
+        };
+        let rest = buf[used..].to_vec();
+        let (seen, next) = match ty {
+            stream_type::CONTROL => (
+                &mut self.have_control,
+                Uni::Control {
+                    frames: FrameReader::default(),
+                    settings: false,
+                },
+            ),
+            stream_type::QPACK_ENCODER => (&mut self.have_encoder, Uni::Encoder(Vec::new())),
+            stream_type::QPACK_DECODER => (&mut self.have_decoder, Uni::Decoder(Vec::new())),
+            stream_type::PUSH => {
+                return Err(H3Error::new(
+                    code::STREAM_CREATION_ERROR,
+                    "push stream from a client",
+                ));
+            }
+            _ => {
+                // Section 6.2: unknown types (reserved ones too) are not read.
+                self.uni.insert(stream, Uni::Ignored);
+                self.actions.push_back(Action::StopReading {
+                    stream,
+                    code: code::STREAM_CREATION_ERROR,
+                });
+                return Ok(());
+            }
+        };
+        if std::mem::replace(seen, true) {
+            return Err(H3Error::new(
+                code::STREAM_CREATION_ERROR,
+                "second critical stream of one type",
+            ));
+        }
+        self.uni.insert(stream, next);
+        self.feed_uni(stream, &rest, fin)
+    }
+
+    fn feed_uni(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        let closed = H3Error::new(code::CLOSED_CRITICAL_STREAM, "critical stream closed");
+        match self.uni.get_mut(&stream) {
+            Some(Uni::Control { frames, settings }) => {
+                frames.push(data);
+                let too_long = H3Error::new(code::EXCESSIVE_LOAD, "control frame too large");
+                let mut control = Vec::new();
+                while let Some(item) = frames.next(MAX_CONTROL_FRAME, too_long)? {
+                    let first = !std::mem::replace(settings, true);
+                    match item {
+                        Item::Frame {
+                            ty: kind::SETTINGS, ..
+                        } if !first => {
+                            return Err(H3Error::new(code::FRAME_UNEXPECTED, "second SETTINGS"));
+                        }
+                        Item::Frame {
+                            ty: kind::SETTINGS,
+                            payload,
+                        } => control.push((kind::SETTINGS, payload)),
+                        // Section 6.2.1: SETTINGS comes first, whatever else arrives.
+                        _ if first => {
+                            return Err(H3Error::new(
+                                code::MISSING_SETTINGS,
+                                "control stream without SETTINGS first",
+                            ));
+                        }
+                        Item::Unknown => {}
+                        Item::Data(_) => {
+                            return Err(H3Error::new(
+                                code::FRAME_UNEXPECTED,
+                                "DATA on the control stream",
+                            ));
+                        }
+                        Item::Frame { ty, payload } => control.push((ty, payload)),
+                    }
+                }
+                for (ty, payload) in control {
+                    self.on_control_frame(ty, &payload)?;
+                }
+                if fin { Err(closed) } else { Ok(()) }
+            }
+            Some(Uni::Encoder(buf)) => {
+                buf.extend_from_slice(data);
+                let used = qpack::check_encoder_stream(buf).map_err(qpack_error)?;
+                buf.drain(..used);
+                if fin { Err(closed) } else { Ok(()) }
+            }
+            Some(Uni::Decoder(buf)) => {
+                buf.extend_from_slice(data);
+                let used = qpack::check_decoder_stream(buf).map_err(qpack_error)?;
+                buf.drain(..used);
+                if fin { Err(closed) } else { Ok(()) }
+            }
+            Some(Uni::Ignored) | Some(Uni::Pending(_)) | None => Ok(()),
+        }
+    }
+
+    fn on_control_frame(&mut self, ty: u64, payload: &[u8]) -> Result<(), H3Error> {
+        match ty {
+            kind::SETTINGS => self.on_settings(payload),
+            kind::GOAWAY => {
+                // From a client the identifier is a push ID; it may only shrink.
+                let id = frame::single_varint(payload)?;
+                if self.peer_goaway.is_some_and(|previous| id > previous) {
+                    return Err(H3Error::new(code::ID_ERROR, "GOAWAY identifier grew"));
+                }
+                self.peer_goaway = Some(id);
+                self.events.push_back(Event::GoAway { id });
+                Ok(())
+            }
+            kind::MAX_PUSH_ID => {
+                let id = frame::single_varint(payload)?;
+                if self.max_push_id.is_some_and(|previous| id < previous) {
+                    return Err(H3Error::new(code::ID_ERROR, "MAX_PUSH_ID shrank"));
+                }
+                self.max_push_id = Some(id);
+                Ok(())
+            }
+            // Section 7.2.3: we never promised a push to cancel.
+            kind::CANCEL_PUSH => {
+                frame::single_varint(payload)?;
+                Err(H3Error::new(
+                    code::ID_ERROR,
+                    "CANCEL_PUSH for a push never promised",
+                ))
+            }
+            _ => Err(H3Error::new(
+                code::FRAME_UNEXPECTED,
+                "request frame on the control stream",
+            )),
+        }
+    }
+
+    /// Section 7.2.4.
+    fn on_settings(&mut self, payload: &[u8]) -> Result<(), H3Error> {
+        let mut seen = Vec::new();
+        let mut pos = 0;
+        while pos < payload.len() {
+            let pair = frame::read_varint(&payload[pos..]).and_then(|(id, a)| {
+                frame::read_varint(&payload[pos + a..]).map(|(value, b)| (id, value, a + b))
+            });
+            let Some((id, value, used)) = pair else {
+                return Err(H3Error::new(code::FRAME_ERROR, "truncated setting"));
+            };
+            pos += used;
+            if seen.contains(&id) {
+                return Err(H3Error::new(code::SETTINGS_ERROR, "duplicate setting"));
+            }
+            seen.push(id);
+            if setting::RESERVED_FROM_HTTP2.contains(&id) {
+                return Err(H3Error::new(code::SETTINGS_ERROR, "HTTP/2 setting"));
+            }
+            if id == setting::MAX_FIELD_SECTION_SIZE {
+                self.peer_max_field_section = Some(value);
+            }
+            // QPACK settings describe the client's decoder; ours never uses
+            // the dynamic table, so they change nothing. Unknown and reserved
+            // settings (is_reserved) are ignored.
+        }
+        Ok(())
+    }
+}
+
+fn fail(
+    request: &mut RequestStream,
+    stream: u64,
+    code: u64,
+    events: &mut VecDeque<Event>,
+    actions: &mut VecDeque<Action>,
+) {
+    actions.push_back(Action::Abort { stream, code });
+    if request.announced && !request.cancelled {
+        request.cancelled = true;
+        events.push_back(Event::Reset { stream, code });
+    }
+    request.phase = Phase::Done;
+}
+
+fn qpack_error(error: QpackError) -> H3Error {
+    match error {
+        QpackError::Connection(code, reason) => H3Error::new(code, reason),
+        QpackError::TooLarge => H3Error::new(code::EXCESSIVE_LOAD, "QPACK instruction too large"),
+    }
+}
+
+/// Section 4.2: connection-specific fields cannot be sent in HTTP/3.
+fn connection_specific(name: &[u8]) -> bool {
+    [
+        &b"connection"[..],
+        b"keep-alive",
+        b"proxy-connection",
+        b"transfer-encoding",
+        b"upgrade",
+    ]
+    .iter()
+    .any(|c| name.eq_ignore_ascii_case(c))
+}
+
+/// A response's HEADERS frame: `:status`, then `fields` minus the
+/// connection-specific ones, names lowercased (section 4.2).
+pub fn encode_response<'f>(
+    status: u16,
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    out: &mut Vec<u8>,
+) {
+    let status = status.to_string();
+    let mut lower: Vec<(Vec<u8>, &[u8])> = Vec::new();
+    for (name, value) in fields {
+        if !connection_specific(name) {
+            lower.push((name.to_ascii_lowercase(), value));
+        }
+    }
+    let mut section = Vec::new();
+    qpack::encode(
+        std::iter::once((&b":status"[..], status.as_bytes()))
+            .chain(lower.iter().map(|(n, v)| (n.as_slice(), *v))),
+        &mut section,
+    );
+    frame::write_headers(out, &section);
+}
+
+/// A trailing HEADERS frame (no pseudo-header fields).
+pub fn encode_trailers<'f>(
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    out: &mut Vec<u8>,
+) {
+    let lower: Vec<(Vec<u8>, &[u8])> = fields
+        .into_iter()
+        .filter(|(n, _)| !connection_specific(n))
+        .map(|(n, v)| (n.to_ascii_lowercase(), v))
+        .collect();
+    let mut section = Vec::new();
+    qpack::encode(lower.iter().map(|(n, v)| (n.as_slice(), *v)), &mut section);
+    frame::write_headers(out, &section);
+}
+
+/// The header of a DATA frame carrying `len` bytes.
+pub fn data_header(len: usize, out: &mut Vec<u8>) {
+    frame::write_header(out, kind::DATA, len);
+}
+
+#[cfg(test)]
+mod tests;

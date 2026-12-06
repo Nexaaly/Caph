@@ -1,0 +1,43 @@
+# Example staging soak Caphfile: Let's Encrypt staging with the shortlived
+# profile so renewal runs often. Staging certificates are not trusted by
+# browsers: use `curl -k`, or trust the staging root.
+#
+# DNS validation: delegate acme.example.com to this server
+# (acme.example.com NS acme-ns.example.com, acme-ns.example.com A <server IP>),
+# and point _acme-challenge.soak.example.com CNAME into it so soak.example.com
+# and *.soak.example.com share one wildcard certificate validated over DNS-01.
+{
+    # A single load generator opens up to 1,400 connections. Keep a cap,
+    # with room for that workload; the general default stays 512.
+    maxConnectionsPerClient 2048
+    certificateAuthority letsEncryptStaging
+    certificateProfile shortlived
+    dnsValidation acme.example.com
+}
+
+soak.example.com, *.soak.example.com {
+    compress zstd gzip
+    reply "Caph staging: a wildcard certificate validated over DNS-01 by our own DNS server."
+}
+
+203-0-113-10.sslip.io {
+    compress zstd gzip
+    cache 16MiB
+    reverseProxy /cached/* 127.0.0.1:8081
+    reverseProxy /origin/* 127.0.0.1:8082
+    reply "Caph staging: HTTP/1.1, HTTP/2 and HTTP/3."
+}
+
+# A loopback origin for the cache on /cached/ (the firewall keeps 8081 private).
+http://:8081 {
+    header Cache-Control "public, max-age=30, stale-if-error=600"
+    header ETag "\"soak-origin-v1\""
+    reply "Cached by Caph: this body came from the loopback origin on :8081."
+}
+
+# A loopback origin that is never cached, for load tests of the proxy path
+# (/origin/): every request crosses to the upstream.
+http://:8082 {
+    header Cache-Control "no-store"
+    reply "Proxied by Caph from the loopback origin on :8082, never cached."
+}

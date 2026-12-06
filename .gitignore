@@ -1,0 +1,10 @@
+/target/
+/vendor/
+/fuzz/target/
+/verification/target/
+/verification/results/
+/verification/phage/results/
+*.pem
+*.key
+__pycache__/
+.pytest_cache/

@@ -1,0 +1,477 @@
+//! Body framing: decode what a peer sent, so we can re-encode what we forward.
+//!
+//! The chunked decoder is a byte-level state machine, so it behaves the same no
+//! matter how the input is split across reads. It never forwards the peer's
+//! framing bytes: callers get payload slices and write fresh framing with
+//! [`super::write`]. Limits bound chunk extensions and trailers; malformed
+//! framing is an error, never guessed at (RFC 9112 section 7.1).
+
+use super::head::{Framing, is_field_vchar, is_tchar};
+
+/// Longest chunk extension accepted on one chunk-size line.
+const MAX_CHUNK_EXT: usize = 4096;
+/// Largest trailer section accepted.
+const MAX_TRAILERS: usize = 16 * 1024;
+
+/// Trailer fields that must never be forwarded: framing, routing, and
+/// authentication fields whose meaning a trailer could forge
+/// (RFC 9110 section 6.5.1).
+pub(crate) const TRAILER_FORBIDDEN: &[&[u8]] = &[
+    b"authorization",
+    b"cache-control",
+    b"connection",
+    b"content-encoding",
+    b"content-length",
+    b"content-range",
+    b"content-type",
+    b"cookie",
+    b"expect",
+    b"host",
+    b"keep-alive",
+    b"max-forwards",
+    b"proxy-authorization",
+    b"range",
+    b"set-cookie",
+    b"te",
+    b"trailer",
+    b"transfer-encoding",
+    b"upgrade",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyError {
+    Malformed(&'static str),
+    /// The peer closed the connection before the body was complete.
+    Truncated,
+}
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BodyError::Malformed(reason) => write!(f, "malformed body: {reason}"),
+            BodyError::Truncated => f.write_str("body truncated"),
+        }
+    }
+}
+
+impl std::error::Error for BodyError {}
+
+/// One decoding step.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step<'a> {
+    /// Payload bytes to forward.
+    Data(&'a [u8]),
+    /// All input consumed; read more.
+    NeedMore,
+    /// The body is complete; any bytes after `consumed` belong to the next message.
+    End,
+}
+
+#[derive(Debug)]
+enum State {
+    Length(u64),
+    UntilClose,
+    Size {
+        value: u64,
+        digits: u8,
+    },
+    /// Whitespace after the size; an extension (`;`) must follow.
+    /// Counts toward `MAX_CHUNK_EXT` (RFC 9112 section 7.1.1: `chunk-ext = *( BWS ";" ... )`).
+    ExtBws {
+        value: u64,
+        len: usize,
+    },
+    /// Inside a chunk extension, which we validate and skip.
+    Ext {
+        value: u64,
+        len: usize,
+    },
+    SizeLf {
+        value: u64,
+    },
+    Data(u64),
+    DataCr,
+    DataLf,
+    TrailerStart,
+    TrailerLine,
+    TrailerLf,
+    EndLf,
+    Done,
+}
+
+#[derive(Debug)]
+pub struct Decoder {
+    state: State,
+    /// Validated, forwardable trailer lines, each `name: value\r\n`.
+    trailers: Vec<u8>,
+    /// Raw bytes of the trailer line being read.
+    line: Vec<u8>,
+    trailer_bytes: usize,
+}
+
+impl Decoder {
+    pub fn new(framing: Framing) -> Decoder {
+        let state = match framing {
+            Framing::None => State::Done,
+            Framing::Length(0) => State::Done,
+            Framing::Length(n) => State::Length(n),
+            Framing::Chunked => State::Size {
+                value: 0,
+                digits: 0,
+            },
+            Framing::UntilClose => State::UntilClose,
+        };
+        Decoder {
+            state,
+            trailers: Vec::new(),
+            line: Vec::new(),
+            trailer_bytes: 0,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, State::Done)
+    }
+
+    /// Decodes from the front of `input`. Returns how many bytes were consumed
+    /// and what they produced; at most one payload slice per call.
+    pub fn decode<'a>(&mut self, input: &'a [u8]) -> Result<(usize, Step<'a>), BodyError> {
+        match self.state {
+            State::Done => return Ok((0, Step::End)),
+            State::Length(remaining) => {
+                if input.is_empty() {
+                    return Ok((0, Step::NeedMore));
+                }
+                let n = remaining.min(input.len() as u64) as usize;
+                self.state = if remaining == n as u64 {
+                    State::Done
+                } else {
+                    State::Length(remaining - n as u64)
+                };
+                return Ok((n, Step::Data(&input[..n])));
+            }
+            State::UntilClose => {
+                return Ok(if input.is_empty() {
+                    (0, Step::NeedMore)
+                } else {
+                    (input.len(), Step::Data(input))
+                });
+            }
+            _ => {}
+        }
+        let mut i = 0;
+        while i < input.len() {
+            let byte = input[i];
+            match self.state {
+                State::Size { value, digits } => match hex_value(byte) {
+                    Some(d) => {
+                        if digits == 16 {
+                            return Err(BodyError::Malformed("chunk size too large"));
+                        }
+                        self.state = State::Size {
+                            value: value << 4 | u64::from(d),
+                            digits: digits + 1,
+                        };
+                    }
+                    None if digits == 0 => return Err(BodyError::Malformed("missing chunk size")),
+                    None => {
+                        self.state = match byte {
+                            b';' => State::Ext { value, len: 0 },
+                            b' ' | b'\t' => State::ExtBws { value, len: 1 },
+                            b'\r' => State::SizeLf { value },
+                            _ => return Err(BodyError::Malformed("invalid chunk size")),
+                        };
+                    }
+                },
+                State::ExtBws { value, len } => match byte {
+                    b' ' | b'\t' => {
+                        if len == MAX_CHUNK_EXT {
+                            return Err(BodyError::Malformed("chunk extension too long"));
+                        }
+                        self.state = State::ExtBws {
+                            value,
+                            len: len + 1,
+                        };
+                    }
+                    b';' => self.state = State::Ext { value, len },
+                    // "5 \r\n" is whitespace with no extension: peers disagree on it.
+                    _ => return Err(BodyError::Malformed("whitespace after chunk size")),
+                },
+                State::Ext { value, len } => match byte {
+                    b'\r' => self.state = State::SizeLf { value },
+                    b if is_field_vchar(b) => {
+                        if len == MAX_CHUNK_EXT {
+                            return Err(BodyError::Malformed("chunk extension too long"));
+                        }
+                        self.state = State::Ext {
+                            value,
+                            len: len + 1,
+                        };
+                    }
+                    _ => return Err(BodyError::Malformed("invalid chunk extension")),
+                },
+                State::SizeLf { value } => {
+                    if byte != b'\n' {
+                        return Err(BodyError::Malformed("bare CR in chunk size line"));
+                    }
+                    self.state = if value == 0 {
+                        State::TrailerStart
+                    } else {
+                        State::Data(value)
+                    };
+                }
+                State::Data(remaining) => {
+                    let n = remaining.min((input.len() - i) as u64) as usize;
+                    self.state = if remaining == n as u64 {
+                        State::DataCr
+                    } else {
+                        State::Data(remaining - n as u64)
+                    };
+                    return Ok((i + n, Step::Data(&input[i..i + n])));
+                }
+                State::DataCr => {
+                    if byte != b'\r' {
+                        return Err(BodyError::Malformed("chunk data longer than its size"));
+                    }
+                    self.state = State::DataLf;
+                }
+                State::DataLf => {
+                    if byte != b'\n' {
+                        return Err(BodyError::Malformed("bare CR after chunk data"));
+                    }
+                    self.state = State::Size {
+                        value: 0,
+                        digits: 0,
+                    };
+                }
+                State::TrailerStart => match byte {
+                    b'\r' => self.state = State::EndLf,
+                    b' ' | b'\t' => {
+                        return Err(BodyError::Malformed("obsolete line folding in trailers"));
+                    }
+                    _ => {
+                        self.line.clear();
+                        self.push_trailer_byte(byte)?;
+                        self.state = State::TrailerLine;
+                    }
+                },
+                State::TrailerLine => match byte {
+                    b'\r' => self.state = State::TrailerLf,
+                    b'\n' => return Err(BodyError::Malformed("bare LF in trailers")),
+                    _ => self.push_trailer_byte(byte)?,
+                },
+                State::TrailerLf => {
+                    if byte != b'\n' {
+                        return Err(BodyError::Malformed("bare CR in trailers"));
+                    }
+                    self.finish_trailer_line()?;
+                    self.state = State::TrailerStart;
+                }
+                State::EndLf => {
+                    if byte != b'\n' {
+                        return Err(BodyError::Malformed("bare CR ending trailers"));
+                    }
+                    self.state = State::Done;
+                    return Ok((i + 1, Step::End));
+                }
+                State::Length(_) | State::UntilClose | State::Done => unreachable!("handled above"),
+            }
+            i += 1;
+        }
+        Ok((input.len(), Step::NeedMore))
+    }
+
+    /// Called when the peer closed the connection. Only read-until-close bodies
+    /// may end this way.
+    pub fn finish_at_eof(&mut self) -> Result<(), BodyError> {
+        match self.state {
+            State::UntilClose | State::Done => {
+                self.state = State::Done;
+                Ok(())
+            }
+            _ => Err(BodyError::Truncated),
+        }
+    }
+
+    /// Forwardable trailer lines (`name: value\r\n` each), filtered and validated.
+    pub fn trailers(&self) -> &[u8] {
+        &self.trailers
+    }
+
+    fn push_trailer_byte(&mut self, byte: u8) -> Result<(), BodyError> {
+        self.trailer_bytes += 1;
+        if self.trailer_bytes > MAX_TRAILERS {
+            return Err(BodyError::Malformed("trailer section too large"));
+        }
+        self.line.push(byte);
+        Ok(())
+    }
+
+    fn finish_trailer_line(&mut self) -> Result<(), BodyError> {
+        let line = &self.line;
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or(BodyError::Malformed("trailer without colon"))?;
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            return Err(BodyError::Malformed("invalid trailer name"));
+        }
+        let value = super::head::trim_ows(&line[colon + 1..]);
+        if !value.iter().all(|&b| is_field_vchar(b)) {
+            return Err(BodyError::Malformed("invalid trailer value"));
+        }
+        if !TRAILER_FORBIDDEN
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+        {
+            self.trailers.extend_from_slice(name);
+            self.trailers.extend_from_slice(b": ");
+            self.trailers.extend_from_slice(value);
+            self.trailers.extend_from_slice(b"\r\n");
+        }
+        Ok(())
+    }
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feeds `input` in pieces of `step` bytes and collects the payload.
+    fn decode_all(
+        framing: Framing,
+        input: &[u8],
+        step: usize,
+    ) -> Result<(Vec<u8>, usize, Decoder), BodyError> {
+        let mut decoder = Decoder::new(framing);
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        let mut fed = 0;
+        let mut total_consumed = 0;
+        loop {
+            let (consumed, step_result) = decoder.decode(&buf)?;
+            let result = match step_result {
+                Step::Data(data) => {
+                    out.extend_from_slice(data);
+                    None
+                }
+                Step::NeedMore => Some(false),
+                Step::End => Some(true),
+            };
+            buf.drain(..consumed);
+            total_consumed += consumed;
+            match result {
+                Some(true) => return Ok((out, total_consumed, decoder)),
+                Some(false) => {
+                    if fed == input.len() {
+                        decoder.finish_at_eof()?;
+                        return Ok((out, total_consumed, decoder));
+                    }
+                    let end = (fed + step).min(input.len());
+                    buf.extend_from_slice(&input[fed..end]);
+                    fed = end;
+                }
+                None => {}
+            }
+        }
+    }
+
+    const CHUNKED: &[u8] = b"4\r\nWiki\r\n5;ext=\"x\"\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Checksum: abc\r\nContent-Length: 9\r\n\r\nNEXT";
+
+    #[test]
+    fn decodes_chunked_regardless_of_split_points() {
+        for step in [1, 2, 3, 7, 64, 1000] {
+            let (out, consumed, decoder) = decode_all(Framing::Chunked, CHUNKED, step).unwrap();
+            assert_eq!(out, b"Wikipedia in\r\n\r\nchunks.", "step {step}");
+            assert_eq!(
+                &CHUNKED[consumed..],
+                b"NEXT",
+                "stops at the message boundary (step {step})"
+            );
+            assert_eq!(
+                decoder.trailers(),
+                b"X-Checksum: abc\r\n",
+                "forbidden trailers dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_length_and_until_close() {
+        let (out, consumed, _) = decode_all(Framing::Length(5), b"helloEXTRA", 3).unwrap();
+        assert_eq!((out.as_slice(), consumed), (&b"hello"[..], 5));
+        let (out, _, _) = decode_all(Framing::UntilClose, b"all of it", 4).unwrap();
+        assert_eq!(out, b"all of it");
+    }
+
+    #[test]
+    fn truncated_bodies_are_errors() {
+        assert_eq!(
+            decode_all(Framing::Length(10), b"short", 5).unwrap_err(),
+            BodyError::Truncated
+        );
+        assert_eq!(
+            decode_all(Framing::Chunked, b"5\r\nabc", 5).unwrap_err(),
+            BodyError::Truncated
+        );
+    }
+
+    #[test]
+    fn malformed_chunked_framing() {
+        for bad in [
+            &b"\r\n"[..],                // missing size
+            b"g\r\n",                    // not hex
+            b"5 \r\nhello\r\n0\r\n\r\n", // whitespace without an extension
+            b"5\nhello\r\n0\r\n\r\n",    // bare LF
+            b"5\r\nhelloX\r\n",          // data longer than size
+            b"5\r\nhello\n",             // bare LF after data
+            b"11111111111111111\r\n",    // 17 hex digits
+            b"0\r\n folded: x\r\n\r\n",  // obs-fold in trailers
+            b"0\r\nno-colon\r\n\r\n",
+            b"0\r\nbad name: x\r\n\r\n",
+        ] {
+            assert!(
+                matches!(
+                    decode_all(Framing::Chunked, bad, 64),
+                    Err(BodyError::Malformed(_))
+                ),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn caps_extensions_and_trailers() {
+        let mut long_ext = b"1;".to_vec();
+        long_ext.extend(std::iter::repeat_n(b'a', MAX_CHUNK_EXT + 1));
+        long_ext.extend_from_slice(b"\r\nx\r\n0\r\n\r\n");
+        assert!(decode_all(Framing::Chunked, &long_ext, 64).is_err());
+        // Leading BWS before `;` also counts toward MAX_CHUNK_EXT.
+        let mut long_bws = b"1".to_vec();
+        long_bws.extend(std::iter::repeat_n(b' ', MAX_CHUNK_EXT + 1));
+        long_bws.extend_from_slice(b";a=1\r\nx\r\n0\r\n\r\n");
+        assert!(decode_all(Framing::Chunked, &long_bws, 64).is_err());
+        let mut long_trailer = b"0\r\nX: ".to_vec();
+        long_trailer.extend(std::iter::repeat_n(b'a', MAX_TRAILERS));
+        long_trailer.extend_from_slice(b"\r\n\r\n");
+        assert!(decode_all(Framing::Chunked, &long_trailer, 64).is_err());
+    }
+
+    #[test]
+    fn zero_length_and_no_body_end_immediately() {
+        for framing in [Framing::None, Framing::Length(0)] {
+            let mut decoder = Decoder::new(framing);
+            assert_eq!(decoder.decode(b"GET").unwrap(), (0, Step::End));
+        }
+    }
+}

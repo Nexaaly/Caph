@@ -1,0 +1,152 @@
+# Fuzz targets for everything that parses input from a peer or an operator.
+# A dev-only workspace, excluded from the product build and the dependency
+# allowlist: `cargo +nightly fuzz run <target>` (see AGENTS.md).
+[package]
+name = "caph-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+caph-cache = { path = "../crates/caph-cache" }
+caph-codec = { path = "../crates/caph-codec" }
+caph-config = { path = "../crates/caph-config" }
+caph-dns = { path = "../crates/caph-dns" }
+caph-http = { path = "../crates/caph-http" }
+caph-quic = { path = "../crates/caph-quic" }
+caph-tls = { path = "../crates/caph-tls" }
+rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+# Reference decoders for the encoder round trips; never shipped.
+flate2 = "1"
+ruzstd = "0.8"
+brotli-decompressor = "5"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "h1_request"
+path = "fuzz_targets/h1_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h1_response"
+path = "fuzz_targets/h1_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_server"
+path = "fuzz_targets/h2_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_client"
+path = "fuzz_targets/h2_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hpack"
+path = "fuzz_targets/hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "qpack"
+path = "fuzz_targets/qpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_server"
+path = "fuzz_targets/h3_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_initial"
+path = "fuzz_targets/quic_initial.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_packets"
+path = "fuzz_targets/quic_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_streams"
+path = "fuzz_targets/quic_streams.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "uri"
+path = "fuzz_targets/uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fields"
+path = "fuzz_targets/fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "caphfile"
+path = "fuzz_targets/caphfile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec"
+path = "fuzz_targets/codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache"
+path = "fuzz_targets/cache.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encoders"
+path = "fuzz_targets/encoders.rs"
+test = false
+doc = false
+bench = false

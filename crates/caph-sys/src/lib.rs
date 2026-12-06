@@ -1,0 +1,666 @@
+//! The few OS calls Rust std and tokio do not expose, as our own FFI
+//! declarations against the platform C library (no `libc` crate).
+//!
+//! Linux only. Constants are the Linux ABI values; each one is checked in a
+//! test against its documented value. Every `unsafe` block states why it is
+//! sound.
+
+// The constants below are Linux ABI values: on another OS they would compile
+// and then pass wrong numbers to the kernel.
+#[cfg(not(target_os = "linux"))]
+compile_error!("caph-sys (and Caph) supports Linux only");
+
+use std::{
+    io,
+    net::UdpSocket,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+};
+
+mod identity;
+mod memory;
+pub use identity::{effective_user_id, peer_user_id};
+pub use memory::{disable_transparent_huge_pages, trim_allocator};
+
+mod ffi {
+    use std::ffi::{c_int, c_ulong, c_void};
+
+    pub const IPPROTO_IPV6: c_int = 41;
+    pub const IPV6_V6ONLY: c_int = 26;
+    pub const SOL_SOCKET: c_int = 1;
+    pub const SO_REUSEADDR: c_int = 2;
+    pub const SO_RCVBUF: c_int = 8;
+    pub const AF_INET6: c_int = 10;
+    pub const SOCK_DGRAM: c_int = 2;
+    pub const SOCK_NONBLOCK: c_int = 0o4000;
+    pub const SOCK_CLOEXEC: c_int = 0o2000000;
+    pub const RLIMIT_NOFILE: c_int = 7;
+    pub const O_NONBLOCK: c_int = 0o4000;
+    pub const O_CLOEXEC: c_int = 0o2000000;
+    pub const F_SETPIPE_SZ: c_int = 1031;
+    pub const F_GETFD: c_int = 1;
+    pub const F_SETFD: c_int = 2;
+    pub const FD_CLOEXEC: c_int = 1;
+    pub const SPLICE_F_MOVE: u32 = 1;
+    pub const SPLICE_F_NONBLOCK: u32 = 2;
+    pub const SPLICE_F_MORE: u32 = 4;
+    pub const MSG_DONTWAIT: c_int = 0x40;
+
+    /// `struct rlimit`: `rlim_t` is `unsigned long` on Linux.
+    #[repr(C)]
+    pub struct Rlimit {
+        pub cur: c_ulong,
+        pub max: c_ulong,
+    }
+
+    /// `struct sockaddr_in6` (28 bytes on Linux).
+    #[repr(C)]
+    pub struct SockaddrIn6 {
+        pub family: u16,
+        /// Network byte order.
+        pub port: u16,
+        pub flowinfo: u32,
+        pub addr: [u8; 16],
+        pub scope_id: u32,
+    }
+
+    unsafe extern "C" {
+        #[cfg(feature = "idle-profile")]
+        pub fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        pub fn setsockopt(
+            fd: c_int,
+            level: c_int,
+            name: c_int,
+            value: *const c_void,
+            len: u32,
+        ) -> c_int;
+        pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+        pub fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
+        pub fn close(fd: c_int) -> c_int;
+        pub fn getrlimit(resource: c_int, limit: *mut Rlimit) -> c_int;
+        pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+        pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+        pub fn epoll_create1(flags: c_int) -> c_int;
+        pub fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *const c_void) -> c_int;
+        pub fn epoll_wait(
+            epfd: c_int,
+            events: *mut c_void,
+            maxevents: c_int,
+            timeout: c_int,
+        ) -> c_int;
+        pub fn splice(
+            fd_in: c_int,
+            off_in: *mut i64,
+            fd_out: c_int,
+            off_out: *mut i64,
+            len: usize,
+            flags: u32,
+        ) -> isize;
+        pub fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
+        pub fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+    }
+}
+
+/// Experiment-only glibc retention control.
+#[cfg(feature = "idle-profile")]
+pub fn trim_heap() -> bool {
+    // SAFETY: malloc_trim(0) is thread safe and releases only unused heap pages.
+    unsafe { ffi::malloc_trim(0) != 0 }
+}
+
+/// One Linux epoll interest record. `EPOLL_PACKED` (uapi/linux/eventpoll.h)
+/// packs it to 12 bytes on x86-64 only; everywhere else, aarch64 included, it
+/// has natural alignment and is 16 bytes. A wrong layout makes the kernel read
+/// and write the token at the wrong offset.
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+#[derive(Clone, Copy, Default)]
+pub struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+impl EpollEvent {
+    pub fn token(self) -> u64 {
+        self.data
+    }
+}
+
+/// A one-shot, level-triggered readiness selector for idle TCP descriptors.
+/// The caller retains ownership of every registered socket.
+pub struct Epoll(OwnedFd);
+
+impl AsRawFd for Epoll {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl Epoll {
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: epoll_create1 returns a new owned descriptor on success.
+        let fd = unsafe { ffi::epoll_create1(ffi::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: ownership of the new descriptor moves here exactly once.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    pub fn add(&self, fd: RawFd) -> io::Result<()> {
+        self.add_token(fd, fd as u64)
+    }
+
+    pub fn add_token(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control(1, fd, token) // EPOLL_CTL_ADD
+    }
+
+    /// Re-enables a registration that its one-shot event disarmed, with a new
+    /// token (EPOLL_CTL_MOD). A disarmed registration reports nothing, costs
+    /// no syscall to keep, and goes away when the socket closes; re-arming it
+    /// replaces a delete plus an add. ENOENT when `fd` is not registered here.
+    pub fn rearm_token(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control(3, fd, token) // EPOLL_CTL_MOD
+    }
+
+    fn control(&self, op: std::ffi::c_int, fd: RawFd, token: u64) -> io::Result<()> {
+        let event = EpollEvent {
+            events: 1 | (1 << 30), // EPOLLIN | EPOLLONESHOT, level-triggered
+            data: token,
+        };
+        // SAFETY: event points to an initialized Linux epoll_event for this call.
+        if unsafe {
+            ffi::epoll_ctl(
+                self.0.as_raw_fd(),
+                op,
+                fd,
+                (&event as *const EpollEvent).cast(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, fd: RawFd) {
+        // SAFETY: EPOLL_CTL_DEL ignores the event pointer; closing a socket
+        // may already have removed it, in which case the error is harmless.
+        unsafe { ffi::epoll_ctl(self.0.as_raw_fd(), 2, fd, std::ptr::null()) };
+    }
+
+    pub fn wait(&self, events: &mut [EpollEvent], timeout_ms: i32) -> io::Result<usize> {
+        // SAFETY: the kernel writes at most events.len() records, in the
+        // layout EpollEvent matches on this architecture.
+        let n = unsafe {
+            ffi::epoll_wait(
+                self.0.as_raw_fd(),
+                events.as_mut_ptr().cast(),
+                events.len() as i32,
+                timeout_ms,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(n as usize)
+    }
+}
+
+/// Makes one descriptor survive exec. Call only in a `pre_exec` child: the
+/// parent's descriptors retain close-on-exec. fcntl(2) F_GETFD/F_SETFD.
+pub fn inherit_fd(fd: RawFd) -> io::Result<()> {
+    set_cloexec(fd, false)
+}
+
+/// Restore close-on-exec on an adopted fd before this process can launch
+/// another subprocess. fcntl(2) descriptor flags are per process.
+pub fn close_on_exec(fd: RawFd) -> io::Result<()> {
+    set_cloexec(fd, true)
+}
+
+/// A nonblocking, close-on-exec pipe for process handover signals.
+pub fn handover_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` is a writable pair of integers and pipe2 initializes
+    // both on success. Neither descriptor is exposed before ownership moves.
+    if unsafe { ffi::pipe2(fds.as_mut_ptr(), ffi::O_NONBLOCK | ffi::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: each returned descriptor is live and moves into exactly one
+    // OwnedFd. The caller owns and closes them independently.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn set_cloexec(fd: RawFd, enabled: bool) -> io::Result<()> {
+    // SAFETY: fcntl takes a live fd and these commands have no pointer args.
+    let flags = unsafe { ffi::fcntl(fd, ffi::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFD takes an integer descriptor flag mask.
+    let flags = if enabled {
+        flags | ffi::FD_CLOEXEC
+    } else {
+        flags & !ffi::FD_CLOEXEC
+    };
+    // SAFETY: F_SETFD takes an integer descriptor flag mask for this live fd.
+    if unsafe { ffi::fcntl(fd, ffi::F_SETFD, flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_int(fd: RawFd, level: std::ffi::c_int, name: std::ffi::c_int, value: i32) -> io::Result<()> {
+    // SAFETY: `value` is a live c_int for the duration of the call and the
+    // length passed matches its size; `setsockopt` does not retain the pointer.
+    let rc = unsafe {
+        ffi::setsockopt(
+            fd,
+            level,
+            name,
+            (&value as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Binds a non-blocking UDP socket to `[::]:port` accepting IPv4 too (the
+/// QUIC listener). std binds in one step, before `IPV6_V6ONLY` could be set,
+/// hence our own socket(2) and bind(2). The receive buffer is raised toward
+/// `rcvbuf` bytes, best effort: the kernel caps it at `net.core.rmem_max`.
+pub fn bind_udp_dual_stack(port: u16, rcvbuf: i32) -> io::Result<UdpSocket> {
+    // SAFETY: plain socket(2) call; ownership of the fd moves into the
+    // UdpSocket below, or it is closed on every error path.
+    let fd = unsafe {
+        ffi::socket(
+            ffi::AF_INET6,
+            ffi::SOCK_DGRAM | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let setup = || -> io::Result<()> {
+        set_ipv6_only(fd, false)?;
+        set_int(fd, ffi::SOL_SOCKET, ffi::SO_REUSEADDR, 1)?;
+        let _ = set_int(fd, ffi::SOL_SOCKET, ffi::SO_RCVBUF, rcvbuf);
+        let addr = ffi::SockaddrIn6 {
+            family: ffi::AF_INET6 as u16,
+            port: port.to_be(),
+            flowinfo: 0,
+            addr: [0; 16],
+            scope_id: 0,
+        };
+        // SAFETY: `addr` is a valid sockaddr_in6 that outlives the call, and
+        // the length is its exact size.
+        let rc = unsafe {
+            ffi::bind(
+                fd,
+                (&addr as *const ffi::SockaddrIn6).cast(),
+                std::mem::size_of::<ffi::SockaddrIn6>() as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    match setup() {
+        // SAFETY: `fd` is an open, owned datagram socket used nowhere else.
+        Ok(()) => Ok(unsafe { UdpSocket::from_raw_fd(fd) }),
+        Err(e) => {
+            // SAFETY: `fd` came from socket(2) above and is closed once.
+            unsafe { ffi::close(fd) };
+            Err(e)
+        }
+    }
+}
+
+/// Sets `IPV6_V6ONLY` on an IPv6 socket before `bind`. Caph binds `[::]`
+/// with `only = false` so one listener serves IPv4 and IPv6 regardless of the
+/// host's `net.ipv6.bindv6only` default.
+pub fn set_ipv6_only(fd: RawFd, only: bool) -> io::Result<()> {
+    set_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_V6ONLY, i32::from(only))
+}
+
+/// The open-file limit: `(soft, hard)`. `u64::MAX` means unlimited.
+pub fn open_files_limit() -> io::Result<(u64, u64)> {
+    let mut limit = ffi::Rlimit { cur: 0, max: 0 };
+    // SAFETY: `limit` is a valid, writable `struct rlimit` for the call.
+    if unsafe { ffi::getrlimit(ffi::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `c_ulong` is 32 bits on 32-bit targets, so the widening is not a no-op
+    // everywhere.
+    #[allow(clippy::useless_conversion)]
+    Ok((u64::from(limit.cur), u64::from(limit.max)))
+}
+
+/// Raises the soft open-file limit to the hard one, as Go and nginx do: the
+/// soft default (often 1024) is a leftover of select(2), which we never use,
+/// and every client and upstream connection is a descriptor. Returns the
+/// soft limit now in force.
+pub fn raise_open_files_limit() -> io::Result<u64> {
+    let (soft, hard) = open_files_limit()?;
+    if soft >= hard {
+        return Ok(soft);
+    }
+    let limit = ffi::Rlimit {
+        cur: hard as std::ffi::c_ulong,
+        max: hard as std::ffi::c_ulong,
+    };
+    // SAFETY: `limit` is a valid `struct rlimit` that outlives the call.
+    if unsafe { ffi::setrlimit(ffi::RLIMIT_NOFILE, &limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(hard)
+}
+
+/// A kernel pipe for moving bytes between sockets with [`splice`], without
+/// copying them through user space. Both ends are non-blocking.
+pub struct Pipe {
+    pub read: OwnedFd,
+    pub write: OwnedFd,
+    /// Bytes the pipe holds at most.
+    pub capacity: usize,
+}
+
+impl Pipe {
+    /// A pipe grown toward `size` bytes, best effort (the kernel caps it at
+    /// `/proc/sys/fs/pipe-max-size`, 1 MiB by default).
+    pub fn new(size: usize) -> io::Result<Pipe> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a writable array of two c_ints, as pipe2 expects.
+        if unsafe { ffi::pipe2(fds.as_mut_ptr(), ffi::O_NONBLOCK | ffi::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: pipe2 succeeded, so both descriptors are open and owned by
+        // us alone; each moves into exactly one OwnedFd.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let wanted = std::ffi::c_int::try_from(size).unwrap_or(std::ffi::c_int::MAX);
+        // SAFETY: F_SETPIPE_SZ takes one int argument; the fd is open.
+        let granted = unsafe { ffi::fcntl(write.as_raw_fd(), ffi::F_SETPIPE_SZ, wanted) };
+        // A refused resize keeps the default 64 KiB pipe.
+        let capacity = usize::try_from(granted).unwrap_or(64 * 1024);
+        Ok(Pipe {
+            read,
+            write,
+            capacity,
+        })
+    }
+}
+
+/// Receives into the spare capacity of `buf` without waiting (recv(2) with
+/// MSG_DONTWAIT) and extends it by what arrived: 0 means the peer closed,
+/// `WouldBlock` that nothing is buffered. Std's `Read` needs an initialized
+/// slice; this avoids zeroing a pooled buffer for every read.
+pub fn recv_spare(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let spare = buf.spare_capacity_mut();
+    // SAFETY: the pointer and length describe `buf`'s spare capacity, which
+    // recv(2) may write; it initializes exactly the returned byte count.
+    let n = unsafe {
+        ffi::recv(
+            fd,
+            spare.as_mut_ptr().cast(),
+            spare.len(),
+            ffi::MSG_DONTWAIT,
+        )
+    };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    // SAFETY: recv(2) initialized these `n` bytes of spare capacity.
+    unsafe { buf.set_len(buf.len() + n) };
+    Ok(n)
+}
+
+/// Moves up to `len` bytes from `from` to `to` inside the kernel, where one of
+/// them is a pipe. Non-blocking: `WouldBlock` when nothing can move now. `more`
+/// says further data follows (MSG_MORE on a socket).
+pub fn splice(from: RawFd, to: RawFd, len: usize, more: bool) -> io::Result<usize> {
+    let flags =
+        ffi::SPLICE_F_MOVE | ffi::SPLICE_F_NONBLOCK | if more { ffi::SPLICE_F_MORE } else { 0 };
+    // SAFETY: null offsets are valid (both ends use their file position or
+    // are sockets/pipes); the kernel validates both descriptors.
+    let n = unsafe {
+        ffi::splice(
+            from,
+            std::ptr::null_mut(),
+            to,
+            std::ptr::null_mut(),
+            len,
+            flags,
+        )
+    };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::c_int, os::fd::AsRawFd};
+
+    // Test-only: an unbound socket, which std cannot create.
+    unsafe extern "C" {
+        fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+    const AF_INET6: c_int = 10;
+    const SOCK_STREAM: c_int = 1;
+
+    #[test]
+    fn handover_pipe_and_descriptor_flags() {
+        assert_eq!(
+            (
+                super::ffi::F_GETFD,
+                super::ffi::F_SETFD,
+                super::ffi::FD_CLOEXEC
+            ),
+            (1, 2, 1)
+        );
+        let (read, write) = super::handover_pipe().unwrap();
+        let flags = |fd| {
+            // SAFETY: F_GETFD only reads flags for this live owned fd.
+            unsafe { super::ffi::fcntl(fd, super::ffi::F_GETFD) }
+        };
+        assert_ne!(flags(read.as_raw_fd()) & super::ffi::FD_CLOEXEC, 0);
+        super::inherit_fd(write.as_raw_fd()).unwrap();
+        assert_eq!(flags(write.as_raw_fd()) & super::ffi::FD_CLOEXEC, 0);
+        assert_ne!(flags(read.as_raw_fd()) & super::ffi::FD_CLOEXEC, 0);
+        super::close_on_exec(write.as_raw_fd()).unwrap();
+        assert_ne!(flags(write.as_raw_fd()) & super::ffi::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn sets_v6only_before_bind() {
+        // SAFETY: plain socket(2) call; the returned fd is closed below.
+        let fd = unsafe { socket(AF_INET6, SOCK_STREAM, 0) };
+        if fd < 0 {
+            return; // host without IPv6
+        }
+        let results = (
+            super::set_ipv6_only(fd, true),
+            super::set_ipv6_only(fd, false),
+        );
+        // SAFETY: `fd` came from socket(2) above and is closed exactly once.
+        unsafe { close(fd) };
+        results.0.unwrap();
+        results.1.unwrap();
+    }
+
+    #[test]
+    fn udp_sockets_bind_dual_stack() {
+        assert_eq!(
+            std::mem::size_of::<super::ffi::SockaddrIn6>(),
+            28,
+            "Linux sockaddr_in6"
+        );
+        let socket = match super::bind_udp_dual_stack(0, 1 << 20) {
+            Ok(socket) => socket,
+            Err(_) => return, // host without IPv6
+        };
+        let port = socket.local_addr().unwrap().port();
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"ping", ("127.0.0.1", port)).unwrap();
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0; 8];
+        let (n, from) = socket.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping", "IPv4 reaches the [::] socket");
+        assert!(from.ip().to_canonical().is_ipv4());
+    }
+
+    #[test]
+    fn open_file_limits_read_and_raise() {
+        assert_eq!(super::ffi::RLIMIT_NOFILE, 7, "Linux RLIMIT_NOFILE");
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            std::mem::size_of::<super::ffi::Rlimit>(),
+            16,
+            "64-bit rlim_t"
+        );
+        let (soft, hard) = super::open_files_limit().unwrap();
+        assert!(soft > 0 && soft <= hard);
+        let raised = super::raise_open_files_limit().unwrap();
+        assert_eq!(raised, hard);
+        assert_eq!(super::open_files_limit().unwrap(), (hard, hard));
+    }
+
+    #[test]
+    fn splices_between_sockets_through_a_pipe() {
+        use std::io::{Read, Write};
+        assert_eq!(
+            (super::ffi::F_SETPIPE_SZ, super::ffi::SPLICE_F_NONBLOCK),
+            (1031, 2),
+            "Linux values"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (from, _) = listener.accept().unwrap();
+        let mut receiver = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (to, _) = listener.accept().unwrap();
+        // As tokio's sockets are: SPLICE_F_NONBLOCK only covers the pipe.
+        from.set_nonblocking(true).unwrap();
+        to.set_nonblocking(true).unwrap();
+        let pipe = super::Pipe::new(1 << 20).unwrap();
+        assert!(pipe.capacity >= 64 * 1024);
+        assert_eq!(
+            super::splice(from.as_raw_fd(), pipe.write.as_raw_fd(), 1024, false)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing to move yet"
+        );
+        sender.write_all(b"spliced bytes").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let n = super::splice(from.as_raw_fd(), pipe.write.as_raw_fd(), 1024, false).unwrap();
+        assert_eq!(n, 13);
+        let out = super::splice(pipe.read.as_raw_fd(), to.as_raw_fd(), n, false).unwrap();
+        assert_eq!(out, 13);
+        let mut got = [0; 13];
+        receiver.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"spliced bytes");
+    }
+
+    #[test]
+    fn epoll_returns_the_registered_tokens() {
+        use std::io::Write;
+        let expected = if cfg!(target_arch = "x86_64") { 12 } else { 16 };
+        assert_eq!(
+            std::mem::size_of::<super::EpollEvent>(),
+            expected,
+            "Linux epoll_event"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut clients = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..3 {
+            clients.push(std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+            servers.push(listener.accept().unwrap().0);
+        }
+        let epoll = super::Epoll::new().unwrap();
+        // The last token needs all 64 bits: a misplaced field loses its top.
+        let tokens = [7, 42, (1 << 40) | 5];
+        for (server, token) in servers.iter().zip(tokens) {
+            epoll.add_token(server.as_raw_fd(), token).unwrap();
+        }
+        clients[1].write_all(b"a").unwrap();
+        clients[2].write_all(b"b").unwrap();
+        let mut events = [super::EpollEvent::default(); 8];
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.len() < 2 && std::time::Instant::now() < deadline {
+            let n = epoll.wait(&mut events, 100).unwrap();
+            seen.extend(events[..n].iter().map(|event| event.token()));
+        }
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            [42, (1 << 40) | 5],
+            "exactly the readable sockets, by token"
+        );
+        // One-shot: unread bytes do not report again until re-armed.
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+        epoll.rearm_token(servers[1].as_raw_fd(), 99).unwrap();
+        assert_eq!(epoll.wait(&mut events, 1000).unwrap(), 1);
+        assert_eq!(events[0].token(), 99, "re-armed with its new token");
+        let unregistered = listener.as_raw_fd();
+        assert_eq!(
+            epoll
+                .rearm_token(unregistered, 1)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(2),
+            "ENOENT"
+        );
+    }
+
+    #[test]
+    fn receives_into_spare_capacity_without_waiting() {
+        use std::io::Write;
+        assert_eq!(super::ffi::MSG_DONTWAIT, 0x40, "Linux MSG_DONTWAIT");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(b"kept:");
+        assert_eq!(
+            super::recv_spare(server.as_raw_fd(), &mut buf)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing buffered: no wait even on a blocking socket"
+        );
+        client.write_all(b"GET /").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(super::recv_spare(server.as_raw_fd(), &mut buf).unwrap(), 5);
+        assert_eq!(buf, b"kept:GET /");
+        drop(client);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(
+            super::recv_spare(server.as_raw_fd(), &mut buf).unwrap(),
+            0,
+            "EOF"
+        );
+    }
+
+    #[test]
+    fn reports_os_errors() {
+        assert!(super::set_ipv6_only(-1, true).is_err(), "invalid fd");
+        if let Ok(bound) = std::net::TcpListener::bind("[::1]:0") {
+            // Linux refuses IPV6_V6ONLY after bind with EINVAL.
+            assert_eq!(
+                super::set_ipv6_only(bound.as_raw_fd(), true)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(22)
+            );
+        }
+    }
+}

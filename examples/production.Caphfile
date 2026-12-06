@@ -1,0 +1,13 @@
+# Replace the domain, email and app port with yours before running this file.
+# Public HTTPS needs your domain pointing here and TCP ports 80/443 open.
+# Open UDP 443 too for HTTP/3.
+{
+    email ops@example.com
+    certificateAuthority letsEncrypt
+    accessLog on
+}
+
+example.com {
+    compress
+    reverseProxy localhost:9000
+}

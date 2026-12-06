@@ -1,0 +1,8 @@
+listen_port = 8004
+listen_port_tls = 8444
+max_clients = 200000
+
+[apps.bench]
+server_name = "bench.local"
+tls = { https_redirection = false, tls_cert_path = "/certs/bench.local.pem", tls_cert_key_path = "/certs/bench.local.key" }
+reverse_proxy = [{ upstream = [{ location = "127.0.0.1:9000" }] }]

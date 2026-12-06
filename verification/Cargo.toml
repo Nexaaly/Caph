@@ -1,0 +1,17 @@
+[package]
+name = "caph-verification"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# An independent, development-only workspace. There are no added runtime
+# dependencies: production modules are included directly from their files.
+[workspace]
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.metadata.kani.flags]
+default-unwind = "1"

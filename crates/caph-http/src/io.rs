@@ -1,0 +1,578 @@
+//! Async I/O helpers over tokio's `AsyncRead`/`AsyncWrite` traits.
+//!
+//! tokio's `io-util` feature (and its `bytes` dependency) is off by policy, so
+//! the few combinators we need live here: buffer reads, full writes, a
+//! left-biased `race` that replaces `select!`, and a bidirectional copy for
+//! upgraded (WebSocket) connections.
+//!
+//! Cancellation: every function here is cancel-safe in the sense that dropping
+//! its future loses no data already moved into the caller's buffers, except
+//! `write_all*`, which may have written a prefix. Callers treat a cancelled
+//! write as a dead connection.
+
+use std::{
+    future::{Future, poll_fn},
+    io::{self, IoSlice},
+    pin::{Pin, pin},
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+/// Smallest spare capacity handed to one read; keeps syscalls meaningful.
+pub(crate) const MIN_READ: usize = 8 * 1024;
+
+/// Reads once into the spare capacity of `buf`, growing it by at least
+/// [`MIN_READ`] bytes when needed. Returns the number of bytes read; 0 is EOF.
+pub async fn read_buf<R>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<usize>
+where
+    R: AsyncRead + Unpin + ?Sized,
+{
+    if buf.capacity() - buf.len() < MIN_READ {
+        buf.reserve(MIN_READ);
+    }
+    poll_fn(|cx| poll_read_buf(Pin::new(&mut *reader), cx, buf)).await
+}
+
+pub fn poll_read_buf<R>(
+    reader: Pin<&mut R>,
+    cx: &mut Context<'_>,
+    buf: &mut Vec<u8>,
+) -> Poll<io::Result<usize>>
+where
+    R: AsyncRead + ?Sized,
+{
+    let len = buf.len();
+    let mut read_buf = ReadBuf::uninit(buf.spare_capacity_mut());
+    ready!(reader.poll_read(cx, &mut read_buf))?;
+    let filled = read_buf.filled().len();
+    // SAFETY: `ReadBuf::filled` covers exactly the bytes the reader has
+    // initialized at the start of the spare capacity, so extending the length
+    // by that amount only exposes initialized memory.
+    unsafe { buf.set_len(len + filled) };
+    Poll::Ready(Ok(filled))
+}
+
+pub async fn write_all<W>(writer: &mut W, mut data: &[u8]) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    while !data.is_empty() {
+        let written = poll_fn(|cx| Pin::new(&mut *writer).poll_write(cx, data)).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        data = &data[written..];
+    }
+    Ok(())
+}
+
+/// Writes every slice in order, using vectored writes so a head, a chunk
+/// header and a body slice leave in one syscall where the writer supports it.
+pub async fn write_all_vectored<W>(writer: &mut W, parts: &[&[u8]]) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut index = 0; // first part not yet fully written
+    let mut offset = 0; // bytes of parts[index] already written
+    while index < parts.len() {
+        if parts[index].len() == offset {
+            index += 1;
+            offset = 0;
+            continue;
+        }
+        let mut slices: [IoSlice<'_>; 8] = [IoSlice::new(&[]); 8];
+        let mut count = 0;
+        for (i, part) in parts[index..].iter().enumerate().take(slices.len()) {
+            slices[count] = IoSlice::new(if i == 0 { &part[offset..] } else { part });
+            count += 1;
+        }
+        let written =
+            poll_fn(|cx| Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..count])).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        let mut remaining = written;
+        while remaining > 0 {
+            let left = parts[index].len() - offset;
+            if remaining >= left {
+                remaining -= left;
+                index += 1;
+                offset = 0;
+            } else {
+                offset += remaining;
+                remaining = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn flush<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W) -> io::Result<()> {
+    poll_fn(|cx| Pin::new(&mut *writer).poll_flush(cx)).await
+}
+
+pub async fn shutdown<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W) -> io::Result<()> {
+    poll_fn(|cx| Pin::new(&mut *writer).poll_shutdown(cx)).await
+}
+
+/// Waiting for a stream to become readable without holding a buffer, so an
+/// idle connection costs no buffer memory while it waits.
+pub trait ReadReady {
+    /// Ready when a read would make progress (data, EOF or an error).
+    fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
+impl ReadReady for tokio::net::TcpStream {
+    fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::net::TcpStream::poll_read_ready(self, cx)
+    }
+}
+
+/// Resolves once `stream` is readable.
+pub async fn read_ready<S: ReadReady + ?Sized>(stream: &mut S) -> io::Result<()> {
+    poll_fn(|cx| stream.poll_read_ready(cx)).await
+}
+
+pub enum Either<A, B> {
+    Left(A),
+    Right(B),
+}
+
+/// Runs both futures and returns whichever finishes first; `a` is polled first
+/// so it wins ties. The loser is dropped, so both must be cancel-safe.
+///
+/// A hand-written future rather than an `async fn`: an `async fn` keeps its
+/// arguments and the pinned copies it polls as separate fields, so every
+/// `race` over a large future (a whole upstream exchange) would carry it
+/// twice, in memory per connection and in bytes copied per request.
+pub fn race<A: Future, B: Future>(a: A, b: B) -> Race<A, B> {
+    Race { a, b }
+}
+
+/// The future [`race`] returns.
+#[must_use = "futures do nothing unless awaited"]
+pub struct Race<A, B> {
+    a: A,
+    b: B,
+}
+
+impl<A: Future, B: Future> Future for Race<A, B> {
+    type Output = Either<A::Output, B::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: structural pinning. `a` and `b` are never moved out of a
+        // pinned `Race` (no method hands them out by value, and `Race` has no
+        // `Drop` impl that could), so pinning `self` pins both fields.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: see above; `this.a` stays in place until `Race` drops.
+        if let Poll::Ready(value) = unsafe { Pin::new_unchecked(&mut this.a) }.poll(cx) {
+            return Poll::Ready(Either::Left(value));
+        }
+        // SAFETY: as for `a`.
+        if let Poll::Ready(value) = unsafe { Pin::new_unchecked(&mut this.b) }.poll(cx) {
+            return Poll::Ready(Either::Right(value));
+        }
+        Poll::Pending
+    }
+}
+
+/// Runs both futures to completion concurrently and returns both outputs.
+pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut a_out = None;
+    let mut b_out = None;
+    poll_fn(|cx| {
+        if a_out.is_none()
+            && let Poll::Ready(value) = a.as_mut().poll(cx)
+        {
+            a_out = Some(value);
+        }
+        if b_out.is_none()
+            && let Poll::Ready(value) = b.as_mut().poll(cx)
+        {
+            b_out = Some(value);
+        }
+        if a_out.is_some() && b_out.is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    (
+        a_out.take().expect("polled to completion"),
+        b_out.take().expect("polled to completion"),
+    )
+}
+
+/// Awaits `future`, failing with `TimedOut` once `limit` elapses.
+pub async fn timeout<F: Future>(limit: Duration, future: F) -> io::Result<F::Output> {
+    tokio::time::timeout(limit, future)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+}
+
+/// One direction of a bidirectional copy.
+struct Pipe {
+    buf: Box<[u8]>,
+    start: usize,
+    end: usize,
+    read_done: bool,
+    need_flush: bool,
+    shut_down: bool,
+    total: u64,
+    /// Reading failed (the source is gone): this direction then ends like
+    /// an EOF, so the destination still hears the end.
+    read_error: Option<io::Error>,
+}
+
+impl Pipe {
+    fn new() -> Self {
+        Pipe {
+            buf: vec![0; 16 * 1024].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            read_done: false,
+            need_flush: false,
+            shut_down: false,
+            total: 0,
+            read_error: None,
+        }
+    }
+
+    /// Moves bytes from `from` to `to`. Returns Ready once this direction is
+    /// fully drained and the writer has been shut down (propagating half-close).
+    fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut from: Pin<&mut R>,
+        mut to: Pin<&mut W>,
+    ) -> Poll<io::Result<()>>
+    where
+        R: AsyncRead + ?Sized,
+        W: AsyncWrite + ?Sized,
+    {
+        loop {
+            if self.start == self.end && !self.read_done {
+                // Resume a buffered write flush (such as TlsStream ciphertext)
+                // before blocking on the next read.
+                if self.need_flush {
+                    ready!(to.as_mut().poll_flush(cx))?;
+                    self.need_flush = false;
+                }
+                let mut read_buf = ReadBuf::new(&mut self.buf);
+                match ready!(from.as_mut().poll_read(cx, &mut read_buf)) {
+                    Ok(()) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            self.read_done = true;
+                        } else {
+                            self.start = 0;
+                            self.end = n;
+                        }
+                    }
+                    Err(e) => {
+                        self.read_error = Some(e);
+                        self.read_done = true;
+                    }
+                }
+            }
+            while self.start < self.end {
+                let n = ready!(to.as_mut().poll_write(cx, &self.buf[self.start..self.end]))?;
+                if n == 0 {
+                    return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                }
+                self.start += n;
+                self.total += n as u64;
+                self.need_flush = true;
+            }
+            if self.read_done {
+                if !self.shut_down {
+                    ready!(to.as_mut().poll_shutdown(cx))?;
+                    self.shut_down = true;
+                    self.need_flush = false;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if self.need_flush {
+                ready!(to.as_mut().poll_flush(cx))?;
+                self.need_flush = false;
+            }
+        }
+    }
+}
+
+/// Copies both directions until each has ended, or until neither side moves a
+/// byte for `idle`. Returns bytes copied (a to b, b to a).
+///
+/// A direction ends on its own: at EOF (the other side is shut down, so the
+/// half-close propagates), when its source fails (treated like EOF), or when
+/// writing fails. The other direction carries on until it ends too, so bytes
+/// a peer sent just before it went away still arrive: a WebSocket server
+/// that echoes a message and then drops the connection must have its echo
+/// delivered even though our next write to it fails (Autobahn 4.1.5).
+pub async fn copy_bidirectional<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let mut a_to_b = Pipe::new();
+    let mut b_to_a = Pipe::new();
+    let mut a_done = false;
+    let mut b_done = false;
+    loop {
+        let before = (a_to_b.total, b_to_a.total);
+        let step = poll_fn(|cx| {
+            if !a_done
+                && let Poll::Ready(_ended) =
+                    a_to_b.poll_copy(cx, Pin::new(&mut *a), Pin::new(&mut *b))
+            {
+                a_done = true;
+            }
+            if !b_done
+                && let Poll::Ready(_ended) =
+                    b_to_a.poll_copy(cx, Pin::new(&mut *b), Pin::new(&mut *a))
+            {
+                b_done = true;
+            }
+            if a_done && b_done || (a_to_b.total, b_to_a.total) != before {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        timeout(idle, step).await?;
+        if a_done && b_done {
+            return Ok((a_to_b.total, b_to_a.total));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use std::future::Future;
+
+    /// Runs a future on a fresh current-thread runtime (no `#[tokio::test]`).
+    pub fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_util::block_on, *};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn vectored_write_delivers_every_part_in_order() {
+        block_on(async {
+            let (mut client, mut server) = pair().await;
+            let big = vec![7u8; 300_000]; // larger than one socket write
+            let parts: Vec<&[u8]> = vec![b"head\r\n", &big, b"", b"\r\ntail"];
+            let writer = async move {
+                write_all_vectored(&mut client, &parts).await.unwrap();
+                shutdown(&mut client).await.unwrap();
+            };
+            let reader = async {
+                let mut got = Vec::new();
+                while read_buf(&mut server, &mut got).await.unwrap() > 0 {}
+                got
+            };
+            let (_, got) = join(writer, reader).await;
+            assert_eq!(got.len(), 6 + 300_000 + 6);
+            assert!(got.starts_with(b"head\r\n") && got.ends_with(b"\r\ntail"));
+        });
+    }
+
+    #[test]
+    fn race_prefers_the_first_ready_future() {
+        block_on(async {
+            match race(async { 1 }, async { 2 }).await {
+                Either::Left(v) => assert_eq!(v, 1),
+                Either::Right(_) => panic!("right won a tie"),
+            }
+            let slow = tokio::time::sleep(Duration::from_secs(5));
+            match race(slow, async { 2 }).await {
+                Either::Right(v) => assert_eq!(v, 2),
+                Either::Left(_) => panic!("sleep finished first"),
+            }
+        });
+    }
+
+    #[test]
+    fn race_stores_each_future_once() {
+        // An `async fn` race held its arguments and their pinned copies,
+        // doubling a large future (a whole upstream exchange) per connection.
+        let big = async {
+            let buffer = [0u8; 2048];
+            std::future::ready(()).await;
+            buffer.len()
+        };
+        let small = std::future::ready(1);
+        let (big_size, small_size) = (size_of_val(&big), size_of_val(&small));
+        let raced = race(big, small);
+        assert!(
+            size_of_val(&raced) <= big_size + small_size + 16,
+            "{} for {big_size} + {small_size}",
+            size_of_val(&raced)
+        );
+    }
+
+    #[test]
+    fn a_peer_that_resets_still_gets_its_last_bytes_delivered() {
+        block_on(async {
+            let (mut c1, mut s1) = pair().await; // client side
+            let (mut c2, s2) = pair().await; // upstream side
+            // The upstream answers, then goes away with bytes it never read:
+            // its kernel resets the connection (RST) instead of a FIN.
+            let mut s2 = s2;
+            write_all(&mut c2, b"unread").await.unwrap();
+            write_all(&mut s2, b"echo").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(s2);
+            // The client has more to say, waiting in the proxy's socket.
+            write_all(&mut c1, b"hello").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Only now does the relay start: its first act is writing the
+            // client's "hello" to the reset upstream, which fails.
+            let relay = tokio::spawn(async move {
+                copy_bidirectional(&mut s1, &mut c2, Duration::from_secs(5)).await
+            });
+            let mut got = Vec::new();
+            loop {
+                match read_buf(&mut c1, &mut got).await {
+                    Ok(n) if n > 0 => {}
+                    _ => break,
+                }
+            }
+            assert_eq!(got, b"echo", "the upstream's last bytes reached the client");
+            relay.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn copies_both_directions_and_propagates_half_close() {
+        block_on(async {
+            let (mut c1, mut s1) = pair().await; // client side
+            let (mut c2, mut s2) = pair().await; // upstream side
+            let proxy = tokio::spawn(async move {
+                copy_bidirectional(&mut s1, &mut c2, Duration::from_secs(5)).await
+            });
+            write_all(&mut c1, b"ping").await.unwrap();
+            shutdown(&mut c1).await.unwrap();
+            let mut got = Vec::new();
+            while read_buf(&mut s2, &mut got).await.unwrap() > 0 {}
+            assert_eq!(got, b"ping");
+            write_all(&mut s2, b"pong").await.unwrap();
+            shutdown(&mut s2).await.unwrap();
+            let mut back = Vec::new();
+            while read_buf(&mut c1, &mut back).await.unwrap() > 0 {}
+            assert_eq!(back, b"pong");
+            assert_eq!(proxy.await.unwrap().unwrap(), (4, 4));
+        });
+    }
+
+    #[test]
+    fn copy_bidirectional_completes_pending_flush_before_blocking_on_read() {
+        // Simulates TlsStream::poll_write accepting plaintext while poll_flush
+        // returns Pending once before draining to the underlying socket.
+        struct DeferredFlush {
+            rx: tokio::net::TcpStream,
+            pending_flushes: usize,
+            buffered: Vec<u8>,
+            flushed: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        }
+
+        impl AsyncRead for DeferredFlush {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.rx).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for DeferredFlush {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.buffered.extend_from_slice(buf);
+                self.pending_flushes = 1;
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.pending_flushes > 0 {
+                    this.pending_flushes -= 1;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let mut dst = this.flushed.lock().unwrap();
+                dst.extend_from_slice(&this.buffered);
+                this.buffered.clear();
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.poll_flush(cx)
+            }
+        }
+
+        block_on(async {
+            let (mut a_peer, mut a_side) = pair().await;
+            let (b_tx, b_rx) = pair().await;
+            // Close reverse direction so b_to_a finishes and cannot rescue a_to_b's flush.
+            drop(b_tx);
+            let flushed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut b_side = DeferredFlush {
+                rx: b_rx,
+                pending_flushes: 0,
+                buffered: Vec::new(),
+                flushed: std::sync::Arc::clone(&flushed),
+            };
+            let relay = tokio::spawn(async move {
+                copy_bidirectional(&mut a_side, &mut b_side, Duration::from_secs(2)).await
+            });
+            write_all(&mut a_peer, b"hello").await.unwrap();
+            // Do NOT close a_peer yet: the buffered write must still flush while
+            // a_peer stays open waiting for a reply.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                if flushed.lock().unwrap().as_slice() == b"hello" {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "pending flush was dropped and never retried"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(a_peer);
+            relay.await.unwrap().unwrap();
+        });
+    }
+}

@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["fuzz", "verification"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89" # File::try_lock
+license = "Apache-2.0"
+repository = "https://github.com/Nexaaly/Caph"
+publish = false
+
+# The only third-party runtime crates Caph may use. Everything else is our
+# own code on Rust std; crates/caph/tests/deps_allowlist.rs enforces this.
+[workspace.dependencies]
+tokio = { version = "=1.53.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "signal"] }
+rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+aws-lc-rs = { version = "=1.18.1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+
+caph-acme = { path = "crates/caph-acme" }
+caph-cache = { path = "crates/caph-cache" }
+caph-codec = { path = "crates/caph-codec" }
+caph-config = { path = "crates/caph-config" }
+caph-dns = { path = "crates/caph-dns" }
+caph-files = { path = "crates/caph-files" }
+caph-http = { path = "crates/caph-http" }
+caph-obs = { path = "crates/caph-obs" }
+caph-proxy = { path = "crates/caph-proxy" }
+caph-quic = { path = "crates/caph-quic" }
+caph-sys = { path = "crates/caph-sys" }
+caph-tls = { path = "crates/caph-tls" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Unwind, not abort: tokio isolates a panicking connection task, so one bad
+# request cannot take every other connection down with the process.
+panic = "unwind"
+# Keep symbols and line tables so a production panic logs a readable
+# backtrace (the aarch64 zig link otherwise drops every symbol). These
+# sections are not loaded into memory: RSS and speed are unchanged, only the
+# file on disk grows (to ~40 MB with aws-lc-sys debug tables). Use
+# tools/release.sh when publishing binaries so build paths are remapped.
+strip = "none"
+debug = "line-tables-only"
+
+# Release speed with symbols, for perf and flamegraphs.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"

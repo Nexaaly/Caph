@@ -2,10 +2,11 @@
 //! Cache-Control parsing, not the conditional check, not the response fields.
 //! Its own test binary, because it installs a counting global allocator.
 
-use caph_cache::{Cache, Lookup, Request, ResponseHead};
+use caph_cache::{Cache, Encoding, Lookup, Request, ResponseHead};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -115,4 +116,55 @@ fn a_fresh_hit_allocates_nothing() {
     assert_eq!(not_modified, 500);
     assert!(bytes > 0);
     assert_eq!(allocated, 0, "{allocated} allocations in 1000 hits");
+}
+
+#[test]
+fn a_fresh_hit_with_cached_encoded_derivative_allocates_nothing() {
+    let cache = Cache::new(1 << 24, 1 << 16, 4);
+    let head = ResponseHead {
+        status: 200,
+        headers: ORIGIN,
+        request_time: at(0),
+        response_time: at(0),
+    };
+    let target = b"/assets/bundle.js";
+    let req = request(target, BROWSER);
+    let Lookup::Fill(fill) = cache.lookup(&req) else {
+        panic!("expected a fill");
+    };
+    let mut writer = fill.begin(&req, &head).expect("storable");
+    assert!(writer.push(b"x"));
+    assert!(writer.finish());
+
+    let Lookup::Hit(warm) = cache.lookup(&req) else {
+        panic!("expected a hit");
+    };
+    assert!(cache.store_encoded(
+        &warm.entry,
+        Encoding::Zstd,
+        Arc::from(b"zstd-bytes".as_slice())
+    ));
+
+    let before = allocations();
+    let mut bytes = 0usize;
+    for _ in 0..1000 {
+        let Lookup::Hit(served) = cache.lookup(&request(target, BROWSER)) else {
+            panic!("expected a hit");
+        };
+        let encoded = served
+            .entry
+            .encoded(Encoding::Zstd)
+            .expect("cached derivative");
+        bytes += encoded.len();
+        let computed = served.computed();
+        for (name, value) in served.fields(&computed) {
+            bytes += name.len() + value.len();
+        }
+    }
+    let allocated = allocations() - before;
+    assert!(bytes > 0);
+    assert_eq!(
+        allocated, 0,
+        "{allocated} allocations in 1000 compressed derivative hits"
+    );
 }

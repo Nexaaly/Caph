@@ -4,15 +4,85 @@
 use crate::{
     Request, ResponseHead, StoredFields,
     directives::{Control, Fields, field, has},
+    key::Key,
 };
 use caph_codec::time::parse_http_date;
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
+
+/// Content codings eligible for lazily cached compressed body derivatives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    Zstd,
+    Br,
+    Gzip,
+    Deflate,
+}
+
+impl Encoding {
+    pub const COUNT: usize = 4;
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Zstd => 0,
+            Self::Br => 1,
+            Self::Gzip => 2,
+            Self::Deflate => 3,
+        }
+    }
+}
+
+/// Minimum negotiated hits for an `(entry, encoding)` pair before caching its
+/// compressed derivative, so one-hit entries waste zero extra memory.
+pub const ENCODED_PROMOTE_THRESHOLD: u32 = 2;
+
+const PROMOTE_CLAIMING: u8 = ENCODED_PROMOTE_THRESHOLD as u8;
+const PROMOTE_STORED: u8 = PROMOTE_CLAIMING + 1;
+const PROMOTE_REJECTED: u8 = PROMOTE_CLAIMING + 2;
+
+/// Outcome of recording a negotiated compressed hit when no cached derivative
+/// is stored yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Promote {
+    /// Reuse threshold not yet reached, another request is already compressing,
+    /// or promotion was rejected (e.g. budget or `max_entry`): stream on the fly.
+    Skip,
+    /// This caller won the one-shot claim to compress and attempt
+    /// [`crate::Cache::store_encoded`].
+    Claimed,
+}
+
+/// Per-entry lazy compressed body derivatives and promotion state machine.
+///
+/// Each coding slot in `states` progresses monotonically:
+/// `0 .. PROMOTE_CLAIMING` (hit count) -> `PROMOTE_CLAIMING` (one-shot claim)
+/// -> `PROMOTE_STORED` (published in `bodies`) or `PROMOTE_REJECTED` (settled
+/// refusal; later hits skip without buffering or locking the shard). If a
+/// caller cancels before storing (e.g. stale reload generation),
+/// [`Entry::release_encoded_promotion`] steps `PROMOTE_CLAIMING` back to
+/// `PROMOTE_CLAIMING - 1` so a live generation can still promote later.
+///
+/// `bodies` and `bytes` are mutated only while holding the owning shard's
+/// mutex (`store.rs`), and read lock-free on hits. Cloning produces empty
+/// slots so a refreshed or replaced entry never inherits stale derivatives
+/// or accounting.
+#[derive(Default)]
+pub(crate) struct EncodedVariants {
+    pub(crate) states: [AtomicU8; Encoding::COUNT],
+    pub(crate) bytes: AtomicUsize,
+    pub(crate) bodies: [OnceLock<Arc<[u8]>>; Encoding::COUNT],
+}
+
+impl Clone for EncodedVariants {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
 /// CLOCK's reference bit (`store.rs`): set by a hit, cleared by the eviction
 /// hand, which spares a referenced entry once. A clone is a new entry, so it
@@ -62,11 +132,109 @@ pub struct Entry {
     pub(crate) control: Control,
     pub(crate) bytes: usize,
     pub(crate) id: u64,
+    pub(crate) shard: usize,
+    pub(crate) key: Option<Key>,
     pub(crate) head_only: bool,
+    pub(crate) no_transform: bool,
+    pub(crate) has_content_encoding: bool,
     pub(crate) referenced: Referenced,
+    pub(crate) encoded: EncodedVariants,
 }
 
 impl Entry {
+    /// Whether the stored response carries `Cache-Control: no-transform`
+    /// (RFC 9111 section 5.2.2.6) on any `Cache-Control` header line.
+    pub fn no_transform(&self) -> bool {
+        self.no_transform
+    }
+
+    /// Whether the stored response already carries a non-identity
+    /// `Content-Encoding` header.
+    pub fn has_content_encoding(&self) -> bool {
+        self.has_content_encoding
+    }
+
+    /// Total uncompressed body length in bytes.
+    pub fn body_len(&self) -> u64 {
+        self.body.iter().map(|c| c.len() as u64).sum()
+    }
+
+    /// Whether this stored entry may attach lazily cached compressed body
+    /// derivatives: must be stored (`id != 0`), have a body (not `HEAD`-only),
+    /// have no existing `Content-Encoding`, and not forbid transforms.
+    pub fn encoded_eligible(&self) -> bool {
+        self.id != 0 && !self.head_only && !self.no_transform && !self.has_content_encoding
+    }
+
+    /// Lock-free lookup of a lazily cached compressed body for `encoding`.
+    pub fn encoded(&self, encoding: Encoding) -> Option<Arc<[u8]>> {
+        self.encoded.bodies[encoding.index()].get().cloned()
+    }
+
+    /// Bytes of compressed derivatives currently attached to this entry.
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded.bytes.load(Ordering::Acquire)
+    }
+
+    /// Total bytes accounted in the shard for this entry (base + derivatives).
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.bytes.saturating_add(self.encoded_bytes())
+    }
+
+    /// Records a negotiated compressed hit for `encoding` and atomically claims
+    /// the one-shot right to compress and store the derivative once
+    /// [`ENCODED_PROMOTE_THRESHOLD`] is reached.
+    ///
+    /// Once claimed, stored, or rejected, later hits only load atomically and
+    /// return [`Promote::Skip`] without dirtying the cache line or duplicating
+    /// compression work.
+    pub fn try_claim_encoded_promotion(&self, encoding: Encoding) -> Promote {
+        let slot = &self.encoded.states[encoding.index()];
+        let mut cur = slot.load(Ordering::Relaxed);
+        while cur < PROMOTE_CLAIMING {
+            let next = cur + 1;
+            match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return if next == PROMOTE_CLAIMING {
+                        Promote::Claimed
+                    } else {
+                        Promote::Skip
+                    };
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        Promote::Skip
+    }
+
+    /// Marks an in-flight promotion claim as stored (called by `store.rs` after
+    /// committing under the shard lock).
+    pub(crate) fn mark_encoded_stored(&self, encoding: Encoding) {
+        self.encoded.states[encoding.index()].store(PROMOTE_STORED, Ordering::Release);
+    }
+
+    /// Settles an in-flight promotion claim as rejected so later hits stay on
+    /// streaming compression without re-buffering or locking the shard.
+    pub(crate) fn mark_encoded_rejected(&self, encoding: Encoding) {
+        let _ = self.encoded.states[encoding.index()].compare_exchange(
+            PROMOTE_CLAIMING,
+            PROMOTE_REJECTED,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Releases an uncommitted promotion claim (for example when a stale reload
+    /// generation aborts before storing) so a live generation can still promote
+    /// the entry on a later hit.
+    pub fn release_encoded_promotion(&self, encoding: Encoding) {
+        let _ = self.encoded.states[encoding.index()].compare_exchange(
+            PROMOTE_CLAIMING,
+            PROMOTE_CLAIMING - 1,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
     /// Whether a request with `Authorization` or `Cookie` may be served this
     /// entry (RFC 9111 section 3.5, and our Cookie policy).
     pub(crate) fn serves_credentialed(&self, req: Fields<'_>) -> bool {
@@ -217,6 +385,8 @@ impl Entry {
         } else {
             0
         };
+        let no_transform = has_no_transform(head.headers);
+        let has_content_encoding = has_content_encoding(head.headers);
         let headers = StoredFields::new(&storable(head.headers))?;
         Some(Self {
             status: head.status,
@@ -230,8 +400,13 @@ impl Entry {
             control: cc,
             bytes: 0,
             id: 0,
+            shard: 0,
+            key: None,
             head_only,
+            no_transform,
+            has_content_encoding,
             referenced: Referenced::default(),
+            encoded: EncodedVariants::default(),
         })
     }
 
@@ -332,6 +507,8 @@ impl Entry {
             return None;
         }
         let borrowed = self.merge_headers(head);
+        let no_transform = has_no_transform(&borrowed);
+        let has_content_encoding = has_content_encoding(&borrowed);
         let headers = StoredFields::new(&borrowed)?;
         let merged = Entry {
             status: self.status,
@@ -345,8 +522,13 @@ impl Entry {
             control: Control::default(),
             bytes: self.bytes,
             id: 0,
+            shard: 0,
+            key: None,
             head_only: self.head_only,
+            no_transform,
+            has_content_encoding,
             referenced: Referenced::default(),
+            encoded: EncodedVariants::default(),
         };
         let not_modified = merged.client_not_modified(req);
         Some(crate::Served {
@@ -480,6 +662,48 @@ fn parse_vary(req: Fields<'_>, resp: Fields<'_>) -> Option<VaryKey> {
 }
 fn weak_eq(a: &[u8], b: &[u8]) -> bool {
     a.strip_prefix(b"W/").unwrap_or(a) == b.strip_prefix(b"W/").unwrap_or(b)
+}
+
+/// Checks every `Cache-Control` line for `no-transform` (RFC 9111 section
+/// 5.2.2.6), splitting outside quoted strings so a quoted extension parameter
+/// cannot trigger a false positive.
+fn has_no_transform(fields: Fields<'_>) -> bool {
+    for (_, value) in fields
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(b"cache-control"))
+    {
+        let mut start = 0;
+        let mut quoted = false;
+        let mut escaped = false;
+        for (i, &b) in value
+            .iter()
+            .enumerate()
+            .chain(std::iter::once((value.len(), &b',')))
+        {
+            if b == b',' && !quoted {
+                let part = trim(&value[start..i]);
+                let name = match part.iter().position(|&c| c == b'=') {
+                    Some(pos) => trim(&part[..pos]),
+                    None => part,
+                };
+                if name.eq_ignore_ascii_case(b"no-transform") {
+                    return true;
+                }
+                start = i + 1;
+            } else if b == b'"' && !escaped {
+                quoted = !quoted;
+            }
+            escaped = b == b'\\' && quoted && !escaped;
+        }
+    }
+    false
+}
+
+fn has_content_encoding(fields: Fields<'_>) -> bool {
+    fields
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-encoding"))
+        .any(|(_, v)| !trim(v).eq_ignore_ascii_case(b"identity"))
 }
 /// The fields a cache may store (RFC 9111 section 3.1).
 fn storable<'a>(fields: Fields<'a>) -> Vec<(&'a [u8], &'a [u8])> {

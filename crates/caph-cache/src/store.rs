@@ -9,19 +9,20 @@
 //! the configured budget without a global lock on hits. The slice can strand capacity.
 
 use crate::{
-    Entry, Request, ResponseHead, Served, Stale, Status,
+    Encoding, Entry, Request, ResponseHead, Served, Stale, Status,
     directives::{Control, field, has},
     key::{Key, KeyLike, KeyRef},
 };
 use std::{
     collections::{HashMap, VecDeque},
     hash::{BuildHasher, RandomState},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
 struct Shard {
+    index: usize,
     entries: HashMap<Key, Vec<Arc<Entry>>>,
     /// The CLOCK ring, oldest first; may hold records of removed entries.
     ring: VecDeque<(Key, u64)>,
@@ -29,6 +30,8 @@ struct Shard {
     live: usize,
     inflight: HashMap<Key, (u64, watch::Sender<Option<bool>>)>,
     used: usize,
+    /// Bytes within `used` currently occupied by compressed body derivatives.
+    encoded_bytes: usize,
     budget: usize,
     next_id: u64,
     /// Lookups answered from storage, and ones that had to ask the origin
@@ -54,7 +57,9 @@ impl Shard {
     fn remove_id(&mut self, key: &dyn KeyLike, id: u64) {
         if let Some(variants) = self.entries.get_mut(key) {
             if let Some(pos) = variants.iter().position(|e| e.id == id) {
-                self.used = self.used.saturating_sub(variants.remove(pos).bytes);
+                let removed = variants.remove(pos);
+                self.used = self.used.saturating_sub(removed.total_bytes());
+                self.encoded_bytes = self.encoded_bytes.saturating_sub(removed.encoded_bytes());
                 self.live = self.live.saturating_sub(1);
             }
             if variants.is_empty() {
@@ -126,7 +131,12 @@ impl Shard {
             }
         }
         self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
         entry.id = self.next_id;
+        entry.shard = self.index;
+        entry.key = Some(key.clone());
         self.used += bytes;
         self.live += 1;
         self.ring.push_back((key.clone(), entry.id));
@@ -160,13 +170,15 @@ impl Cache {
         let per = total_bytes / count;
         Self {
             shards: (0..count)
-                .map(|_| {
+                .map(|index| {
                     Mutex::new(Shard {
+                        index,
                         entries: HashMap::new(),
                         ring: VecDeque::new(),
                         live: 0,
                         inflight: HashMap::new(),
                         used: 0,
+                        encoded_bytes: 0,
                         budget: per,
                         next_id: 0,
                         hits: 0,
@@ -219,6 +231,98 @@ impl Cache {
             .iter()
             .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).used)
             .sum()
+    }
+
+    /// Bytes currently charged to lazily cached compressed body derivatives
+    /// (a subset of [`Self::accounted_bytes`]).
+    pub fn encoded_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).encoded_bytes)
+            .sum()
+    }
+
+    /// Lazily stores a compressed body derivative for `entry` under `encoding`,
+    /// charging its payload bytes against the owning shard's byte budget.
+    ///
+    /// Refuses to store without evicting live entries when doing so would
+    /// exceed `max_entry` (`entry.bytes + total_derivatives <= max_entry`) or
+    /// the shard's budget, or if `entry` is ineligible, already has this coding,
+    /// or was evicted/invalidated/replaced. A refused in-flight promotion claim
+    /// is settled as rejected so later hits stay on streaming compression.
+    pub fn store_encoded(&self, entry: &Arc<Entry>, encoding: Encoding, bytes: Arc<[u8]>) -> bool {
+        if !entry.encoded_eligible() || bytes.is_empty() {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        }
+        let add = bytes.len();
+        if entry.encoded(encoding).is_some() {
+            entry.mark_encoded_stored(encoding);
+            return false;
+        }
+        if entry
+            .bytes
+            .checked_add(add)
+            .is_none_or(|total| total > self.max_entry)
+        {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        }
+        let Some(key) = entry.key.as_ref() else {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        };
+        let Some(shard_lock) = self.shards.get(entry.shard) else {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        };
+        let mut shard = shard_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let still_live = shard
+            .entries
+            .get(key as &dyn KeyLike)
+            .is_some_and(|variants| {
+                variants
+                    .iter()
+                    .any(|e| e.id == entry.id && Arc::ptr_eq(e, entry))
+            });
+        if !still_live {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        }
+        if entry.encoded.bodies[encoding.index()].get().is_some() {
+            entry.mark_encoded_stored(encoding);
+            return false;
+        }
+        let cur_encoded = entry.encoded.bytes.load(Ordering::Relaxed);
+        let Some(next_encoded) = cur_encoded.checked_add(add) else {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        };
+        if entry
+            .bytes
+            .checked_add(next_encoded)
+            .is_none_or(|total| total > self.max_entry)
+        {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        }
+        let Some(next_used) = shard.used.checked_add(add) else {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        };
+        if next_used > shard.budget {
+            entry.mark_encoded_rejected(encoding);
+            return false;
+        }
+        if entry.encoded.bodies[encoding.index()].set(bytes).is_ok() {
+            entry.encoded.bytes.store(next_encoded, Ordering::Release);
+            entry.mark_encoded_stored(encoding);
+            shard.used = next_used;
+            shard.encoded_bytes = shard.encoded_bytes.saturating_add(add);
+            return true;
+        }
+        entry.mark_encoded_stored(encoding);
+        false
     }
     pub fn lookup(&self, req: &Request<'_>) -> Lookup<'_> {
         let Some(control) = Control::parse(req.headers) else {

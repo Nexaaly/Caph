@@ -760,4 +760,162 @@ fn owned_fill_keeps_inflight_occupied_until_dropped() {
     assert!(matches!(cache.lookup(&req), Lookup::Fill(_)));
 }
 
+#[test]
+fn encoded_eligibility_respects_no_transform_content_encoding_and_head_only() {
+    let cache = Cache::new(32_768, 8_192, 1);
+
+    // Normal uncompressed GET entry is eligible.
+    let ok_req = request(b"GET", b"/ok", &[], 100);
+    assert!(fill(
+        &cache,
+        &ok_req,
+        &head(
+            200,
+            &[
+                (b"cache-control", b"max-age=60"),
+                (b"content-type", b"text/plain"),
+            ],
+            100
+        ),
+        b"compressible body"
+    ));
+    let ok_entry = hit(&cache, &ok_req).entry;
+    assert!(ok_entry.encoded_eligible());
+    assert!(!ok_entry.no_transform());
+    assert!(!ok_entry.has_content_encoding());
+
+    // Quoted extension containing "no-transform" must not false-positive.
+    let quoted_req = request(b"GET", b"/quoted", &[], 100);
+    assert!(fill(
+        &cache,
+        &quoted_req,
+        &head(
+            200,
+            &[(b"cache-control", b"max-age=60, ext=\"x, no-transform\"")],
+            100
+        ),
+        b"body"
+    ));
+    assert!(hit(&cache, &quoted_req).entry.encoded_eligible());
+
+    // Explicit `identity` Content-Encoding stays eligible.
+    let id_req = request(b"GET", b"/identity", &[], 100);
+    assert!(fill(
+        &cache,
+        &id_req,
+        &head(
+            200,
+            &[
+                (b"cache-control", b"max-age=60"),
+                (b"content-encoding", b"identity"),
+            ],
+            100
+        ),
+        b"body"
+    ));
+    assert!(hit(&cache, &id_req).entry.encoded_eligible());
+
+    // Single-line and multi-line no-transform, existing Content-Encoding, and
+    // HEAD-only entries are all ineligible.
+    for (target, method, headers, body) in [
+        (
+            b"/no-transform".as_slice(),
+            b"GET".as_slice(),
+            &[(
+                b"cache-control".as_slice(),
+                b"max-age=60, no-transform".as_slice(),
+            )][..],
+            b"body".as_slice(),
+        ),
+        (
+            b"/no-transform-multi",
+            b"GET",
+            &[
+                (b"cache-control", b"max-age=60"),
+                (b"cache-control", b"No-Transform"),
+            ],
+            b"body",
+        ),
+        (
+            b"/already-encoded",
+            b"GET",
+            &[
+                (b"cache-control", b"max-age=60"),
+                (b"content-encoding", b"br"),
+            ],
+            b"body",
+        ),
+        (
+            b"/head-only",
+            b"HEAD",
+            &[(b"cache-control", b"max-age=60")],
+            b"",
+        ),
+    ] {
+        let r = request(method, target, &[], 100);
+        assert!(fill(&cache, &r, &head(200, headers, 100), body));
+        let entry = hit(&cache, &r).entry;
+        assert!(
+            !entry.encoded_eligible(),
+            "{}",
+            String::from_utf8_lossy(target)
+        );
+        assert!(!cache.store_encoded(&entry, Encoding::Gzip, b"gz".as_slice().into()));
+        assert!(entry.encoded(Encoding::Gzip).is_none());
+    }
+    assert_eq!(cache.encoded_bytes(), 0);
+}
+
+#[test]
+fn encoded_reuse_gating_is_tracked_per_coding() {
+    let cache = Cache::new(32_768, 8_192, 1);
+    let r = request(b"GET", b"/reuse", &[], 100);
+    assert!(fill(
+        &cache,
+        &r,
+        &head(200, &[(b"cache-control", b"max-age=60")], 100),
+        b"payload"
+    ));
+    let entry = hit(&cache, &r).entry;
+
+    // Hit 1 skips (below threshold); Hit 2 claims once; concurrent/later hits skip.
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Skip
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Claimed
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Skip
+    );
+
+    // Releasing an uncommitted claim (e.g. reload cancelled) lets the next hit claim again.
+    entry.release_encoded_promotion(Encoding::Gzip);
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Claimed
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Skip
+    );
+
+    // Another coding tracks its own state independently from 0.
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Zstd),
+        Promote::Skip
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Zstd),
+        Promote::Claimed
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Zstd),
+        Promote::Skip
+    );
+}
+
 mod storage;

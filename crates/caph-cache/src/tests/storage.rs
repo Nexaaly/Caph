@@ -587,3 +587,231 @@ fn writer_abort_immediately_frees_chunks_and_wakes_collapsed_waiters() {
         assert!(!writer.finish());
     });
 }
+
+#[test]
+fn encoded_derivatives_are_accounted_bounded_evicted_and_invalidated() {
+    let cache = Cache::new(1_024, 512, 1);
+    let h = head(
+        200,
+        &[(b"cache-control", b"max-age=60"), (b"etag", b"\"v1\"")],
+        100,
+    );
+    let req_a = request(b"GET", b"/a", &[], 100);
+    assert!(fill(&cache, &req_a, &h, &[b'a'; 128]));
+    let base_bytes = cache.accounted_bytes();
+    assert_eq!(cache.encoded_bytes(), 0);
+
+    let entry_a = hit(&cache, &req_a).entry;
+    assert!(cache.store_encoded(&entry_a, Encoding::Gzip, Arc::from([1u8; 100])));
+    assert!(cache.store_encoded(&entry_a, Encoding::Zstd, Arc::from([2u8; 80])));
+    assert_eq!(cache.encoded_bytes(), 180);
+    assert_eq!(cache.accounted_bytes(), base_bytes + 180);
+    assert_eq!(
+        entry_a.encoded(Encoding::Gzip).unwrap().as_ref(),
+        &[1u8; 100]
+    );
+    assert_eq!(
+        entry_a.encoded(Encoding::Zstd).unwrap().as_ref(),
+        &[2u8; 80]
+    );
+
+    // Storing the same coding again is a no-op and does not double-charge.
+    assert!(!cache.store_encoded(&entry_a, Encoding::Gzip, Arc::from([9u8; 50])));
+    assert_eq!(cache.encoded_bytes(), 180);
+    assert_eq!(cache.accounted_bytes(), base_bytes + 180);
+    assert_eq!(
+        entry_a.encoded(Encoding::Gzip).unwrap().as_ref(),
+        &[1u8; 100]
+    );
+
+    // Exceeding max_entry across combined derivatives (180 + 400 > 512) is refused.
+    assert!(!cache.store_encoded(&entry_a, Encoding::Br, Arc::from([3u8; 400])));
+    assert!(entry_a.encoded(Encoding::Br).is_none());
+    assert_eq!(cache.encoded_bytes(), 180);
+
+    // Exceeding the shard budget is refused without evicting live entries.
+    let req_b = request(b"GET", b"/b", &[], 100);
+    assert!(fill(&cache, &req_b, &h, &[b'b'; 128]));
+    let used_with_b = cache.accounted_bytes();
+    let remaining = 1_024 - used_with_b;
+    let entry_b = hit(&cache, &req_b).entry;
+    assert!(
+        !cache.store_encoded(
+            &entry_b,
+            Encoding::Gzip,
+            Arc::from(vec![4u8; remaining + 1])
+        ),
+        "derivative past shard budget must be refused"
+    );
+    assert_eq!(cache.accounted_bytes(), used_with_b);
+    assert!(matches!(cache.lookup(&req_a), Lookup::Hit(_)));
+
+    // Evicting `/a` (by inserting larger entries) refunds `/a`'s derivative bytes.
+    let _ = hit(&cache, &req_b);
+    let req_c = request(b"GET", b"/c", &[], 100);
+    let req_d = request(b"GET", b"/d", &[], 100);
+    assert!(fill(&cache, &req_c, &h, &[b'c'; 220]));
+    assert!(fill(&cache, &req_d, &h, &[b'd'; 220]));
+    assert!(!matches!(cache.lookup(&req_a), Lookup::Hit(_)));
+    assert_eq!(cache.encoded_bytes(), 0);
+    assert!(cache.accounted_bytes() <= 1_024);
+    // Late derivative store against an evicted Arc<Entry> must be rejected.
+    assert!(!cache.store_encoded(&entry_a, Encoding::Deflate, Arc::from([5u8; 16])));
+    assert_eq!(cache.encoded_bytes(), 0);
+
+    // Unsafe-method invalidation refunds derivative bytes and rejects late stores.
+    let entry_d = hit(&cache, &req_d).entry;
+    assert!(cache.store_encoded(&entry_d, Encoding::Gzip, Arc::from([6u8; 40])));
+    assert_eq!(cache.encoded_bytes(), 40);
+    cache.invalidate(&request(b"POST", b"/d", &[], 101), 204, &[]);
+    assert_eq!(cache.encoded_bytes(), 0);
+    assert!(!cache.store_encoded(&entry_d, Encoding::Zstd, Arc::from([7u8; 16])));
+    assert_eq!(cache.encoded_bytes(), 0);
+}
+
+#[test]
+fn replacement_and_304_refresh_clear_stale_encoded_derivatives() {
+    let cache = Cache::new(16_384, 4_096, 1);
+    let r = request(b"GET", b"/doc", &[], 100);
+    let v1 = head(
+        200,
+        &[(b"cache-control", b"max-age=10"), (b"etag", b"\"v1\"")],
+        100,
+    );
+    assert!(fill(&cache, &r, &v1, b"version one body"));
+    let old_entry = hit(&cache, &request(b"GET", b"/doc", &[], 101)).entry;
+    assert!(cache.store_encoded(&old_entry, Encoding::Gzip, Arc::from(b"v1-gzip".as_slice())));
+    assert_eq!(cache.encoded_bytes(), 7);
+
+    // 1. 304 refresh replaces the entry with a fresh id and zero derivatives,
+    // and respects a newly added `no-transform` directive.
+    let later = request(b"GET", b"/doc", &[], 120);
+    let Lookup::Stale(stale, Some(guard)) = cache.lookup(&later) else {
+        panic!("expected stale")
+    };
+    let refreshed = cache
+        .refresh_304(
+            &later,
+            &stale.entry,
+            &head(
+                304,
+                &[
+                    (b"etag", b"\"v1\""),
+                    (b"cache-control", b"max-age=10, no-transform"),
+                ],
+                120,
+            ),
+        )
+        .unwrap();
+    guard.refreshed();
+    assert_eq!(cache.encoded_bytes(), 0);
+    assert!(refreshed.entry.encoded(Encoding::Gzip).is_none());
+    assert!(refreshed.entry.no_transform());
+    assert!(!refreshed.entry.encoded_eligible());
+    assert!(!cache.store_encoded(&old_entry, Encoding::Zstd, Arc::from(b"stale".as_slice())));
+    assert!(!cache.store_encoded(
+        &refreshed.entry,
+        Encoding::Gzip,
+        Arc::from(b"no".as_slice())
+    ));
+    assert_eq!(cache.encoded_bytes(), 0);
+
+    // 2. Full replacement after expiry starts with fresh derivatives and refunds old ones.
+    let r2 = request(b"GET", b"/doc2", &[], 100);
+    assert!(fill(&cache, &r2, &v1, b"old body"));
+    let old2 = hit(&cache, &request(b"GET", b"/doc2", &[], 101)).entry;
+    assert!(cache.store_encoded(&old2, Encoding::Zstd, Arc::from(b"old-zstd".as_slice())));
+    assert_eq!(cache.encoded_bytes(), 8);
+    let stale_req = request(b"GET", b"/doc2", &[], 120);
+    let Lookup::Stale(_, Some(guard2)) = cache.lookup(&stale_req) else {
+        panic!("expected stale")
+    };
+    let mut w = guard2
+        .begin(
+            &stale_req,
+            &head(
+                200,
+                &[(b"cache-control", b"max-age=60"), (b"etag", b"\"v2\"")],
+                120,
+            ),
+        )
+        .unwrap();
+    assert!(w.push(b"new body"));
+    assert!(w.finish());
+    assert_eq!(cache.encoded_bytes(), 0);
+    let new2 = hit(&cache, &request(b"GET", b"/doc2", &[], 121)).entry;
+    assert!(new2.encoded(Encoding::Zstd).is_none());
+    assert!(!cache.store_encoded(&old2, Encoding::Gzip, Arc::from(b"late".as_slice())));
+    assert_eq!(cache.encoded_bytes(), 0);
+}
+
+#[test]
+fn encoded_derivatives_enforce_total_max_entry_and_settle_rejection() {
+    // Spacious shard (64 KiB) with tight max_entry (512 B) so shard budget is
+    // nowhere near full, isolating `entry.bytes + next_encoded <= max_entry`.
+    let cache = Cache::new(64 * 1024, 512, 1);
+    let r = request(b"GET", b"/near-max", &[], 100);
+    let h = head(200, &[(b"cache-control", b"max-age=60")], 100);
+    assert!(fill(&cache, &r, &h, &[b'x'; 240]));
+    let base = cache.accounted_bytes();
+    assert!(base > 350 && base < 512, "base={base}");
+    let headroom = 512 - base;
+
+    let entry = hit(&cache, &r).entry;
+    // Derivative exceeding `max_entry - base` is refused even in a 64 KiB shard,
+    // and settles the claimed promotion as rejected so hits 3+ do not retry.
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Skip
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Gzip),
+        Promote::Claimed
+    );
+    assert!(!cache.store_encoded(&entry, Encoding::Gzip, Arc::from(vec![1u8; headroom + 1])));
+    assert_eq!(cache.encoded_bytes(), 0);
+    assert_eq!(cache.accounted_bytes(), base);
+    for _ in 0..5 {
+        assert_eq!(
+            entry.try_claim_encoded_promotion(Encoding::Gzip),
+            Promote::Skip,
+            "rejected promotion must stay settled without retrying"
+        );
+    }
+
+    // A smaller derivative fitting within `entry.bytes + encoded <= max_entry`
+    // succeeds, and a second coding pushing total past `max_entry` is refused.
+    let fit = headroom / 2;
+    assert!(fit > 0);
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Zstd),
+        Promote::Skip
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Zstd),
+        Promote::Claimed
+    );
+    assert!(cache.store_encoded(&entry, Encoding::Zstd, Arc::from(vec![2u8; fit])));
+    assert_eq!(cache.encoded_bytes(), fit);
+    assert_eq!(cache.accounted_bytes(), base + fit);
+    assert!(cache.accounted_bytes() <= 512);
+
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Br),
+        Promote::Skip
+    );
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Br),
+        Promote::Claimed
+    );
+    assert!(!cache.store_encoded(
+        &entry,
+        Encoding::Br,
+        Arc::from(vec![3u8; headroom - fit + 1])
+    ));
+    assert_eq!(cache.encoded_bytes(), fit);
+    assert_eq!(
+        entry.try_claim_encoded_promotion(Encoding::Br),
+        Promote::Skip
+    );
+}

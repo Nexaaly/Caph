@@ -13,7 +13,7 @@ mod key;
 mod served;
 mod store;
 
-pub use entry::{Conditional, Entry};
+pub use entry::{Conditional, ENCODED_PROMOTE_THRESHOLD, Encoding, Entry, Promote};
 pub use fields::StoredFields;
 pub use served::{Computed, Served, Stale, Status, Text};
 pub use store::{Cache, Fill, Lookup, Stats, Wait, Writer};

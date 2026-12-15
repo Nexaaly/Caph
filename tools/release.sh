@@ -25,6 +25,23 @@ case "${1:-native}" in
         ;;
     aarch64)
         export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=neoverse-n1 $REMAP_RUST"
+        # Zig builds bundled glibc CRT and libunwind objects on the fly and
+        # records PWD as their DWARF DW_AT_comp_dir. Prewarm an isolated Zig
+        # cache from / so those objects never embed $HOME.
+        ZIG_CACHE_TMP=$(mktemp -d)
+        trap 'rm -rf "$ZIG_CACHE_TMP"' EXIT
+        export ZIG_GLOBAL_CACHE_DIR="$ZIG_CACHE_TMP/global"
+        export ZIG_LOCAL_CACHE_DIR="$ZIG_CACHE_TMP/local"
+        cat <<'EOF' > "$ZIG_CACHE_TMP/prewarm.c"
+#include <unwind.h>
+static _Unwind_Reason_Code cb(struct _Unwind_Context *c, void *a) {
+    (void)c; (void)a; return _URC_END_OF_STACK;
+}
+int main(void) { _Unwind_Backtrace(cb, 0); return 0; }
+EOF
+        (cd / && zig cc -g -fno-sanitize=all -mcpu=neoverse_n1 \
+            -target aarch64-linux-gnu.2.36 -fPIC -pie \
+            "$ZIG_CACHE_TMP/prewarm.c" -lgcc_s -o "$ZIG_CACHE_TMP/prewarm")
         cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.36 -p caph
         BIN="target/aarch64-unknown-linux-gnu/release/caph"
         ;;

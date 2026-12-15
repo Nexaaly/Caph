@@ -136,6 +136,30 @@ impl Fields {
         self.keep_alive_timeout = None;
     }
 
+    fn has_capacity(&self) -> bool {
+        self.buf.capacity() > 0
+            || self.headers.capacity() > 0
+            || self.connection_tokens.capacity() > 0
+    }
+
+    fn shrink_to(
+        &mut self,
+        max_buf_bytes: usize,
+        max_headers: usize,
+        max_connection_tokens: usize,
+    ) {
+        self.clear();
+        if self.buf.capacity() > max_buf_bytes {
+            self.buf.shrink_to(max_buf_bytes);
+        }
+        if self.headers.capacity() > max_headers {
+            self.headers.shrink_to(max_headers);
+        }
+        if self.connection_tokens.capacity() > max_connection_tokens {
+            self.connection_tokens.shrink_to(max_connection_tokens);
+        }
+    }
+
     fn header(&self, name: &[u8]) -> Option<&[u8]> {
         self.headers
             .iter()
@@ -392,6 +416,42 @@ pub struct ResponseHead {
 impl ResponseHead {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears parsed state and incremental scan progress while keeping
+    /// allocated buffers for reuse on another response.
+    pub fn reset(&mut self) {
+        self.fields.clear();
+        self.scanned = 0;
+        self.status = 0;
+        self.reason = Span::default();
+        self.version = None;
+    }
+
+    /// True when any internal storage vector holds a heap allocation.
+    pub fn has_capacity(&self) -> bool {
+        self.fields.has_capacity()
+    }
+
+    /// Clears parsed state and caps retained capacities for pool reuse.
+    pub fn shrink_to(
+        &mut self,
+        max_buf_bytes: usize,
+        max_headers: usize,
+        max_connection_tokens: usize,
+    ) {
+        self.reset();
+        self.fields
+            .shrink_to(max_buf_bytes, max_headers, max_connection_tokens);
+    }
+
+    /// Retained capacities of `(buf, headers, connection_tokens)`.
+    pub fn capacities(&self) -> (usize, usize, usize) {
+        (
+            self.fields.buf.capacity(),
+            self.fields.headers.capacity(),
+            self.fields.connection_tokens.capacity(),
+        )
     }
 
     /// Parses a complete response head; see [`RequestHead::parse`].
@@ -1139,5 +1199,150 @@ mod tests {
         assert_eq!(parse_decimal(b"9223372036854775807"), Some(i64::MAX as u64));
         assert_eq!(parse_decimal(b"+1"), None);
         assert_eq!(parse_decimal(b""), None);
+    }
+
+    #[test]
+    fn response_head_reset_reuses_buffers_with_zero_allocations_after_warmup() {
+        let limits = Limits::default();
+        let sample_a = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Content-Length: 42\r\n",
+            "Connection: keep-alive, X-Hop-A\r\n",
+            "Keep-Alive: timeout=15\r\n",
+            "X-Request-Id: req-alpha-123456\r\n",
+            "\r\n",
+        );
+        let sample_b = concat!(
+            "HTTP/1.1 201 Created\r\n",
+            "Content-Type: text/plain\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: X-Hop-B\r\n",
+            "\r\n",
+        );
+
+        let mut head = ResponseHead::new();
+        assert!(!head.has_capacity());
+        assert_eq!(
+            head.parse(sample_a.as_bytes(), &limits).unwrap(),
+            Some(sample_a.len())
+        );
+        assert!(head.has_capacity());
+
+        let buf_ptr = head.fields.buf.as_ptr();
+        let headers_ptr = head.fields.headers.as_ptr();
+        let tokens_ptr = head.fields.connection_tokens.as_ptr();
+        let caps = head.capacities();
+        assert!(caps.0 >= sample_a.len());
+        assert!(caps.1 >= 5);
+        assert!(caps.2 >= 1);
+
+        for i in 0..200 {
+            head.reset();
+            assert_eq!(head.scanned, 0);
+            assert_eq!(head.status(), 0);
+            assert!(head.headers().next().is_none());
+            assert_eq!(head.fields.buf.as_ptr(), buf_ptr);
+            assert_eq!(head.fields.headers.as_ptr(), headers_ptr);
+            assert_eq!(head.fields.connection_tokens.as_ptr(), tokens_ptr);
+            assert_eq!(head.capacities(), caps);
+
+            if i % 2 == 0 {
+                assert_eq!(
+                    head.parse(sample_b.as_bytes(), &limits).unwrap(),
+                    Some(sample_b.len())
+                );
+                assert_eq!(head.status(), 201);
+                assert_eq!(head.reason(), b"Created");
+                assert_eq!(head.framing(b"GET").unwrap(), Framing::Chunked);
+                assert_eq!(head.keep_alive_timeout(), None);
+                assert!(head.is_hop_by_hop(b"x-hop-b"));
+                assert!(!head.is_hop_by_hop(b"x-hop-a"));
+                assert_eq!(head.header(b"x-request-id"), None);
+            } else {
+                assert_eq!(
+                    head.parse(sample_a.as_bytes(), &limits).unwrap(),
+                    Some(sample_a.len())
+                );
+                assert_eq!(head.status(), 200);
+                assert_eq!(head.reason(), b"OK");
+                assert_eq!(head.framing(b"GET").unwrap(), Framing::Length(42));
+                assert_eq!(head.keep_alive_timeout(), Some(15));
+                assert!(head.is_hop_by_hop(b"x-hop-a"));
+                assert!(!head.is_hop_by_hop(b"x-hop-b"));
+                assert_eq!(head.header(b"x-request-id"), Some(&b"req-alpha-123456"[..]));
+            }
+
+            assert_eq!(head.fields.buf.as_ptr(), buf_ptr);
+            assert_eq!(head.fields.headers.as_ptr(), headers_ptr);
+            assert_eq!(head.fields.connection_tokens.as_ptr(), tokens_ptr);
+            assert_eq!(head.capacities(), caps);
+        }
+    }
+
+    #[test]
+    fn response_head_shrink_to_caps_oversized_buffers_and_resets_state() {
+        let limits = Limits::default();
+        let mut raw = String::from("HTTP/1.1 200 OK\r\n");
+        let tokens: Vec<String> = (0..24).map(|i| format!("X-Tok-{i}")).collect();
+        raw.push_str(&format!("Connection: {}\r\n", tokens.join(", ")));
+        let big_val = "v".repeat(160);
+        for i in 0..90 {
+            raw.push_str(&format!("X-H-{i}: {big_val}\r\n"));
+        }
+        raw.push_str("\r\n");
+        assert!(raw.len() > 8 * 1024);
+
+        let mut head = ResponseHead::new();
+        assert_eq!(
+            head.parse(raw.as_bytes(), &limits).unwrap(),
+            Some(raw.len())
+        );
+        let (buf_cap, headers_cap, tokens_cap) = head.capacities();
+        assert!(buf_cap > 8 * 1024);
+        assert!(headers_cap > 64);
+        assert!(tokens_cap > 16);
+
+        head.shrink_to(8 * 1024, 64, 16);
+        let (buf_cap, headers_cap, tokens_cap) = head.capacities();
+        assert!(buf_cap <= 8 * 1024 && buf_cap > 0);
+        assert!(headers_cap <= 64 && headers_cap > 0);
+        assert!(tokens_cap <= 16 && tokens_cap > 0);
+        assert_eq!(head.scanned, 0);
+        assert_eq!(head.status(), 0);
+        assert!(head.headers().next().is_none());
+
+        let small =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nX-Ok: 1\r\n\r\n";
+        let buf_ptr = head.fields.buf.as_ptr();
+        let headers_ptr = head.fields.headers.as_ptr();
+        assert_eq!(head.parse(small, &limits).unwrap(), Some(small.len()));
+        assert_eq!(head.fields.buf.as_ptr(), buf_ptr);
+        assert_eq!(head.fields.headers.as_ptr(), headers_ptr);
+        assert_eq!(head.header(b"x-ok"), Some(&b"1"[..]));
+    }
+
+    #[test]
+    fn response_head_reset_clears_partial_and_malformed_state() {
+        let limits = Limits::default();
+        let mut head = ResponseHead::new();
+        let partial = b"HTTP/1.1 200 OK\r\nX-Long-Header: 0123456789abcdefghijklmnopqrstuvwxyz\r\n";
+        assert_eq!(head.parse(partial, &limits).unwrap(), None);
+        assert_eq!(head.scanned, partial.len());
+
+        head.reset();
+        assert_eq!(head.scanned, 0);
+        let short = b"HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(head.parse(short, &limits).unwrap(), Some(short.len()));
+        assert_eq!(head.status(), 204);
+
+        let bad = b"HTTP/1.1 200 OK\r\nX-Valid: 1\r\nBad Header: 2\r\n\r\n";
+        assert!(head.parse(bad, &limits).is_err());
+
+        head.reset();
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(head.parse(ok, &limits).unwrap(), Some(ok.len()));
+        assert_eq!(head.header(b"x-valid"), None);
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::Length(0));
     }
 }

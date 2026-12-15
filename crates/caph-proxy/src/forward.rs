@@ -27,7 +27,7 @@ use crate::{
         BodyLength, BodySource, Downstream, FieldSink, H1Source, Protocol, ResponseStart,
     },
     encode::{self, Adjusted},
-    h1up::{ReadFailure, SendFailure, read_final_head, send_request},
+    h1up::{PooledResponseHead, ReadFailure, SendFailure, read_final_head, send_request},
     headers::{
         Lines, RequestSink, Rules, UpstreamRequest, response_fields, write_upstream_request,
     },
@@ -39,7 +39,7 @@ use crate::{
 use caph_config::{Balance, Encode, HeaderOp, ProxySpec, RequestVars, Transport};
 use caph_http::{
     buf::{RecvBuf, Scratch},
-    h1::{Decoder, Framing, HeadError, ResponseHead},
+    h1::{Decoder, Framing, HeadError},
     io::{Either, race},
 };
 
@@ -164,7 +164,7 @@ pub(crate) async fn exchange<D: Downstream>(
     if let Some(hooks) = hooks.as_deref_mut() {
         hooks.sending();
     }
-    let mut response = ResponseHead::new();
+    let mut response = PooledResponseHead::take();
     let mut request_complete = true;
     let mut stale_retry = true;
     loop {
@@ -176,6 +176,8 @@ pub(crate) async fn exchange<D: Downstream>(
                 (stream, reused) = match redial(&upstream, spec).await {
                     Ok(s) => (s, false),
                     Err((status, error)) => {
+                        drop(head);
+                        drop(response);
                         return fail_or_stale(d, request, spec, status, error, label, &mut hooks)
                             .await;
                     }
@@ -189,6 +191,8 @@ pub(crate) async fn exchange<D: Downstream>(
                 (stream, reused) = match redial(&upstream, spec).await {
                     Ok(s) => (s, false),
                     Err((status, error)) => {
+                        drop(head);
+                        drop(response);
                         return fail_or_stale(d, request, spec, status, error, label, &mut hooks)
                             .await;
                     }
@@ -198,12 +202,16 @@ pub(crate) async fn exchange<D: Downstream>(
             Err(SendFailure::HeadNotSent | SendFailure::HeadWrite) => {
                 gateway_failed(&upstream, "closed before the request");
                 let error = "connection_terminated";
+                drop(head);
+                drop(response);
                 return fail_or_stale(d, request, spec, 502, error, label, &mut hooks).await;
             }
             // The upstream stopped reading mid-body; it may still have answered (for
             // example 413), so try to read a response before giving up.
             Err(SendFailure::BodyWrite) => request_complete = false,
             Err(SendFailure::Client(status)) => {
+                drop(head);
+                drop(response);
                 return client_failed(d, request, status, label).await;
             }
             Err(SendFailure::ClientGone) => {
@@ -241,9 +249,12 @@ pub(crate) async fn exchange<D: Downstream>(
             {
                 stale_retry = false;
                 up_buf = RecvBuf::default();
+                response.reset();
                 (stream, reused) = match redial(&upstream, spec).await {
                     Ok(s) => (s, false),
                     Err((status, error)) => {
+                        drop(head);
+                        drop(response);
                         return fail_or_stale(d, request, spec, status, error, label, &mut hooks)
                             .await;
                     }
@@ -263,10 +274,13 @@ pub(crate) async fn exchange<D: Downstream>(
             Err(failure) => {
                 let (status, error) = failure.status();
                 gateway_failed(&upstream, error);
+                drop(head);
+                drop(response);
                 return fail_or_stale(d, request, spec, status, error, label, &mut hooks).await;
             }
         }
     }
+    drop(head);
 
     if response.status() == 101 {
         // Boxed: a tunnel is rare and long-lived, and inline its 1 KiB state
@@ -289,6 +303,7 @@ pub(crate) async fn exchange<D: Downstream>(
         Ok(f) => f,
         Err(HeadError { .. }) => {
             let error = "http_protocol_error";
+            drop(response);
             return fail_or_stale(d, request, spec, 502, error, label, &mut hooks).await;
         }
     };
@@ -306,9 +321,11 @@ pub(crate) async fn exchange<D: Downstream>(
                         keep_duration(spec.timeouts.keepalive, response.keep_alive_timeout());
                     upstream.checkin(stream, keep);
                 }
+                drop(response);
                 return Box::pin(crate::cache::serve(d, &served, spec, request)).await;
             }
             AtHead::BadUpstream => {
+                drop(response);
                 return fail(d, request, 502, "http_protocol_error", label).await;
             }
         }
@@ -384,6 +401,11 @@ pub(crate) async fn exchange<D: Downstream>(
         caph_http::io::timeout(spec.timeouts.idle, d.start(&start, &write_fields)).await??;
     }
 
+    let status = response.status();
+    let response_keep_alive = response.keep_alive();
+    let response_keep_alive_timeout = response.keep_alive_timeout();
+    drop(response);
+
     let upstream_length = match upstream_framing {
         Framing::Length(n) => Some(n),
         _ => None,
@@ -427,7 +449,6 @@ pub(crate) async fn exchange<D: Downstream>(
             )
         }
     };
-    let status = response.status();
     let (bytes_out, body_ok) = match pumped {
         Ok(bytes) => (bytes, true),
         Err(e) => {
@@ -450,14 +471,14 @@ pub(crate) async fn exchange<D: Downstream>(
     }
     let reusable = body_ok
         && request_complete
-        && response.keep_alive()
+        && response_keep_alive
         && upstream_framing != Framing::UntilClose
         && decoder_done
         && up_buf.is_empty();
     if reusable {
         upstream.checkin(
             stream,
-            keep_duration(spec.timeouts.keepalive, response.keep_alive_timeout()),
+            keep_duration(spec.timeouts.keepalive, response_keep_alive_timeout),
         );
     }
     Ok(Outcome {

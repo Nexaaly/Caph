@@ -91,6 +91,9 @@ pub fn to_http1(
     let mut regular = false;
     let mut host = None;
     let mut content_length = None;
+    let mut ws_version_count = 0usize;
+    let mut ws_version_13 = false;
+    let mut has_ws_key = false;
     for (name, value) in fields.iter() {
         if let Some(pseudo) = name.strip_prefix(b":") {
             if regular {
@@ -146,6 +149,13 @@ pub fn to_http1(
                     return Err(Malformed("conflicting content-length"));
                 }
             }
+            b"sec-websocket-version" => {
+                ws_version_count += 1;
+                ws_version_13 = value == b"13";
+            }
+            b"sec-websocket-key" => {
+                has_ws_key = true;
+            }
             _ => {}
         }
     }
@@ -157,21 +167,37 @@ pub fn to_http1(
     let connect = method == b"CONNECT";
     let websocket = protocol.is_some();
     if let Some(protocol) = protocol {
-        // RFC 8441 section 4: :protocol only on CONNECT, and then :scheme
-        // and :path are required; section 5: "websocket" with scheme http
-        // or https. Other protocols are not ours to tunnel.
+        // RFC 8441 section 4 / RFC 9220 section 3: :protocol is only valid on
+        // CONNECT, and :authority, :scheme, and :path are all required;
+        // section 5: "websocket" with scheme http or https. Other protocols
+        // are not ours to tunnel.
         if !connect {
             return Err(Malformed(":protocol on a method other than CONNECT"));
         }
         if !protocol.eq_ignore_ascii_case(b"websocket") {
             return Err(Malformed("unsupported :protocol"));
         }
-        if !matches!(scheme, Some(b"https" | b"http")) || path.is_none_or(|p| !p.starts_with(b"/"))
+        if authority.is_none()
+            || !matches!(scheme, Some(b"https" | b"http"))
+            || path.is_none_or(|p| !p.starts_with(b"/"))
         {
-            return Err(Malformed("extended CONNECT without :scheme or :path"));
+            return Err(Malformed(
+                "extended CONNECT without :authority, :scheme, or :path",
+            ));
         }
         if end_stream || content_length.is_some() {
             return Err(Malformed("extended CONNECT with content"));
+        }
+        // RFC 8441 section 5 / RFC 6455 section 4.1: WebSocket extended CONNECT
+        // carries a single `sec-websocket-version: 13` and omits the HTTP/1.1
+        // `sec-websocket-key` handshake field.
+        if ws_version_count != 1 || !ws_version_13 {
+            return Err(Malformed(
+                "extended CONNECT without sec-websocket-version: 13",
+            ));
+        }
+        if has_ws_key {
+            return Err(Malformed("extended CONNECT with sec-websocket-key"));
         }
     }
     let target = if connect && !websocket {
@@ -441,7 +467,7 @@ mod tests {
     #[test]
     fn extended_connect_needs_our_opt_in_and_its_own_rules() {
         let mut scratch = Vec::new();
-        let valid = list(&websocket_connect(&[]));
+        let valid = list(&websocket_connect(&[("sec-websocket-version", "13")]));
         // RFC 8441 section 3: without SETTINGS_ENABLE_CONNECT_PROTOCOL.
         assert!(to_http1(&valid, false, false, &mut scratch).is_err());
         let bad: Vec<Vec<(&str, &str)>> = vec![
@@ -451,6 +477,8 @@ mod tests {
                 (":protocol", "websocket"),
                 (":scheme", "https"),
                 (":path", "/"),
+                (":authority", "a.test"),
+                ("sec-websocket-version", "13"),
             ],
             // Another protocol.
             vec![
@@ -459,12 +487,22 @@ mod tests {
                 (":scheme", "https"),
                 (":path", "/"),
                 (":authority", "a.test"),
+                ("sec-websocket-version", "13"),
             ],
-            // Section 4: :scheme and :path are required.
+            // Section 4: :authority, :scheme, and :path are all required.
             vec![
                 (":method", "CONNECT"),
                 (":protocol", "websocket"),
                 (":authority", "a.test"),
+                ("sec-websocket-version", "13"),
+            ],
+            vec![
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "https"),
+                (":path", "/"),
+                ("host", "a.test"),
+                ("sec-websocket-version", "13"),
             ],
             vec![
                 (":method", "CONNECT"),
@@ -472,7 +510,20 @@ mod tests {
                 (":scheme", "ftp"),
                 (":path", "/"),
                 (":authority", "a.test"),
+                ("sec-websocket-version", "13"),
             ],
+            // Section 5: missing, wrong, or duplicate sec-websocket-version,
+            // or forbidden HTTP/1.1 sec-websocket-key.
+            websocket_connect(&[]),
+            websocket_connect(&[("sec-websocket-version", "8")]),
+            websocket_connect(&[
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-version", "13"),
+            ]),
+            websocket_connect(&[
+                ("sec-websocket-version", "13"),
+                ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ]),
         ];
         for fields in bad {
             assert!(
@@ -482,7 +533,10 @@ mod tests {
         }
         // A tunnel cannot end with its request, nor carry a sized body.
         assert!(to_http1(&valid, true, true, &mut scratch).is_err());
-        let sized = list(&websocket_connect(&[("content-length", "5")]));
+        let sized = list(&websocket_connect(&[
+            ("sec-websocket-version", "13"),
+            ("content-length", "5"),
+        ]));
         assert!(to_http1(&sized, false, true, &mut scratch).is_err());
         // Plain CONNECT keeps its own rules (authority only).
         let plain = list(&[(":method", "CONNECT"), (":authority", "a.test:443")]);

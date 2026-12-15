@@ -289,7 +289,7 @@ pub(crate) async fn exchange<D: Downstream>(
             d,
             stream,
             up_buf,
-            &response,
+            response,
             websocket,
             websocket_key.as_deref().map(str::as_bytes),
             spec,
@@ -297,6 +297,14 @@ pub(crate) async fn exchange<D: Downstream>(
             label,
         ))
         .await;
+    }
+
+    if d.is_extended_connect() && (200..300).contains(&response.status()) {
+        // RFC 8441 section 4 / RFC 9220: any 2xx response to an extended
+        // CONNECT signals an open WebSocket tunnel. Never relay an upstream's
+        // non-101 2xx HTTP reply (or compress its body) as 2xx.
+        drop(response);
+        return fail(d, request, 502, "http_upgrade_failed", label).await;
     }
 
     let upstream_framing = match response.framing(d.head().method()) {
@@ -496,8 +504,14 @@ pub(crate) type Failure = (u16, &'static str);
 /// HTTP/2 or HTTP/3 extended CONNECT, which `caph_http::fields` rebuilds
 /// as one (a regular HTTP/2 or HTTP/3 request cannot carry `upgrade`).
 pub(crate) fn is_websocket<D: Downstream>(d: &D) -> bool {
-    if d.protocol() == Protocol::Http10 {
-        return false;
+    match d.protocol() {
+        Protocol::Http10 => return false,
+        Protocol::Http11 => {}
+        Protocol::Http2 | Protocol::Http3 => {
+            if !d.is_extended_connect() {
+                return false;
+            }
+        }
     }
     let head = d.head();
     if !head
@@ -753,7 +767,7 @@ mod tests {
                 false,
                 None,
             ));
-            let mut stream = MuxStream::new(Protocol::Http2, 1, head, info, shared, tx);
+            let mut stream = MuxStream::new(Protocol::Http2, 1, head, false, info, shared, tx);
             let vars = RequestVars {
                 path: "/",
                 query: None,
@@ -1040,6 +1054,7 @@ mod tests {
             head: caph_http::h1::RequestHead,
             info: ConnInfo,
             protocol: Protocol,
+            extended_connect: bool,
         }
         impl BodySource for ProtoDown {
             fn try_next(
@@ -1070,6 +1085,9 @@ mod tests {
             fn head(&self) -> &caph_http::h1::RequestHead {
                 &self.head
             }
+            fn is_extended_connect(&self) -> bool {
+                self.extended_connect
+            }
             fn info(&self) -> &ConnInfo {
                 &self.info
             }
@@ -1098,25 +1116,29 @@ mod tests {
             }
         }
 
-        let make = |raw: &[u8], protocol: Protocol| {
+        let make = |raw: &[u8], protocol: Protocol, extended_connect: bool| {
             let mut head = caph_http::h1::RequestHead::new();
             head.parse(raw, &caph_http::h1::Limits::default()).unwrap();
             ProtoDown {
                 head,
                 info: ConnInfo::new("127.0.0.1:1234".parse().unwrap(), 8080, false, None),
                 protocol,
+                extended_connect,
             }
         };
 
         let valid_h1 = b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-        assert!(is_websocket(&make(valid_h1, Protocol::Http11)));
-        assert!(!is_websocket(&make(valid_h1, Protocol::Http10)));
+        assert!(is_websocket(&make(valid_h1, Protocol::Http11, false)));
+        assert!(!is_websocket(&make(valid_h1, Protocol::Http10, false)));
 
-        // Extended CONNECT (H2/H3) omits Sec-WebSocket-Key and still validates.
+        // Extended CONNECT (H2/H3) omits Sec-WebSocket-Key, requires the
+        // `extended_connect` flag, and still validates.
         let valid_h2 = b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n";
-        assert!(is_websocket(&make(valid_h2, Protocol::Http2)));
-        assert!(is_websocket(&make(valid_h2, Protocol::Http3)));
-        assert!(!is_websocket(&make(valid_h2, Protocol::Http11)));
+        assert!(is_websocket(&make(valid_h2, Protocol::Http2, true)));
+        assert!(is_websocket(&make(valid_h2, Protocol::Http3, true)));
+        assert!(!is_websocket(&make(valid_h2, Protocol::Http2, false)));
+        assert!(!is_websocket(&make(valid_h2, Protocol::Http3, false)));
+        assert!(!is_websocket(&make(valid_h2, Protocol::Http11, false)));
 
         // Non-GET, body framing, wrong/missing/duplicate version or key,
         // Connection-stripped key/version, and duplicate Upgrade are all rejected.
@@ -1134,7 +1156,7 @@ mod tests {
             b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         ] {
             assert!(
-                !is_websocket(&make(bad, Protocol::Http11)),
+                !is_websocket(&make(bad, Protocol::Http11, false)),
                 "accepted invalid handshake: {}",
                 String::from_utf8_lossy(bad)
             );

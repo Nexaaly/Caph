@@ -333,8 +333,17 @@ impl Pipe {
     }
 }
 
+/// Outcome of relaying a bidirectional tunnel until both directions end or
+/// neither moves a byte for the idle timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bidirectional {
+    pub a_to_b: u64,
+    pub b_to_a: u64,
+    pub timed_out: bool,
+}
+
 /// Copies both directions until each has ended, or until neither side moves a
-/// byte for `idle`. Returns bytes copied (a to b, b to a).
+/// byte for `idle`, preserving transferred byte counts on idle timeout too.
 ///
 /// A direction ends on its own: at EOF (the other side is shut down, so the
 /// half-close propagates), when its source fails (treated like EOF), or when
@@ -342,11 +351,11 @@ impl Pipe {
 /// a peer sent just before it went away still arrive: a WebSocket server
 /// that echoes a message and then drops the connection must have its echo
 /// delivered even though our next write to it fails (Autobahn 4.1.5).
-pub async fn copy_bidirectional<A, B>(
+pub async fn copy_bidirectional_until_idle<A, B>(
     a: &mut A,
     b: &mut B,
     idle: Duration,
-) -> io::Result<(u64, u64)>
+) -> Bidirectional
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
@@ -372,7 +381,11 @@ where
             b_done = true;
         }
         if a_done && b_done {
-            return Poll::Ready(Ok((a_to_b.total, b_to_a.total)));
+            return Poll::Ready(Bidirectional {
+                a_to_b: a_to_b.total,
+                b_to_a: b_to_a.total,
+                timed_out: false,
+            });
         }
         if (a_to_b.total, b_to_a.total) != before {
             last_activity = tokio::time::Instant::now();
@@ -381,16 +394,43 @@ where
             && let Some(target) = last_activity.checked_add(idle)
         {
             if tokio::time::Instant::now() >= target {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+                return Poll::Ready(Bidirectional {
+                    a_to_b: a_to_b.total,
+                    b_to_a: b_to_a.total,
+                    timed_out: true,
+                });
             }
             deadline.as_mut().reset(target);
             if deadline.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+                return Poll::Ready(Bidirectional {
+                    a_to_b: a_to_b.total,
+                    b_to_a: b_to_a.total,
+                    timed_out: true,
+                });
             }
         }
         Poll::Pending
     })
     .await
+}
+
+/// Copies both directions until each has ended, or fails with `TimedOut` once
+/// neither side moves a byte for `idle`. Returns bytes copied (a to b, b to a).
+pub async fn copy_bidirectional<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle: Duration,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let done = copy_bidirectional_until_idle(a, b, idle).await;
+    if done.timed_out {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"))
+    } else {
+        Ok((done.a_to_b, done.b_to_a))
+    }
 }
 
 #[cfg(test)]
@@ -764,6 +804,40 @@ mod tests {
             let err = relay.await.unwrap().unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn copy_bidirectional_until_idle_preserves_byte_counts_on_timeout() {
+        block_on(async {
+            let (mut c1, mut s1) = pair().await;
+            let (mut c2, mut s2) = pair().await;
+            let relay = tokio::spawn(async move {
+                copy_bidirectional_until_idle(&mut s1, &mut c2, Duration::from_millis(80)).await
+            });
+            write_all(&mut c1, b"hello").await.unwrap();
+            let mut to_up = Vec::new();
+            while to_up.len() < 5 {
+                assert!(read_buf(&mut s2, &mut to_up).await.unwrap() > 0);
+            }
+            assert_eq!(to_up, b"hello");
+
+            write_all(&mut s2, b"welcome").await.unwrap();
+            let mut to_client = Vec::new();
+            while to_client.len() < 7 {
+                assert!(read_buf(&mut c1, &mut to_client).await.unwrap() > 0);
+            }
+            assert_eq!(to_client, b"welcome");
+
+            let done = relay.await.unwrap();
+            assert_eq!(
+                done,
+                Bidirectional {
+                    a_to_b: 5,
+                    b_to_a: 7,
+                    timed_out: true,
+                }
+            );
         });
     }
 }

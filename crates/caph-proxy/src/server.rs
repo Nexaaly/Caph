@@ -807,6 +807,7 @@ fn prepare_request<D: Downstream>(
     // RFC 8555 section 8.3: HTTP-01 validation arrives over plain HTTP for
     // any of our names, so answer it before host routing or HTTPS redirects.
     if !client.info().tls
+        && !client.is_extended_connect()
         && matches!(client.head().method(), b"GET" | b"HEAD")
         && let Some(key_authorization) = shared
             .acme
@@ -953,6 +954,24 @@ pub async fn serve_request<D: Downstream>(
                     cache: runtime.cache(site_index),
                 };
                 return forward::proxy(client, spec, proxy, &request).await;
+            }
+            handler @ (Handler::Respond { .. } | Handler::Files(_) | Handler::Redirect { .. })
+                if client.is_extended_connect() =>
+            {
+                // RFC 8441 section 4 / RFC 9220: only a proxy route can open a
+                // WebSocket tunnel; local handlers must never answer 2xx or
+                // act on the synthetic GET of an extended CONNECT.
+                // RFC 9110 section 15.5.6: 405 MUST carry an Allow header.
+                let allow: &[u8] = match handler {
+                    Handler::Files(_) => b"GET, HEAD",
+                    _ => b"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS",
+                };
+                let vars = req.vars(scheme);
+                let local = Local {
+                    headers: &[(b"Allow", allow)],
+                    ..Local::error(405, None)
+                };
+                return respond_local(client, &local, &site.response_headers, &vars, false).await;
             }
             Handler::Respond { status, body } => {
                 let vars = req.vars(scheme);

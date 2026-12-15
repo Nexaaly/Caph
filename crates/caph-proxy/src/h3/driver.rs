@@ -575,6 +575,7 @@ impl<S: DatagramSend> Driver<S> {
                         Protocol::Http3,
                         stream,
                         request.head,
+                        request.websocket,
                         self.info(),
                         shared,
                         self.commands_tx.clone(),
@@ -1162,6 +1163,7 @@ mod tests {
         actions: VecDeque<ClientAction>,
         streams: HashMap<u64, (Vec<u8>, bool)>,
         resets: Vec<(u64, u64)>,
+        stop_sendings: Vec<(u64, u64)>,
         max_streams_bidi: Vec<u64>,
         closed: Option<u64>,
         goaway_before_close: Option<u64>,
@@ -1213,6 +1215,7 @@ mod tests {
                 actions: VecDeque::new(),
                 streams: HashMap::new(),
                 resets: Vec::new(),
+                stop_sendings: Vec::new(),
                 max_streams_bidi: Vec::new(),
                 closed: None,
                 goaway_before_close: None,
@@ -1465,6 +1468,7 @@ mod tests {
                             entry.1 |= fin;
                         }
                         Frame::ResetStream { id, error, .. } => self.resets.push((id, error)),
+                        Frame::StopSending { id, error } => self.stop_sendings.push((id, error)),
                         Frame::MaxStreams { bidi: true, max } => self.max_streams_bidi.push(max),
                         Frame::ConnectionClose { error, .. } if self.closed.is_none() => {
                             self.goaway_before_close = parse_control_goaway(&self.streams);
@@ -2568,6 +2572,135 @@ mod tests {
                 h.driver.outgoing.is_empty(),
                 "outgoing queue must drain completely"
             );
+        });
+    }
+
+    #[test]
+    fn extended_connect_idle_timeout_finishes_cleanly_with_h3_no_error() {
+        run_rt(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let up_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if read_buf(&mut sock, &mut head).await.unwrap() == 0 {
+                        return;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head);
+                let key = text
+                    .lines()
+                    .find_map(|l| {
+                        let (n, v) = l.split_once(':')?;
+                        n.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .expect("upstream received synthetic Sec-WebSocket-Key");
+                let accept = crate::websocket::accept_for(key.as_bytes());
+                let reply = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                write_all(&mut sock, reply.as_bytes()).await.unwrap();
+                let mut payload = Vec::new();
+                while payload.len() < 4 {
+                    if read_buf(&mut sock, &mut payload).await.unwrap() == 0 {
+                        return;
+                    }
+                }
+                write_all(&mut sock, &payload).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+
+            let route =
+                format!("  proxy /ws {upstream} {{\n    timeout {{\n      idle 80ms\n    }}\n  }}");
+            let mut h =
+                Harness::with_window(&route, SharedMockSocket::new(false), 256 * 1024, 64 * 1024);
+            h.establish_h3().await;
+
+            let mut req = h3_headers(&[
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/ws"),
+                ("sec-websocket-version", "13"),
+            ]);
+            h3s::data_header(4, &mut req);
+            req.extend_from_slice(b"ping");
+            // Keep stream open (fin = false) so idle timeout must fire.
+            h.client.send_stream(0, &req, false);
+
+            let (_, waker) = counting_waker();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                tokio::task::yield_now().await;
+                while let Some(data) = h.client.datagram() {
+                    h.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: h.remote,
+                        })
+                        .unwrap();
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = h.driver.poll(&mut cx);
+                for (_, datagram) in h.socket.take_sent() {
+                    h.client.receive(datagram);
+                }
+                let fin = h.client.streams.get(&0).is_some_and(|(_, f)| *f);
+                let stopped = h.client.stop_sendings.iter().any(|(id, _)| *id == 0);
+                if fin && stopped {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "H3 extended CONNECT idle timeout must finish stream with FIN + H3_NO_ERROR (resets={:?}, stops={:?})",
+                    h.client.resets,
+                    h.client.stop_sendings
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            up_task.abort();
+
+            assert!(
+                h.client.resets.is_empty(),
+                "idle timeout must not reset stream with H3_INTERNAL_ERROR: {:?}",
+                h.client.resets
+            );
+            assert!(
+                h.client.stop_sendings.contains(&(0, code::NO_ERROR)),
+                "expected STOP_SENDING(H3_NO_ERROR), got {:?}",
+                h.client.stop_sendings
+            );
+            let (wire, fin) = h.client.streams.get(&0).expect("stream 0 received");
+            assert!(*fin);
+            let mut reader = FrameReader::default();
+            reader.push(wire);
+            let mut status = None;
+            let mut body = Vec::new();
+            while let Some(item) = reader
+                .next(64 * 1024, h3::H3Error::new(code::EXCESSIVE_LOAD, ""))
+                .unwrap()
+            {
+                match item {
+                    Item::Frame {
+                        ty: kind::HEADERS,
+                        payload,
+                    } => {
+                        let mut list = caph_http::hpack::FieldList::default();
+                        qpack::decode(&payload, 64 * 1024, &mut list).unwrap();
+                        status = list
+                            .iter()
+                            .find(|(n, _)| *n == b":status")
+                            .map(|(_, v)| v.to_vec());
+                    }
+                    Item::Data(chunk) => body.extend_from_slice(&chunk),
+                    _ => {}
+                }
+            }
+            assert_eq!(status.as_deref(), Some(&b"200"[..]));
+            assert_eq!(body, b"ping");
         });
     }
 }

@@ -57,7 +57,7 @@ pub(crate) async fn exchange<D: Downstream>(
     request: &Request<'_>,
     mut hooks: Option<&mut Hooks<'_>>,
 ) -> io::Result<Outcome> {
-    if is_websocket(d) {
+    if is_websocket(d) || d.is_extended_connect() {
         // RFC 8441 would carry it over HTTP/2; until then an HTTP/2 upstream
         // cannot take an HTTP/1.1 upgrade.
         return fail(d, request, 502, "http_upgrade_failed", None).await;
@@ -333,7 +333,7 @@ async fn wait_head<D: Downstream>(
                         sink,
                         false,
                         fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
-                        |_| false,
+                        |name| name.eq_ignore_ascii_case(b"http2-settings"),
                         &rules,
                         request.vars,
                     );
@@ -542,7 +542,9 @@ async fn relay<D: Downstream>(
     // Framing is ours to write (`Downstream::start`), and `trailer` announces
     // fields of the upstream's framing, not the client's.
     let hop = |name: &[u8]| {
-        name.eq_ignore_ascii_case(b"content-length") || name.eq_ignore_ascii_case(b"trailer")
+        name.eq_ignore_ascii_case(b"content-length")
+            || name.eq_ignore_ascii_case(b"trailer")
+            || name.eq_ignore_ascii_case(b"http2-settings")
     };
     if request.encode.is_some() {
         let (adjusted, kept) = Adjusted::apply(decision, headers());

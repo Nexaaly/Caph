@@ -196,6 +196,9 @@ pub async fn serve_endpoint_with_retry(
     let mut generation = runtime.generation;
     let mut caps = server.admission.caps(&runtime.config.global);
     let timeouts = runtime.config.global.timeouts;
+    // RFC 9000 section 10.1: QUIC `max_idle_timeout` intentionally stays
+    // bounded by global `timeouts.idle` (not per-route proxy idle timeouts) so
+    // idle UDP sessions cannot pin connection state for tens of minutes.
     let mut config = Arc::new(
         conn::Config::new(Arc::clone(&server.quic_tls))
             .with_timeouts(timeouts.idle, timeouts.read_header),

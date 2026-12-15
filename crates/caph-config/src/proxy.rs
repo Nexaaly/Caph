@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use crate::{
     ConfigError,
     compile::{block, one_arg, unknown},
-    directives::{header_op, matcher, split_paths},
+    directives::{HeaderDirection, header_op, matcher, split_paths},
     model::{
         Balance, Handler, HealthCheck, ProxySpec, ProxyTimeouts, Route, Transport, UpstreamTls,
     },
@@ -62,8 +62,14 @@ pub(crate) fn proxy(d: &Directive) -> Result<Route, ConfigError> {
                     }
                 }
             }
-            "header_up" => spec.header_up.push(header_op(option, &option.args)?),
-            "header_down" => spec.header_down.push(header_op(option, &option.args)?),
+            "header_up" => {
+                spec.header_up
+                    .push(header_op(option, &option.args, HeaderDirection::Request)?)
+            }
+            "header_down" => {
+                spec.header_down
+                    .push(header_op(option, &option.args, HeaderDirection::Response)?)
+            }
             "health" => spec.health = Some(Box::new(health(option)?)),
             "tls_server_name" => {
                 let arg = one_arg(option)?;

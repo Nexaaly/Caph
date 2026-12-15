@@ -79,9 +79,10 @@ impl Url {
         let rest = url
             .strip_prefix("https://")
             .ok_or_else(|| format!("ACME URLs must use https: `{url}`"))?;
-        let (authority, target) = match rest.find(['/', '?']) {
+        let (authority, target) = match rest.find(['/', '?', '#']) {
             Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_owned()),
-            Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
+            Some(i) if rest.as_bytes()[i] == b'?' => (&rest[..i], format!("/{}", &rest[i..])),
+            Some(i) => (&rest[..i], "/".to_owned()),
             None => (rest, "/".to_owned()),
         };
         let target = target.split('#').next().unwrap_or("/").to_owned();
@@ -312,8 +313,9 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
         return is_global_v4(embedded);
     }
     // Only RFC 4291 global unicast (2000::/3) is globally routable, minus
-    // IANA special-purpose allocations (RFC 6890).
-    if (seg[0] & 0xe000) != 0x2000 {
+    // deprecated 6to4 (2002::/16, RFC 6890 / RFC 7526, which can embed private
+    // or link-local IPv4 addresses) and other IANA special-purpose allocations.
+    if (seg[0] & 0xe000) != 0x2000 || seg[0] == 0x2002 {
         return false;
     }
     !(seg[0] == 0x2001
@@ -324,9 +326,10 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
             || (seg[1] & 0xfff0) == 0x0020)) // ORCHIDv2 (RFC 7343)
 }
 
-/// Addresses that are never valid outbound TCP targets, even for local/private
-/// test CAs (unspecified, multicast, broadcast/reserved, IPv4-mapped IPv6).
-fn is_always_disallowed_ip(ip: IpAddr) -> bool {
+/// Addresses that are never valid outbound targets, even for local/private
+/// test CAs or local DNS resolvers (unspecified, multicast, broadcast/reserved,
+/// IPv4-mapped IPv6).
+pub(crate) fn is_always_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             v4.octets()[0] == 0 || v4.is_multicast() || v4.is_broadcast() || v4.octets()[0] >= 240
@@ -449,6 +452,30 @@ mod tests {
         assert_eq!((v6.host.as_str(), v6.target.as_str()), ("::1", "/"));
         assert_eq!(v6.host_header(), "[::1]:14000");
         assert_eq!(Url::parse("https://a.test?x=1").unwrap().target, "/?x=1");
+        assert_eq!(
+            Url::parse("https://ca.example#frag").unwrap(),
+            Url {
+                host: "ca.example".into(),
+                port: 443,
+                target: "/".into()
+            }
+        );
+        assert_eq!(
+            Url::parse("https://ca.example:8443#frag").unwrap(),
+            Url {
+                host: "ca.example".into(),
+                port: 8443,
+                target: "/".into()
+            }
+        );
+        assert_eq!(
+            Url::parse("https://ca.example?x=1#frag").unwrap(),
+            Url {
+                host: "ca.example".into(),
+                port: 443,
+                target: "/?x=1".into()
+            }
+        );
         assert!(
             Url::parse("http://a.test/").is_err(),
             "plain HTTP is refused"
@@ -504,6 +531,9 @@ mod tests {
             "fd12:3456::1",
             "ff02::1",
             "2001:db8::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:0101:0101::1",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!is_global_ip(ip), "expected non-global rejection for {ip}");

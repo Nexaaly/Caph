@@ -334,12 +334,19 @@ pub async fn delegation(resolver: &Resolver, dns: &DnsSettings) -> Link<IpAddr> 
         Err(_) => None,
     };
     match address {
-        // When using the system resolver (production), refuse to probe
-        // non-global/loopback/link-local/private/unspecified/multicast IPs on
-        // port 53 so a poisoned NS A/AAAA record cannot bounce probes locally.
-        // An explicit `dns.resolver` (local test harnesses) keeps loopback
+        // Always refuse unspecified/multicast/broadcast/IPv4-mapped targets.
+        // When using the system resolver or a public custom resolver (e.g.
+        // `resolver 9.9.9.9`), also refuse non-global/loopback/link-local/
+        // private NS A/AAAA addresses so poisoned records cannot bounce port 53
+        // probes internally. Local/private test resolvers keep loopback
         // reachable.
-        Some(ip) if dns.resolver.is_none() && !crate::client::is_global_ip(ip) => {
+        Some(ip)
+            if crate::client::is_always_disallowed_ip(ip)
+                || (dns
+                    .resolver
+                    .is_none_or(|r| crate::client::is_global_ip(r.ip()))
+                    && !crate::client::is_global_ip(ip)) =>
+        {
             Link::Broken(format!(
                 "{} resolves to non-global address {ip}: point its A or AAAA record at this server's public address",
                 dns.ns
@@ -479,36 +486,33 @@ mod tests {
     }
 
     #[test]
-    fn delegation_rejects_non_global_ns_ips_without_explicit_resolver() {
+    fn delegation_rejects_non_global_ns_ips_for_system_and_public_resolvers() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
-            for (ip, expect_ok) in [
-                ("127.0.0.1".parse::<IpAddr>().unwrap(), false),
-                ("169.254.169.254".parse::<IpAddr>().unwrap(), false),
-                ("10.0.0.1".parse::<IpAddr>().unwrap(), false),
-                ("0.0.0.0".parse::<IpAddr>().unwrap(), false),
-                ("224.0.0.1".parse::<IpAddr>().unwrap(), false),
-                ("::1".parse::<IpAddr>().unwrap(), false),
-                ("fe80::1".parse::<IpAddr>().unwrap(), false),
-                ("::".parse::<IpAddr>().unwrap(), false),
-                ("ff02::1".parse::<IpAddr>().unwrap(), false),
-                ("93.184.216.34".parse::<IpAddr>().unwrap(), true),
-                ("2606:4700::53".parse::<IpAddr>().unwrap(), true),
+            for (ip, expect_public_ok, expect_local_ok) in [
+                ("127.0.0.1".parse::<IpAddr>().unwrap(), false, true),
+                ("169.254.169.254".parse::<IpAddr>().unwrap(), false, true),
+                ("10.0.0.1".parse::<IpAddr>().unwrap(), false, true),
+                ("0.0.0.0".parse::<IpAddr>().unwrap(), false, false),
+                ("224.0.0.1".parse::<IpAddr>().unwrap(), false, false),
+                ("::1".parse::<IpAddr>().unwrap(), false, true),
+                ("fe80::1".parse::<IpAddr>().unwrap(), false, true),
+                ("::".parse::<IpAddr>().unwrap(), false, false),
+                ("ff02::1".parse::<IpAddr>().unwrap(), false, false),
+                ("2002:7f00:0001::1".parse::<IpAddr>().unwrap(), false, true),
+                ("93.184.216.34".parse::<IpAddr>().unwrap(), true, true),
+                ("2606:4700::53".parse::<IpAddr>().unwrap(), true, true),
             ] {
                 let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
                 let addr = sock.local_addr().unwrap();
                 let server = tokio::spawn(async move {
                     let mut buf = [0u8; 512];
-                    for _ in 0..4 {
-                        let Ok(Ok((n, peer))) =
-                            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
-                                .await
-                        else {
-                            break;
-                        };
+                    while let Ok(Ok((n, peer))) =
+                        tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf)).await
+                    {
                         let mut msg = wire::parse(&buf[..n]).unwrap();
                         let q = msg.questions[0].clone();
                         msg.header.flags = 0x8000;
@@ -551,20 +555,30 @@ mod tests {
                     }
                 });
                 let resolver = Resolver::new(vec![addr]);
-                let dns = DnsSettings {
-                    zone: "acme.example.test".into(),
-                    ns: "ns.example.test".into(),
-                    wildcard: Vec::new(),
-                    resolver: None,
-                };
-                let got = delegation(&resolver, &dns).await;
-                if expect_ok {
-                    assert_eq!(got, Link::Ok(ip), "expected global {ip} to succeed");
-                } else {
-                    assert!(
-                        matches!(got, Link::Broken(ref why) if why.contains("non-global address")),
-                        "expected non-global {ip} to be rejected, got {got:?}"
-                    );
+                for (configured, expect_ok) in [
+                    (None, expect_public_ok),
+                    (Some("9.9.9.9:53".parse().unwrap()), expect_public_ok),
+                    (Some(addr), expect_local_ok),
+                ] {
+                    let dns = DnsSettings {
+                        zone: "acme.example.test".into(),
+                        ns: "ns.example.test".into(),
+                        wildcard: Vec::new(),
+                        resolver: configured,
+                    };
+                    let got = delegation(&resolver, &dns).await;
+                    if expect_ok {
+                        assert_eq!(
+                            got,
+                            Link::Ok(ip),
+                            "expected {ip} to succeed (resolver={configured:?})"
+                        );
+                    } else {
+                        assert!(
+                            matches!(got, Link::Broken(ref why) if why.contains("non-global address")),
+                            "expected {ip} to be rejected (resolver={configured:?}), got {got:?}"
+                        );
+                    }
                 }
                 server.abort();
             }

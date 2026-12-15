@@ -137,16 +137,22 @@ pub(crate) async fn proxy<D: Downstream>(
     request: &Request<'_>,
     cache: &Cache,
 ) -> io::Result<Outcome> {
+    if forward::is_websocket(d) {
+        return forward::exchange(d, spec, runtime, request, None).await;
+    }
     let cacheable_method = matches!(d.head().method(), b"GET" | b"HEAD");
     // RFC 9110 section 9.3.1 / RFC 9111 section 3: a GET or HEAD carrying body
     // framing (fat GET) or a framework method-override header cannot safely
-    // share the plain URI cache key. Bypass lookup and storage directly;
-    // unsafe methods (POST, PUT, DELETE) still enter `Hooks` below for
-    // RFC 9111 section 4.4 invalidation.
-    if forward::is_websocket(d)
-        || (cacheable_method
-            && (d.head().framing() != Framing::None || has_method_override(d.head())))
-    {
+    // share the plain URI cache key. Still honor `Cache-Control: only-if-cached`
+    // (RFC 9111 section 5.2.1.7) before bypassing so we answer 504 instead of
+    // contacting the origin; unsafe methods (POST, PUT, DELETE) still enter
+    // `Hooks` below for RFC 9111 section 4.4 invalidation.
+    if cacheable_method && (d.head().framing() != Framing::None || has_method_override(d.head())) {
+        if with_borrowed_request(d, request, SystemTime::UNIX_EPOCH, |req| {
+            caph_cache::requests_only_if_cached(req.headers)
+        }) {
+            return only_if_cached(d, request).await;
+        }
         return forward::exchange(d, spec, runtime, request, None).await;
     }
     let mut now = SystemTime::now();

@@ -179,7 +179,7 @@ impl Router {
                         // RFC 9000 section 8.1.2: validate Retry token; reject
                         // invalid/expired/replayed tokens statelessly with
                         // INVALID_TOKEN (0x0b) without allocating state.
-                        return match tokens.open(header.token, remote.ip(), &header.dcid, now) {
+                        return match tokens.open(header.token, remote, &header.dcid, now) {
                             Ok(original_dcid) => Route::Accept {
                                 original_dcid,
                                 retry_scid: Some(header.dcid),
@@ -195,7 +195,7 @@ impl Router {
                         // RFC 9000 section 17.2.5.1: Retry SCID MUST NOT equal
                         // client's ODCID and must not collide with active CIDs.
                         let retry_scid = self.fresh_cid_avoiding(&header.dcid);
-                        let token = tokens.seal(remote.ip(), &header.dcid, &retry_scid, now);
+                        let token = tokens.seal(remote, &header.dcid, &retry_scid, now);
                         let pkt = retry::build_retry_packet(
                             &header.dcid,
                             &header.scid,
@@ -379,14 +379,63 @@ mod tests {
         assert_ne!(parsed.scid, odcid);
         assert!(!parsed.token.is_empty());
 
-        // 2. Retried Initial carrying that token from the same IP -> Accept,
-        // even if `require_retry` has turned back off in the meantime!
+        // 2. Retried Initial carrying that token from the same IP but a
+        // different UDP source port is rejected statelessly with INVALID_TOKEN
+        // (RFC 9000 section 8.1.4), without consuming the token.
         let retried = initial_with_token(
             parsed.scid.as_slice(),
             client_scid.as_slice(),
             parsed.token,
             1200,
         );
+        let Route::Respond(mut wrong_port_close) =
+            router.route_with_retry(&retried, addr(2), &key, &mut tokens, true, now)
+        else {
+            panic!("expected stateless INVALID_TOKEN close on different UDP source port");
+        };
+        assert!(wrong_port_close.len() < 120, "compact non-amplifying close");
+        let Some(Parsed::Packet(wp_hdr)) = packet::parse(&wrong_port_close, LOCAL_CID_LEN) else {
+            panic!("valid Initial close");
+        };
+        assert_eq!(wp_hdr.kind, Kind::Initial);
+        assert_eq!(wp_hdr.dcid, client_scid);
+        let wp_pn_offset = wp_hdr.pn_offset;
+        let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(|s| s.quic_suite())
+            .unwrap();
+        let client_keys = suite.keys(
+            parsed.scid.as_slice(),
+            rustls::Side::Client,
+            rustls::quic::Version::V1,
+        );
+        let unmasked = crate::crypto::unmask(
+            &mut wrong_port_close,
+            wp_pn_offset,
+            None,
+            &*client_keys.remote.header,
+        )
+        .unwrap();
+        let len = crate::crypto::open(
+            &mut wrong_port_close,
+            &unmasked,
+            &*client_keys.remote.packet,
+        )
+        .unwrap();
+        let mut reader = crate::varint::Reader::new(
+            &wrong_port_close[unmasked.header_end..unmasked.header_end + len],
+        );
+        assert!(matches!(
+            crate::frame::parse(&mut reader).unwrap(),
+            crate::frame::Frame::ConnectionClose {
+                application: false,
+                error: crate::error::code::INVALID_TOKEN,
+                ..
+            }
+        ));
+
+        // 3. Retried Initial carrying that token from the exact same IP and port
+        // -> Accept, even if `require_retry` has turned back off in the meantime!
         let route = router.route_with_retry(&retried, addr(1), &key, &mut tokens, false, now);
         assert_eq!(
             route,
@@ -397,7 +446,7 @@ mod tests {
             }
         );
 
-        // 3. Replaying that token before/without a matching initial route -> INVALID_TOKEN close.
+        // 4. Replaying that token before/without a matching initial route -> INVALID_TOKEN close.
         let Route::Respond(replay_close) =
             router.route_with_retry(&retried, addr(1), &key, &mut tokens, true, now)
         else {

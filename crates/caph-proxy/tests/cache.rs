@@ -1625,6 +1625,44 @@ fn fat_get_and_method_override_bypass_cache_without_poisoning() {
         let after = get(addr, "/page").await;
         assert_eq!(after.cache_status(), "Caph; fwd=uri-miss");
         assert_eq!(up.count(), before + 2);
+
+        // 4. RFC 9111 §5.2.1.7: fat GET/HEAD and method-override requests with
+        //    `Cache-Control: only-if-cached` answer 504 with zero upstream hits,
+        //    even when the plain URI is already cached.
+        let before_oic = up.count();
+        let fat_oic = send_raw(
+            addr,
+            "GET /page HTTP/1.1\r\nHost: app.test:8080\r\nCache-Control: only-if-cached\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison",
+        )
+        .await;
+        assert_eq!(fat_oic.status, 504);
+
+        let chunked_oic = send_raw(
+            addr,
+            "GET /page HTTP/1.1\r\nHost: app.test:8080\r\nCache-Control: only-if-cached\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\npoison\r\n0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(chunked_oic.status, 504);
+
+        for override_header in [
+            "X-HTTP-Method-Override: POST\r\n",
+            "X-Method-Override: PUT\r\n",
+            "X-HTTP-Method: DELETE\r\n",
+        ] {
+            let ov_oic = send(
+                addr,
+                "GET",
+                "/page",
+                &format!("Cache-Control: only-if-cached\r\n{override_header}"),
+            )
+            .await;
+            assert_eq!(ov_oic.status, 504, "{override_header}");
+        }
+        assert_eq!(
+            up.count(),
+            before_oic,
+            "only-if-cached fat GET and method-override requests must never reach the upstream"
+        );
     });
 }
 

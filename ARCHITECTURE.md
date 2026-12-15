@@ -216,8 +216,9 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
    Version Negotiation, unknown short headers a stateless reset. When unvalidated in flight handshakes or
    overall admission pressure reach the automatic threshold (`RetryPolicy::Auto`), unvalidated Initials
    receive a stateless QUIC Retry packet (RFC 9000 sections 8.1.2 and 17.2.5; RFC 9001 section 5.8) carrying
-   an ephemeral AES-256-GCM token (`caph-quic/src/retry.rs`) bound to the canonical client IP, original
-   DCID, Retry SCID, and monotonic timestamp with rotating keys and a fixed size O(1) anti replay filter.
+   an ephemeral AES-256-GCM token (`caph-quic/src/retry/mod.rs`) bound to the canonical client IP and UDP
+   source port, original DCID, Retry SCID, and monotonic timestamp with rotating keys and a fixed size O(1)
+   anti replay filter (`caph-quic/src/retry/replay.rs`).
    Invalid, expired, or replayed tokens receive a compact stateless Initial `CONNECTION_CLOSE`
    (`INVALID_TOKEN`, `0x0b`) without allocating connection state or taking an admission slot.
 2. A padded Initial (direct when quiet, or carrying a validated Retry token) creates a

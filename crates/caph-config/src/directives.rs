@@ -327,11 +327,19 @@ fn header(d: &Directive) -> Result<Vec<HeaderOp>, ConfigError> {
             .map(|line| {
                 let mut args = vec![line.name.clone()];
                 args.extend(line.args.iter().cloned());
-                header_op(line, &args)
+                header_op(line, &args, HeaderDirection::Response)
             })
             .collect(),
-        None => Ok(vec![header_op(d, &d.args)?]),
+        None => Ok(vec![header_op(d, &d.args, HeaderDirection::Response)?]),
     }
+}
+
+/// Whether a header rule applies to outgoing upstream requests (`header_up`)
+/// or client-bound responses (`header` / `header_down`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderDirection {
+    Request,
+    Response,
 }
 
 /// Fields the protocol layer writes (message framing, RFC 9112 section 6)
@@ -353,7 +361,11 @@ pub(crate) fn is_protocol_field(name: &str) -> bool {
     .any(|f| name.eq_ignore_ascii_case(f))
 }
 
-pub(crate) fn header_op(d: &Directive, args: &[Token]) -> Result<HeaderOp, ConfigError> {
+pub(crate) fn header_op(
+    d: &Directive,
+    args: &[Token],
+    direction: HeaderDirection,
+) -> Result<HeaderOp, ConfigError> {
     let Some((name, value)) = args.split_first() else {
         return Err(ConfigError::at(
             &d.name.pos,
@@ -379,14 +391,29 @@ pub(crate) fn header_op(d: &Directive, args: &[Token]) -> Result<HeaderOp, Confi
         )
         .with_hint("header rules cannot set framing or connection fields; remove this rule"));
     }
-    if action == HeaderAction::Add && field.eq_ignore_ascii_case("host") {
-        // RFC 9112 section 3.2: an HTTP/1.1 request must carry at most one Host
-        // field; appending a second one produces a malformed or ambiguous request.
-        return Err(ConfigError::at(
-            &name.pos,
-            format!("cannot add a second `{field}` header (RFC 9112 section 3.2)"),
-        )
-        .with_hint("use `Host <value>` without `+` to replace the Host header"));
+    if direction == HeaderDirection::Request && field.eq_ignore_ascii_case("host") {
+        // RFC 9112 section 3.2: an HTTP/1.1 request must carry exactly one Host
+        // field; adding a second or removing it yields a malformed or ambiguous
+        // upstream request.
+        match action {
+            HeaderAction::Add => {
+                return Err(ConfigError::at(
+                    &name.pos,
+                    format!("cannot add a second `{field}` request header (RFC 9112 section 3.2)"),
+                )
+                .with_hint("use `Host <value>` without `+` to replace the upstream Host header"));
+            }
+            HeaderAction::Remove => {
+                return Err(ConfigError::at(
+                    &name.pos,
+                    format!("cannot remove the `{field}` request header (RFC 9112 section 3.2)"),
+                )
+                .with_hint(
+                    "HTTP/1.1 upstream requests require a Host header; use `Host <value>` to replace it",
+                ));
+            }
+            HeaderAction::Set | HeaderAction::Default => {}
+        }
     }
     let value = match (action, value) {
         (HeaderAction::Remove, []) => Template::literal(""),
@@ -509,14 +536,26 @@ mod tests {
         let e = site("  header -Keep-Alive").unwrap_err();
         assert!(e.hint.unwrap().contains("framing or connection"));
         assert!(site("  proxy 10.0.0.2:8080 {\n    header_up Host internal.test\n  }").is_ok());
-        for bad_host in ["header_up +Host internal.test", "header_up +host a.test"] {
+        assert!(site("  proxy 10.0.0.2:8080 {\n    header_up ?Host internal.test\n  }").is_ok());
+        for (bad_host, needle) in [
+            ("header_up +Host internal.test", "cannot add a second"),
+            ("header_up +host a.test", "cannot add a second"),
+            ("header_up -Host", "cannot remove"),
+            ("header_up -host", "cannot remove"),
+        ] {
             let e = site(&format!("  proxy 10.0.0.2:8080 {{\n    {bad_host}\n  }}")).unwrap_err();
-            assert!(
-                e.message.contains("cannot add a second"),
-                "{bad_host}: {}",
-                e.message
-            );
+            assert!(e.message.contains(needle), "{bad_host}: {}", e.message);
         }
+        // RFC 9112 section 3.2 governs request `Host`; response `header` and
+        // `header_down` directives stay unrestricted for `+Host` / `-Host`.
+        assert!(site("  header -Host").is_ok());
+        assert!(site("  header +Host example.test").is_ok());
+        assert!(
+            site(
+                "  proxy 10.0.0.2:8080 {\n    header_down -Host\n    header_down +Host a.test\n  }"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

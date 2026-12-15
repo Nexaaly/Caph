@@ -669,6 +669,21 @@ fn h1_websocket_rejects_mismatched_accept_and_invalid_upgrades() {
             "invalid upgrade must not be forwarded: {}",
             seen.head
         );
+
+        // HTTP/1.0 101 and Connection-stripped Sec-WebSocket-Accept both fail closed with 502.
+        for bad_101 in [
+            &b"HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"[..],
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, Sec-WebSocket-Accept\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+        ] {
+            let up = upstream(Arc::new(move |_| bad_101.to_vec())).await;
+            let (addr, _) = proxy(&site(&up, "")).await;
+            let reply = exchange(
+                addr,
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await;
+            assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+        }
     });
 }
 

@@ -100,6 +100,10 @@ fn build_url(renewal_info: &str, id: &str) -> Result<String, AriError> {
         )));
     }
     let base = Url::parse(renewal_info).map_err(AriError::LongTerm)?;
+    // Intentional single-slash compatibility normalization relative to RFC 9773
+    // section 4.1 (`renewalInfo || '/' || id`): Pebble and some CAs advertise a
+    // trailing slash on `renewalInfo`, so collapsing trailing slashes keeps
+    // both forms working without emitting `//`.
     let url = format!("{}/{id}", renewal_info.trim_end_matches('/'));
     let full = Url::parse(&url).map_err(AriError::LongTerm)?;
     if !base.same_origin(&full) {

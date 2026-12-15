@@ -175,12 +175,56 @@ pub fn have(tool: &str, arg: &str) -> bool {
         .is_ok()
 }
 
-/// Runs a tool to completion on a blocking thread (tokio's `process`
-/// feature is not enabled).
+/// Runs a tool to completion without pinning a blocking worker if cancelled
+/// (tokio's `process` feature is not enabled). Dropping the future kills and
+/// reaps the child so a timed-out test cannot hang `Runtime::drop`.
 pub async fn run(mut command: Command) -> std::process::Output {
-    tokio::task::spawn_blocking(move || command.output().unwrap())
-        .await
-        .unwrap()
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut stderr, &mut buf);
+        buf
+    });
+
+    let status = loop {
+        if let Some(status) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+            guard.0 = None;
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    let stdout = out_reader.join().unwrap();
+    let stderr = err_reader.join().unwrap();
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
 }
 
 /// Runs curl with `version` (`--http2`, `--http3-only`) against the proxy;

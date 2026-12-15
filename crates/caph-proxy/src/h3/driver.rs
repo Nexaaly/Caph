@@ -39,7 +39,7 @@ use tokio::{
     time::Sleep,
 };
 
-use super::{Datagram, RouteEvent};
+use super::{Datagram, HandshakeGuard, RouteEvent};
 use crate::{
     admission::Admitted,
     downstream::{ConnInfo, Protocol},
@@ -110,6 +110,7 @@ pub(super) async fn run(
     port: u16,
     admitted: Admitted,
     conn_guard: ConnGuard,
+    unvalidated: HandshakeGuard,
 ) {
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let shutdown_signal = {
@@ -125,13 +126,16 @@ pub(super) async fn run(
             }
         })
     };
+    // Retry-validated connections already claimed their per-client share at
+    // accept; unvalidated ones claim it once the handshake completes.
+    let claimed = quic.address_validated();
     let mut driver = Driver {
         server: Arc::clone(&server),
         info: None,
         port,
         socket,
         handle,
-        original_dcid: quic.original_dcid(),
+        initial_dcid: quic.initial_dcid(),
         remote: quic.remote(),
         quic,
         h3: h3::Connection::new(h3::Config::default()),
@@ -160,7 +164,8 @@ pub(super) async fn run(
         requests_cancelled_on_close: false,
         admitted,
         _conn_guard: conn_guard,
-        claimed: false,
+        unvalidated,
+        claimed,
     };
     let mut first = first;
     driver
@@ -181,7 +186,7 @@ impl<S: DatagramSend> Drop for Driver<S> {
         report(&self.quic);
         let _ = self.routes.send(RouteEvent::Closed {
             handle: self.handle,
-            original_dcid: self.original_dcid,
+            initial_dcid: self.initial_dcid,
             remote: self.remote,
             cids: self.quic.local_cids().collect(),
         });
@@ -195,7 +200,7 @@ struct Driver<S: DatagramSend = Arc<UdpSocket>> {
     port: u16,
     socket: S,
     handle: u64,
-    original_dcid: caph_quic::packet::ConnectionId,
+    initial_dcid: caph_quic::packet::ConnectionId,
     /// The address of the first Initial: the endpoint's initial route key.
     remote: SocketAddr,
     quic: Connection,
@@ -237,7 +242,9 @@ struct Driver<S: DatagramSend = Arc<UdpSocket>> {
     admitted: Admitted,
     /// Keeps `server.connections` incremented from accept/spawn until driver drop.
     _conn_guard: ConnGuard,
-    /// Whether the client's share was checked (once, after the handshake).
+    /// Tracks this handshake while the peer address is still unvalidated.
+    unvalidated: HandshakeGuard,
+    /// Whether the client's share was checked (once, after the handshake or via Retry).
     claimed: bool,
 }
 
@@ -268,6 +275,9 @@ impl<S: DatagramSend> Driver<S> {
             }
 
             if !self.quic.is_closing() {
+                if self.quic.address_validated() {
+                    self.unvalidated.release();
+                }
                 if self.quic.is_established() && !self.claimed {
                     self.claimed = true;
                     self.claim_share(now);
@@ -1593,7 +1603,7 @@ mod tests {
                 port: 8443,
                 socket: socket.clone(),
                 handle: 1,
-                original_dcid: quic.original_dcid(),
+                initial_dcid: quic.initial_dcid(),
                 remote,
                 quic,
                 h3: h3::Connection::new(h3::Config::default()),
@@ -1620,6 +1630,7 @@ mod tests {
                 requests_cancelled_on_close: false,
                 admitted,
                 _conn_guard: conn_guard,
+                unvalidated: HandshakeGuard::validated(),
                 claimed: false,
             });
             while let Some(data) = client.datagram() {

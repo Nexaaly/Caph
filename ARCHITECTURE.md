@@ -211,9 +211,20 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
 `Alt-Svc: h3=":port"` (RFC 7838), which is how browsers find it. Failing to bind UDP only disables HTTP/3.
 
 1. `caph-proxy/src/h3/mod.rs::endpoint` reads datagrams and routes them with `caph-quic/src/endpoint.rs`:
-   our connection IDs map to a connection from any address; a client's first DCID maps only together with
-   its address; unknown versions get Version Negotiation, unknown short headers a stateless reset.
-2. A padded Initial creates a `caph_quic::conn::Connection` and a driver task (`h3/driver.rs`). The driver
+   our connection IDs map to a connection from any address; an Initial Destination Connection ID (client
+   chosen, or our Retry SCID after Retry) maps only together with the client's address; unknown versions get
+   Version Negotiation, unknown short headers a stateless reset. When unvalidated in flight handshakes or
+   overall admission pressure reach the automatic threshold (`RetryPolicy::Auto`), unvalidated Initials
+   receive a stateless QUIC Retry packet (RFC 9000 sections 8.1.2 and 17.2.5; RFC 9001 section 5.8) carrying
+   an ephemeral AES-256-GCM token (`caph-quic/src/retry.rs`) bound to the canonical client IP, original
+   DCID, Retry SCID, and monotonic timestamp with rotating keys and a fixed size O(1) anti replay filter.
+   Invalid, expired, or replayed tokens receive a compact stateless Initial `CONNECTION_CLOSE`
+   (`INVALID_TOKEN`, `0x0b`) without allocating connection state or taking an admission slot.
+2. A padded Initial (direct when quiet, or carrying a validated Retry token) creates a
+   `caph_quic::conn::Connection` and a driver task (`h3/driver.rs`). A connection accepted after Retry
+   derives Initial keys from the Retry SCID (RFC 9001 section 5.2), emits both
+   `original_destination_connection_id` and `retry_source_connection_id` (RFC 9000 sections 7.3 and 18.2),
+   and lifts the 3x anti amplification cap at once. The driver
    owns the QUIC state and the HTTP/3 state (`caph-http/src/h3/`), receives its datagrams over a bounded
    channel and sends on the shared socket. New connection IDs are reported to the endpoint before the
    packet announcing them leaves, and the endpoint applies route changes right before routing each
@@ -264,8 +275,10 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   reference with QPACK_DECOMPRESSION_FAILED and never insert, so every field section decodes on its own:
   no blocked streams, no encoder or decoder streams of ours, no table state to desynchronize.
 - **QUIC never sends more than 3x what it received from an unvalidated address** (RFC 9000 section 8.1),
-  pads every datagram carrying an ack-eliciting Initial to 1200 bytes, and answers unknown versions only
-  to padded datagrams, so nothing we send amplifies.
+  pads every datagram carrying an ack eliciting Initial to 1200 bytes, and answers unknown versions,
+  stateless Retry packets, and stateless `INVALID_TOKEN` closes only to padded (>= 1200 byte) datagrams
+  with strictly smaller replies, so nothing we send amplifies. A validated Retry token proves the client
+  address before TLS starts and lifts the 3x cap immediately.
 - **A server processes no 1-RTT packet before the handshake completes** (RFC 9001 section 5.7), and drops
   Initial keys on the first Handshake packet and Handshake keys at completion (section 4.9).
 - **Retries never duplicate work.** A connect failure may move to another upstream (`retry N`), since
@@ -341,10 +354,13 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   5.1): a hostile answer cannot fake a label boundary or put control characters in a log line or terminal.
 - **Every client connection is admitted before it costs anything** (`caph-proxy/src/admission.rs`): TCP at
   accept, before the TLS handshake, and QUIC at its first Initial, against `max_connections`. The
-  per-client share (IPv4 address or IPv6 /64; IPv4-mapped peers count as IPv4) is checked at accept for TCP,
-  but only after the handshake for QUIC, whose source address can be forged until then (RFC 9000 section
-  8). The `Admitted` guard lives in the active connection task, or in the plain idle registry while
-  parked, so closing, expiry and failed wakeup give its slots back (`tests/limits.rs`, `tests/idle_park.rs`).
+  per client share (IPv4 address or IPv6 /64; IPv4 mapped peers count as IPv4) is checked at accept for TCP
+  and for Retry validated QUIC connections, and after the handshake for unvalidated QUIC Initials whose
+  source address can be forged until then (RFC 9000 section 8). Under unvalidated handshake spikes or
+  admission pressure (`h3/mod.rs`), stateless QUIC Retry validates addresses before allocating state so
+  spoofed UDP floods cannot exhaust `max_connections`. The `Admitted` guard lives in the active connection
+  task, or in the plain idle registry while parked, so closing, expiry and failed wakeup give its slots back
+  (`tests/limits.rs`, `tests/idle_park.rs`, `tests/h3.rs`).
 
 ## Concurrency model
 

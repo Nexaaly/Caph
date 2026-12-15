@@ -65,6 +65,8 @@ struct Client {
     ack_owed: [bool; 3],
     scid: ConnectionId,
     dcid: ConnectionId,
+    retry_token: Vec<u8>,
+    client_hello: Vec<u8>,
     handshake_done: bool,
     streams: HashMap<u64, (Vec<u8>, bool)>,
     outgoing: Vec<(u64, Vec<u8>, bool)>,
@@ -108,13 +110,36 @@ impl Client {
             ack_owed: [false; 3],
             scid,
             dcid,
+            retry_token: Vec::new(),
+            client_hello: Vec::new(),
             handshake_done: false,
             streams: HashMap::new(),
             outgoing: Vec::new(),
             closed: None,
         };
         client.drive_tls();
+        client.client_hello = client.crypto_out[0].clone();
         client
+    }
+
+    /// Processes a Retry packet (RFC 9000 section 17.2.5.2-3): verifies the
+    /// integrity tag, switches DCID and Initial keys to the Retry SCID, stores
+    /// the Retry token for all subsequent Initials, and re-queues the exact
+    /// same ClientHello without resetting packet numbers.
+    fn apply_retry(&mut self, datagram: &[u8]) -> ConnectionId {
+        let parsed =
+            crate::retry::parse_retry_packet(datagram, &self.dcid).expect("valid Retry packet");
+        assert_eq!(parsed.dcid, self.scid);
+        let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+            .tls13()
+            .and_then(|s| s.quic_suite())
+            .unwrap();
+        self.dcid = parsed.scid;
+        self.keys[0] = Some(suite.keys(self.dcid.as_slice(), rustls::Side::Client, Version::V1));
+        self.retry_token = parsed.token.to_vec();
+        self.crypto_out[0] = self.client_hello.clone();
+        self.crypto_sent[0] = 0;
+        parsed.scid
     }
 
     fn drive_tls(&mut self) {
@@ -161,13 +186,23 @@ impl Client {
                     packet::write_short_header(&mut buf, &self.dcid, false, phase, pn, 2),
                 )
             } else {
-                let kind = if level == 0 {
-                    Kind::Initial
+                let (l, p) = if level == 0 && !self.retry_token.is_empty() {
+                    write_client_initial_header(
+                        &mut buf,
+                        &self.dcid,
+                        &self.scid,
+                        &self.retry_token,
+                        pn,
+                        2,
+                    )
                 } else {
-                    Kind::Handshake
+                    let kind = if level == 0 {
+                        Kind::Initial
+                    } else {
+                        Kind::Handshake
+                    };
+                    packet::write_long_header(&mut buf, kind, &self.dcid, &self.scid, pn, 2)
                 };
-                let (l, p) =
-                    packet::write_long_header(&mut buf, kind, &self.dcid, &self.scid, pn, 2);
                 (Some(l), p)
             };
             let header_end = buf.len();
@@ -551,4 +586,237 @@ fn write_close_handles_tight_amplification_budget_without_underflow() {
         "must respect amplification budget: {}",
         out.len()
     );
+}
+
+fn write_client_initial_header(
+    out: &mut Vec<u8>,
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+    token: &[u8],
+    pn: u64,
+    pn_len: usize,
+) -> (usize, usize) {
+    out.push(0xc0 | (pn_len as u8 - 1));
+    out.extend_from_slice(&packet::VERSION_1.to_be_bytes());
+    out.push(dcid.len() as u8);
+    out.extend_from_slice(dcid.as_slice());
+    out.push(scid.len() as u8);
+    out.extend_from_slice(scid.as_slice());
+    crate::varint::write(out, token.len() as u64);
+    out.extend_from_slice(token);
+    let length_at = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let pn_at = out.len();
+    out.extend_from_slice(&pn.to_be_bytes()[8 - pn_len..]);
+    (length_at, pn_at)
+}
+
+/// Decodes the three server connection-ID transport parameters (RFC 9000
+/// section 18.2) from the server's raw TLS transport parameters extension.
+fn parse_server_cid_params(
+    raw: &[u8],
+) -> (
+    Option<ConnectionId>,
+    Option<ConnectionId>,
+    Option<ConnectionId>,
+) {
+    let mut r = Reader::new(raw);
+    let (mut odcid, mut initial_scid, mut retry_scid) = (None, None, None);
+    while !r.is_empty() {
+        let id = r.varint().unwrap();
+        let val = r.prefixed().unwrap();
+        match id {
+            0x00 => odcid = Some(ConnectionId::new(val).unwrap()),
+            0x0f => initial_scid = Some(ConnectionId::new(val).unwrap()),
+            0x10 => retry_scid = Some(ConnectionId::new(val).unwrap()),
+            _ => {}
+        }
+    }
+    (odcid, initial_scid, retry_scid)
+}
+
+#[test]
+fn retried_handshake_emits_both_cids_and_lifts_anti_amplification() {
+    use crate::{
+        endpoint::{Route, Router},
+        retry::RetryTokens,
+    };
+
+    let (server_config, client_config) = configs();
+    let mut client = Client::new(client_config);
+    let original_odcid = client.dcid;
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let mut router = Router::new();
+    let mut tokens = RetryTokens::new(now);
+
+    // 1. Client sends its first Initial flight (no token) -> Router sends Retry.
+    let first_dgram = client.datagram().expect("client first Initial");
+    let Route::Respond(retry_pkt) = router.route_with_retry(
+        &first_dgram,
+        remote,
+        &server_config.reset_key,
+        &mut tokens,
+        true,
+        now,
+    ) else {
+        panic!("expected stateless Retry");
+    };
+    // Drain any 2nd pre-Retry Initial from the PQ ClientHello.
+    while client.datagram().is_some() {}
+
+    // 2. Client validates the Retry packet, switches DCID & Initial keys, and
+    // re-sends its ClientHello (spanning multiple Initials with PQ keyshare).
+    let retry_scid = client.apply_retry(&retry_pkt);
+    assert_ne!(retry_scid, original_odcid);
+
+    let mut retried_flight = Vec::new();
+    while let Some(dgram) = client.datagram() {
+        assert_eq!(dgram.len(), MIN_DATAGRAM_SIZE);
+        retried_flight.push(dgram);
+    }
+    assert!(
+        retried_flight.len() >= 2,
+        "PQ ClientHello with Retry token should exercise multi-packet retried Initials"
+    );
+
+    // 3. First retried Initial validates the token and creates the connection;
+    // subsequent packets of the same flight route directly via `router.initial`
+    // without re-validating or tripping the single-use anti-replay filter.
+    let Route::Accept {
+        original_dcid,
+        retry_scid: accepted_retry_scid,
+        client_scid,
+    } = router.route_with_retry(
+        &retried_flight[0],
+        remote,
+        &server_config.reset_key,
+        &mut tokens,
+        true,
+        now,
+    )
+    else {
+        panic!("expected Route::Accept on valid retried Initial");
+    };
+    assert_eq!(original_dcid, original_odcid);
+    assert_eq!(accepted_retry_scid, Some(retry_scid));
+    assert_eq!(client_scid, client.scid);
+
+    let local_cid = router.fresh_cid_avoiding(&retry_scid);
+    let server = Connection::new_after_retry(
+        server_config.clone(),
+        remote,
+        original_dcid,
+        retry_scid,
+        client_scid,
+        local_cid,
+        now,
+    )
+    .unwrap();
+    assert!(
+        server.address_validated(),
+        "RFC 9000 section 8.1: Retry immediately lifts the 3x anti-amplification limit"
+    );
+    assert_eq!(server.original_dcid(), original_odcid);
+    assert_eq!(server.retry_scid(), Some(retry_scid));
+    assert_eq!(server.initial_dcid(), retry_scid);
+
+    router.insert(local_cid, 1);
+    router.insert_initial(server.initial_dcid(), remote, 1);
+
+    let mut pair = Pair {
+        client,
+        server,
+        now,
+        to_server: 0,
+        to_client: 0,
+    };
+    for (idx, mut dgram) in retried_flight.into_iter().enumerate() {
+        if idx > 0 {
+            assert_eq!(
+                router.route_with_retry(
+                    &dgram,
+                    remote,
+                    &server_config.reset_key,
+                    &mut tokens,
+                    true,
+                    now,
+                ),
+                Route::Connection(1),
+                "2nd retried Initial must route to existing connection, not trigger replay"
+            );
+        }
+        pair.to_server += dgram.len() as u64;
+        pair.server.handle_datagram(remote, &mut dgram, now);
+    }
+
+    pair.run();
+    assert_eq!(pair.server.state(), State::Established);
+    assert!(!pair.client.tls.is_handshaking());
+    assert!(pair.client.handshake_done);
+
+    // 4. Verify RFC 9000 section 7.3 server transport parameters on the client.
+    let raw_params = pair
+        .client
+        .tls
+        .quic_transport_parameters()
+        .expect("server transport parameters received");
+    let (tp_odcid, tp_initial_scid, tp_retry_scid) = parse_server_cid_params(raw_params);
+    assert_eq!(tp_odcid, Some(original_odcid));
+    assert_eq!(tp_initial_scid, Some(local_cid));
+    assert_eq!(tp_retry_scid, Some(retry_scid));
+
+    // 5. Exchange stream data over the retried connection.
+    pair.client
+        .outgoing
+        .push((0, b"after-retry".to_vec(), true));
+    pair.client_to_server();
+    let streams = pair.server.streams();
+    assert_eq!(streams.accept_bidi(), Some(0));
+    let mut buf = [0; 32];
+    assert_eq!(streams.read(0, &mut buf), Some(Read::Data(11)));
+    assert_eq!(&buf[..11], b"after-retry");
+    assert_eq!(streams.read(0, &mut buf), Some(Read::Finished));
+    streams.write(0, b"ok");
+    streams.finish(0);
+    pair.run();
+    assert_eq!(pair.client.streams.get(&0), Some(&(b"ok".to_vec(), true)));
+
+    // 6. Contrast: a non-retried handshake must NOT emit retry_source_connection_id.
+    let mut plain = Pair::new();
+    plain.run();
+    let plain_params = plain.client.tls.quic_transport_parameters().unwrap();
+    let (_, _, plain_retry_scid) = parse_server_cid_params(plain_params);
+    assert_eq!(plain_retry_scid, None);
+}
+
+#[test]
+fn invalid_retry_token_closes_statelessly_with_invalid_token_error() {
+    use crate::{
+        endpoint::{Route, Router},
+        error::code,
+        retry::RetryTokens,
+    };
+
+    let (server_config, client_config) = configs();
+    let mut client = Client::new(client_config);
+    client.retry_token = b"corrupted-retry-token".to_vec();
+    let dgram = client.datagram().expect("Initial with bad token");
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let router = Router::new();
+    let mut tokens = RetryTokens::new(now);
+
+    let Route::Respond(close_pkt) = router.route_with_retry(
+        &dgram,
+        remote,
+        &server_config.reset_key,
+        &mut tokens,
+        true,
+        now,
+    ) else {
+        panic!("expected stateless INVALID_TOKEN close");
+    };
+    client.receive(close_pkt);
+    assert_eq!(client.closed, Some(code::INVALID_TOKEN));
 }

@@ -182,8 +182,11 @@ pub struct Connection {
     /// When to drop the previous 1-RTT receive key after an update.
     previous_keys_until: Option<Instant>,
 
-    /// The Destination Connection ID of the client's first Initial.
+    /// The Destination Connection ID of the client's first Initial (before Retry).
     original_dcid: ConnectionId,
+    /// When accepted after a stateless Retry (RFC 9000 section 8.1.2), the
+    /// Retry packet's Source Connection ID (= the retried Initial's wire DCID).
+    retry_scid: Option<ConnectionId>,
     /// The client's Source Connection ID, checked against its transport
     /// parameters (section 7.3).
     client_scid: ConnectionId,
@@ -241,9 +244,67 @@ impl Connection {
         local_cid: ConnectionId,
         now: Instant,
     ) -> Result<Connection, rustls::Error> {
+        Connection::create(
+            config,
+            remote,
+            original_dcid,
+            None,
+            client_scid,
+            local_cid,
+            now,
+        )
+    }
+
+    /// A connection for a client's retried Initial packet after stateless
+    /// Retry validation (RFC 9000 sections 7.3, 8.1.2, and 18.2).
+    ///
+    /// `original_dcid` is the DCID from the client's pre-Retry Initial
+    /// (recovered from the validated Retry token) and is emitted as
+    /// `original_destination_connection_id` (`0x00`). `retry_scid` is the SCID
+    /// of our Retry packet (and the retried Initial's wire DCID), emitted as
+    /// `retry_source_connection_id` (`0x10`) and used to derive Initial keys
+    /// (RFC 9001 section 5.2). Because the Retry token already validated the
+    /// client's return address, the 3x anti-amplification cap is lifted
+    /// immediately (RFC 9000 section 8.1).
+    pub fn new_after_retry(
+        config: Arc<Config>,
+        remote: SocketAddr,
+        original_dcid: ConnectionId,
+        retry_scid: ConnectionId,
+        client_scid: ConnectionId,
+        local_cid: ConnectionId,
+        now: Instant,
+    ) -> Result<Connection, rustls::Error> {
+        debug_assert_ne!(
+            retry_scid, original_dcid,
+            "RFC 9000 section 17.2.5.1: Retry SCID must differ from ODCID"
+        );
+        Connection::create(
+            config,
+            remote,
+            original_dcid,
+            Some(retry_scid),
+            client_scid,
+            local_cid,
+            now,
+        )
+    }
+
+    fn create(
+        config: Arc<Config>,
+        remote: SocketAddr,
+        original_dcid: ConnectionId,
+        retry_scid: Option<ConnectionId>,
+        client_scid: ConnectionId,
+        local_cid: ConnectionId,
+        now: Instant,
+    ) -> Result<Connection, rustls::Error> {
         let mut params = TransportParams {
             original_destination_connection_id: Some(original_dcid),
             initial_source_connection_id: Some(local_cid),
+            // RFC 9000 sections 7.3 and 18.2: emit retry_source_connection_id
+            // (0x10) if and only if the server sent a Retry packet.
+            retry_source_connection_id: retry_scid,
             stateless_reset_token: Some(cid::reset_token(&config.reset_key, &local_cid)),
             max_idle_timeout: config.idle_timeout.as_millis() as u64,
             max_udp_payload_size: 65_527,
@@ -262,8 +323,15 @@ impl Connection {
             PacketSpace::new(Space::Handshake),
             PacketSpace::new(Space::Data),
         ];
-        spaces[0].keys = Some(crypto::initial_keys(original_dcid.as_slice()));
+        // RFC 9001 section 5.2: Initial keys derive from the client Initial's
+        // wire DCID, which after Retry is `retry_scid`.
+        let initial_dcid = retry_scid.unwrap_or(original_dcid);
+        spaces[0].keys = Some(crypto::initial_keys(initial_dcid.as_slice()));
         let max_datagram_size = config.max_datagram_size.max(MIN_DATAGRAM_SIZE);
+        let mut trace = Trace::new();
+        if retry_scid.is_some() {
+            trace.record("accepted after Retry", 0, 0);
+        }
         Ok(Connection {
             tls,
             state: State::Handshake,
@@ -278,6 +346,7 @@ impl Connection {
             handshake_done_pending: false,
             previous_keys_until: None,
             original_dcid,
+            retry_scid,
             client_scid,
             issued: vec![Issued {
                 sequence: 0,
@@ -296,7 +365,13 @@ impl Connection {
             streams: Streams::new(config.limits),
             max_datagram_size,
             remote,
-            amplification: Some((0, 0)),
+            // RFC 9000 section 8.1: a valid Retry token already proved the
+            // client's return address, lifting the 3x anti-amplification cap.
+            amplification: if retry_scid.is_some() {
+                None
+            } else {
+                Some((0, 0))
+            },
             path_challenge: None,
             prev_path_challenge: None,
             path_challenge_pending: false,
@@ -310,7 +385,7 @@ impl Connection {
                 },
             idle_restart_on_send: false,
             pacing_until: None,
-            trace: Trace::new(),
+            trace,
             ending: Ending::Open,
             stats: Stats::default(),
             started: now,
@@ -382,6 +457,26 @@ impl Connection {
 
     pub fn original_dcid(&self) -> ConnectionId {
         self.original_dcid
+    }
+
+    /// The Retry Source Connection ID when this connection was accepted after
+    /// stateless Retry (`None` otherwise).
+    pub fn retry_scid(&self) -> Option<ConnectionId> {
+        self.retry_scid
+    }
+
+    /// The wire DCID of the Initial packet that created this connection:
+    /// `retry_scid` after Retry, otherwise `original_dcid`. This is the key
+    /// registered in the endpoint's initial route table.
+    pub fn initial_dcid(&self) -> ConnectionId {
+        self.retry_scid.unwrap_or(self.original_dcid)
+    }
+
+    /// Whether the peer's current address is validated (via Retry, Handshake
+    /// packet receipt, or PATH_RESPONSE), lifting the 3x anti-amplification
+    /// limit (RFC 9000 section 8.1).
+    pub fn address_validated(&self) -> bool {
+        self.amplification.is_none()
     }
 
     pub fn server_name(&self) -> Option<&str> {

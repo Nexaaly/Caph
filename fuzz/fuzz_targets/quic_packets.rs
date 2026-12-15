@@ -3,7 +3,7 @@
 //! transport-parameter parsers every packet's plaintext goes through.
 #![no_main]
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Instant};
 
 use aws_lc_rs::hmac;
 use caph_quic::{
@@ -11,18 +11,29 @@ use caph_quic::{
     frame::{self, Frame},
     packet::{self, ConnectionId, Kind},
     params::TransportParams,
+    retry::{self, RetryTokens},
     varint::Reader,
 };
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = packet::parse(data, 8);
+    let odcid = ConnectionId::new(&[2; 8]).unwrap();
+    let _ = retry::parse_retry_packet(data, &odcid);
     let key = hmac::Key::new(hmac::HMAC_SHA256, &[7; 32]);
     let mut router = Router::new();
     router.insert(ConnectionId::new(&[1; 8]).unwrap(), 1);
     let remote: SocketAddr = "192.0.2.1:443".parse().unwrap();
-    router.insert_initial(ConnectionId::new(&[2; 8]).unwrap(), remote, 2);
+    router.insert_initial(odcid, remote, 2);
     let _ = router.route(data, remote, &key);
+    let now = Instant::now();
+    let mut tokens = RetryTokens::with_config(
+        now,
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(30),
+        16,
+    );
+    let _ = router.route_with_retry(data, remote, &key, &mut tokens, true, now);
 
     let mut reader = Reader::new(data);
     for _ in 0..data.len() + 1 {

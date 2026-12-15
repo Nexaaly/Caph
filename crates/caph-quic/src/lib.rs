@@ -14,9 +14,11 @@
 //! - `recovery`, `cc`: loss detection, RTT, NewReno and pacing (RFC 9002).
 //! - `streams`: stream state, stream limits and flow control (sections 2-4).
 //! - `cid`: our connection IDs and stateless reset tokens (section 5.1).
+//! - `retry`: stateless Retry packets, integrity tags, and single-use tokens
+//!   (sections 8.1.2, 8.1.4, 17.2.5; RFC 9001 section 5.8).
 //! - `conn`: one connection's state machine, tying all of the above together.
-//! - `endpoint`: routing datagrams to connections, Version Negotiation and
-//!   stateless resets (sections 5.2, 6, 10.3).
+//! - `endpoint`: routing datagrams to connections, Version Negotiation,
+//!   stateless Retry, and stateless resets (sections 5.2, 6, 8.1.2, 10.3).
 
 // Ranges of packet numbers and stream offsets are the domain here, so a
 // one-element list of ranges is exactly what is meant.
@@ -33,5 +35,6 @@ pub mod packet;
 pub mod params;
 pub mod ranges;
 pub mod recovery;
+pub mod retry;
 pub mod streams;
 pub mod varint;

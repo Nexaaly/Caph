@@ -19,6 +19,7 @@ use std::{
 use caph_quic::{
     conn::{CidEvent, Config, Connection},
     endpoint::{Route, Router},
+    retry::RetryTokens,
     streams::Read,
 };
 use caph_tls::{CertStore, Certs, config, selfsigned, store::certified_key};
@@ -59,9 +60,18 @@ fn drop_this(nth: u32, counter: &mut u32) -> bool {
 }
 
 /// Echoes every bidirectional stream back once the client finishes it.
-fn serve(socket: UdpSocket, config: Arc<Config>, stop: Arc<AtomicBool>, loss: Loss) {
+/// Returns `(retries_sent, retried_connections_accepted)`.
+fn serve(
+    socket: UdpSocket,
+    config: Arc<Config>,
+    stop: Arc<AtomicBool>,
+    loss: Loss,
+    require_retry: bool,
+) -> (usize, usize) {
     let (mut received, mut sent) = (0, 0);
+    let (mut retries_sent, mut retried_accepted) = (0, 0);
     let mut router = Router::new();
+    let mut retry_tokens = RetryTokens::new(Instant::now());
     let mut connections: HashMap<u64, Connection> = HashMap::new();
     let mut echoes: HashMap<(u64, u64), Vec<u8>> = HashMap::new();
     let mut next = 0;
@@ -86,7 +96,14 @@ fn serve(socket: UdpSocket, config: Arc<Config>, stop: Arc<AtomicBool>, loss: Lo
             && !drop_this(loss.inbound, &mut received)
         {
             let now = Instant::now();
-            match router.route(&buf[..n], remote, &config.reset_key) {
+            match router.route_with_retry(
+                &buf[..n],
+                remote,
+                &config.reset_key,
+                &mut retry_tokens,
+                require_retry,
+                now,
+            ) {
                 Route::Connection(handle) => {
                     if let Some(conn) = connections.get_mut(&handle) {
                         conn.handle_datagram(remote, &mut buf[..n], now);
@@ -94,25 +111,47 @@ fn serve(socket: UdpSocket, config: Arc<Config>, stop: Arc<AtomicBool>, loss: Lo
                 }
                 Route::Accept {
                     original_dcid,
+                    retry_scid,
                     client_scid,
                 } => {
-                    let local = router.fresh_cid();
-                    let mut conn = Connection::new(
-                        config.clone(),
-                        remote,
-                        original_dcid,
-                        client_scid,
-                        local,
-                        now,
-                    )
-                    .unwrap();
+                    let local = match retry_scid {
+                        Some(ref rscid) => router.fresh_cid_avoiding(rscid),
+                        None => router.fresh_cid(),
+                    };
+                    let mut conn = match retry_scid {
+                        Some(retry_scid) => {
+                            retried_accepted += 1;
+                            Connection::new_after_retry(
+                                config.clone(),
+                                remote,
+                                original_dcid,
+                                retry_scid,
+                                client_scid,
+                                local,
+                                now,
+                            )
+                            .unwrap()
+                        }
+                        None => Connection::new(
+                            config.clone(),
+                            remote,
+                            original_dcid,
+                            client_scid,
+                            local,
+                            now,
+                        )
+                        .unwrap(),
+                    };
                     router.insert(local, next);
-                    router.insert_initial(original_dcid, remote, next);
+                    router.insert_initial(conn.initial_dcid(), remote, next);
                     conn.handle_datagram(remote, &mut buf[..n], now);
                     connections.insert(next, conn);
                     next += 1;
                 }
                 Route::Respond(bytes) => {
+                    if bytes.first().is_some_and(|b| b & 0xf0 == 0xf0) {
+                        retries_sent += 1;
+                    }
                     socket.send_to(&bytes, remote).unwrap();
                 }
                 Route::Drop => {}
@@ -166,6 +205,7 @@ fn serve(socket: UdpSocket, config: Arc<Config>, stop: Arc<AtomicBool>, loss: Lo
             !conn.is_closed()
         });
     }
+    (retries_sent, retried_accepted)
 }
 
 const CLIENT: &str = r#"
@@ -194,7 +234,7 @@ async def main(port):
 asyncio.run(asyncio.wait_for(main(int(sys.argv[1])), 30))
 "#;
 
-fn echo_with_aioquic(loss: Loss) {
+fn echo_with_aioquic(loss: Loss, require_retry: bool) {
     if !Command::new("python3")
         .args(["-c", "import aioquic"])
         .status()
@@ -208,14 +248,14 @@ fn echo_with_aioquic(loss: Loss) {
     let stop = Arc::new(AtomicBool::new(false));
     let server = {
         let stop = stop.clone();
-        std::thread::spawn(move || serve(socket, server_config(), stop, loss))
+        std::thread::spawn(move || serve(socket, server_config(), stop, loss, require_retry))
     };
     let output = Command::new("python3")
         .args(["-c", CLIENT, &addr.port().to_string()])
         .output()
         .unwrap();
     stop.store(true, Ordering::Relaxed);
-    server.join().expect("server thread");
+    let (retries_sent, retried_accepted) = server.join().expect("server thread");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -226,19 +266,34 @@ fn echo_with_aioquic(loss: Loss) {
         stdout.trim(),
         format!("OK {}", 1 + 1200 + 70_000 + 1_000_000)
     );
+    if require_retry {
+        assert!(retries_sent >= 1, "expected at least one Retry packet sent");
+        assert_eq!(
+            retried_accepted, 1,
+            "expected aioquic connection accepted after Retry"
+        );
+    }
 }
 
 #[test]
 fn aioquic_echoes_through_concurrent_streams() {
-    echo_with_aioquic(Loss::NONE);
+    echo_with_aioquic(Loss::NONE, false);
 }
 
 #[test]
 fn aioquic_echoes_despite_lost_datagrams_both_ways() {
-    echo_with_aioquic(Loss {
-        inbound: 11,
-        outbound: 7,
-    });
+    echo_with_aioquic(
+        Loss {
+            inbound: 11,
+            outbound: 7,
+        },
+        false,
+    );
+}
+
+#[test]
+fn aioquic_completes_handshake_and_streams_across_mandatory_retry() {
+    echo_with_aioquic(Loss::NONE, true);
 }
 
 /// A test that needs an external tool (curl, h2spec, Pebble, reference

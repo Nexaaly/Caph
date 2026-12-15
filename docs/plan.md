@@ -242,9 +242,13 @@ The PROXY protocol spec (HAProxy, not an RFC) is also required.
      intervals do not overwrite each other's verdict. The passive circuit breaker (`health.rs`) opens on 3
      connect failures or 5 gateway failures (502/503/504, response timeouts) in a row, half-opens after its
      window, and stays keyed by address, since those failures mean the same for every route.
-   - QUIC Retry (RFC 9000 section 8.1.2) under load: until the handshake proves an address, a flood of
-     forged Initials only counts against `max_connections` (the per-client share waits for validation), so
-     answering with Retry tokens once admission nears the cap keeps forged sources from filling it.
+   - Done: Stateless QUIC Retry (RFC 9000 sections 8.1.2 to 8.1.4 and 17.2.5; RFC 9001 section 5.8) under
+     load: `caph-quic/src/retry.rs` builds RFC 9001 Retry Integrity Tags (verified against Appendix A.4),
+     seals rotating ephemeral AES-256-GCM tokens bound to canonical client IP, ODCID, Retry SCID, and
+     monotonic timestamp with a fixed capacity O(1) anti replay filter, and rejects bad or replayed tokens
+     statelessly with `INVALID_TOKEN` (`0x0b`). `caph-proxy/src/h3/mod.rs` tracks unvalidated handshakes and
+     switches to stateless Retry automatically under handshake spikes or admission pressure so spoofed
+     Initial floods cannot exhaust `max_connections`.
    - Balancers: p2c-EWMA, weighted, ip/uri hash (done 2026-09-29); AES-GCM sticky cookie.
    - Done 2026-09-29: HTTP/2 to upstreams for gRPC (`h2c://`, `transport http2`): the sans-IO client in
      `caph-http/src/h2/client/`, pooled multiplexed connections and full-duplex streams in

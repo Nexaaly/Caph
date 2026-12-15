@@ -1,16 +1,17 @@
-//! Demultiplexing datagrams to connections (RFC 9000 sections 5.2 and 6),
-//! sans-IO: the [`Router`] decides where a datagram goes, the owner of the
-//! socket keeps the connections.
+//! Demultiplexing datagrams to connections (RFC 9000 sections 5.2, 6, and
+//! 8.1.2), sans-IO: the [`Router`] decides where a datagram goes, the owner of
+//! the socket keeps the connections.
 //!
 //! Routes: our connection IDs map to a connection whatever address they come
-//! from (so NAT rebinding works); the client-chosen Destination Connection
-//! ID of a first Initial maps only together with the client's address, so a
-//! third party cannot steer Initials into someone else's connection.
-//! Unknown datagrams get a Version Negotiation packet (unsupported version),
-//! a new connection (a padded Initial), a stateless reset (a short header,
+//! from (so NAT rebinding works); the initial Destination Connection ID
+//! (client-chosen, or our Retry SCID after Retry) maps only together with the
+//! client's address, so a third party cannot steer Initials into someone
+//! else's connection. Unknown datagrams get a Version Negotiation packet
+//! (unsupported version), a stateless Retry or `INVALID_TOKEN` close, a new
+//! connection (a padded Initial), a stateless reset (a short header,
 //! section 10.3) or nothing.
 
-use std::{collections::HashMap, net::SocketAddr};
+use std::{collections::HashMap, net::SocketAddr, time::Instant};
 
 use aws_lc_rs::hmac;
 
@@ -18,6 +19,7 @@ use crate::{
     cid::{self, LOCAL_CID_LEN},
     conn::MIN_DATAGRAM_SIZE,
     packet::{self, ConnectionId, Kind, Parsed, VERSION_1},
+    retry::{self, RetryTokens},
 };
 
 /// Section 7.2: a client's first Destination Connection ID is at least 8
@@ -32,9 +34,13 @@ const MAX_RESET_LEN: usize = 43;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
     Connection(u64),
-    /// A client's first Initial: create a connection with these IDs.
+    /// A client's Initial starting a new connection (directly or after Retry).
     Accept {
+        /// The DCID of the client's first Initial before any Retry.
         original_dcid: ConnectionId,
+        /// The Retry packet's SCID (= retried Initial's wire DCID) when
+        /// accepted via a validated Retry token; `None` otherwise.
+        retry_scid: Option<ConnectionId>,
         client_scid: ConnectionId,
     },
     /// Send these bytes back to the source, holding no state.
@@ -81,7 +87,56 @@ impl Router {
         }
     }
 
+    /// A connection ID not yet routed anywhere and distinct from `avoid`
+    /// (used for Retry SCIDs per RFC 9000 section 17.2.5.1, and for choosing a
+    /// local CID distinct from the Retry SCID).
+    pub fn fresh_cid_avoiding(&self, avoid: &ConnectionId) -> ConnectionId {
+        loop {
+            let id = cid::generate();
+            if id != *avoid && !self.cids.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    /// Routes a datagram without stateless Retry enforcement.
     pub fn route(&self, datagram: &[u8], remote: SocketAddr, reset_key: &hmac::Key) -> Route {
+        self.route_inner(datagram, remote, reset_key, None)
+    }
+
+    /// Routes a datagram with stateless Retry support (RFC 9000 section 8.1.2).
+    ///
+    /// - Any unknown Initial carrying a non-empty token is validated against
+    ///   `retry` regardless of `require_retry` (so clients issued a Retry
+    ///   during a pressure spike still complete after pressure subsides, and
+    ///   invalid/expired/replayed tokens are rejected statelessly with
+    ///   `INVALID_TOKEN`).
+    /// - Any unknown Initial with an empty token receives a stateless Retry
+    ///   packet when `require_retry` is true, or `Route::Accept` otherwise.
+    pub fn route_with_retry(
+        &self,
+        datagram: &[u8],
+        remote: SocketAddr,
+        reset_key: &hmac::Key,
+        retry: &mut RetryTokens,
+        require_retry: bool,
+        now: Instant,
+    ) -> Route {
+        self.route_inner(
+            datagram,
+            remote,
+            reset_key,
+            Some((retry, require_retry, now)),
+        )
+    }
+
+    fn route_inner(
+        &self,
+        datagram: &[u8],
+        remote: SocketAddr,
+        reset_key: &hmac::Key,
+        retry: Option<(&mut RetryTokens, bool, Instant)>,
+    ) -> Route {
         let Some(parsed) = packet::parse(datagram, LOCAL_CID_LEN) else {
             return Route::Drop;
         };
@@ -119,8 +174,41 @@ impl Router {
                 if datagram.len() >= MIN_DATAGRAM_SIZE
                     && header.dcid.len() >= MIN_INITIAL_DCID_LEN =>
             {
+                if let Some((tokens, require_retry, now)) = retry {
+                    if !header.token.is_empty() {
+                        // RFC 9000 section 8.1.2: validate Retry token; reject
+                        // invalid/expired/replayed tokens statelessly with
+                        // INVALID_TOKEN (0x0b) without allocating state.
+                        return match tokens.open(header.token, remote.ip(), &header.dcid, now) {
+                            Ok(original_dcid) => Route::Accept {
+                                original_dcid,
+                                retry_scid: Some(header.dcid),
+                                client_scid: header.scid,
+                            },
+                            Err(_) => Route::Respond(retry::invalid_token_close(
+                                &header.dcid,
+                                &header.scid,
+                            )),
+                        };
+                    }
+                    if require_retry {
+                        // RFC 9000 section 17.2.5.1: Retry SCID MUST NOT equal
+                        // client's ODCID and must not collide with active CIDs.
+                        let retry_scid = self.fresh_cid_avoiding(&header.dcid);
+                        let token = tokens.seal(remote.ip(), &header.dcid, &retry_scid, now);
+                        let pkt = retry::build_retry_packet(
+                            &header.dcid,
+                            &header.scid,
+                            &retry_scid,
+                            &token,
+                            cid::random::<1>()[0],
+                        );
+                        return Route::Respond(pkt);
+                    }
+                }
                 Route::Accept {
                     original_dcid: header.dcid,
+                    retry_scid: None,
                     client_scid: header.scid,
                 }
             }
@@ -227,6 +315,26 @@ mod tests {
         );
     }
 
+    fn initial_with_token(dcid: &[u8], scid: &[u8], token: &[u8], len: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(0xc1); // Initial, 2-byte pn
+        out.extend_from_slice(&VERSION_1.to_be_bytes());
+        out.push(dcid.len() as u8);
+        out.extend_from_slice(dcid);
+        out.push(scid.len() as u8);
+        out.extend_from_slice(scid);
+        crate::varint::write(&mut out, token.len() as u64);
+        out.extend_from_slice(token);
+        let length_at = out.len();
+        out.extend_from_slice(&[0, 0]);
+        let pn_at = out.len();
+        out.extend_from_slice(&[0, 0]);
+        out.resize(len, 0);
+        let length = len - pn_at;
+        packet::patch_length(&mut out, length_at, length);
+        out
+    }
+
     #[test]
     fn unknown_short_headers_get_a_smaller_stateless_reset() {
         let router = Router::new();
@@ -246,6 +354,86 @@ mod tests {
             router.route(&short, addr(1), &key),
             Route::Drop,
             "too small to answer"
+        );
+    }
+
+    #[test]
+    fn retry_flow_issues_token_accepts_once_and_rejects_replay_and_bad_tokens() {
+        let mut router = Router::new();
+        let key = cid::reset_key();
+        let now = Instant::now();
+        let mut tokens = RetryTokens::new(now);
+        let odcid = ConnectionId::new(&[0x11; 8]).unwrap();
+        let client_scid = ConnectionId::new(&[0x22; 6]).unwrap();
+
+        // 1. Padded Initial without token under require_retry -> stateless Retry.
+        let first = initial_with_token(odcid.as_slice(), client_scid.as_slice(), &[], 1200);
+        let Route::Respond(retry_pkt) =
+            router.route_with_retry(&first, addr(1), &key, &mut tokens, true, now)
+        else {
+            panic!("expected stateless Retry packet");
+        };
+        assert!(retry_pkt.len() < 1200, "Retry never amplifies");
+        let parsed = retry::parse_retry_packet(&retry_pkt, &odcid).expect("valid Retry packet");
+        assert_eq!(parsed.dcid, client_scid);
+        assert_ne!(parsed.scid, odcid);
+        assert!(!parsed.token.is_empty());
+
+        // 2. Retried Initial carrying that token from the same IP -> Accept,
+        // even if `require_retry` has turned back off in the meantime!
+        let retried = initial_with_token(
+            parsed.scid.as_slice(),
+            client_scid.as_slice(),
+            parsed.token,
+            1200,
+        );
+        let route = router.route_with_retry(&retried, addr(1), &key, &mut tokens, false, now);
+        assert_eq!(
+            route,
+            Route::Accept {
+                original_dcid: odcid,
+                retry_scid: Some(parsed.scid),
+                client_scid,
+            }
+        );
+
+        // 3. Replaying that token before/without a matching initial route -> INVALID_TOKEN close.
+        let Route::Respond(replay_close) =
+            router.route_with_retry(&retried, addr(1), &key, &mut tokens, true, now)
+        else {
+            panic!("expected stateless INVALID_TOKEN close on replay");
+        };
+        assert!(replay_close.len() < 120, "compact non-amplifying close");
+        let Some(Parsed::Packet(close_hdr)) = packet::parse(&replay_close, LOCAL_CID_LEN) else {
+            panic!("valid Initial close");
+        };
+        assert_eq!(close_hdr.kind, Kind::Initial);
+        assert_eq!(close_hdr.dcid, client_scid);
+
+        // 4. Registering the connection's `retry_scid` in `router.initial` routes
+        // subsequent packets of a multi-packet retried ClientHello directly to
+        // the connection without re-checking the single-use Retry token.
+        router.insert_initial(parsed.scid, addr(1), 42);
+        assert_eq!(
+            router.route_with_retry(&retried, addr(1), &key, &mut tokens, true, now),
+            Route::Connection(42)
+        );
+
+        // 5. Bogus token or wrong client IP -> stateless INVALID_TOKEN close.
+        let bogus = initial_with_token(&[0x33; 8], client_scid.as_slice(), b"forged-token", 1200);
+        let Route::Respond(bogus_close) =
+            router.route_with_retry(&bogus, addr(1), &key, &mut tokens, false, now)
+        else {
+            panic!("expected INVALID_TOKEN close for forged token");
+        };
+        assert!(bogus_close.len() < 120);
+
+        // 6. Unpadded Initial carrying a token is dropped silently (RFC 9000 §14.1).
+        let short_bogus =
+            initial_with_token(&[0x33; 8], client_scid.as_slice(), b"forged-token", 600);
+        assert_eq!(
+            router.route_with_retry(&short_bogus, addr(1), &key, &mut tokens, true, now),
+            Route::Drop
         );
     }
 }

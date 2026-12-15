@@ -57,11 +57,31 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static ALLOCATOR: Counted = Counted;
 
+struct CountingGuard;
+impl Drop for CountingGuard {
+    fn drop(&mut self) {
+        COUNTING.with(|enabled| enabled.set(false));
+    }
+}
+
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|enabled| enabled.set(true));
+    let _guard = CountingGuard;
+    let result = f();
+    COUNTING.with(|enabled| enabled.set(false));
+    let allocations = ALLOCATIONS.with(Cell::get);
+    (result, allocations)
+}
+
 /// Requests in the measured phase: 32 pipelined heads, 32 times over. They are
 /// queued before the proxy runs again (36 KB fits the socket buffers), so a
 /// scheduling pause of the client thread cannot open a quiet boundary and park
 /// the connection in the middle of the count.
 const MEASURED: usize = 1024;
+/// Smaller pipeline count for longer request targets so total queued bytes stay
+/// well within loopback socket buffers while the server thread waits to start.
+const MEASURED_CLEAN: usize = 512;
 
 fn batch(stream: &mut std::net::TcpStream, request: &[u8], count: usize) {
     stream.write_all(request).unwrap();
@@ -92,6 +112,11 @@ fn responses(stream: &mut std::net::TcpStream, count: usize) {
 }
 
 fn measured_burst(parking: bool) -> usize {
+    measured_burst_for(parking, "/", MEASURED)
+}
+
+fn measured_burst_for(parking: bool, target: &str, measured: usize) -> usize {
+    assert_eq!(measured % 32, 0);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -130,21 +155,22 @@ fn measured_burst(parking: bool) -> usize {
         // A rendezvous channel does not allocate a queue on its first send.
         let (start_tx, start_rx) = mpsc::sync_channel(0);
         let (queued_tx, queued_rx) = mpsc::sync_channel(0);
+        let raw_request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").into_bytes();
         let client = std::thread::spawn(move || {
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
             stream.set_nodelay(true).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
-            let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(32);
+            let request = raw_request.repeat(32);
             for _ in 0..8 {
                 batch(&mut stream, &request, 32);
             }
             warmed_tx.send(()).unwrap();
             start_rx.recv().unwrap();
-            stream.write_all(&request.repeat(MEASURED / 32)).unwrap();
+            stream.write_all(&request.repeat(measured / 32)).unwrap();
             queued_tx.send(()).unwrap();
-            responses(&mut stream, MEASURED);
+            responses(&mut stream, measured);
             done_tx.send(()).unwrap();
             // Keep the fd alive until allocation collection has stopped.
             start_rx.recv().unwrap();
@@ -173,12 +199,80 @@ fn warmed_plain_burst_adds_no_allocations_to_the_nonparking_loop() {
     eprintln!(
         "h1-cost: {MEASURED} requests; nonparking={reference}, parking={parked} proxy-thread allocation operations"
     );
-    // Routing and Local::send already allocate in both paths. One park and
-    // wake at a phase boundary is a fixed ~12 allocations (the resumed task,
-    // its registration and ConnInfo), measured the same at 1,024 and 2,048
-    // requests; a cost per request would add at least MEASURED.
+    // Local::send still allocates the Date header string in both paths; URI
+    // parsing and routing stay zero-alloc on warmed canonical bursts. One park
+    // and wake at a phase boundary is a fixed ~12 allocations (the resumed
+    // task, its registration and ConnInfo), measured the same at 1,024 and
+    // 2,048 requests; a cost per request would add at least MEASURED.
     assert!(
         parked >= reference && parked - reference <= 16,
         "parking added warmed request allocations: {parked} vs {reference}"
     );
+}
+
+#[test]
+fn canonical_uri_fast_path_eliminates_intermediate_allocations() {
+    use caph_http::uri::{parse_target, parse_target_ref};
+    use std::hint::black_box;
+
+    // Borrowed canonical fast path: 0 allocations vs the old 6/7/8 allocs.
+    for raw in [&b"/"[..], b"/api/v1/items", b"/api/v1/items?a=b"] {
+        let (fwd_len, allocs) = count_allocs(|| {
+            let parsed = parse_target_ref(black_box(raw)).unwrap();
+            assert!(parsed.is_canonical());
+            let fwd = parsed.forward_target();
+            black_box(parsed.route_path().len() + fwd.len())
+        });
+        assert!(fwd_len > 0);
+        assert_eq!(
+            allocs,
+            0,
+            "parse_target_ref allocated {allocs} times for {:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+
+    // Owned `Target` compatibility path: bypasses decoder/normalizer Vecs
+    // (3 allocs without query, 4 with query vs the old 6/7/8 allocs).
+    for (raw, expected_max) in [
+        (&b"/"[..], 3usize),
+        (b"/api/v1/items", 3),
+        (b"/api/v1/items?a=b", 4),
+    ] {
+        let (target, allocs) = count_allocs(|| parse_target(black_box(raw)).unwrap());
+        assert_eq!(target.forward_target().as_bytes(), raw);
+        assert!(
+            allocs <= expected_max,
+            "parse_target allocated {allocs} times for {:?} (expected <= {expected_max})",
+            String::from_utf8_lossy(raw)
+        );
+    }
+}
+
+#[test]
+fn clean_keep_alive_requests_stay_within_bounded_allocations() {
+    let (_, date_allocs) = count_allocs(|| {
+        std::hint::black_box(caph_codec::time::http_date(std::time::SystemTime::now()))
+    });
+    // Local::send currently formats Date via `caph_codec::time::http_date`
+    // (`format!` -> 3 allocs/req), while URI parsing and routing in
+    // `serve_request` must add 0 per-request allocations on clean canonical
+    // requests (down from 11/12/13 allocs/req before the fast path).
+    let per_req_budget = date_allocs.min(3);
+    for target in ["/", "/api/v1/items", "/api/v1/items?a=b"] {
+        let nonparking = measured_burst_for(false, target, MEASURED_CLEAN);
+        let parking = measured_burst_for(true, target, MEASURED_CLEAN);
+        eprintln!(
+            "h1-cost ({target}): {MEASURED_CLEAN} requests; nonparking={nonparking}, parking={parking} (http_date={date_allocs}/req)"
+        );
+        assert!(
+            nonparking <= MEASURED_CLEAN * per_req_budget + 32,
+            "nonparking {target} allocated {nonparking} for {MEASURED_CLEAN} requests (budget <= {})",
+            MEASURED_CLEAN * per_req_budget + 32
+        );
+        assert!(
+            parking <= nonparking + 16,
+            "parking {target} added allocations: {parking} vs {nonparking}"
+        );
+    }
 }

@@ -21,7 +21,7 @@
 //! which climbs on a Java server while looking like a name here) are rejected
 //! with 400, never repaired.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UriError(pub &'static str);
@@ -34,7 +34,7 @@ impl std::fmt::Display for UriError {
 
 impl std::error::Error for UriError {}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetForm {
     /// `/path?query`, the normal case.
     Origin,
@@ -73,7 +73,199 @@ impl Target {
     }
 }
 
+/// A parsed request target that borrows directly from the input slice when the
+/// input is already canonical ASCII origin-form (zero heap allocations), and
+/// falls back to the full normalized [`Target`] otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedTarget<'a> {
+    Canonical {
+        /// The entire raw target (`path` or `path?query`), already validated
+        /// canonical ASCII origin-form.
+        raw: &'a str,
+        /// Byte length of the path prefix in `raw`. When `path_len < raw.len()`,
+        /// `raw.as_bytes()[path_len] == b'?'` and the query starts at `path_len + 1`.
+        path_len: usize,
+    },
+    Owned(Target),
+}
+
+impl ParsedTarget<'_> {
+    pub fn form(&self) -> TargetForm {
+        match self {
+            ParsedTarget::Canonical { .. } => TargetForm::Origin,
+            ParsedTarget::Owned(target) => target.form,
+        }
+    }
+
+    pub fn path(&self) -> &[u8] {
+        match self {
+            ParsedTarget::Canonical { raw, path_len } => &raw.as_bytes()[..*path_len],
+            ParsedTarget::Owned(target) => &target.path,
+        }
+    }
+
+    pub fn route_path(&self) -> &[u8] {
+        match self {
+            ParsedTarget::Canonical { raw, path_len } => &raw.as_bytes()[..*path_len],
+            ParsedTarget::Owned(target) => &target.route_path,
+        }
+    }
+
+    pub fn encoded_path(&self) -> &str {
+        match self {
+            ParsedTarget::Canonical { raw, path_len } => &raw[..*path_len],
+            ParsedTarget::Owned(target) => &target.encoded_path,
+        }
+    }
+
+    pub fn query(&self) -> Option<&str> {
+        match self {
+            ParsedTarget::Canonical { raw, path_len } => {
+                (*path_len < raw.len()).then(|| &raw[*path_len + 1..])
+            }
+            ParsedTarget::Owned(target) => target.query.as_deref(),
+        }
+    }
+
+    pub fn authority(&self) -> Option<&str> {
+        match self {
+            ParsedTarget::Canonical { .. } => None,
+            ParsedTarget::Owned(target) => target.authority.as_deref(),
+        }
+    }
+
+    /// Path plus query, as sent to the upstream. Borrows with zero allocation
+    /// for canonical origin-form targets and query-less owned targets.
+    pub fn forward_target(&self) -> Cow<'_, str> {
+        match self {
+            ParsedTarget::Canonical { raw, .. } => Cow::Borrowed(raw),
+            ParsedTarget::Owned(target) => match &target.query {
+                Some(_) => Cow::Owned(target.forward_target()),
+                None => Cow::Borrowed(&target.encoded_path),
+            },
+        }
+    }
+
+    pub fn is_canonical(&self) -> bool {
+        matches!(self, ParsedTarget::Canonical { .. })
+    }
+
+    pub fn into_owned(self) -> Target {
+        match self {
+            ParsedTarget::Canonical { raw, path_len } => {
+                let path = &raw[..path_len];
+                let query = (path_len < raw.len()).then(|| raw[path_len + 1..].to_owned());
+                Target {
+                    form: TargetForm::Origin,
+                    path: path.as_bytes().to_vec(),
+                    route_path: path.as_bytes().to_vec(),
+                    encoded_path: path.to_owned(),
+                    query,
+                    authority: None,
+                }
+            }
+            ParsedTarget::Owned(target) => target,
+        }
+    }
+}
+
+/// Lookup table for RFC 3986 section 3.3 `pchar` bytes excluding `%` and `;`
+/// (and `/`, which is handled separately). Every `true` entry is 7-bit ASCII
+/// that passes decode, dot-segment removal (when not `.` immediately after `/`),
+/// re-encoding, and parameter stripping unchanged.
+const CANONICAL_PCHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b'='
+                    | b':'
+                    | b'@'
+            );
+        b += 1;
+    }
+    table
+};
+
+/// Fast-path scan for an already-canonical ASCII origin-form target.
+///
+/// Returns `Some((raw_str, path_len))` only when `raw` starts with `/`,
+/// contains no `//`, `/.`, `%`, `;`, `\`, control bytes, or disallowed RFC 3986
+/// bytes in the path, and any query after `?` contains only visible non-`#`
+/// ASCII (`0x21..=0x7e`). Any other input returns `None` and falls back to the
+/// full fail-closed RFC 3986 decoder and normalizer.
+fn canonical_origin(raw: &[u8]) -> Option<(&str, usize)> {
+    if raw.first() != Some(&b'/') {
+        return None;
+    }
+    let mut prev_slash = true;
+    let mut path_len = raw.len();
+    for (i, &b) in raw.iter().enumerate().skip(1) {
+        if b == b'?' {
+            path_len = i;
+            break;
+        }
+        if b == b'/' {
+            if prev_slash {
+                return None;
+            }
+            prev_slash = true;
+        } else if b == b'.' && prev_slash {
+            return None;
+        } else if CANONICAL_PCHAR[b as usize] {
+            prev_slash = false;
+        } else {
+            return None;
+        }
+    }
+    if path_len < raw.len() {
+        let query = &raw[path_len + 1..];
+        // RFC 3986 section 3.4 / RFC 9112 section 3.2: queries pass through
+        // as-is, but never with fragments or control bytes.
+        if !query
+            .iter()
+            .all(|&b| (0x21..=0x7e).contains(&b) && b != b'#')
+        {
+            return None;
+        }
+    }
+    // Every byte in `raw` was verified above to be 7-bit ASCII.
+    let text = std::str::from_utf8(raw).ok()?;
+    Some((text, path_len))
+}
+
+/// Parses a request target, borrowing directly from `raw` with zero heap
+/// allocations when `raw` is already canonical origin-form.
+pub fn parse_target_ref(raw: &[u8]) -> Result<ParsedTarget<'_>, UriError> {
+    if let Some((text, path_len)) = canonical_origin(raw) {
+        return Ok(ParsedTarget::Canonical {
+            raw: text,
+            path_len,
+        });
+    }
+    parse_target_slow(raw).map(ParsedTarget::Owned)
+}
+
 pub fn parse_target(raw: &[u8]) -> Result<Target, UriError> {
+    parse_target_ref(raw).map(ParsedTarget::into_owned)
+}
+
+fn parse_target_slow(raw: &[u8]) -> Result<Target, UriError> {
     if raw == b"*" {
         return Ok(Target {
             form: TargetForm::Asterisk,
@@ -441,5 +633,166 @@ mod tests {
         );
         rejected("example.com:evil");
         rejected("relative/path");
+    }
+
+    #[test]
+    fn canonical_pchar_table_matches_pchar_without_semicolon() {
+        for b in 0u8..=255 {
+            assert_eq!(
+                CANONICAL_PCHAR[b as usize],
+                is_pchar(b) && b != b';',
+                "mismatch for byte 0x{b:02x}"
+            );
+            if CANONICAL_PCHAR[b as usize] {
+                assert!(b.is_ascii());
+                assert!(!b.is_ascii_control());
+                assert!(!matches!(b, b'/' | b'%' | b';' | b'\\' | b'?' | b'#'));
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_matches_slow_path_on_edge_cases() {
+        let cases: &[(&[u8], bool)] = &[
+            // Canonical origin-form targets that hit the fast path.
+            (b"/", true),
+            (b"/?", true),
+            (b"/a/b", true),
+            (b"/a/b/", true),
+            (b"/a/b?k=v", true),
+            (b"/a/b?", true),
+            (b"/api/v1/items", true),
+            (b"/api/v1/items?a=b&c=%2F&d=[1]?e", true),
+            (b"/a/b.", true),
+            (b"/a/b..", true),
+            (b"/a/file.tar.gz", true),
+            (b"/v1.2/users:list/@me~-_!$&'()*+,=", true),
+            // Non-canonical or non-origin inputs that must defer to the slow path.
+            (b"/.", false),
+            (b"/..", false),
+            (b"/a/.", false),
+            (b"/a/..", false),
+            (b"/a/.b", false),
+            (b"/.well-known/acme-challenge/token", false),
+            (b"/a//b", false),
+            (b"//", false),
+            (b"/a/b//", false),
+            (b"/a;p=1", false),
+            (b"/a;p=1/b;q=2?k=v", false),
+            (b"/..;x/admin", false),
+            (b"/admin/;x/secret", false),
+            (b"/%2e", false),
+            (b"/%2e%2e", false),
+            (b"/%3b", false),
+            (b"/%2f", false),
+            (b"/%5c", false),
+            (b"/caf%C3%A9/a%20b", false),
+            (b"/a\\b", false),
+            (b"/a\x00b", false),
+            (b"/a\x7fb", false),
+            (b"/a b", false),
+            (b"/a?b#frag", false),
+            (b"/a?b c", false),
+            (b"/a?b\x00c", false),
+            (b"/a?b\x7fc", false),
+            (b"*", false),
+            (b"example.com:443", false),
+            (b"http://Example.COM:8080/x/y?z=1", false),
+            (b"https://example.com", false),
+            (b"", false),
+            (b"relative/path", false),
+        ];
+        for &(raw, expect_canonical) in cases {
+            let fast_ref = parse_target_ref(raw);
+            let fast_owned = parse_target(raw);
+            let slow = parse_target_slow(raw);
+            assert_eq!(
+                fast_owned,
+                slow,
+                "parse_target diverged from slow path for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            match (fast_ref, slow) {
+                (Ok(parsed), Ok(expected)) => {
+                    assert_eq!(
+                        parsed.is_canonical(),
+                        expect_canonical,
+                        "unexpected fast/slow classification for {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    assert_eq!(parsed.form(), expected.form);
+                    assert_eq!(parsed.path(), expected.path.as_slice());
+                    assert_eq!(parsed.route_path(), expected.route_path.as_slice());
+                    assert_eq!(parsed.encoded_path(), expected.encoded_path.as_str());
+                    assert_eq!(parsed.query(), expected.query.as_deref());
+                    assert_eq!(parsed.authority(), expected.authority.as_deref());
+                    assert_eq!(parsed.forward_target().as_ref(), expected.forward_target());
+                    assert_eq!(parsed.into_owned(), expected);
+                }
+                (Err(e1), Err(e2)) => {
+                    assert!(!expect_canonical);
+                    assert_eq!(e1, e2);
+                }
+                (a, b) => panic!(
+                    "fast/slow ok/err mismatch for {:?}: {a:?} vs {b:?}",
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn exhaustive_short_targets_match_slow_path() {
+        // Every combination of tricky path/query delimiter bytes up to length 4
+        // after `/` must produce identical results on fast and slow paths.
+        const ALPHABET: &[u8] = b"/.a;%?#\\2e ";
+        let mut buf = Vec::with_capacity(5);
+        buf.push(b'/');
+        fn check(raw: &[u8]) {
+            let fast = parse_target_ref(raw);
+            let slow = parse_target_slow(raw);
+            match (fast, slow) {
+                (Ok(parsed), Ok(expected)) => {
+                    assert_eq!(parsed.forward_target().as_ref(), expected.forward_target());
+                    assert_eq!(parsed.into_owned(), expected);
+                }
+                (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+                (a, b) => panic!("mismatch for {raw:?}: {a:?} vs {b:?}"),
+            }
+        }
+        check(&buf);
+        for &b1 in ALPHABET {
+            buf.truncate(1);
+            buf.push(b1);
+            check(&buf);
+            for &b2 in ALPHABET {
+                buf.truncate(2);
+                buf.push(b2);
+                check(&buf);
+                for &b3 in ALPHABET {
+                    buf.truncate(3);
+                    buf.push(b3);
+                    check(&buf);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_parse_target_ref_borrows_directly_from_input() {
+        for raw in [&b"/"[..], b"/api/v1/items", b"/api/v1/items?a=b"] {
+            let parsed = parse_target_ref(raw).unwrap();
+            assert!(parsed.is_canonical());
+            let range = raw.as_ptr() as usize..raw.as_ptr() as usize + raw.len();
+            assert!(range.contains(&(parsed.path().as_ptr() as usize)));
+            assert!(range.contains(&(parsed.route_path().as_ptr() as usize)));
+            assert!(range.contains(&(parsed.encoded_path().as_ptr() as usize)));
+            let fwd = parsed.forward_target();
+            assert!(matches!(fwd, Cow::Borrowed(_)));
+            assert_eq!(fwd.as_ptr(), raw.as_ptr());
+            if let Some(q) = parsed.query() {
+                assert!(range.contains(&(q.as_ptr() as usize)));
+            }
+        }
     }
 }

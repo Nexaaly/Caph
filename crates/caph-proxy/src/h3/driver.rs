@@ -44,7 +44,7 @@ use crate::{
     admission::Admitted,
     downstream::{ConnInfo, Protocol},
     h2::run_stream,
-    mux::{Command, MuxStream, Shared},
+    mux::{Command, MuxStream, PayloadChunk, Shared},
     runtime::Shared as Server,
     server::ConnGuard,
 };
@@ -94,7 +94,7 @@ struct Request {
 struct Outgoing {
     /// Each chunk with the response-data bytes to report drained once it
     /// is in QUIC (frame headers and HEADERS frames report nothing).
-    chunks: VecDeque<(Vec<u8>, usize)>,
+    chunks: VecDeque<(PayloadChunk, usize)>,
     fin: bool,
 }
 
@@ -630,7 +630,9 @@ impl<S: DatagramSend> Driver<S> {
             match action {
                 Action::Write { stream, data, fin } => {
                     let out = self.outgoing.entry(stream).or_default();
-                    out.chunks.push_back((data, 0));
+                    if !data.is_empty() {
+                        out.chunks.push_back((PayloadChunk::from_raw(data), 0));
+                    }
                     out.fin |= fin;
                 }
                 Action::Abort { stream, code } => {
@@ -666,42 +668,35 @@ impl<S: DatagramSend> Driver<S> {
                 fields,
                 end,
             } => {
-                let mut data = Vec::new();
-                h3s::encode_response(
-                    status,
-                    fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
-                    &mut data,
-                );
-                self.queue(stream, data, 0, end);
+                let mut data = Vec::with_capacity(256);
+                h3s::encode_response_lower(status, fields.iter(), &mut data);
+                self.queue(stream, PayloadChunk::from_raw(data), 0, end);
             }
             Command::Interim {
                 stream,
                 status,
                 fields,
             } => {
-                let mut data = Vec::new();
-                h3s::encode_response(
-                    status,
-                    fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
-                    &mut data,
-                );
-                self.queue(stream, data, 0, false);
+                let mut data = Vec::with_capacity(128);
+                h3s::encode_response_lower(status, fields.iter(), &mut data);
+                self.queue(stream, PayloadChunk::from_raw(data), 0, false);
             }
-            Command::Data { stream, data } => {
+            Command::Data { stream, mut data } => {
                 let len = data.len();
-                let mut framed = Vec::with_capacity(len + 9);
-                h3s::data_header(len, &mut framed);
-                framed.extend_from_slice(&data);
-                self.queue(stream, framed, len, false);
+                if len == 0 {
+                    return;
+                }
+                data.prepend_h3_data_frame();
+                self.queue(stream, data, len, false);
             }
             Command::End { stream, trailers } => {
-                let mut data = Vec::new();
-                if !trailers.is_empty() {
-                    h3s::encode_trailers(
-                        trailers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())),
-                        &mut data,
-                    );
-                }
+                let data = if trailers.is_empty() {
+                    PayloadChunk::default()
+                } else {
+                    let mut buf = Vec::with_capacity(128);
+                    h3s::encode_trailers_lower(trailers.iter(), &mut buf);
+                    PayloadChunk::from_raw(buf)
+                };
                 self.queue(stream, data, 0, true);
             }
             Command::Release { stream, bytes } => {
@@ -748,7 +743,7 @@ impl<S: DatagramSend> Driver<S> {
 
     /// Queues bytes for a request stream; `drained` response-data bytes
     /// return to the task's queue budget once they are in QUIC.
-    fn queue(&mut self, stream: u64, data: Vec<u8>, drained: usize, fin: bool) {
+    fn queue(&mut self, stream: u64, data: PayloadChunk, drained: usize, fin: bool) {
         let Some(request) = self.requests.get_mut(&stream) else {
             return;
         };
@@ -758,7 +753,9 @@ impl<S: DatagramSend> Driver<S> {
         }
         request.finished |= fin;
         let out = self.outgoing.entry(stream).or_default();
-        out.chunks.push_back((data, drained));
+        if !data.is_empty() || drained > 0 {
+            out.chunks.push_back((data, drained));
+        }
         out.fin |= fin;
     }
 
@@ -787,10 +784,11 @@ impl<S: DatagramSend> Driver<S> {
                 if room == 0 {
                     break;
                 }
-                let n = room.min(chunk.len());
-                streams.write(id, &chunk[..n]);
-                if n < chunk.len() {
-                    chunk.drain(..n);
+                let slice = chunk.as_slice();
+                let n = room.min(slice.len());
+                streams.write(id, &slice[..n]);
+                if n < slice.len() {
+                    chunk.advance(n);
                     break;
                 }
                 let drained = *drained;
@@ -1121,6 +1119,11 @@ mod tests {
             data: Vec<u8>,
             fin: bool,
         },
+        FlowCredit {
+            stream: u64,
+            stream_max: u64,
+            conn_max: u64,
+        },
         Reset {
             id: u64,
             error: u64,
@@ -1156,14 +1159,18 @@ mod tests {
     }
 
     impl TestClient {
-        fn new(config: Arc<rustls::ClientConfig>) -> TestClient {
+        fn with_window(
+            config: Arc<rustls::ClientConfig>,
+            initial_max_data: u64,
+            initial_max_stream_data_bidi_local: u64,
+        ) -> TestClient {
             let scid = cid::generate();
             let dcid = ConnectionId::new(&cid::random::<12>()).unwrap();
             let mut params = Vec::new();
             TransportParams {
                 initial_source_connection_id: Some(scid),
-                initial_max_data: 4 << 20,
-                initial_max_stream_data_bidi_local: 4 << 20,
+                initial_max_data,
+                initial_max_stream_data_bidi_local,
                 initial_max_stream_data_uni: 1 << 16,
                 initial_max_streams_uni: 4,
                 max_idle_timeout: 30_000,
@@ -1251,6 +1258,14 @@ mod tests {
             }
         }
 
+        fn send_flow_credit(&mut self, stream: u64, stream_max: u64, conn_max: u64) {
+            self.actions.push_back(ClientAction::FlowCredit {
+                stream,
+                stream_max,
+                conn_max,
+            });
+        }
+
         fn send_reset(&mut self, id: u64, error: u64) {
             let final_size = *self.stream_offsets.get(&id).unwrap_or(&0);
             self.actions.push_back(ClientAction::Reset {
@@ -1322,6 +1337,14 @@ mod tests {
                             data,
                             fin,
                         } => qframe::write_stream(&mut buf, id, offset, &data, fin, true),
+                        ClientAction::FlowCredit {
+                            stream,
+                            stream_max,
+                            conn_max,
+                        } => {
+                            qframe::write_max_stream_data(&mut buf, stream, stream_max);
+                            qframe::write_max_data(&mut buf, conn_max);
+                        }
                         ClientAction::Reset {
                             id,
                             error,
@@ -1518,8 +1541,21 @@ mod tests {
 
     impl Harness {
         fn new(extra_routes: &str, socket: SharedMockSocket) -> Box<Harness> {
+            Harness::with_window(extra_routes, socket, 4 << 20, 4 << 20)
+        }
+
+        fn with_window(
+            extra_routes: &str,
+            socket: SharedMockSocket,
+            initial_max_data: u64,
+            initial_max_stream_data_bidi_local: u64,
+        ) -> Box<Harness> {
             let (dir, server, client_tls) = test_server(extra_routes);
-            let mut client = Box::new(TestClient::new(client_tls));
+            let mut client = Box::new(TestClient::with_window(
+                client_tls,
+                initial_max_data,
+                initial_max_stream_data_bidi_local,
+            ));
             let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
             let config = Arc::new(conn::Config::new(Arc::clone(&server.quic_tls)));
             let local = cid::generate();
@@ -2314,6 +2350,212 @@ mod tests {
             assert!(
                 !h.client.streams.contains_key(&0),
                 "stale pre-close application packet must not have been transmitted"
+            );
+        });
+    }
+
+    #[test]
+    fn tight_flow_control_partial_writes_deliver_over_1_mib_with_trailers() {
+        run_rt(async {
+            // > 1 MiB deterministic non-repeating payload streamed across small
+            // and large HTTP/1.1 chunks (covering 1-, 2-, and 4-byte H3 DATA
+            // varint headers) plus trailing headers, under a tight QUIC window.
+            const TOTAL: usize = 1_100_000;
+            let expected: Vec<u8> = (0..TOTAL)
+                .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+                .collect();
+            let upstream_body = expected.clone();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let server_task = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if read_buf(&mut stream, &mut req).await.unwrap() == 0 {
+                        return;
+                    }
+                }
+                let head = b"HTTP/1.1 200 OK\r\n\
+                    Content-Type: application/octet-stream\r\n\
+                    X-Mixed-Header: Val\r\n\
+                    Connection: keep-alive\r\n\
+                    Transfer-Encoding: chunked\r\n\
+                    Trailer: Grpc-Status, X-Checksum\r\n\r\n";
+                write_all(&mut stream, head).await.unwrap();
+                let chunk_sizes = [48usize, 64, 4_000, 16_384, 65_536, 131_072];
+                let mut pos = 0;
+                let mut step = 0;
+                while pos < upstream_body.len() {
+                    let size = chunk_sizes[step % chunk_sizes.len()].min(upstream_body.len() - pos);
+                    step += 1;
+                    let prefix = format!("{size:x}\r\n");
+                    write_all(&mut stream, prefix.as_bytes()).await.unwrap();
+                    write_all(&mut stream, &upstream_body[pos..pos + size])
+                        .await
+                        .unwrap();
+                    write_all(&mut stream, b"\r\n").await.unwrap();
+                    pos += size;
+                }
+                write_all(
+                    &mut stream,
+                    b"0\r\nGrpc-Status: 0\r\nX-Checksum: sha256=ok\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            });
+
+            // Tight initial flow-control limits (4 KiB stream, 8 KiB conn) so
+            // SEND_BUFFER fills and `flush_outgoing` repeatedly takes partial
+            // `chunk.advance(n)` writes instead of draining whole chunks.
+            let mut stream_max: u64 = 4 * 1024;
+            let mut conn_max: u64 = 8 * 1024;
+            let mut h = Harness::with_window(
+                &format!("  proxy /bulk {upstream}"),
+                SharedMockSocket::new(false),
+                conn_max,
+                stream_max,
+            );
+            h.establish_h3().await;
+            let req = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/bulk"),
+            ]);
+            h.client.send_stream(0, &req, true);
+
+            let (_, waker) = counting_waker();
+            let mut partial_observations = 0usize;
+            let mut completed = false;
+            for _ in 0..8000 {
+                // Yield each step so the spawned upstream and `run_stream` tasks
+                // keep feeding `SEND_BUFFER` while QUIC is flow-control limited.
+                tokio::task::yield_now().await;
+                for _ in 0..32 {
+                    let Some(data) = h.client.datagram() else {
+                        break;
+                    };
+                    h.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: h.remote,
+                        })
+                        .unwrap();
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = h.driver.poll(&mut cx);
+                if let Some(out) = h.driver.outgoing.get(&0)
+                    && let Some((front, drained)) = out.chunks.front()
+                    && *drained > 0
+                    && front.len() <= *drained
+                {
+                    partial_observations += 1;
+                }
+                let sent = h.socket.take_sent();
+                let had_sent = !sent.is_empty();
+                for (_, datagram) in sent {
+                    h.client.receive(datagram);
+                }
+
+                let (seen, fin) = h
+                    .client
+                    .streams
+                    .get(&0)
+                    .map_or((0usize, false), |(b, f)| (b.len(), *f));
+                if fin {
+                    completed = true;
+                    break;
+                }
+                // Advance flow control in small unaligned 3,073-byte increments
+                // so multi-kilobyte chunks split across many partial writes.
+                let seen_u64 = seen as u64;
+                if seen_u64 + 1024 >= stream_max {
+                    stream_max = seen_u64 + 3_073;
+                    conn_max = conn_max.max(stream_max + 4 * 1024);
+                    h.client.send_flow_credit(0, stream_max, conn_max);
+                }
+                if !had_sent && h.client.actions.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+            if !completed {
+                server_task.abort();
+                let _ = server_task.await;
+                panic!("1.1 MiB H3 response must finish cleanly");
+            }
+            tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("upstream server task must finish promptly")
+                .unwrap();
+            assert!(
+                partial_observations >= 10,
+                "tight flow-control window must exercise partial cursor writes (saw {partial_observations})"
+            );
+
+            let (wire, fin) = h.client.streams.get(&0).expect("stream 0 received");
+            assert!(*fin);
+            let mut reader = FrameReader::default();
+            reader.push(wire);
+            let mut head_fields = None;
+            let mut trailer_fields = None;
+            let mut body = Vec::with_capacity(TOTAL);
+            while let Some(item) = reader
+                .next(64 * 1024, h3::H3Error::new(code::EXCESSIVE_LOAD, ""))
+                .unwrap()
+            {
+                match item {
+                    Item::Frame {
+                        ty: kind::HEADERS,
+                        payload,
+                    } => {
+                        let mut list = caph_http::hpack::FieldList::default();
+                        qpack::decode(&payload, 64 * 1024, &mut list).unwrap();
+                        let pairs: Vec<(Vec<u8>, Vec<u8>)> =
+                            list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                        if head_fields.is_none() {
+                            head_fields = Some(pairs);
+                        } else {
+                            trailer_fields = Some(pairs);
+                        }
+                    }
+                    Item::Data(chunk) => body.extend_from_slice(&chunk),
+                    _ => {}
+                }
+            }
+            assert!(reader.at_boundary(), "all H3 frames cleanly terminated");
+
+            let head_fields = head_fields.expect("response HEADERS decoded");
+            assert!(head_fields.contains(&(b":status".to_vec(), b"200".to_vec())));
+            assert!(head_fields.contains(&(
+                b"content-type".to_vec(),
+                b"application/octet-stream".to_vec(),
+            )));
+            assert!(head_fields.contains(&(b"x-mixed-header".to_vec(), b"Val".to_vec())));
+            assert!(
+                !head_fields
+                    .iter()
+                    .any(|(n, _)| n == b"connection" || n == b"transfer-encoding"),
+                "connection-specific headers must be stripped: {head_fields:?}"
+            );
+
+            assert_eq!(body.len(), TOTAL);
+            assert_eq!(
+                body, expected,
+                "1.1 MiB payload must arrive byte-for-byte intact"
+            );
+
+            let trailer_fields = trailer_fields.expect("trailing HEADERS decoded");
+            assert_eq!(
+                trailer_fields,
+                [
+                    (b"grpc-status".to_vec(), b"0".to_vec()),
+                    (b"x-checksum".to_vec(), b"sha256=ok".to_vec()),
+                ]
+            );
+            assert!(
+                h.driver.outgoing.is_empty(),
+                "outgoing queue must drain completely"
             );
         });
     }

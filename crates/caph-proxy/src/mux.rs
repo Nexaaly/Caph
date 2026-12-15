@@ -31,29 +31,211 @@ const DISCARD_LIMIT: usize = 64 * 1024;
 /// How long `discard_body` waits for the rest of it.
 const DISCARD_WAIT: Duration = Duration::from_millis(250);
 
-/// Header fields as owned pairs, for the trip to the driver.
-pub type FieldVec = Vec<(Vec<u8>, Vec<u8>)>;
+/// Leading headroom reserved in every [`PayloadChunk`] built from response
+/// body data so HTTP/3 can write its 2 to 9 byte DATA frame header in place
+/// without copying the payload (RFC 9114 section 7.2.1).
+pub const H3_HEADROOM: usize = 9;
+
+/// Initial reservations on the first push into a fresh [`PackedFields`],
+/// covering typical responses in 2 allocations total instead of 1 + 2N.
+const INITIAL_FIELD_BYTES: usize = 512;
+const INITIAL_FIELD_COUNT: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct FieldSpan {
+    name_start: usize,
+    name_end: usize,
+    value_end: usize,
+}
+
+/// Header or trailer fields packed into one contiguous byte buffer, with
+/// ASCII field names already lowercased for HTTP/2 and HTTP/3 (RFC 9113
+/// section 8.2, RFC 9114 section 4.2).
+#[derive(Debug, Default)]
+pub struct PackedFields {
+    data: Vec<u8>,
+    spans: Vec<FieldSpan>,
+}
+
+impl PackedFields {
+    pub const fn new() -> PackedFields {
+        PackedFields {
+            data: Vec::new(),
+            spans: Vec::new(),
+        }
+    }
+
+    pub fn with_capacity(bytes: usize, fields: usize) -> PackedFields {
+        PackedFields {
+            data: Vec::with_capacity(bytes),
+            spans: Vec::with_capacity(fields),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    fn reserve_initial(&mut self, needed_bytes: usize) {
+        if self.spans.is_empty() && self.data.capacity() == 0 {
+            self.data.reserve(INITIAL_FIELD_BYTES.max(needed_bytes));
+            self.spans.reserve(INITIAL_FIELD_COUNT);
+        }
+    }
+
+    /// Appends `(name, value)`, lowercasing ASCII uppercase bytes in `name`
+    /// during the single copy into `self.data`.
+    pub fn push_lower(&mut self, name: &[u8], value: &[u8]) {
+        self.reserve_initial(name.len() + value.len());
+        let name_start = self.data.len();
+        if name.iter().any(u8::is_ascii_uppercase) {
+            self.data.extend(name.iter().map(u8::to_ascii_lowercase));
+        } else {
+            self.data.extend_from_slice(name);
+        }
+        let name_end = self.data.len();
+        self.data.extend_from_slice(value);
+        let value_end = self.data.len();
+        self.spans.push(FieldSpan {
+            name_start,
+            name_end,
+            value_end,
+        });
+    }
+
+    /// Appends `(name, value)` when `name` is known to be lowercase ASCII.
+    pub fn push_lowercase(&mut self, name: &[u8], value: &[u8]) {
+        debug_assert!(
+            !name.iter().any(u8::is_ascii_uppercase),
+            "push_lowercase requires lowercase ASCII field names"
+        );
+        self.reserve_initial(name.len() + value.len());
+        let name_start = self.data.len();
+        self.data.extend_from_slice(name);
+        let name_end = self.data.len();
+        self.data.extend_from_slice(value);
+        let value_end = self.data.len();
+        self.spans.push(FieldSpan {
+            name_start,
+            name_end,
+            value_end,
+        });
+    }
+
+    /// Drops every field whose lowercased name equals `lower_name`.
+    pub fn remove_name(&mut self, lower_name: &[u8]) {
+        debug_assert!(!lower_name.iter().any(u8::is_ascii_uppercase));
+        self.spans
+            .retain(|span| &self.data[span.name_start..span.name_end] != lower_name);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        self.spans.iter().map(|span| {
+            (
+                &self.data[span.name_start..span.name_end],
+                &self.data[span.name_end..span.value_end],
+            )
+        })
+    }
+}
+
+/// Owned response bytes with an O(1) read cursor (`start`) and optional
+/// leading headroom for in-place HTTP/3 DATA framing.
+#[derive(Debug, Default)]
+pub struct PayloadChunk {
+    buf: Vec<u8>,
+    start: usize,
+}
+
+impl PayloadChunk {
+    /// Copies `bytes` once after [`H3_HEADROOM`] reserved leading bytes.
+    pub fn from_slice(bytes: &[u8]) -> PayloadChunk {
+        if bytes.is_empty() {
+            return PayloadChunk::default();
+        }
+        let mut buf = Vec::with_capacity(H3_HEADROOM + bytes.len());
+        buf.resize(H3_HEADROOM, 0);
+        buf.extend_from_slice(bytes);
+        PayloadChunk {
+            buf,
+            start: H3_HEADROOM,
+        }
+    }
+
+    /// Wraps already-framed bytes (such as HEADERS or control frames) with
+    /// cursor at 0 and no copy.
+    pub fn from_raw(buf: Vec<u8>) -> PayloadChunk {
+        PayloadChunk { buf, start: 0 }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len() - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.start == self.buf.len()
+    }
+
+    /// Advances the read cursor by `n` bytes in O(1) without shifting the
+    /// remaining payload.
+    pub fn advance(&mut self, n: usize) {
+        debug_assert!(n <= self.len(), "advance past end of PayloadChunk");
+        self.start = self.start.saturating_add(n).min(self.buf.len());
+    }
+
+    /// Writes the HTTP/3 DATA frame header for the current payload length into
+    /// the reserved headroom prefix in place (zero payload copy).
+    pub fn prepend_h3_data_frame(&mut self) {
+        let payload_len = self.len();
+        let mut hdr_buf = [0u8; H3_HEADROOM];
+        let hdr = caph_http::h3::server::data_header_bytes(payload_len, &mut hdr_buf);
+        if self.start >= hdr.len() {
+            self.start -= hdr.len();
+            self.buf[self.start..self.start + hdr.len()].copy_from_slice(hdr);
+        } else {
+            let mut framed = Vec::with_capacity(hdr.len() + payload_len);
+            framed.extend_from_slice(hdr);
+            framed.extend_from_slice(self.as_slice());
+            self.buf = framed;
+            self.start = 0;
+        }
+    }
+
+    /// Returns the backing buffer and unread start offset so HTTP/2 can queue
+    /// `&buf[start..]` directly with zero extra copy.
+    pub fn into_parts(self) -> (Vec<u8>, usize) {
+        (self.buf, self.start)
+    }
+}
 
 /// What a stream's task asks the connection to do.
 pub enum Command {
     Response {
         stream: u64,
         status: u16,
-        fields: FieldVec,
+        fields: PackedFields,
         end: bool,
     },
     Interim {
         stream: u64,
         status: u16,
-        fields: FieldVec,
+        fields: PackedFields,
     },
     Data {
         stream: u64,
-        data: Vec<u8>,
+        data: PayloadChunk,
     },
     End {
         stream: u64,
-        trailers: FieldVec,
+        trailers: PackedFields,
     },
     /// Request body bytes the handler consumed: their window may return.
     Release {
@@ -192,47 +374,70 @@ impl Drop for MuxStream {
     }
 }
 
-/// Collects response fields, dropping those that cannot exist in HTTP/2 or
-/// HTTP/3 (RFC 9113 section 8.2.2, RFC 9114 section 4.2); the connection
-/// drops them too, but earlier is cheaper.
-struct Collect(FieldVec);
+fn is_connection_specific(name: &[u8]) -> bool {
+    match name.len() {
+        7 => name.eq_ignore_ascii_case(b"upgrade"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
 
-impl FieldSink for Collect {
-    fn field(&mut self, name: &[u8], value: &[u8]) {
-        let connection_specific = [
-            &b"connection"[..],
-            b"keep-alive",
-            b"proxy-connection",
-            b"transfer-encoding",
-            b"upgrade",
-        ]
-        .iter()
-        .any(|c| name.eq_ignore_ascii_case(c));
-        if !connection_specific {
-            self.0.push((name.to_vec(), value.to_vec()));
+/// Formats a `u64` in base 10 into a stack buffer without heap allocation.
+fn format_u64(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[i..];
         }
     }
 }
 
-fn collect(fields: Fields<'_>) -> FieldVec {
-    let mut sink = Collect(Vec::new());
+/// Collects response fields, dropping those that cannot exist in HTTP/2 or
+/// HTTP/3 (RFC 9113 section 8.2.2, RFC 9114 section 4.2); the connection
+/// drops them too, but earlier is cheaper.
+struct Collect(PackedFields);
+
+impl FieldSink for Collect {
+    fn field(&mut self, name: &[u8], value: &[u8]) {
+        if !is_connection_specific(name) {
+            self.0.push_lower(name, value);
+        }
+    }
+}
+
+fn collect(fields: Fields<'_>) -> PackedFields {
+    let mut sink = Collect(PackedFields::new());
     fields(&mut sink);
     sink.0
 }
 
-/// Trailer lines (`name: value\r\n`) back to fields.
-fn trailer_fields(lines: &[u8]) -> FieldVec {
-    lines
-        .split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let colon = line.iter().position(|&b| b == b':')?;
-            Some((
-                line[..colon].trim_ascii().to_vec(),
-                line[colon + 1..].trim_ascii().to_vec(),
-            ))
-        })
-        .collect()
+/// Trailer lines (`name: value\r\n`) back to packed lowercase fields.
+fn trailer_fields(lines: &[u8]) -> PackedFields {
+    if lines.is_empty() {
+        return PackedFields::new();
+    }
+    let mut fields = PackedFields::new();
+    for line in lines.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        if is_connection_specific(name) {
+            continue;
+        }
+        let value = line[colon + 1..].trim_ascii();
+        if fields.is_empty() {
+            fields = PackedFields::with_capacity(lines.len(), 4);
+        }
+        fields.push_lower(name, value);
+    }
+    fields
 }
 
 impl BodySource for MuxStream {
@@ -331,7 +536,7 @@ impl BodySink for MuxStream {
         self.shared.queued.fetch_add(bytes.len(), Ordering::AcqRel);
         self.send(Command::Data {
             stream: self.id,
-            data: bytes.to_vec(),
+            data: PayloadChunk::from_slice(bytes),
         })
     }
 
@@ -402,7 +607,7 @@ impl Downstream for MuxStream {
             self.send(Command::Interim {
                 stream: self.id,
                 status: 100,
-                fields: Vec::new(),
+                fields: PackedFields::new(),
             })?;
         }
         Ok(())
@@ -448,21 +653,22 @@ impl Downstream for MuxStream {
         let mut fields = collect(fields);
         match (response.length, response.bodiless_length) {
             (BodyLength::Known(n), _) => {
-                fields.push((b"content-length".to_vec(), n.to_string().into_bytes()))
+                let mut len_buf = [0u8; 20];
+                fields.push_lowercase(b"content-length", format_u64(n, &mut len_buf));
             }
             (BodyLength::None, Some(length)) => {
-                fields.push((b"content-length".to_vec(), length.to_vec()))
+                fields.push_lowercase(b"content-length", length);
             }
             _ => {}
         }
         if let Some(alt_svc) = &self.info.alt_svc {
-            fields.push((b"alt-svc".to_vec(), alt_svc.as_bytes().to_vec()));
+            fields.push_lowercase(b"alt-svc", alt_svc.as_bytes());
         }
         // An upgraded WebSocket (the upstream's 101) is a successful
         // extended CONNECT: 200, and the stream stays open as the tunnel
         // (RFC 8441 section 5, RFC 9220). The key's hash has no meaning here.
         let (status, end) = if response.upgrade.is_some() {
-            fields.retain(|(name, _)| !name.eq_ignore_ascii_case(b"sec-websocket-accept"));
+            fields.remove_name(b"sec-websocket-accept");
             (200, false)
         } else {
             (response.status, response.length == BodyLength::None)
@@ -479,17 +685,263 @@ impl Downstream for MuxStream {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use tokio::sync::mpsc;
+
     use super::*;
+
+    fn slice_in_buffer(slice: &[u8], buf: &[u8]) -> bool {
+        let base = buf.as_ptr() as usize;
+        let end = base + buf.len();
+        let ptr = slice.as_ptr() as usize;
+        ptr >= base && ptr + slice.len() <= end
+    }
 
     #[test]
     fn trailer_lines_become_fields() {
+        let parsed = trailer_fields(b"Grpc-Status: 0\r\nx-sum:abc\r\nConnection: close\r\n");
         assert_eq!(
-            trailer_fields(b"grpc-status: 0\r\nx-sum:abc\r\n"),
-            [
-                (b"grpc-status".to_vec(), b"0".to_vec()),
-                (b"x-sum".to_vec(), b"abc".to_vec())
-            ]
+            parsed.iter().collect::<Vec<_>>(),
+            [(&b"grpc-status"[..], &b"0"[..]), (b"x-sum", b"abc")]
         );
-        assert!(trailer_fields(b"").is_empty());
+        for (name, value) in parsed.iter() {
+            assert!(slice_in_buffer(name, &parsed.data));
+            assert!(slice_in_buffer(value, &parsed.data));
+        }
+
+        let empty = trailer_fields(b"");
+        assert!(empty.is_empty());
+        assert_eq!(empty.data.capacity(), 0);
+        assert_eq!(empty.spans.capacity(), 0);
+
+        let no_colons = trailer_fields(b"\r\n");
+        assert!(no_colons.is_empty());
+        assert_eq!(no_colons.data.capacity(), 0);
+    }
+
+    #[test]
+    fn packed_fields_zero_to_64_headers_contiguous_and_lowercased() {
+        let zero = collect(&|_| {});
+        assert!(zero.is_empty());
+        assert_eq!(zero.data.capacity(), 0);
+        assert_eq!(zero.spans.capacity(), 0);
+
+        for count in [1usize, 4, 8, 16, 64] {
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..count)
+                .map(|i| {
+                    let name = if i % 2 == 0 {
+                        format!("X-Mixed-{i:02}")
+                    } else {
+                        format!("x-lower-{i:02}")
+                    };
+                    (name.into_bytes(), format!("val-{i:02}").into_bytes())
+                })
+                .collect();
+
+            let mut sink = Collect(PackedFields::new());
+            // Push first field, then check capacity stability across 1..=16.
+            let mut data_ptr = std::ptr::null();
+            let mut spans_ptr = std::ptr::null();
+            for (i, (name, value)) in pairs.iter().enumerate() {
+                sink.field(name, value);
+                if i == 0 {
+                    data_ptr = sink.0.data.as_ptr();
+                    spans_ptr = sink.0.spans.as_ptr();
+                } else if count <= INITIAL_FIELD_COUNT {
+                    assert_eq!(
+                        sink.0.data.as_ptr(),
+                        data_ptr,
+                        "data reallocated within initial capacity (count={count}, i={i})"
+                    );
+                    assert_eq!(
+                        sink.0.spans.as_ptr(),
+                        spans_ptr,
+                        "spans reallocated within initial capacity (count={count}, i={i})"
+                    );
+                }
+            }
+            // Connection-specific headers must be dropped.
+            sink.field(b"Connection", b"keep-alive");
+            sink.field(b"Transfer-Encoding", b"chunked");
+            sink.field(b"Upgrade", b"websocket");
+            sink.field(b"Keep-Alive", b"timeout=5");
+            sink.field(b"Proxy-Connection", b"keep-alive");
+
+            let packed = sink.0;
+            assert_eq!(packed.len(), count);
+            for (i, (name, value)) in packed.iter().enumerate() {
+                assert!(slice_in_buffer(name, &packed.data));
+                assert!(slice_in_buffer(value, &packed.data));
+                assert_eq!(name, pairs[i].0.to_ascii_lowercase().as_slice());
+                assert_eq!(value, pairs[i].1.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn format_u64_and_mux_stream_start_pack_generated_headers() {
+        for n in [0u64, 1, 9, 10, 42, 65_535, 123_456_789, u64::MAX] {
+            let mut buf = [0u8; 20];
+            assert_eq!(format_u64(n, &mut buf), n.to_string().as_bytes());
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut head = RequestHead::new();
+            head.parse(
+                b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                &caph_http::h1::Limits::default(),
+            )
+            .unwrap();
+            let mut info = ConnInfo::new(
+                "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+                443,
+                true,
+                None,
+            );
+            info.alt_svc = Some(Arc::from("h3=\":443\"; ma=86400"));
+            let info = Arc::new(info);
+            let shared = Arc::new(Shared::default());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut stream = MuxStream::new(Protocol::Http3, 4, head, info, shared, tx);
+
+            let start = ResponseStart {
+                status: 200,
+                reason: b"",
+                length: BodyLength::Known(1048576),
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: None,
+                flush: false,
+            };
+            stream
+                .start(&start, &|sink| {
+                    sink.field(b"Content-Type", b"application/octet-stream");
+                    sink.field(b"Connection", b"close");
+                    sink.field(b"X-Custom", b"yes");
+                })
+                .await
+                .unwrap();
+
+            let Command::Response {
+                stream: 4,
+                status: 200,
+                fields,
+                end: false,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected Command::Response");
+            };
+            assert_eq!(
+                fields.iter().collect::<Vec<_>>(),
+                [
+                    (&b"content-type"[..], &b"application/octet-stream"[..]),
+                    (b"x-custom", b"yes"),
+                    (b"content-length", b"1048576"),
+                    (b"alt-svc", b"h3=\":443\"; ma=86400"),
+                ]
+            );
+            // Every field (including content-length and alt-svc) lives in one
+            // contiguous backing buffer with no extra heap allocations.
+            for (n, v) in fields.iter() {
+                assert!(slice_in_buffer(n, &fields.data));
+                assert!(slice_in_buffer(v, &fields.data));
+            }
+
+            // WebSocket upgrade maps 101 -> 200 and strips sec-websocket-accept.
+            let upgrade_start = ResponseStart {
+                status: 101,
+                reason: b"",
+                length: BodyLength::Unknown,
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: Some(b"websocket"),
+                flush: true,
+            };
+            stream
+                .start(&upgrade_start, &|sink| {
+                    sink.field(b"Upgrade", b"websocket");
+                    sink.field(b"Sec-WebSocket-Accept", b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+                    sink.field(b"Sec-WebSocket-Protocol", b"chat");
+                })
+                .await
+                .unwrap();
+            let Command::Response {
+                stream: 4,
+                status: 200,
+                fields: ws_fields,
+                end: false,
+            } = rx.try_recv().unwrap()
+            else {
+                panic!("expected Command::Response for upgrade");
+            };
+            assert_eq!(
+                ws_fields.iter().collect::<Vec<_>>(),
+                [
+                    (&b"sec-websocket-protocol"[..], &b"chat"[..]),
+                    (b"alt-svc", b"h3=\":443\"; ma=86400"),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn payload_chunk_in_place_h3_framing_and_cursor_advance() {
+        let empty = PayloadChunk::from_slice(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.buf.capacity(), 0);
+
+        for (len, expected_hdr_len) in [
+            (1usize, 2),
+            (5, 2),
+            (63, 2),
+            (64, 3),
+            (16_383, 3),
+            (16_384, 5),
+            (131_072, 5),
+        ] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
+            let mut chunk = PayloadChunk::from_slice(&payload);
+            assert_eq!(chunk.as_slice(), payload.as_slice());
+
+            let buf_ptr_before = chunk.buf.as_ptr();
+            let buf_cap_before = chunk.buf.capacity();
+            let payload_ptr_before = chunk.as_slice().as_ptr();
+
+            chunk.prepend_h3_data_frame();
+
+            // Zero reallocation and zero payload copy: the payload bytes stayed
+            // at the exact same address and the header landed right before them.
+            assert_eq!(chunk.buf.as_ptr(), buf_ptr_before, "len={len}");
+            assert_eq!(chunk.buf.capacity(), buf_cap_before, "len={len}");
+            assert_eq!(
+                &chunk.as_slice()[expected_hdr_len] as *const u8,
+                payload_ptr_before,
+                "payload was moved for len={len}"
+            );
+
+            let mut expected = Vec::with_capacity(expected_hdr_len + len);
+            caph_http::h3::server::data_header(len, &mut expected);
+            expected.extend_from_slice(&payload);
+            assert_eq!(chunk.as_slice(), expected.as_slice(), "len={len}");
+
+            // Advance in partial chunks: O(1) cursor increment, zero memmove.
+            let mut consumed = 0;
+            let mut reassembled = Vec::with_capacity(expected.len());
+            while !chunk.is_empty() {
+                let slice = chunk.as_slice();
+                let step = slice.len().min(137);
+                reassembled.extend_from_slice(&slice[..step]);
+                chunk.advance(step);
+                consumed += step;
+                assert_eq!(chunk.buf.as_ptr(), buf_ptr_before);
+                assert_eq!(chunk.buf.capacity(), buf_cap_before);
+                assert_eq!(chunk.len(), expected.len() - consumed);
+            }
+            assert_eq!(reassembled, expected);
+        }
     }
 }

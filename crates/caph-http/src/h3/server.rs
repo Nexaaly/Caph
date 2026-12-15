@@ -417,8 +417,8 @@ impl Connection {
                             Err(QpackError::TooLarge) => {
                                 // RFC 9110 section 15.5.20, then stop reading
                                 // (section 4.1 allows a complete early response).
-                                let mut data = Vec::new();
-                                encode_response(
+                                let mut data = Vec::with_capacity(16);
+                                encode_response_lower(
                                     431,
                                     [(&b"content-length"[..], &b"0"[..])],
                                     &mut data,
@@ -759,17 +759,141 @@ fn qpack_error(error: QpackError) -> H3Error {
     }
 }
 
+/// Formats an HTTP status code into a stack buffer (3 digits for normal
+/// 100..=999 codes, up to 5 digits for arbitrary `u16`).
+fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
+    if (100..=999).contains(&status) {
+        buf[0] = b'0' + (status / 100) as u8;
+        buf[1] = b'0' + ((status / 10) % 10) as u8;
+        buf[2] = b'0' + (status % 10) as u8;
+        return &buf[..3];
+    }
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (status % 10) as u8;
+        status /= 10;
+        if status == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
 /// Section 4.2: connection-specific fields cannot be sent in HTTP/3.
 fn connection_specific(name: &[u8]) -> bool {
-    [
-        &b"connection"[..],
-        b"keep-alive",
-        b"proxy-connection",
-        b"transfer-encoding",
-        b"upgrade",
-    ]
-    .iter()
-    .any(|c| name.eq_ignore_ascii_case(c))
+    match name.len() {
+        7 => name.eq_ignore_ascii_case(b"upgrade"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+/// Fast path of [`connection_specific`] for already-lowercased field names.
+fn connection_specific_lower(name: &[u8]) -> bool {
+    match name.len() {
+        7 => name == b"upgrade",
+        10 => name == b"connection" || name == b"keep-alive",
+        16 => name == b"proxy-connection",
+        17 => name == b"transfer-encoding",
+        _ => false,
+    }
+}
+
+/// Encodes an HTTP/3 frame header whose 1-byte type is `ty < 64` and payload
+/// length is `len` into `buf` without allocating, returning 2 to 9 bytes
+/// (RFC 9114 section 7.1, RFC 9000 section 16).
+fn short_frame_header(ty: u64, len: usize, buf: &mut [u8; 9]) -> &[u8] {
+    debug_assert!(ty < 64);
+    buf[0] = ty as u8;
+    let value = len as u64;
+    match value {
+        0..64 => {
+            buf[1] = value as u8;
+            &buf[..2]
+        }
+        64..16_384 => {
+            buf[1..3].copy_from_slice(&(value as u16 | 0x4000).to_be_bytes());
+            &buf[..3]
+        }
+        16_384..1_073_741_824 => {
+            buf[1..5].copy_from_slice(&(value as u32 | 0x8000_0000).to_be_bytes());
+            &buf[..5]
+        }
+        _ => {
+            buf[1..9].copy_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
+            &buf[..9]
+        }
+    }
+}
+
+/// Encodes a HEADERS frame directly into `out` without allocating an
+/// intermediate field-section `Vec`.
+fn write_headers_in_place(out: &mut Vec<u8>, encode_section: impl FnOnce(&mut Vec<u8>)) {
+    const PLACEHOLDER: usize = 3; // covers 64..16_384 byte sections with zero shift
+    let base = out.len();
+    out.extend_from_slice(&[0; PLACEHOLDER]);
+    let payload_start = base + PLACEHOLDER;
+    encode_section(out);
+    let section_len = out.len() - payload_start;
+    let mut hdr_buf = [0u8; 9];
+    let hdr = short_frame_header(kind::HEADERS, section_len, &mut hdr_buf);
+    match hdr.len().cmp(&PLACEHOLDER) {
+        std::cmp::Ordering::Equal => {
+            out[base..base + PLACEHOLDER].copy_from_slice(hdr);
+        }
+        std::cmp::Ordering::Less => {
+            let new_start = base + hdr.len();
+            out.copy_within(payload_start.., new_start);
+            out.truncate(new_start + section_len);
+            out[base..new_start].copy_from_slice(hdr);
+        }
+        std::cmp::Ordering::Greater => {
+            let extra = hdr.len() - PLACEHOLDER;
+            let end = out.len();
+            out.resize(end + extra, 0);
+            out.copy_within(payload_start..end, base + hdr.len());
+            out[base..base + hdr.len()].copy_from_slice(hdr);
+        }
+    }
+}
+
+enum FieldName<'f> {
+    Borrowed(&'f [u8]),
+    Lower(std::ops::Range<usize>),
+}
+
+impl<'f> FieldName<'f> {
+    fn resolve<'a>(&'a self, lower_buf: &'a [u8]) -> &'a [u8]
+    where
+        'f: 'a,
+    {
+        match self {
+            FieldName::Borrowed(s) => s,
+            FieldName::Lower(range) => &lower_buf[range.clone()],
+        }
+    }
+}
+
+fn collect_lowercased<'f>(
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    lower_buf: &mut Vec<u8>,
+    entries: &mut Vec<(FieldName<'f>, &'f [u8])>,
+) {
+    for (name, value) in fields {
+        if connection_specific(name) {
+            continue;
+        }
+        let key = if name.iter().any(u8::is_ascii_uppercase) {
+            let start = lower_buf.len();
+            lower_buf.extend(name.iter().map(u8::to_ascii_lowercase));
+            FieldName::Lower(start..lower_buf.len())
+        } else {
+            FieldName::Borrowed(name)
+        };
+        entries.push((key, value));
+    }
 }
 
 /// A response's HEADERS frame: `:status`, then `fields` minus the
@@ -779,20 +903,46 @@ pub fn encode_response<'f>(
     fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
     out: &mut Vec<u8>,
 ) {
-    let status = status.to_string();
-    let mut lower: Vec<(Vec<u8>, &[u8])> = Vec::new();
-    for (name, value) in fields {
-        if !connection_specific(name) {
-            lower.push((name.to_ascii_lowercase(), value));
-        }
-    }
-    let mut section = Vec::new();
-    qpack::encode(
-        std::iter::once((&b":status"[..], status.as_bytes()))
-            .chain(lower.iter().map(|(n, v)| (n.as_slice(), *v))),
-        &mut section,
-    );
-    frame::write_headers(out, &section);
+    let mut status_buf = [0u8; 5];
+    let status_bytes = format_status(status, &mut status_buf);
+    let mut lower_buf = Vec::new();
+    let mut entries = Vec::new();
+    collect_lowercased(fields, &mut lower_buf, &mut entries);
+    write_headers_in_place(out, |buf| {
+        qpack::encode(
+            std::iter::once((&b":status"[..], status_bytes))
+                .chain(entries.iter().map(|(n, v)| (n.resolve(&lower_buf), *v))),
+            buf,
+        );
+    });
+}
+
+/// Like [`encode_response`], when every field name in `fields` is already
+/// lowercase ASCII (section 4.2). Allocates nothing when `out` has capacity.
+pub fn encode_response_lower<'f>(
+    status: u16,
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    out: &mut Vec<u8>,
+) {
+    let mut status_buf = [0u8; 5];
+    let status_bytes = format_status(status, &mut status_buf);
+    write_headers_in_place(out, |buf| {
+        qpack::encode(
+            std::iter::once((&b":status"[..], status_bytes)).chain(
+                fields
+                    .into_iter()
+                    .filter(|(name, _)| {
+                        debug_assert!(
+                            !name.iter().any(u8::is_ascii_uppercase),
+                            "encode_response_lower requires lowercase ASCII field names"
+                        );
+                        !connection_specific_lower(name)
+                    })
+                    .map(|(n, v)| -> (&[u8], &[u8]) { (n, v) }),
+            ),
+            buf,
+        );
+    });
 }
 
 /// A trailing HEADERS frame (no pseudo-header fields).
@@ -800,19 +950,47 @@ pub fn encode_trailers<'f>(
     fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
     out: &mut Vec<u8>,
 ) {
-    let lower: Vec<(Vec<u8>, &[u8])> = fields
-        .into_iter()
-        .filter(|(n, _)| !connection_specific(n))
-        .map(|(n, v)| (n.to_ascii_lowercase(), v))
-        .collect();
-    let mut section = Vec::new();
-    qpack::encode(lower.iter().map(|(n, v)| (n.as_slice(), *v)), &mut section);
-    frame::write_headers(out, &section);
+    let mut lower_buf = Vec::new();
+    let mut entries = Vec::new();
+    collect_lowercased(fields, &mut lower_buf, &mut entries);
+    write_headers_in_place(out, |buf| {
+        qpack::encode(
+            entries.iter().map(|(n, v)| (n.resolve(&lower_buf), *v)),
+            buf,
+        );
+    });
+}
+
+/// Like [`encode_trailers`], when every field name in `fields` is already
+/// lowercase ASCII. Allocates nothing when `out` has capacity.
+pub fn encode_trailers_lower<'f>(
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    out: &mut Vec<u8>,
+) {
+    write_headers_in_place(out, |buf| {
+        qpack::encode(
+            fields.into_iter().filter(|(name, _)| {
+                debug_assert!(
+                    !name.iter().any(u8::is_ascii_uppercase),
+                    "encode_trailers_lower requires lowercase ASCII field names"
+                );
+                !connection_specific_lower(name)
+            }),
+            buf,
+        );
+    });
+}
+
+/// Encodes the 2 to 9 byte header of a DATA frame carrying `len` bytes into
+/// `buf` without allocating.
+pub fn data_header_bytes(len: usize, buf: &mut [u8; 9]) -> &[u8] {
+    short_frame_header(kind::DATA, len, buf)
 }
 
 /// The header of a DATA frame carrying `len` bytes.
 pub fn data_header(len: usize, out: &mut Vec<u8>) {
-    frame::write_header(out, kind::DATA, len);
+    let mut hdr = [0u8; 9];
+    out.extend_from_slice(data_header_bytes(len, &mut hdr));
 }
 
 #[cfg(test)]

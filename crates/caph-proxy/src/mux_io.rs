@@ -24,7 +24,7 @@ use tokio::{
     sync::futures::OwnedNotified,
 };
 
-use crate::mux::{Command, MuxBody, QUEUE_LIMIT};
+use crate::mux::{Command, MuxBody, PackedFields, PayloadChunk, QUEUE_LIMIT};
 
 pub(crate) struct MuxIo<'a> {
     body: &'a mut MuxBody,
@@ -127,7 +127,7 @@ impl AsyncWrite for MuxIo<'_> {
                 shared.queued.fetch_add(data.len(), Ordering::AcqRel);
                 let sent = this.body.commands.send(Command::Data {
                     stream: this.body.id,
-                    data: data.to_vec(),
+                    data: PayloadChunk::from_slice(data),
                 });
                 return Poll::Ready(match sent {
                     Ok(()) => Ok(data.len()),
@@ -158,7 +158,7 @@ impl AsyncWrite for MuxIo<'_> {
             this.ended = true;
             let _ = this.body.commands.send(Command::End {
                 stream: this.body.id,
-                trailers: Vec::new(),
+                trailers: PackedFields::new(),
             });
         }
         Poll::Ready(Ok(()))

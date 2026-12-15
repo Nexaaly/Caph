@@ -19,13 +19,12 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpSocket},
     sync::watch,
-    task::JoinHandle,
 };
 
 use crate::{
     runtime::Shared,
     server::accept_on,
-    supervise::{LOOP_BUDGET, supervise},
+    supervise::{LOOP_BUDGET, Supervised, supervise_stoppable},
     workers::Workers,
 };
 
@@ -77,8 +76,8 @@ struct Active {
     /// One per worker, or one without workers.
     listeners: Vec<Arc<TcpListener>>,
     stop: watch::Sender<bool>,
-    tcp: Vec<JoinHandle<()>>,
-    quic: Option<JoinHandle<()>>,
+    tcp: Vec<Supervised>,
+    quic: Option<Supervised>,
     udp: Option<Arc<tokio::net::UdpSocket>>,
     quic_handover: watch::Sender<bool>,
 }
@@ -214,16 +213,20 @@ impl Listeners {
                     self.active.insert(port, active);
                     continue;
                 }
-                Some(active) => {
-                    // Mode switch: stop the old loop and let it return before
-                    // the new one accepts on the same socket, so no connection
-                    // is served in the old mode.
+                Some(mut active) => {
+                    // Mode switch: stop the old loops and let them return before
+                    // the new ones accept on the same socket, so no connection
+                    // is served in the old mode and UDP is free before any TLS
+                    // return.
                     active.stop.send_replace(true);
-                    if active.quic.is_some() {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    if let Some(quic) = active.quic.take() {
                         shared.set_alt_svc(port, None);
+                        await_stop(quic, deadline).await;
                     }
+                    drop(active.udp.take());
                     for tcp in active.tcp {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), tcp).await;
+                        await_stop(tcp, deadline).await;
                     }
                     active.listeners
                 }
@@ -327,9 +330,9 @@ impl Listeners {
                 let mut sockets = Vec::with_capacity(inherited.workers);
                 for (index, fd) in slots.into_iter().enumerate() {
                     let _runtime = workers.handles().nth(index).expect("worker index").enter();
-                    sockets.push(Arc::new(TcpListener::from_std(
-                        std::net::TcpListener::from(fd.expect("validated socket set")),
-                    )?));
+                    let socket = std::net::TcpListener::from(fd.expect("validated socket set"));
+                    socket.set_nonblocking(true)?;
+                    sockets.push(Arc::new(TcpListener::from_std(socket)?));
                 }
                 sockets
             } else {
@@ -337,7 +340,10 @@ impl Listeners {
             };
             let udp_socket = if listener.tls {
                 udp.remove(&port)
-                    .map(tokio::net::UdpSocket::from_std)
+                    .map(|socket| {
+                        socket.set_nonblocking(true)?;
+                        tokio::net::UdpSocket::from_std(socket)
+                    })
                     .transpose()?
             } else {
                 None
@@ -380,10 +386,10 @@ impl Listeners {
         }
         for (_, mut port) in active {
             if let Some(quic) = port.quic.take() {
-                await_handover_stop(quic, deadline).await;
+                await_stop(quic, deadline).await;
             }
             for tcp in port.tcp {
-                await_handover_stop(tcp, deadline).await;
+                await_stop(tcp, deadline).await;
             }
         }
     }
@@ -435,7 +441,7 @@ impl Listeners {
                     let (shared, stopped) = (Arc::clone(shared), stopped.clone());
                     let gate = self.quic_gate.clone();
                     let handover = quic_handover_rx.clone();
-                    Some(supervise(
+                    Some(supervise_stoppable(
                         format!("http3 :{port}"),
                         LOOP_BUDGET,
                         move |beat| {
@@ -493,7 +499,7 @@ impl Listeners {
                     .as_ref()
                     .and_then(|workers| workers.handles().nth(i))
                     .map(|handle| handle.enter());
-                supervise(name, LOOP_BUDGET, move |beat| {
+                supervise_stoppable(name, LOOP_BUDGET, move |beat| {
                     accept_on(
                         Arc::clone(&shared),
                         Arc::clone(&listener),
@@ -527,15 +533,17 @@ impl Listeners {
     }
 }
 
-async fn await_handover_stop(mut task: JoinHandle<()>, deadline: Instant) {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if tokio::time::timeout(remaining, &mut task).await.is_err() {
-        // A supervisor may be sleeping in crash backoff. Its inner loop has
-        // already received the stop signal; abort the outer supervisor so it
-        // cannot start another one after the child activates.
-        task.abort();
-        let _ = task.await;
+impl Drop for Listeners {
+    fn drop(&mut self) {
+        self.stop_all();
     }
+}
+
+async fn await_stop(task: Supervised, deadline: Instant) {
+    // A supervisor may be sleeping in crash backoff or draining. Cancelling
+    // through `Supervised` aborts AND awaits the inner task before returning,
+    // guaranteeing bound sockets are released before mode switch or handover.
+    task.await_or_cancel(deadline).await;
 }
 
 /// Operator-facing reason for a failed bind.
@@ -557,7 +565,17 @@ fn bind_quic(port: u16) -> io::Result<tokio::net::UdpSocket> {
 
 #[cfg(test)]
 mod tests {
-    use super::match_ports;
+    use std::{
+        net::TcpListener as StdListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use super::{Listeners, await_stop, bind, match_ports};
+    use crate::{runtime::Shared, supervise::supervise_stoppable_with};
 
     #[test]
     fn inherited_ports_can_be_retained_added_or_dropped() {
@@ -574,5 +592,84 @@ mod tests {
         assert!(match_ports(2, &[(80, 0), (80, 0)], &[], &[80]).is_err());
         assert!(match_ports(1, &[(80, 0)], &[443], &[80]).is_err());
         assert!(match_ports(1, &[(80, 0)], &[80, 80], &[80]).is_err());
+    }
+
+    #[test]
+    fn dropping_listeners_stops_accept_loops_and_releases_port() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = StdListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let config = caph_config::load_str(
+                "Caphfile",
+                &format!("http://localhost:{port} {{\n  respond \"ok\"\n}}\n"),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(config).unwrap();
+            let mut listeners = Listeners::default();
+            listeners.reconcile(&shared).await.unwrap();
+            // Dropping `listeners` without calling `stop_all()` must signal
+            // the accept loops to exit and release the bound socket.
+            drop(listeners);
+            let mut freed = false;
+            for _ in 0..50 {
+                if bind(port).is_ok() {
+                    freed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(freed, "dropping Listeners must release port {port}");
+        });
+    }
+
+    #[test]
+    fn await_stop_aborts_timed_out_supervisor_and_inner_task() {
+        struct FlagOnDrop(Arc<AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&dropped);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+            const SLOW: &[Duration] = &[Duration::from_secs(60)];
+            let handle = supervise_stoppable_with(
+                "test await_stop",
+                Duration::from_secs(60),
+                SLOW,
+                move |_| {
+                    let flag = Arc::clone(&flag);
+                    let started_tx = Arc::clone(&started_tx);
+                    async move {
+                        let _guard = FlagOnDrop(flag);
+                        if let Some(tx) = started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                },
+            );
+            started_rx.await.unwrap();
+            await_stop(handle, Instant::now() + Duration::from_millis(20)).await;
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "timed-out await_stop must have finished dropping the inner task before returning"
+            );
+        });
     }
 }

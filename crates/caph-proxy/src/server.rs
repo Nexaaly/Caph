@@ -25,7 +25,7 @@ use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
     admission::Admitted,
-    conn::{Client, HeadRead, Quiet, Stream, host_without_port},
+    conn::{Client, HeadRead, Quiet, Stream, deadline_after, host_without_port},
     downstream::{ConnInfo, Downstream},
     files,
     forward::{self, Outcome, Request},
@@ -33,6 +33,29 @@ use crate::{
     runtime::{Runtime, Shared},
     supervise::TICK,
 };
+
+/// Bounds graceful close and error-rejection writes so a stalled peer cannot
+/// pin tasks, admission slots, or shutdown drain until TCP RTO
+/// (RFC 8446 section 6.1).
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// RAII counter for `Shared::connections`: increments on accept/spawn (closing
+/// the accept-to-TLS-handshake drain window) and decrements on drop, including
+/// on task unwind or parked-registry teardown.
+pub(crate) struct ConnGuard(Arc<Shared>);
+
+impl ConnGuard {
+    pub(crate) fn new(shared: Arc<Shared>) -> ConnGuard {
+        shared.connections.fetch_add(1, Ordering::Relaxed);
+        ConnGuard(shared)
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Serves connections from an already bound listener until `stop` fires.
 /// Public so tests and future socket activation can supply the listener.
@@ -98,14 +121,18 @@ pub async fn accept_on(
                 };
                 let _ = stream.set_nodelay(true);
                 let shared = Arc::clone(&shared);
-                // The guard lives as long as the connection's task.
+                let conn = ConnGuard::new(Arc::clone(&shared));
+                // Both guards live across handshake, active serving, and idle
+                // parking so neither admission nor shutdown drain leaks.
                 if tls {
                     tokio::spawn(async move {
                         let _admitted = admitted;
-                        handshake_then_serve(shared, stream, peer, port).await;
+                        handshake_then_serve(shared, stream, peer, port, conn).await;
                     });
                 } else {
-                    tokio::spawn(serve_plain(shared, stream, peer, port, admitted, None));
+                    tokio::spawn(serve_plain(
+                        shared, stream, peer, port, admitted, conn, None,
+                    ));
                 }
             }
             Either::Left(Err(e)) => {
@@ -138,11 +165,9 @@ pub(crate) async fn serve_plain(
     peer: SocketAddr,
     port: u16,
     admitted: Admitted,
+    conn: ConnGuard,
     resumed: Option<Resumed>,
 ) {
-    if resumed.is_none() {
-        shared.connections.fetch_add(1, Ordering::Relaxed);
-    }
     let cold = resumed.as_ref().is_some_and(|r| r.cold);
     let (mut stream, park) = serve_plain_active(&shared, stream, peer, port, resumed).await;
     // Active request bursts keep their promised next request. Once genuinely
@@ -153,11 +178,13 @@ pub(crate) async fn serve_plain(
             cold,
             warm,
         };
-        crate::idle::park(stream, shared, peer, port, admitted, park);
+        crate::idle::park(stream, shared, peer, port, admitted, conn, park);
         return;
     }
-    let _ = shutdown(&mut stream).await;
-    shared.connections.fetch_sub(1, Ordering::Relaxed);
+    // RFC 8446 section 6.1: bound close so a stalled peer cannot hold slots.
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown(&mut stream)).await;
+    drop(conn);
+    drop(admitted);
 }
 
 fn plain_burst_window() -> Duration {
@@ -316,8 +343,8 @@ async fn serve_plain_active(
         idle_deadline = client.buf.is_empty().then(|| {
             let window = timeouts.idle.min(quiet_window(gap));
             (
-                now + timeouts.idle,
-                (!window.is_zero()).then(|| now + window),
+                deadline_after(now, timeouts.idle),
+                (!window.is_zero()).then(|| deadline_after(now, window)),
             )
         });
     };
@@ -331,6 +358,7 @@ async fn handshake_then_serve(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     port: u16,
+    conn: ConnGuard,
 ) {
     let limit = shared.current().config.global.timeouts.read_header;
     match tokio::time::timeout(limit, caph_tls::accept(stream, Arc::clone(&shared.tls))).await {
@@ -340,9 +368,9 @@ async fn handshake_then_serve(
             if tls.alpn_protocol() == Some(b"h2") {
                 let mut info = ConnInfo::new(peer, port, true, sni);
                 info.alt_svc = shared.alt_svc(port);
-                crate::h2::serve(shared, tls, info).await;
+                crate::h2::serve(shared, tls, info, conn).await;
             } else {
-                serve_connection(shared, tls, peer, port, true, sni).await;
+                serve_connection_guarded(shared, tls, peer, port, true, sni, conn).await;
             }
         }
         // Counted by kind (a client rejecting our certificate shows up as
@@ -362,15 +390,16 @@ async fn handshake_then_serve(
     }
 }
 
-/// Resolves once the flag is true. Unlike `watch::Receiver::wait_for` it holds
-/// no lock guard across an await, so the caller's future stays `Send`.
+/// Resolves once the flag is true, or when its sender drops. Unlike
+/// `watch::Receiver::wait_for` it holds no lock guard across an await, so the
+/// caller's future stays `Send`.
 async fn until_set(flag: &mut watch::Receiver<bool>) {
     loop {
         if *flag.borrow_and_update() {
             return;
         }
         if flag.changed().await.is_err() {
-            std::future::pending::<()>().await;
+            return;
         }
     }
 }
@@ -386,7 +415,34 @@ pub async fn serve_connection<S: Stream>(
     tls: bool,
     sni: Option<String>,
 ) {
-    shared.connections.fetch_add(1, Ordering::Relaxed);
+    let conn = ConnGuard::new(Arc::clone(&shared));
+    serve_connection_guarded(shared, stream, peer, port, tls, sni, conn).await;
+}
+
+async fn serve_connection_guarded<S: Stream>(
+    shared: Arc<Shared>,
+    stream: S,
+    peer: SocketAddr,
+    port: u16,
+    tls: bool,
+    sni: Option<String>,
+    conn: ConnGuard,
+) {
+    serve_connection_with_shutdown(shared, stream, peer, port, tls, sni, conn, SHUTDOWN_TIMEOUT)
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_connection_with_shutdown<S: Stream>(
+    shared: Arc<Shared>,
+    stream: S,
+    peer: SocketAddr,
+    port: u16,
+    tls: bool,
+    sni: Option<String>,
+    _conn: ConnGuard,
+    shutdown_limit: Duration,
+) {
     let mut info = ConnInfo::new(peer, port, tls, sni);
     if tls {
         info.alt_svc = shared.alt_svc(port);
@@ -404,7 +460,7 @@ pub async fn serve_connection<S: Stream>(
             HeadRead::Park => unreachable!("TLS does not park"),
             HeadRead::Closed => break,
             HeadRead::Timeout => {
-                reject(&mut client, 408).await;
+                reject_within(&mut client, 408, shutdown_limit).await;
                 break;
             }
             HeadRead::Invalid(e) => {
@@ -415,7 +471,7 @@ pub async fn serve_connection<S: Stream>(
                     &format!("from {}", client.info.remote),
                     None,
                 );
-                reject(&mut client, e.status).await;
+                reject_within(&mut client, e.status, shutdown_limit).await;
                 break;
             }
         }
@@ -433,12 +489,16 @@ pub async fn serve_connection<S: Stream>(
             break;
         }
     }
-    let _ = shutdown(&mut client.stream).await;
-    shared.connections.fetch_sub(1, Ordering::Relaxed);
+    // RFC 8446 section 6.1: bound close_notify so a stalled peer cannot hold slots.
+    let _ = tokio::time::timeout(shutdown_limit, shutdown(&mut client.stream)).await;
 }
 
 /// Answers a request we could not even parse, then the connection closes.
 async fn reject<S: Stream>(client: &mut Client<S>, status: u16) {
+    reject_within(client, status, SHUTDOWN_TIMEOUT).await;
+}
+
+async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Duration) {
     let vars = RequestVars {
         path: "/",
         query: None,
@@ -446,7 +506,11 @@ async fn reject<S: Stream>(client: &mut Client<S>, status: u16) {
         scheme: client.info.scheme(),
         remote_host: "",
     };
-    let _ = local::send(client, &Local::error(status, None), &[], &vars, false).await;
+    let _ = tokio::time::timeout(
+        limit,
+        local::send(client, &Local::error(status, None), &[], &vars, false),
+    )
+    .await;
 }
 
 /// Routes one request and runs its handler, whatever protocol it came on.
@@ -698,6 +762,9 @@ pub fn log_access<D: Downstream>(
     outcome: &Outcome,
     started: Instant,
 ) {
+    if !caph_obs::log::access_enabled() {
+        return;
+    }
     let host = client
         .head()
         .host()
@@ -714,11 +781,13 @@ pub fn log_access<D: Downstream>(
             .header(name)
             .and_then(|v| std::str::from_utf8(v).ok())
     };
+    let target = String::from_utf8_lossy(client.head().target());
+    let path = caph_obs::log::redact_query(&target);
     caph_obs::log::access(&caph_obs::log::Access {
         remote: &client.info().remote,
         method: client.head().method(),
         host: &host,
-        path: &caph_obs::log::redact_query(&String::from_utf8_lossy(client.head().target())),
+        path: &path,
         protocol: client.protocol().as_str(),
         user_agent: text(b"user-agent"),
         referer: text(b"referer").and_then(caph_obs::log::referer_origin),
@@ -732,8 +801,32 @@ pub fn log_access<D: Downstream>(
 
 #[cfg(test)]
 mod tests {
-    use super::{STEADY_GAP, plain_burst_window, quiet_window};
-    use std::time::Duration;
+    use std::{
+        io,
+        pin::Pin,
+        sync::{Arc, atomic::Ordering},
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use caph_http::io::ReadReady;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::{
+        ConnGuard, SHUTDOWN_TIMEOUT, STEADY_GAP, accept_loop, plain_burst_window, quiet_window,
+        serve_connection, serve_connection_with_shutdown, until_set,
+    };
+    use crate::{conn::Stream, runtime::Shared};
+
+    fn test_shared() -> Arc<Shared> {
+        let config = caph_config::load_str(
+            "Caphfile",
+            "{\n  access_log off\n}\nhttp://localhost:8080 {\n  respond \"ok\"\n}\n",
+            &|_| None,
+        )
+        .unwrap();
+        Shared::new(config).unwrap()
+    }
 
     #[test]
     fn a_steady_rhythm_stays_active_and_a_slow_one_parks_at_once() {
@@ -757,5 +850,225 @@ mod tests {
             Duration::ZERO,
             "slower rhythms park at once"
         );
+    }
+
+    struct PanickingStream;
+    impl ReadReady for PanickingStream {
+        fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncRead for PanickingStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            panic!("simulated h1 task unwind");
+        }
+    }
+    impl AsyncWrite for PanickingStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl Stream for PanickingStream {}
+
+    #[test]
+    fn h1_connection_count_decrements_on_task_unwind() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let peer = "127.0.0.1:4321".parse().unwrap();
+            let handle = tokio::spawn(serve_connection(
+                Arc::clone(&shared),
+                PanickingStream,
+                peer,
+                8080,
+                false,
+                None,
+            ));
+            let err = handle.await.unwrap_err();
+            assert!(err.is_panic());
+            assert_eq!(
+                shared.connections.load(Ordering::Relaxed),
+                0,
+                "ConnGuard must decrement connections on unwind"
+            );
+        });
+    }
+
+    /// Serves optional incoming bytes then EOF, while stalling writes and
+    /// shutdown forever (simulating a zero TCP receive window).
+    struct StalledWriteStream {
+        incoming: &'static [u8],
+    }
+    impl ReadReady for StalledWriteStream {
+        fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncRead for StalledWriteStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.incoming.is_empty() {
+                let n = self.incoming.len().min(buf.remaining());
+                buf.put_slice(&self.incoming[..n]);
+                self.incoming = &self.incoming[n..];
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for StalledWriteStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+    impl Stream for StalledWriteStream {}
+
+    #[test]
+    fn stalled_shutdown_and_reject_writes_are_bounded() {
+        assert_eq!(SHUTDOWN_TIMEOUT, Duration::from_secs(5));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let peer = "127.0.0.1:4321".parse().unwrap();
+            let bound = Duration::from_millis(80);
+
+            // Immediate EOF -> bounded shutdown().
+            let t0 = std::time::Instant::now();
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                StalledWriteStream { incoming: b"" },
+                peer,
+                8080,
+                true,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                bound,
+            )
+            .await;
+            assert!(
+                t0.elapsed() >= Duration::from_millis(70) && t0.elapsed() < Duration::from_secs(1),
+                "expected ~80 ms shutdown timeout, got {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+
+            // Malformed request -> bounded reject(400) + bounded shutdown().
+            let t1 = std::time::Instant::now();
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                StalledWriteStream {
+                    incoming: b"BAD REQUEST\r\n\r\n",
+                },
+                peer,
+                8080,
+                true,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                bound,
+            )
+            .await;
+            assert!(
+                t1.elapsed() >= Duration::from_millis(140) && t1.elapsed() < Duration::from_secs(1),
+                "expected ~160 ms reject + shutdown timeout, got {:?}",
+                t1.elapsed()
+            );
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn until_set_returns_when_sender_drops() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = tokio::sync::watch::channel(false);
+            drop(tx);
+            tokio::time::timeout(Duration::from_millis(100), until_set(&mut rx))
+                .await
+                .expect("until_set must return cleanly when sender drops");
+        });
+    }
+
+    #[test]
+    fn accept_loop_counts_connection_during_tls_handshake_and_releases_on_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let accept = tokio::spawn(accept_loop(
+                Arc::clone(&shared),
+                listener,
+                8443,
+                true,
+                stopped,
+            ));
+            // Connect without sending a ClientHello: handshake stays in flight.
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            for _ in 0..50 {
+                if shared.connections.load(Ordering::Relaxed) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                shared.connections.load(Ordering::Relaxed),
+                1,
+                "connection must be counted before TLS handshake completes"
+            );
+            drop(client);
+            for _ in 0..50 {
+                if shared.connections.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+            // Dropping `stop` exits `accept_loop` via `until_set`.
+            drop(stop);
+            tokio::time::timeout(Duration::from_secs(1), accept)
+                .await
+                .expect("accept_loop exits when stop sender drops")
+                .unwrap();
+        });
     }
 }

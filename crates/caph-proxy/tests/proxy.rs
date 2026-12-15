@@ -17,9 +17,20 @@ use caph_http::{
 };
 use caph_proxy::{Shared, accept_loop};
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpSocket, TcpStream},
     sync::watch,
 };
+
+/// Reserves a loopback address that immediately refuses every TCP connection
+/// until the returned socket drops. Keeping the socket bound (without calling
+/// `listen`) on `127.0.0.2` eliminates the bind-and-drop TOCTOU race with
+/// parallel `127.0.0.1:0` tests.
+fn dead_upstream() -> (SocketAddr, TcpSocket) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    (addr, socket)
+}
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
@@ -505,13 +516,8 @@ fn local_handlers_and_unknown_hosts() {
 #[test]
 fn dead_upstreams_get_502_with_proxy_status() {
     block_on(async {
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let (addr, _) = proxy(&format!(
-            "http://app.test:8080 {{\n  proxy 127.0.0.1:{port}\n}}\n"
-        ))
-        .await;
+        let (dead, _dead_guard) = dead_upstream();
+        let (addr, _) = proxy(&format!("http://app.test:8080 {{\n  proxy {dead}\n}}\n")).await;
         let reply = exchange(addr, b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n").await;
         assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
         assert!(
@@ -525,11 +531,9 @@ fn dead_upstreams_get_502_with_proxy_status() {
 fn retries_other_upstreams_when_one_is_down() {
     block_on(async {
         let up = upstream(Arc::new(|_| ok("alive"))).await;
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead = closed.local_addr().unwrap().port();
-        drop(closed);
+        let (dead, _dead_guard) = dead_upstream();
         let caphfile = format!(
-            "http://app.test:8080 {{\n  proxy 127.0.0.1:{dead} 127.0.0.1:{} {{\n    balance first\n    retry 1\n  }}\n}}\n",
+            "http://app.test:8080 {{\n  proxy {dead} 127.0.0.1:{} {{\n    balance first\n    retry 1\n  }}\n}}\n",
             up.addr.port()
         );
         let (addr, _) = proxy(&caphfile).await;
@@ -799,12 +803,10 @@ fn a_dead_upstream_costs_no_request_by_default() {
     // and least_conn must not keep choosing the upstream that refuses fastest.
     block_on(async {
         let up = upstream(Arc::new(|_| ok("alive"))).await;
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead = closed.local_addr().unwrap().port();
-        drop(closed);
+        let (dead, _dead_guard) = dead_upstream();
         for balance in ["round_robin", "least_conn", "random", "first"] {
             let caphfile = format!(
-                "http://app.test:8080 {{\n  proxy 127.0.0.1:{dead} 127.0.0.1:{} {{\n    balance {balance}\n  }}\n}}\n",
+                "http://app.test:8080 {{\n  proxy {dead} 127.0.0.1:{} {{\n    balance {balance}\n  }}\n}}\n",
                 up.addr.port()
             );
             let (addr, _) = proxy(&caphfile).await;

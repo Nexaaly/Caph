@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use caph_config::ServerTimeouts;
 use caph_http::{
-    buf::RecvBuf,
+    buf::{RecvBuf, Scratch},
     h1::{Decoder, Framing, HeadError, Limits, RequestHead, Version, write},
     io::{ReadReady, copy_bidirectional, read_ready, write_all},
 };
@@ -40,8 +40,22 @@ impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnect
 /// Request bodies we answer without reading are drained up to this size so
 /// the connection can be reused; larger ones close the connection instead.
 const DRAIN_LIMIT: u64 = 64 * 1024;
+/// Cumulative time limit for draining an unread request body (RFC 9112 section 9.6).
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Body bytes that go out in the same write as a still-buffered head.
 const COALESCE_LIMIT: usize = 64 * 1024;
+/// Initial and retained capacity for `Client::out` so idle TLS connections do
+/// not keep 64–128 KiB after coalescing a large response.
+const OUT_INIT_CAP: usize = 1024;
+const OUT_MAX_CAP: usize = 4096;
+
+/// Adds `timeout` to `now` without panicking on extreme durations.
+pub(crate) fn deadline_after(now: Instant, timeout: Duration) -> Instant {
+    const MAX_SPAN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    now.checked_add(timeout)
+        .or_else(|| now.checked_add(MAX_SPAN))
+        .unwrap_or(now)
+}
 
 pub struct Client<S> {
     pub stream: S,
@@ -52,7 +66,7 @@ pub struct Client<S> {
     pub info: ConnInfo,
     /// The current request's body decoder.
     body: Decoder,
-    body_pending: usize,
+    body_chunk: Option<Scratch>,
     body_eof: bool,
     continue_sent: bool,
     /// Framing of the response being written.
@@ -137,14 +151,21 @@ impl<S: Stream> Client<S> {
             stream,
             buf: RecvBuf::default(),
             head: RequestHead::new(),
-            out: Vec::with_capacity(1024),
+            out: Vec::with_capacity(OUT_INIT_CAP),
             info,
             body: Decoder::new(Framing::None),
-            body_pending: 0,
+            body_chunk: None,
             body_eof: false,
             continue_sent: false,
             framing_out: H1Framing::None,
             head_pending: false,
+        }
+    }
+
+    fn trim_out(&mut self) {
+        self.out.clear();
+        if self.out.capacity() > OUT_MAX_CAP {
+            self.out.shrink_to(OUT_INIT_CAP);
         }
     }
 
@@ -156,7 +177,7 @@ impl<S: Stream> Client<S> {
             Ok(Some(consumed)) => {
                 self.buf.consume(consumed);
                 self.body = Decoder::new(self.head.framing());
-                self.body_pending = 0;
+                self.body_chunk = None;
                 self.body_eof = false;
                 self.continue_sent = false;
                 self.head_pending = false;
@@ -206,13 +227,13 @@ impl<S: Stream> Client<S> {
         idle_until: Option<Instant>,
     ) -> HeadRead {
         let mut deadline: Option<Instant> =
-            (!self.buf.is_empty()).then(|| Instant::now() + timeouts.read_header);
+            (!self.buf.is_empty()).then(|| deadline_after(Instant::now(), timeouts.read_header));
         loop {
             match self.head.parse(self.buf.as_slice(), limits) {
                 Ok(Some(consumed)) => {
                     self.buf.consume(consumed);
                     self.body = Decoder::new(self.head.framing());
-                    self.body_pending = 0;
+                    self.body_chunk = None;
                     self.body_eof = false;
                     self.continue_sent = false;
                     self.head_pending = false;
@@ -230,6 +251,8 @@ impl<S: Stream> Client<S> {
                 && let Some(quiet) = park_after.as_mut()
             {
                 self.buf.release();
+                self.body_chunk = None;
+                self.trim_out();
                 // One boundary and one timer cover readiness and the first
                 // read; neither restarts it. Readiness can be spurious, so a
                 // read still pending at the boundary consumed nothing: park.
@@ -257,7 +280,9 @@ impl<S: Stream> Client<S> {
                 };
                 match read {
                     Ok(Ok(0)) | Ok(Err(_)) => return HeadRead::Closed,
-                    Ok(Ok(_)) => deadline = Some(Instant::now() + timeouts.read_header),
+                    Ok(Ok(_)) => {
+                        deadline = Some(deadline_after(Instant::now(), timeouts.read_header));
+                    }
                     Err(()) => return HeadRead::Park,
                 }
                 continue;
@@ -268,6 +293,8 @@ impl<S: Stream> Client<S> {
                 // idle limit covers the wait and the read together.
                 let idle_since = Instant::now();
                 self.buf.release();
+                self.body_chunk = None;
+                self.trim_out();
                 match tokio::time::timeout(wait, read_ready(&mut self.stream)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => return HeadRead::Closed,
@@ -275,14 +302,18 @@ impl<S: Stream> Client<S> {
                 let left = wait.saturating_sub(idle_since.elapsed());
                 match tokio::time::timeout(left, self.buf.read_from(&mut self.stream)).await {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return HeadRead::Closed,
-                    Ok(Ok(_)) => deadline = Some(Instant::now() + timeouts.read_header),
+                    Ok(Ok(_)) => {
+                        deadline = Some(deadline_after(Instant::now(), timeouts.read_header));
+                    }
                 }
                 continue;
             }
             match tokio::time::timeout(wait, self.buf.read_from(&mut self.stream)).await {
                 Ok(Ok(0)) | Ok(Err(_)) => return HeadRead::Closed,
                 Ok(Ok(_)) => {
-                    deadline.get_or_insert_with(|| Instant::now() + timeouts.read_header);
+                    deadline.get_or_insert_with(|| {
+                        deadline_after(Instant::now(), timeouts.read_header)
+                    });
                 }
                 Err(_) if deadline.is_some() => return HeadRead::Timeout,
                 Err(_) => return HeadRead::Closed,
@@ -297,6 +328,40 @@ impl<S: Stream> Client<S> {
         }
         Ok(())
     }
+
+    async fn discard_body_within(&mut self, limit: Duration) -> bool {
+        if self.body.is_done() {
+            return true;
+        }
+        // A client waiting for 100-continue has not sent its body; do not wait for it.
+        if self.head.expect_continue() && !self.continue_sent {
+            return false;
+        }
+        // RFC 9112 section 9.6: bound body draining with one cumulative
+        // deadline so a trickle sender cannot pin the connection.
+        let deadline = deadline_after(Instant::now(), limit);
+        let mut seen = 0u64;
+        loop {
+            match self.try_next() {
+                Ok(Next::Data(data)) => {
+                    seen += data.len() as u64;
+                    if seen > DRAIN_LIMIT {
+                        return false;
+                    }
+                }
+                Ok(Next::End) => return true,
+                Ok(Next::Wait) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return false;
+                    };
+                    if left.is_zero() || self.fill(left).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
 }
 
 impl<S: Stream> BodySource for Client<S> {
@@ -304,7 +369,7 @@ impl<S: Stream> BodySource for Client<S> {
         h1_try_next(
             &mut self.buf,
             &mut self.body,
-            &mut self.body_pending,
+            &mut self.body_chunk,
             self.body_eof,
         )
     }
@@ -388,36 +453,15 @@ impl<S: Stream> Downstream for Client<S> {
         {
             self.continue_sent = true;
             write_all(&mut self.stream, b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            // RFC 9110 section 10.1.1: flush 100 Continue before waiting for
+            // the client's body so buffered streams (TLS) send it on the wire.
+            caph_http::io::flush(&mut self.stream).await?;
         }
         Ok(())
     }
 
     async fn discard_body(&mut self) -> bool {
-        if self.body.is_done() {
-            return true;
-        }
-        // A client waiting for 100-continue has not sent its body; do not wait for it.
-        if self.head.expect_continue() && !self.continue_sent {
-            return false;
-        }
-        let mut seen = 0u64;
-        loop {
-            match self.try_next() {
-                Ok(Next::Data(data)) => {
-                    seen += data.len() as u64;
-                    if seen > DRAIN_LIMIT {
-                        return false;
-                    }
-                }
-                Ok(Next::End) => return true,
-                Ok(Next::Wait) => {
-                    if self.fill(Duration::from_secs(5)).await.is_err() {
-                        return false;
-                    }
-                }
-                Err(_) => return false,
-            }
-        }
+        self.discard_body_within(DRAIN_TIMEOUT).await
     }
 
     async fn interim(&mut self, status: u16, fields: Fields<'_>) -> std::io::Result<()> {
@@ -428,7 +472,10 @@ impl<S: Stream> Downstream for Client<S> {
         write::status_line(&mut out, status, b"");
         fields(&mut Lines(&mut out));
         write::end_head(&mut out);
-        write_all(&mut self.stream, &out).await
+        write_all(&mut self.stream, &out).await?;
+        // RFC 8297 / 9110 section 15.2: interim responses must flush to the
+        // client before the proxy waits for the final upstream response head.
+        caph_http::io::flush(&mut self.stream).await
     }
 
     async fn start(
@@ -494,11 +541,37 @@ impl<S: Stream> Downstream for Client<S> {
         early_from_upstream: &[u8],
         idle: Duration,
     ) -> std::io::Result<Option<u64>> {
-        self.write_pending_head().await?;
-        // Bytes either side already sent past the heads belong to the tunnel.
-        write_all(&mut self.stream, early_from_upstream).await?;
+        let timed = |res: Result<std::io::Result<()>, tokio::time::error::Elapsed>| {
+            res.unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "tunnel write timed out",
+                ))
+            })
+        };
+        // Bytes either side already sent past the heads belong to the tunnel;
+        // flush both directions under `idle` so buffered streams (TLS) do not
+        // hold early frames when entering `copy_bidirectional`.
+        timed(
+            tokio::time::timeout(idle, async {
+                self.write_pending_head().await?;
+                if !early_from_upstream.is_empty() {
+                    write_all(&mut self.stream, early_from_upstream).await?;
+                }
+                caph_http::io::flush(&mut self.stream).await
+            })
+            .await,
+        )?;
         let early_client = self.buf.take_all();
-        write_all(upstream, &early_client).await?;
+        if !early_client.is_empty() {
+            timed(
+                tokio::time::timeout(idle, async {
+                    write_all(upstream, &early_client).await?;
+                    caph_http::io::flush(upstream).await
+                })
+                .await,
+            )?;
+        }
         let copied = copy_bidirectional(&mut self.stream, upstream, idle).await;
         Ok(Some(
             copied.map(|(_, to_client)| to_client).unwrap_or(0) + early_from_upstream.len() as u64,
@@ -542,9 +615,23 @@ mod deadline_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Client, HeadRead, host_without_port};
-    use crate::downstream::ConnInfo;
-    use caph_http::h1::{Framing, Limits};
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
+
+    use caph_config::ServerTimeouts;
+    use caph_http::{
+        buf::Scratch,
+        h1::{Framing, Limits},
+        io::ReadReady,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::{Client, HeadRead, OUT_MAX_CAP, Stream, host_without_port};
+    use crate::downstream::{BodyLength, BodySink, ConnInfo, Downstream, ResponseStart};
 
     #[test]
     fn buffered_heads_reset_body_state_resume_fragments_and_fail_closed() {
@@ -561,13 +648,13 @@ mod tests {
             let limits = Limits::default();
             let mut bytes = &b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ndataGET / HTTP/1.1\r\nHost:"[..];
             client.buf.read_from(&mut bytes).await.unwrap();
-            client.body_pending = 3;
+            client.body_chunk = Some(Scratch::take());
             client.body_eof = true;
             client.continue_sent = true;
             client.head_pending = true;
             assert!(matches!(client.try_buffered_head(&limits), Some(HeadRead::Ready)));
             assert_eq!(client.head.framing(), Framing::Length(4));
-            assert_eq!(client.body_pending, 0);
+            assert!(client.body_chunk.is_none());
             assert!(!client.body_eof && !client.continue_sent && !client.head_pending);
             assert!(client.buf.as_slice().starts_with(b"dataGET"));
             client.buf.consume(4);
@@ -612,5 +699,321 @@ mod tests {
         );
         assert_eq!(host_without_port(b"EXAMPLE.com.:80"), "example.com");
         assert_eq!(host_without_port(b"[::1]"), "::1");
+    }
+
+    /// Delivers 1 byte per interval to simulate a slow-trickle body sender.
+    struct TrickleStream {
+        remaining: usize,
+        interval: Duration,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl ReadReady for TrickleStream {
+        fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for TrickleStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            use std::future::Future;
+            if self.remaining == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let interval = self.interval;
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(interval)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.sleep = None;
+            self.remaining -= 1;
+            buf.put_slice(b"x");
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for TrickleStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for TrickleStream {}
+
+    /// Buffers writes until `poll_flush` completes (after one deferred Pending),
+    /// mimicking `TlsStream`'s write-vs-flush contract.
+    struct DeferredFlush {
+        buffered: Vec<u8>,
+        flushed: Vec<u8>,
+        defer_next_flush: bool,
+        flush_calls: usize,
+        stall_writes: bool,
+    }
+
+    impl DeferredFlush {
+        fn new() -> Self {
+            Self {
+                buffered: Vec::new(),
+                flushed: Vec::new(),
+                defer_next_flush: true,
+                flush_calls: 0,
+                stall_writes: false,
+            }
+        }
+    }
+
+    impl ReadReady for DeferredFlush {
+        fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncRead for DeferredFlush {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for DeferredFlush {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.stall_writes {
+                return Poll::Pending;
+            }
+            self.buffered.extend_from_slice(data);
+            self.defer_next_flush = true;
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stall_writes {
+                return Poll::Pending;
+            }
+            self.flush_calls += 1;
+            if self.defer_next_flush {
+                self.defer_next_flush = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let bytes = std::mem::take(&mut self.buffered);
+            self.flushed.extend_from_slice(&bytes);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Stream for DeferredFlush {}
+
+    fn test_info() -> ConnInfo {
+        ConnInfo::new("127.0.0.1:1234".parse().unwrap(), 8080, true, None)
+    }
+
+    #[test]
+    fn discard_body_enforces_one_cumulative_deadline_on_trickle_stream() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let stream = TrickleStream {
+                remaining: 100,
+                interval: Duration::from_millis(30),
+                sleep: None,
+            };
+            let mut client = Client::new(stream, test_info());
+            let mut req = &b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n"[..];
+            client.buf.read_from(&mut req).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            let started = Instant::now();
+            // Without a cumulative deadline, 100 * 30 ms = 3 s would succeed
+            // under a 150 ms per-read timeout; one cumulative deadline stops it.
+            assert!(!client.discard_body_within(Duration::from_millis(150)).await);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(140) && elapsed < Duration::from_millis(800),
+                "unexpected trickle drain duration: {elapsed:?}"
+            );
+            assert!(client.stream.remaining > 80);
+        });
+    }
+
+    #[test]
+    fn interim_103_and_continue_100_flush_before_returning() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            let mut req =
+                &b"PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"[..];
+            client.buf.read_from(&mut req).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+
+            client.continue_100().await.unwrap();
+            assert!(client.stream.buffered.is_empty(), "100 Continue must flush");
+            assert_eq!(client.stream.flushed, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+            client.stream.flushed.clear();
+            let fields = |sink: &mut dyn crate::downstream::FieldSink| {
+                sink.field(b"Link", b"</app.css>; rel=preload");
+            };
+            client.interim(103, &fields).await.unwrap();
+            assert!(client.stream.buffered.is_empty(), "103 Early Hints must flush");
+            assert_eq!(
+                client.stream.flushed,
+                b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n"
+            );
+            assert!(client.stream.flush_calls >= 4);
+        });
+    }
+
+    #[test]
+    fn tunnel_flushes_early_bytes_and_bounds_stalled_pre_relay_writes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            drop(peer); // immediate EOF once relay begins
+            let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
+
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            client
+                .start(
+                    &ResponseStart {
+                        status: 101,
+                        reason: b"Switching Protocols",
+                        length: BodyLength::None,
+                        bodiless_length: None,
+                        keep_alive: false,
+                        upgrade: Some(b"websocket"),
+                        flush: false,
+                    },
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            let copied = client
+                .tunnel(&mut upstream, b"EARLY_FRAME", Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(client.stream.buffered.is_empty());
+            assert!(client.stream.flushed.ends_with(b"EARLY_FRAME"));
+            assert_eq!(copied, Some(11));
+
+            // Stalled client write during pre-relay tunnel setup must time out.
+            let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
+            let mut stalled = DeferredFlush::new();
+            stalled.stall_writes = true;
+            let mut client = Client::new(stalled, test_info());
+            let err = client
+                .tunnel(&mut upstream, b"STALLED", Duration::from_millis(50))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    #[test]
+    fn out_buffer_reuses_mid_connection_and_shrinks_when_idle() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            let payload = vec![b'a'; 32 * 1024];
+            let start = ResponseStart {
+                status: 200,
+                reason: b"OK",
+                length: BodyLength::Known(payload.len() as u64),
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: None,
+                flush: false,
+            };
+            client.start(&start, &|_| {}).await.unwrap();
+            client.data(&payload).await.unwrap();
+            assert!(
+                client.out.capacity() >= payload.len(),
+                "mid-connection coalescing should keep capacity for keep-alive reuse"
+            );
+            assert!(client.stream.flushed.ends_with(&payload));
+            // Starting another response mid-connection reuses capacity without churn.
+            client.start(&start, &|_| {}).await.unwrap();
+            assert!(client.out.capacity() >= payload.len());
+            client.data(&payload).await.unwrap();
+            // Entering an idle wait between requests trims `out` back down.
+            let head = client
+                .read_head(&ServerTimeouts::default(), &Limits::default())
+                .await;
+            assert!(matches!(head, HeadRead::Closed));
+            assert!(
+                client.out.capacity() <= OUT_MAX_CAP,
+                "out buffer retained {} bytes while idle",
+                client.out.capacity()
+            );
+        });
+    }
+
+    #[test]
+    fn huge_timeouts_do_not_panic_when_building_deadlines() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            let mut req = &b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            client.buf.read_from(&mut req).await.unwrap();
+            let huge = ServerTimeouts {
+                read_header: Duration::MAX,
+                idle: Duration::MAX,
+                body_idle: Duration::MAX,
+                grace: Duration::MAX,
+            };
+            assert!(matches!(
+                client.read_head(&huge, &Limits::default()).await,
+                HeadRead::Ready
+            ));
+        });
     }
 }

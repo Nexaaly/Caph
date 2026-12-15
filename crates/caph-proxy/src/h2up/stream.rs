@@ -48,13 +48,21 @@ impl H2Stream {
     /// first, then the final one. `Err(None)` is the deadline.
     pub async fn head(&self, deadline: tokio::time::Instant) -> Result<Answer, Option<Ending>> {
         loop {
+            let expired = tokio::time::Instant::now() >= deadline;
             let notified = self.wake.ready.notified();
             let found = self.with(|slot| {
+                if let Some(head) = slot.head.take() {
+                    if !expired && let Some((status, fields)) = slot.interim.pop_front() {
+                        slot.head = Some(head);
+                        return Some(Ok(Answer::Interim(status, fields)));
+                    }
+                    return Some(Ok(Answer::Final(head)));
+                }
+                if expired {
+                    return Some(Err(None));
+                }
                 if let Some((status, fields)) = slot.interim.pop_front() {
                     return Some(Ok(Answer::Interim(status, fields)));
-                }
-                if let Some(head) = slot.head.take() {
-                    return Some(Ok(Answer::Final(head)));
                 }
                 slot.ending.map(|ending| Err(Some(ending)))
             });

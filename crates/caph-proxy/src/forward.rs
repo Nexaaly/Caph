@@ -75,9 +75,10 @@ pub async fn proxy<D: Downstream>(
     runtime: &ProxyRuntime,
     request: &Request<'_>,
 ) -> io::Result<Outcome> {
-    // A cancelled HTTP/2 or HTTP/3 request stops at once: dropping the
-    // exchange closes its upstream connection (never pooled mid-request)
-    // and frees the stream slot, instead of waiting out the upstream.
+    // A cancelled HTTP/2 or HTTP/3 request stops at once: polling cancellation
+    // on the left of `race` avoids dialing or cache lookup for streams already
+    // reset, and dropping the exchange closes its upstream connection (never
+    // pooled mid-request) and frees the stream slot.
     // Cancel safety: nothing of the exchange outlives it.
     let cancellation = d.cancellation();
     let outcome = match request.cache {
@@ -85,24 +86,24 @@ pub async fn proxy<D: Downstream>(
         // of routes without a cache.
         Some(cache) => {
             let cached = Box::pin(crate::cache::proxy(d, spec, runtime, request, cache));
-            race(cached, cancellation.wait()).await
+            race(cancellation.wait(), cached).await
         }
         None => {
             race(
-                exchange(d, spec, runtime, request, None),
                 cancellation.wait(),
+                exchange(d, spec, runtime, request, None),
             )
             .await
         }
     };
     match outcome {
-        Either::Left(outcome) => outcome,
-        Either::Right(()) => Ok(Outcome {
+        Either::Left(()) => Ok(Outcome {
             status: CLIENT_CLOSED_REQUEST,
             bytes_out: 0,
             keep_alive: false,
             upstream: None,
         }),
+        Either::Right(outcome) => outcome,
     }
 }
 
@@ -169,8 +170,8 @@ pub(crate) async fn exchange<D: Downstream>(
     loop {
         match send_request(d, &mut stream, &head, framing, request.body_idle).await {
             Ok(()) => {}
-            Err(SendFailure::HeadWrite) if reused && stale_retry => {
-                // The pooled connection was dead before anything was sent: safe to redo.
+            Err(SendFailure::HeadNotSent) if reused && stale_retry => {
+                // Plain socket failed on byte 0: nothing left the process.
                 stale_retry = false;
                 (stream, reused) = match redial(&upstream, spec).await {
                     Ok(s) => (s, false),
@@ -181,7 +182,20 @@ pub(crate) async fn exchange<D: Downstream>(
                 };
                 continue;
             }
-            Err(SendFailure::HeadWrite) => {
+            Err(SendFailure::HeadWrite) if reused && stale_retry && replayable => {
+                // RFC 9110 section 9.2.2: bytes may have reached the upstream,
+                // so only replayable requests may retry on a fresh connection.
+                stale_retry = false;
+                (stream, reused) = match redial(&upstream, spec).await {
+                    Ok(s) => (s, false),
+                    Err((status, error)) => {
+                        return fail_or_stale(d, request, spec, status, error, label, &mut hooks)
+                            .await;
+                    }
+                };
+                continue;
+            }
+            Err(SendFailure::HeadNotSent | SendFailure::HeadWrite) => {
                 gateway_failed(&upstream, "closed before the request");
                 let error = "connection_terminated";
                 return fail_or_stale(d, request, spec, 502, error, label, &mut hooks).await;
@@ -191,6 +205,17 @@ pub(crate) async fn exchange<D: Downstream>(
             Err(SendFailure::BodyWrite) => request_complete = false,
             Err(SendFailure::Client(status)) => {
                 return client_failed(d, request, status, label).await;
+            }
+            Err(SendFailure::ClientGone) => {
+                // Writing `100 Continue` failed or timed out: partial interim
+                // bytes may already be on the wire, so close without writing a
+                // second HTTP/1.1 response.
+                return Ok(Outcome {
+                    status: CLIENT_CLOSED_REQUEST,
+                    bytes_out: 0,
+                    keep_alive: false,
+                    upstream: label,
+                });
             }
         }
         match read_final_head(d, &mut stream, &mut up_buf, &mut response, spec, request).await {
@@ -224,11 +249,19 @@ pub(crate) async fn exchange<D: Downstream>(
                     }
                 };
             }
+            Err(ReadFailure::Client) => {
+                // Writing `103 Early Hints` failed or timed out: partial
+                // interim bytes may already be on the wire, so close without
+                // writing a second HTTP/1.1 response.
+                return Ok(Outcome {
+                    status: CLIENT_CLOSED_REQUEST,
+                    bytes_out: 0,
+                    keep_alive: false,
+                    upstream: label,
+                });
+            }
             Err(failure) => {
                 let (status, error) = failure.status();
-                if matches!(failure, ReadFailure::Client) {
-                    return fail(d, request, status, error, label).await;
-                }
                 gateway_failed(&upstream, error);
                 return fail_or_stale(d, request, spec, status, error, label, &mut hooks).await;
             }
@@ -342,13 +375,13 @@ pub(crate) async fn exchange<D: Downstream>(
                 request.vars,
             );
         };
-        d.start(&start, &write_fields).await?;
+        caph_http::io::timeout(spec.timeouts.idle, d.start(&start, &write_fields)).await??;
     } else {
         let write_fields = |sink: &mut dyn FieldSink| {
             let fields = response.headers().chain(cache_field());
             response_fields(sink, true, fields, hop, &rules, request.vars);
         };
-        d.start(&start, &write_fields).await?;
+        caph_http::io::timeout(spec.timeouts.idle, d.start(&start, &write_fields)).await??;
     }
 
     let upstream_length = match upstream_framing {
@@ -379,7 +412,11 @@ pub(crate) async fn exchange<D: Downstream>(
                 writer,
             );
             let pumped = if upstream_framing == Framing::None {
-                d.end(b"").await.map(|()| 0).map_err(PumpError::sink)
+                match tokio::time::timeout(spec.timeouts.idle, d.end(b"")).await {
+                    Ok(Ok(())) => Ok(0),
+                    Ok(Err(e)) => Err(PumpError::sink(e)),
+                    Err(_) => Err(PumpError::sink("write timed out")),
+                }
             } else {
                 pump(&mut source, d, spec.timeouts.idle, compressor.as_mut()).await
             };
@@ -587,7 +624,27 @@ pub(crate) async fn client_failed<D: Downstream>(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        net::SocketAddr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use tokio::{net::TcpListener, sync::mpsc};
+
     use super::*;
+    use crate::{
+        downstream::ConnInfo,
+        mux::{MuxStream, Shared as MuxShared},
+        runtime::Shared as Server,
+    };
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
 
     #[test]
     fn pool_stays_below_the_upstream_keep_alive() {
@@ -600,5 +657,324 @@ mod tests {
             "too short to pool"
         );
         assert_eq!(keep_duration(configured, Some(300)), configured);
+    }
+
+    #[test]
+    fn pre_cancelled_mux_stream_skips_upstream_dial() {
+        block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&accepts);
+            let acceptor = tokio::spawn(async move {
+                while listener.accept().await.is_ok() {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+
+            let caphfile = format!("http://app.test:8080 {{\n  proxy {addr}\n}}\n");
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+            let runtime = server.current();
+            let caph_config::Handler::Proxy(spec) = &runtime.config.sites[0].routes[0].handler
+            else {
+                panic!("expected proxy route");
+            };
+            let proxy_rt = runtime.proxy(0, 0).unwrap();
+
+            let shared = Arc::new(MuxShared::default());
+            shared.reset(0x8);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut head = caph_http::h1::RequestHead::new();
+            head.parse(
+                b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                &caph_http::h1::Limits::default(),
+            )
+            .unwrap();
+            let info = Arc::new(ConnInfo::new(
+                "127.0.0.1:50000".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            ));
+            let mut stream = MuxStream::new(Protocol::Http2, 1, head, info, shared, tx);
+            let vars = RequestVars {
+                path: "/",
+                query: None,
+                host: "app.test",
+                scheme: "http",
+                remote_host: "127.0.0.1",
+            };
+            let req = Request {
+                target: "/",
+                host_header: b"app.test",
+                vars: &vars,
+                site_rules: &[],
+                trusted: false,
+                body_idle: Duration::from_secs(5),
+                keep_alive: true,
+                encode: None,
+                cache: None,
+            };
+            let outcome = proxy(&mut stream, spec, proxy_rt, &req).await.unwrap();
+            assert_eq!(outcome.status, CLIENT_CLOSED_REQUEST);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            acceptor.abort();
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                0,
+                "pre-cancelled stream must not dial upstream"
+            );
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum InterimBehavior {
+        Stall,
+        Error,
+    }
+
+    struct MockInterimDownstream {
+        head: caph_http::h1::RequestHead,
+        info: ConnInfo,
+        continue_behavior: InterimBehavior,
+        interim_behavior: InterimBehavior,
+        interims_attempted: Arc<AtomicUsize>,
+        final_starts: Arc<AtomicUsize>,
+    }
+
+    impl BodySource for MockInterimDownstream {
+        fn try_next(
+            &mut self,
+        ) -> Result<crate::downstream::Next<'_>, crate::downstream::BodyFailure> {
+            Ok(crate::downstream::Next::End)
+        }
+
+        async fn fill(&mut self, _idle: Duration) -> Result<(), crate::downstream::BodyFailure> {
+            Ok(())
+        }
+
+        fn trailers(&self) -> &[u8] {
+            b""
+        }
+    }
+
+    impl crate::downstream::BodySink for MockInterimDownstream {
+        async fn data(&mut self, _bytes: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn end(&mut self, _trailers: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Downstream for MockInterimDownstream {
+        type Body = crate::downstream::NoBody;
+
+        fn detach_body(&mut self) -> Option<Self::Body> {
+            None
+        }
+
+        fn head(&self) -> &caph_http::h1::RequestHead {
+            &self.head
+        }
+
+        fn info(&self) -> &ConnInfo {
+            &self.info
+        }
+
+        fn protocol(&self) -> Protocol {
+            Protocol::Http11
+        }
+
+        async fn continue_100(&mut self) -> io::Result<()> {
+            self.interims_attempted.fetch_add(1, Ordering::SeqCst);
+            match self.continue_behavior {
+                InterimBehavior::Stall => std::future::pending().await,
+                InterimBehavior::Error => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            }
+        }
+
+        async fn discard_body(&mut self) -> bool {
+            false
+        }
+
+        async fn interim(
+            &mut self,
+            _status: u16,
+            _fields: crate::downstream::Fields<'_>,
+        ) -> io::Result<()> {
+            self.interims_attempted.fetch_add(1, Ordering::SeqCst);
+            match self.interim_behavior {
+                InterimBehavior::Stall => std::future::pending().await,
+                InterimBehavior::Error => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            }
+        }
+
+        async fn start(
+            &mut self,
+            _response: &ResponseStart<'_>,
+            _fields: crate::downstream::Fields<'_>,
+        ) -> io::Result<()> {
+            self.final_starts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_or_timed_out_interim_writes_never_emit_second_response() {
+        use caph_http::io::{read_buf, write_all};
+
+        block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let upstream_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match read_buf(&mut sock, &mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        }
+                        if buf.starts_with(b"GET ") {
+                            let _ = write_all(
+                                &mut sock,
+                                b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                            )
+                            .await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    });
+                }
+            });
+
+            // `response_header` is short (120ms) while `idle` is long (5s) so
+            // stalling `interim(103)` also proves `103` is bounded by remaining
+            // `response_header` deadline rather than `idle`.
+            let caphfile = format!(
+                "http://app.test:8080 {{\n  proxy {addr} {{\n    timeout {{\n      response_header 120ms\n      idle 5s\n    }}\n  }}\n}}\n"
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+            let runtime = server.current();
+            let caph_config::Handler::Proxy(spec) = &runtime.config.sites[0].routes[0].handler
+            else {
+                panic!("expected proxy route");
+            };
+            let proxy_rt = runtime.proxy(0, 0).unwrap();
+            let vars = RequestVars {
+                path: "/",
+                query: None,
+                host: "app.test",
+                scheme: "http",
+                remote_host: "127.0.0.1",
+            };
+            let info = ConnInfo::new(
+                "127.0.0.1:50001".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+
+            // 1. Stalling and erroring `continue_100()` must close cleanly (499)
+            //    without calling `start()` to emit a second HTTP/1.1 response.
+            for behavior in [InterimBehavior::Stall, InterimBehavior::Error] {
+                let mut head = caph_http::h1::RequestHead::new();
+                head.parse(
+                    b"POST / HTTP/1.1\r\nHost: app.test\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
+                    &caph_http::h1::Limits::default(),
+                )
+                .unwrap();
+                let attempted = Arc::new(AtomicUsize::new(0));
+                let starts = Arc::new(AtomicUsize::new(0));
+                let mut d = MockInterimDownstream {
+                    head,
+                    info: info.clone(),
+                    continue_behavior: behavior,
+                    interim_behavior: InterimBehavior::Error,
+                    interims_attempted: Arc::clone(&attempted),
+                    final_starts: Arc::clone(&starts),
+                };
+                let req = Request {
+                    target: "/",
+                    host_header: b"app.test",
+                    vars: &vars,
+                    site_rules: &[],
+                    trusted: false,
+                    body_idle: Duration::from_millis(80),
+                    keep_alive: true,
+                    encode: None,
+                    cache: None,
+                };
+                let outcome = exchange(&mut d, spec, proxy_rt, &req, None).await.unwrap();
+                assert_eq!(outcome.status, CLIENT_CLOSED_REQUEST);
+                assert!(!outcome.keep_alive);
+                assert_eq!(
+                    attempted.load(Ordering::SeqCst),
+                    1,
+                    "test must actually exercise continue_100()"
+                );
+                assert_eq!(
+                    starts.load(Ordering::SeqCst),
+                    0,
+                    "failed/timed-out continue_100 must never emit a second HTTP/1.1 response"
+                );
+            }
+
+            // 2. Stalling and erroring `interim(103)` must close cleanly (499)
+            //    without emitting a second response, bounded by `response_header`.
+            for behavior in [InterimBehavior::Stall, InterimBehavior::Error] {
+                let mut head = caph_http::h1::RequestHead::new();
+                head.parse(
+                    b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                    &caph_http::h1::Limits::default(),
+                )
+                .unwrap();
+                let attempted = Arc::new(AtomicUsize::new(0));
+                let starts = Arc::new(AtomicUsize::new(0));
+                let mut d = MockInterimDownstream {
+                    head,
+                    info: info.clone(),
+                    continue_behavior: InterimBehavior::Error,
+                    interim_behavior: behavior,
+                    interims_attempted: Arc::clone(&attempted),
+                    final_starts: Arc::clone(&starts),
+                };
+                let req = Request {
+                    target: "/",
+                    host_header: b"app.test",
+                    vars: &vars,
+                    site_rules: &[],
+                    trusted: false,
+                    body_idle: Duration::from_secs(5),
+                    keep_alive: true,
+                    encode: None,
+                    cache: None,
+                };
+                let started = std::time::Instant::now();
+                let outcome = exchange(&mut d, spec, proxy_rt, &req, None).await.unwrap();
+                assert_eq!(outcome.status, CLIENT_CLOSED_REQUEST);
+                assert!(!outcome.keep_alive);
+                assert_eq!(
+                    attempted.load(Ordering::SeqCst),
+                    1,
+                    "test must actually exercise interim(103)"
+                );
+                assert_eq!(
+                    starts.load(Ordering::SeqCst),
+                    0,
+                    "failed/timed-out interim(103) must never emit a second HTTP/1.1 response"
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "stalled 103 must be bounded by response_header (120ms), not idle (5s)"
+                );
+            }
+
+            upstream_task.abort();
+        });
     }
 }

@@ -13,7 +13,7 @@ mod send;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub use recv::{Read, Reassembly, RecvStream};
+pub use recv::{Read, ReadChunk, Reassembly, RecvStream};
 pub use send::{Chunk, SendStream};
 
 use crate::{
@@ -253,6 +253,30 @@ impl Streams {
         Some(read)
     }
 
+    /// Like [`Streams::read`], but delivers `fin` alongside the final bytes
+    /// (or with `len == 0` for a bare FIN) before retiring the stream.
+    pub fn read_chunk(&mut self, id: u64, out: &mut [u8]) -> Option<ReadChunk> {
+        let stream = self.recv.get_mut(&id)?;
+        let before = stream.consumed();
+        let read = stream.read_chunk(out);
+        let after = stream.consumed();
+        if let Some(max) = stream.next_max_data() {
+            stream.set_max_data(max);
+            self.max_stream_data.insert(id);
+        }
+        self.on_consumed(after - before);
+        self.maybe_close(id);
+        Some(read)
+    }
+
+    /// Consumes and returns a peer `RESET_STREAM` error on `id` without
+    /// reading body bytes, so backpressured streams observe cancellation at once.
+    pub fn take_reset(&mut self, id: u64) -> Option<u64> {
+        let error = self.recv.get_mut(&id)?.take_reset()?;
+        self.maybe_close(id);
+        Some(error)
+    }
+
     pub fn is_readable(&self, id: u64) -> bool {
         self.recv.get(&id).is_some_and(RecvStream::is_readable)
     }
@@ -331,8 +355,11 @@ impl Streams {
             return;
         }
         let existed = self.recv.remove(&id).is_some() | self.send.remove(&id).is_some();
+        self.readable.remove(&id);
+        self.writable.remove(&id);
         self.stop_sending.remove(&id);
         self.max_stream_data.remove(&id);
+        self.resets.remove(&id);
         if existed {
             self.closed.push(id);
         }
@@ -487,11 +514,11 @@ impl Streams {
         let before = stream.consumed();
         let credit = stream.on_reset(error, final_size)?;
         let after = stream.consumed();
-        let stopped = stream.is_stopped();
+        let readable = !stream.is_stopped() && stream.is_readable();
         self.on_credit(credit)?;
         self.on_consumed(after - before);
         self.stop_sending.remove(&id);
-        if !stopped {
+        if readable {
             self.readable.insert(id);
         }
         self.maybe_close(id);
@@ -558,7 +585,9 @@ impl Streams {
             } => {
                 if let Some(stream) = self.send.get_mut(&id) {
                     stream.on_acked(offset, len, fin);
-                    self.writable.insert(id);
+                    if !stream.is_finished() {
+                        self.writable.insert(id);
+                    }
                     self.maybe_close(id);
                 }
             }
@@ -629,6 +658,22 @@ impl Streams {
                 .queue
                 .iter()
                 .any(|id| self.send.get(id).is_some_and(|s| s.has_data(self.credit())))
+    }
+
+    /// Whether any outbound control frame, stream data, FIN, or reset is still
+    /// unsent or unacknowledged (used to drain `GOAWAY` and in-flight responses
+    /// before `CONNECTION_CLOSE` on graceful shutdown).
+    pub fn has_pending_send(&self) -> bool {
+        if self.wants_to_send() {
+            return true;
+        }
+        self.send.iter().any(|(&id, stream)| {
+            if is_bidi(id) {
+                !stream.is_done()
+            } else {
+                stream.buffered() > 0 || stream.is_reset_unacked()
+            }
+        })
     }
 
     fn credit(&self) -> u64 {
@@ -1065,5 +1110,193 @@ mod tests {
             s.on_frame_acked(frame);
         }
         assert!(s.take_closed().contains(&0));
+    }
+
+    #[test]
+    fn uni_stream_fin_is_delivered_before_maybe_close() {
+        // Case 1: uni stream (e.g. HTTP/3 control stream) receives data, then a 0-byte FIN.
+        let mut s = streams();
+        s.on_stream(2, 0, &[0x00, 0x04, 0x00], false).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            s.read_chunk(2, &mut buf),
+            Some(ReadChunk::Data { len: 3, fin: false })
+        );
+        assert!(s.take_closed().is_empty());
+        // 0-byte FIN must NOT retire stream 2 in on_stream() before the app reads it.
+        s.on_stream(2, 3, &[], true).unwrap();
+        assert!(s.take_closed().is_empty());
+        assert!(s.take_readable().any(|id| id == 2));
+        assert_eq!(
+            s.read_chunk(2, &mut buf),
+            Some(ReadChunk::Data { len: 0, fin: true })
+        );
+        assert_eq!(s.take_closed(), [2]);
+
+        // Case 2: uni stream receives data + FIN in one frame, read via read() AND read_chunk().
+        let mut s = streams();
+        s.on_stream(2, 0, &[0x00, 0x04, 0x00], true).unwrap();
+        assert!(s.take_closed().is_empty());
+        assert_eq!(s.read(2, &mut buf), Some(Read::Data(3)));
+        assert!(
+            s.take_closed().is_empty(),
+            "read() must not close uni stream before Finished is delivered"
+        );
+        assert_eq!(s.read(2, &mut buf), Some(Read::Finished));
+        assert_eq!(s.take_closed(), [2]);
+
+        // Same via read_chunk(): delivers data + fin atomically, then closes.
+        let mut s = streams();
+        s.on_stream(2, 0, &[0x00, 0x04, 0x00], true).unwrap();
+        assert_eq!(
+            s.read_chunk(2, &mut buf),
+            Some(ReadChunk::Data { len: 3, fin: true })
+        );
+        assert_eq!(s.take_closed(), [2]);
+    }
+
+    #[test]
+    fn bidi_stream_with_finished_send_half_still_delivers_fin() {
+        let mut s = streams();
+        s.on_stream(0, 0, b"HEAD", false).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            s.read_chunk(0, &mut buf),
+            Some(ReadChunk::Data { len: 4, fin: false })
+        );
+        // Server finishes and gets ACK on its send half while client hasn't sent FIN.
+        s.write(0, b"200");
+        s.finish(0);
+        let mut out = Vec::new();
+        let mut sent = Vec::new();
+        s.write_frames(&mut out, 1200, &mut sent);
+        for frame in &sent {
+            s.on_frame_acked(frame);
+        }
+        assert!(s.take_closed().is_empty());
+        // Client now sends 0-byte FIN: must stay open until delivered.
+        s.on_stream(0, 4, &[], true).unwrap();
+        assert!(s.take_closed().is_empty());
+        assert_eq!(
+            s.read_chunk(0, &mut buf),
+            Some(ReadChunk::Data { len: 0, fin: true })
+        );
+        assert_eq!(s.take_closed(), [0]);
+    }
+
+    #[test]
+    fn take_reset_reports_reset_without_reading_and_ignores_retransmits() {
+        let mut s = streams();
+        s.on_stream(0, 0, b"body", false).unwrap();
+        assert_eq!(s.take_reset(0), None);
+        s.on_reset_stream(0, 0x10c, 4).unwrap();
+        assert!(s.take_readable().any(|id| id == 0));
+        assert_eq!(s.take_reset(0), Some(0x10c));
+        assert_eq!(s.take_reset(0), None);
+        // Retransmitted RESET_STREAM must not re-mark stream readable.
+        s.on_reset_stream(0, 0x10c, 4).unwrap();
+        assert!(s.take_readable().next().is_none());
+    }
+
+    #[test]
+    fn has_pending_send_tracks_control_and_bidi_until_acked() {
+        let mut s = streams();
+        assert!(!s.has_pending_send());
+        // Open our unidirectional control stream (like H3 control).
+        let control = s.open_uni().unwrap();
+        assert!(
+            !s.has_pending_send(),
+            "empty open uni stream has nothing pending"
+        );
+        // Write GOAWAY on control stream.
+        assert!(s.write(control, b"GOAWAY"));
+        assert!(s.has_pending_send());
+        let mut out = Vec::new();
+        let mut sent = Vec::new();
+        s.write_frames(&mut out, 1200, &mut sent);
+        assert!(
+            s.has_pending_send(),
+            "sent but unacknowledged control data is still pending"
+        );
+        for frame in &sent {
+            s.on_frame_acked(frame);
+        }
+        assert!(!s.has_pending_send());
+
+        // Bidi stream response stays pending until its data and FIN are ACKed.
+        s.on_stream(0, 0, b"GET", true).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(
+            s.read_chunk(0, &mut buf),
+            Some(ReadChunk::Data { len: 3, fin: true })
+        );
+        assert!(s.has_pending_send());
+        assert!(s.write(0, b"OK"));
+        s.finish(0);
+        out.clear();
+        sent.clear();
+        s.write_frames(&mut out, 1200, &mut sent);
+        assert!(
+            s.has_pending_send(),
+            "unacked response+FIN is still pending"
+        );
+        for frame in &sent {
+            s.on_frame_acked(frame);
+        }
+        // Drain the MAX_STREAMS control frame produced when stream 0 closed.
+        out.clear();
+        sent.clear();
+        s.write_frames(&mut out, 1200, &mut sent);
+        assert!(!s.has_pending_send());
+    }
+
+    #[test]
+    fn writable_set_does_not_leak_across_completed_streams() {
+        let mut s = Streams::new(Limits::default());
+        s.set_peer_params(&TransportParams {
+            initial_max_streams_uni: 4,
+            initial_max_stream_data_bidi_local: 1 << 20,
+            initial_max_stream_data_uni: 1 << 20,
+            initial_max_data: 1 << 24,
+            ..TransportParams::default()
+        });
+        let mut buf = [0u8; 16];
+        let mut out = Vec::new();
+        let mut sent = Vec::new();
+        for i in 0..1_000u64 {
+            let id = i * 4;
+            s.on_stream(id, 0, b"GET", true).unwrap();
+            assert_eq!(
+                s.read_chunk(id, &mut buf),
+                Some(ReadChunk::Data { len: 3, fin: true })
+            );
+            assert!(s.write(id, b"resp1"));
+            out.clear();
+            sent.clear();
+            s.write_frames(&mut out, 1200, &mut sent);
+            for frame in &sent {
+                s.on_frame_acked(frame);
+            }
+            // Write final chunk + FIN, ACK, and never call take_writable().
+            assert!(s.write(id, b"resp2"));
+            s.finish(id);
+            out.clear();
+            sent.clear();
+            s.write_frames(&mut out, 1200, &mut sent);
+            for frame in &sent {
+                s.on_frame_acked(frame);
+            }
+            // Emit MAX_STREAMS so the next stream ID stays within limit.
+            out.clear();
+            sent.clear();
+            s.write_frames(&mut out, 1200, &mut sent);
+            let _ = s.take_closed();
+        }
+        assert!(
+            s.writable.is_empty(),
+            "writable leaked {} closed stream IDs",
+            s.writable.len()
+        );
+        assert!(s.readable.is_empty());
     }
 }

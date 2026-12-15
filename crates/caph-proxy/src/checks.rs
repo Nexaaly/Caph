@@ -29,7 +29,7 @@ use caph_config::{HealthCheck, Transport, UpstreamAddr};
 use caph_http::{
     h1::{Limits, ResponseHead},
     hpack::FieldList,
-    io::{read_buf, write_all},
+    io::{flush, read_buf, write_all},
 };
 use tokio::time::Instant;
 
@@ -262,9 +262,14 @@ async fn probe(check: &Check) -> Result<u16, String> {
 /// stream of a connection that closes once the probe is done.
 async fn probe_http2(check: &Check) -> Result<u16, String> {
     let upstream = &check.upstream;
-    let conn = H2Conn::connect(upstream, check.settings.timeout, check.settings.timeout)
-        .await
-        .map_err(describe)?;
+    let conn = H2Conn::connect(
+        upstream,
+        check.settings.timeout,
+        check.settings.timeout,
+        check.settings.timeout,
+    )
+    .await
+    .map_err(describe)?;
     let mut fields = FieldList::default();
     fields.push(b":method", b"GET");
     fields.push(
@@ -278,13 +283,14 @@ async fn probe_http2(check: &Check) -> Result<u16, String> {
     fields.push(b":authority", check.host.as_bytes());
     fields.push(b":path", check.settings.path.as_bytes());
     fields.push(b"user-agent", b"Caph-health-check");
-    let stream = match conn.open(&fields, true) {
+    let open = conn.open(&fields, true);
+    // The connection closes once this stream (or none, on refusal) is done.
+    conn.shutdown();
+    let stream = match open {
         crate::h2up::Open::Stream(stream) => stream,
         crate::h2up::Open::Full => return Err("the upstream took no new stream".to_owned()),
         crate::h2up::Open::Invalid => return Err("invalid HTTP/2 health check request".to_owned()),
     };
-    // The connection closes once this stream is done.
-    conn.shutdown();
     let deadline = Instant::now() + check.settings.timeout;
     loop {
         match stream.head(deadline).await {
@@ -306,6 +312,9 @@ async fn probe_http1(check: &Check) -> Result<u16, String> {
         write_all(&mut stream, &check.request)
             .await
             .map_err(|e| format!("sending failed: {e}"))?;
+        flush(&mut stream)
+            .await
+            .map_err(|e| format!("flushing failed: {e}"))?;
         let mut buf = Vec::with_capacity(1024);
         let mut head = ResponseHead::new();
         let limits = Limits::default();

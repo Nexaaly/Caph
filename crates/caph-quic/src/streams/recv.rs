@@ -99,6 +99,18 @@ pub enum Read {
     Blocked,
 }
 
+/// What a read that reports end-of-stream alongside the final bytes produced.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadChunk {
+    /// `len` bytes were copied into `out`; `fin` is true if those bytes
+    /// reached the stream's final size (or for a bare 0-byte FIN).
+    Data { len: usize, fin: bool },
+    /// The peer reset the stream with this application error code.
+    Reset(u64),
+    /// Nothing to read yet.
+    Blocked,
+}
+
 #[derive(Debug)]
 pub struct RecvStream {
     data: Reassembly,
@@ -106,6 +118,9 @@ pub struct RecvStream {
     max_data: u64,
     window: u64,
     final_size: Option<u64>,
+    /// The FIN was delivered to the application (either via `Read::Finished`
+    /// or `ReadChunk::Data { fin: true, .. }`).
+    fin_read: bool,
     /// One past the highest offset received, for flow control.
     highest: u64,
     reset: Option<u64>,
@@ -122,6 +137,7 @@ impl RecvStream {
             max_data: window,
             window,
             final_size: None,
+            fin_read: false,
             highest: 0,
             reset: None,
             reset_read: false,
@@ -174,12 +190,28 @@ impl RecvStream {
     /// credit up to the final size.
     pub fn on_reset(&mut self, error: u64, final_size: u64) -> Result<u64, TransportError> {
         let credit = self.account(final_size, true)?;
-        if self.reset.is_none() {
+        // RFC 9000 section 3.2: once all data up to FIN has been read
+        // (Data Read), a late RESET_STREAM validates final_size above but
+        // does not override the already-delivered FIN.
+        if self.reset.is_none() && !self.fin_read {
             self.reset = Some(error);
             // Unread data will never be delivered (section 3.2).
             self.data = Reassembly::default();
         }
         Ok(credit)
+    }
+
+    /// Consumes and returns a peer `RESET_STREAM` error code if one arrived
+    /// and has not been reported to the application yet.
+    pub fn take_reset(&mut self) -> Option<u64> {
+        if !self.stopped
+            && !self.reset_read
+            && let Some(error) = self.reset
+        {
+            self.reset_read = true;
+            return Some(error);
+        }
+        None
     }
 
     /// Section 3.5: stop reading; later data and buffered out-of-order chunks
@@ -203,16 +235,43 @@ impl RecvStream {
             return Read::Data(n);
         }
         if self.final_size == Some(self.data.read_offset()) {
+            self.fin_read = true;
             return Read::Finished;
         }
         Read::Blocked
     }
 
+    /// Reads available bytes into `out` and reports `fin` alongside the final
+    /// bytes (or with `len == 0` for a bare FIN), so upper protocols such as
+    /// HTTP/3 know whether a stream ended with its `HEADERS` frame (RFC 9114
+    /// section 4.1).
+    pub fn read_chunk(&mut self, out: &mut [u8]) -> ReadChunk {
+        if let Some(error) = self.reset {
+            if self.reset_read {
+                return ReadChunk::Blocked;
+            }
+            self.reset_read = true;
+            return ReadChunk::Reset(error);
+        }
+        let len = self.data.read(out);
+        let fin = !self.fin_read && self.final_size == Some(self.data.read_offset());
+        if fin {
+            self.fin_read = true;
+        }
+        if len > 0 || fin {
+            ReadChunk::Data { len, fin }
+        } else {
+            ReadChunk::Blocked
+        }
+    }
+
     /// Whether a read would return something other than `Blocked`.
     pub fn is_readable(&self) -> bool {
-        self.reset.is_some()
-            || self.data.readable() > 0
-            || self.final_size == Some(self.data.read_offset())
+        if self.reset.is_some() {
+            return !self.reset_read;
+        }
+        self.data.readable() > 0
+            || (!self.fin_read && self.final_size == Some(self.data.read_offset()))
     }
 
     /// Bytes read so far, or the whole final size once reset or stopped
@@ -243,12 +302,12 @@ impl RecvStream {
         self.max_data
     }
 
-    /// The application has seen the end: everything read, or the reset
-    /// reported, or reading was stopped and the peer's final size is known.
+    /// The application has seen the end: the FIN was delivered, or the reset
+    /// was reported, or reading was stopped and the peer's final size is known.
     pub fn is_done(&self) -> bool {
         match (self.reset, self.final_size) {
             (Some(_), _) => self.stopped || self.reset_read,
-            (None, Some(final_size)) => self.stopped || self.data.read_offset() == final_size,
+            (None, Some(_)) => self.stopped || self.fin_read,
             (None, None) => false,
         }
     }
@@ -342,5 +401,74 @@ mod tests {
         s.on_reset(0, 30).unwrap();
         s.read(&mut out);
         assert!(s.is_done());
+    }
+
+    #[test]
+    fn read_chunk_delivers_fin_with_final_bytes_and_guards_is_done() {
+        // Data + FIN in one frame: read() must not mark done until Finished is
+        // observed; read_chunk() delivers fin alongside the final bytes.
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"hello", true).unwrap();
+        assert!(!s.is_done());
+        let mut out = [0; 3];
+        assert_eq!(
+            s.read_chunk(&mut out),
+            ReadChunk::Data { len: 3, fin: false }
+        );
+        assert_eq!(&out, b"hel");
+        assert!(!s.is_done());
+        assert_eq!(
+            s.read_chunk(&mut out),
+            ReadChunk::Data { len: 2, fin: true }
+        );
+        assert_eq!(&out[..2], b"lo");
+        assert!(s.is_done());
+        assert!(!s.is_readable());
+        assert_eq!(s.read_chunk(&mut out), ReadChunk::Blocked);
+        // Late RESET_STREAM with matching final size does not override FIN.
+        assert_eq!(s.on_reset(0x10c, 5), Ok(0));
+        assert!(s.is_done());
+        assert!(!s.is_readable());
+
+        // Bare 0-byte FIN after earlier data.
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"abc", false).unwrap();
+        assert_eq!(
+            s.read_chunk(&mut out),
+            ReadChunk::Data { len: 3, fin: false }
+        );
+        s.on_data(3, b"", true).unwrap();
+        assert!(!s.is_done());
+        assert!(s.is_readable());
+        assert_eq!(
+            s.read_chunk(&mut out),
+            ReadChunk::Data { len: 0, fin: true }
+        );
+        assert!(s.is_done());
+        assert!(!s.is_readable());
+    }
+
+    #[test]
+    fn take_reset_consumes_peer_reset_once() {
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"queued", false).unwrap();
+        assert_eq!(s.take_reset(), None);
+        s.on_reset(0x10c, 6).unwrap();
+        assert!(!s.is_done());
+        assert_eq!(s.take_reset(), Some(0x10c));
+        assert!(s.is_done());
+        assert!(!s.is_readable());
+        assert_eq!(s.take_reset(), None);
+
+        // A 0-length RESET_STREAM leaves final_size == Some(0) == read_offset();
+        // after take_reset(), is_readable() must be false (not fooled by fin_read == false).
+        let mut s = RecvStream::new(100);
+        s.on_reset(0x10c, 0).unwrap();
+        assert!(s.is_readable());
+        assert_eq!(s.take_reset(), Some(0x10c));
+        assert!(s.is_done());
+        assert!(!s.is_readable());
+        let mut out = [0u8; 8];
+        assert_eq!(s.read_chunk(&mut out), ReadChunk::Blocked);
     }
 }

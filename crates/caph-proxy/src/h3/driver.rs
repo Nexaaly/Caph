@@ -20,15 +20,19 @@
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
+    io,
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use caph_http::h3::{self, Action, Event, code, server as h3s};
-use caph_quic::{conn::Connection, streams::Read};
+use caph_quic::{
+    conn::{Connection, State},
+    streams::ReadChunk,
+};
 use tokio::{
     net::UdpSocket,
     sync::mpsc::{self, Receiver, UnboundedReceiver, UnboundedSender},
@@ -42,6 +46,7 @@ use crate::{
     h2::run_stream,
     mux::{Command, MuxStream, Shared},
     runtime::Shared as Server,
+    server::ConnGuard,
 };
 
 /// Request body bytes a task may hold unreleased before reading pauses.
@@ -50,6 +55,30 @@ const INBOUND_LIMIT: usize = 256 * 1024;
 const SEND_BUFFER: usize = 256 * 1024;
 /// Stream bytes read per call.
 const READ_CHUNK: usize = 64 * 1024;
+/// Maximum time graceful shutdown waits for QUIC to drain `GOAWAY` and
+/// buffered response tails once all request handlers have finished.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+type WritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+/// Outbound datagram transport used by [`Driver`]. Production uses
+/// `Arc<UdpSocket>` with `try_send_to` + `writable()` (multi-waiter readiness
+/// list, avoiding `poll_send_to`'s single-waker overwrite across drivers).
+trait DatagramSend {
+    fn try_send_to(&self, buf: &[u8], to: SocketAddr) -> io::Result<usize>;
+    fn wait_writable(&self) -> WritableFuture;
+}
+
+impl DatagramSend for Arc<UdpSocket> {
+    fn try_send_to(&self, buf: &[u8], to: SocketAddr) -> io::Result<usize> {
+        UdpSocket::try_send_to(self, buf, to)
+    }
+
+    fn wait_writable(&self) -> WritableFuture {
+        let socket = Arc::clone(self);
+        Box::pin(async move { UdpSocket::writable(&socket).await })
+    }
+}
 
 /// A running request's state on the driver side.
 struct Request {
@@ -80,8 +109,8 @@ pub(super) async fn run(
     routes: UnboundedSender<RouteEvent>,
     port: u16,
     admitted: Admitted,
+    conn_guard: ConnGuard,
 ) {
-    server.connections.fetch_add(1, Ordering::Relaxed);
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let shutdown_signal = {
         let mut signal = server.shutdown_signal();
@@ -116,14 +145,21 @@ pub(super) async fn run(
         paused: Vec::new(),
         control: None,
         timer: Box::pin(tokio::time::sleep_until(tokio::time::Instant::now())),
+        timer_armed: false,
+        timer_target: None,
         transmit: Vec::with_capacity(1500),
         unsent: None,
+        writable_wait: None,
         // Allocated lazily once the handshake completes so unvalidated Initial
         // floods do not allocate 64 KiB per datagram.
         read_buf: Vec::new(),
         shutdown_signal,
         shutting_down: false,
+        shutdown_timer: None,
+        shutdown_drain_tightened: false,
+        requests_cancelled_on_close: false,
         admitted,
+        _conn_guard: conn_guard,
         claimed: false,
     };
     let mut first = first;
@@ -132,13 +168,15 @@ pub(super) async fn run(
         .handle_datagram(first.remote, &mut first.data, Instant::now());
     std::future::poll_fn(|cx| driver.poll(cx)).await;
     // `Drop` resets any active requests, logs the ending, removes endpoint
-    // routes, and decrements `server.connections` (even on panic/cancel).
+    // routes, and `_conn_guard` decrements `server.connections` (even on panic/cancel).
 }
 
-impl Drop for Driver {
+impl<S: DatagramSend> Drop for Driver<S> {
     fn drop(&mut self) {
         for request in self.requests.values() {
-            request.shared.reset(code::REQUEST_CANCELLED);
+            if request.shared.is_reset().is_none() {
+                request.shared.reset(code::REQUEST_CANCELLED);
+            }
         }
         report(&self.quic);
         let _ = self.routes.send(RouteEvent::Closed {
@@ -147,16 +185,15 @@ impl Drop for Driver {
             remote: self.remote,
             cids: self.quic.local_cids().collect(),
         });
-        self.server.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-struct Driver {
+struct Driver<S: DatagramSend = Arc<UdpSocket>> {
     server: Arc<Server>,
     /// Built once the handshake names the server (SNI).
     info: Option<Arc<ConnInfo>>,
     port: u16,
-    socket: Arc<UdpSocket>,
+    socket: S,
     handle: u64,
     original_dcid: caph_quic::packet::ConnectionId,
     /// The address of the first Initial: the endpoint's initial route key.
@@ -175,19 +212,36 @@ struct Driver {
     paused: Vec<u64>,
     control: Option<u64>,
     timer: Pin<Box<Sleep>>,
+    /// Whether `timer` has been reset and not yet returned `Poll::Ready`.
+    timer_armed: bool,
+    /// The underlying QUIC deadline that `timer` is currently armed for
+    /// (separate from `timer.deadline()`, which may be a deferred 50ms retry).
+    timer_target: Option<Instant>,
     transmit: Vec<u8>,
     /// A datagram in `transmit` the socket was not ready for.
     unsent: Option<SocketAddr>,
+    /// Multi-waiter writability future armed when `try_send_to` returns
+    /// `WouldBlock`.
+    writable_wait: Option<WritableFuture>,
     read_buf: Vec<u8>,
     shutdown_signal: Pin<Box<dyn Future<Output = ()> + Send>>,
     shutting_down: bool,
+    /// Bounds graceful shutdown draining so silent peers cannot pin shutdown.
+    shutdown_timer: Option<Pin<Box<Sleep>>>,
+    /// Whether `shutdown_timer` has been tightened to [`SHUTDOWN_GRACE`] after
+    /// all request handlers finished.
+    shutdown_drain_tightened: bool,
+    /// Whether active request handlers were already cancelled upon QUIC close.
+    requests_cancelled_on_close: bool,
     /// This connection's admission; released when the driver ends.
     admitted: Admitted,
+    /// Keeps `server.connections` incremented from accept/spawn until driver drop.
+    _conn_guard: ConnGuard,
     /// Whether the client's share was checked (once, after the handshake).
     claimed: bool,
 }
 
-impl Driver {
+impl<S: DatagramSend> Driver<S> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             let mut progress = false;
@@ -213,21 +267,43 @@ impl Driver {
                 progress = true;
             }
 
-            if self.quic.is_established() && !self.claimed {
-                self.claimed = true;
-                self.claim_share(now);
+            if !self.quic.is_closing() {
+                if self.quic.is_established() && !self.claimed {
+                    self.claimed = true;
+                    self.claim_share(now);
+                }
+                if !self.quic.is_closing() && self.quic.is_established() && self.control.is_none() {
+                    self.open_control();
+                }
+                if !self.quic.is_closing()
+                    && let Err(error) = self.read_streams()
+                {
+                    self.quic
+                        .trace_mut()
+                        .record("h3 connection error code={a:x}", error.code, 0);
+                    self.quic.close(error.code, error.reason.as_bytes(), now);
+                }
+                // Poll shutdown BEFORE `act()` and `flush_outgoing()` so H3's
+                // GOAWAY frame enters QUIC on this turn rather than being
+                // suppressed behind `CONNECTION_CLOSE` (RFC 9114 section 5.2).
+                if !self.shutting_down
+                    && !self.quic.is_closing()
+                    && self.shutdown_signal.as_mut().poll(cx).is_ready()
+                {
+                    self.shutting_down = true;
+                    if self.h3.shutdown().is_none() {
+                        self.quic.close(code::NO_ERROR, b"", now);
+                    } else {
+                        let grace = self.server.current().config.global.timeouts.grace;
+                        self.shutdown_timer = Some(Box::pin(tokio::time::sleep(grace)));
+                    }
+                    progress = true;
+                }
+                if !self.quic.is_closing() {
+                    progress |= self.act();
+                    self.flush_outgoing();
+                }
             }
-            if self.quic.is_established() && self.control.is_none() {
-                self.open_control();
-            }
-            if let Err(error) = self.read_streams() {
-                self.quic
-                    .trace_mut()
-                    .record("h3 connection error code={a:x}", error.code, 0);
-                self.quic.close(error.code, error.reason.as_bytes(), now);
-            }
-            progress |= self.act();
-            self.flush_outgoing();
             for id in self.quic.streams().take_closed() {
                 self.h3.forget(id);
             }
@@ -238,61 +314,132 @@ impl Driver {
                 };
                 let _ = self.routes.send(event);
             }
-            if !self.shutting_down && self.shutdown_signal.as_mut().poll(cx).is_ready() {
-                self.shutting_down = true;
-                if self.h3.shutdown().is_none() {
+            if self.shutting_down && !self.quic.is_closing() {
+                if self.requests.is_empty()
+                    && self.outgoing.is_empty()
+                    && self.unsent.is_none()
+                    && !self.quic.streams().has_pending_send()
+                {
                     self.quic.close(code::NO_ERROR, b"", now);
+                    progress = true;
+                } else {
+                    let timer = self.shutdown_timer.get_or_insert_with(|| {
+                        let grace = self.server.current().config.global.timeouts.grace;
+                        Box::pin(tokio::time::sleep(grace))
+                    });
+                    if self.requests.is_empty() && !self.shutdown_drain_tightened {
+                        self.shutdown_drain_tightened = true;
+                        let drain_at = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+                        if drain_at < timer.deadline() {
+                            timer.as_mut().reset(drain_at);
+                        }
+                    }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        self.quic.close(code::NO_ERROR, b"", now);
+                        progress = true;
+                    }
                 }
-                progress = true;
             }
-            if self.shutting_down
-                && self.requests.is_empty()
-                && self.outgoing.is_empty()
-                && !self.quic.is_closing()
-            {
-                self.quic.close(code::NO_ERROR, b"", now);
-            }
+            self.on_close_transition(true);
 
             match self.send_datagrams(cx) {
                 Poll::Ready(sent) => progress |= sent,
                 Poll::Pending => {}
             }
+            self.on_close_transition(false);
             if self.quic.is_closed() {
                 return Poll::Ready(());
             }
-            if let Some(at) = self.quic.poll_timeout() {
-                let at = tokio::time::Instant::from_std(at);
-                if self.timer.deadline() != at {
-                    self.timer.as_mut().reset(at);
-                }
-                if self.timer.as_mut().poll(cx).is_ready() {
-                    let before = self.quic.poll_timeout();
-                    self.quic.handle_timeout(Instant::now());
-                    // Flush anything the timeout made ready (delayed ACKs, PTO probes).
-                    if let Poll::Ready(sent) = self.send_datagrams(cx) {
-                        progress |= sent;
-                    }
-                    if self.quic.is_closed() {
-                        return Poll::Ready(());
-                    }
-                    let after = self.quic.poll_timeout();
-                    if after != before {
-                        progress = true;
-                    } else if after.is_some_and(|t| t <= Instant::now()) {
-                        // A transmit-cleared timer (such as ack_deadline) is
-                        // still due behind a Pending socket send: re-arm
-                        // slightly ahead so the timer waker is never dropped
-                        // and `idle_deadline` still fires.
-                        let next =
-                            tokio::time::Instant::now() + std::time::Duration::from_millis(50);
-                        self.timer.as_mut().reset(next);
-                        let _ = self.timer.as_mut().poll(cx);
-                    }
-                }
+            match self.poll_timer(cx, Instant::now()) {
+                Poll::Ready(true) => return Poll::Ready(()),
+                Poll::Ready(false) => progress = true,
+                Poll::Pending => {}
             }
             if !progress {
                 return Poll::Pending;
             }
+        }
+    }
+
+    /// Drives QUIC timers and always leaves a timer waker registered whenever
+    /// `self.quic.poll_timeout()` is `Some` and the driver will return Pending.
+    /// Returns `Poll::Ready(true)` if closed, `Poll::Ready(false)` if progress
+    /// was made, or `Poll::Pending` when waiting on the armed timer.
+    fn poll_timer(&mut self, cx: &mut Context<'_>, now: Instant) -> Poll<bool> {
+        let Some(target) = self.quic.poll_timeout() else {
+            self.timer_armed = false;
+            self.timer_target = None;
+            return Poll::Pending;
+        };
+        if !self.timer_armed || self.timer_target != Some(target) {
+            self.timer
+                .as_mut()
+                .reset(tokio::time::Instant::from_std(target));
+            self.timer_armed = true;
+            self.timer_target = Some(target);
+        }
+        if self.timer.as_mut().poll(cx).is_ready() {
+            self.timer_armed = false;
+            let before = self.quic.poll_timeout();
+            self.quic.handle_timeout(now);
+            self.on_close_transition(true);
+            // Flush anything the timeout made ready (delayed ACKs, PTO probes).
+            let mut progress = match self.send_datagrams(cx) {
+                Poll::Ready(sent) => sent,
+                Poll::Pending => false,
+            };
+            self.on_close_transition(false);
+            if self.quic.is_closed() {
+                return Poll::Ready(true);
+            }
+            let after = self.quic.poll_timeout();
+            if after != before {
+                self.timer_target = None;
+                progress = true;
+            } else if let Some(t) = after {
+                // A transmit-cleared timer (such as ack_deadline) is still due
+                // behind a Pending socket send, or `Sleep` fired before
+                // `Instant::now()` reached `t` (clock jitter / virtual skew).
+                // Arm a deferred retry while keeping `timer_target == Some(t)`
+                // so unrelated repolls do not reset the backoff back to `t`.
+                let next = tokio::time::Instant::from_std(t)
+                    .max(tokio::time::Instant::now() + Duration::from_millis(50));
+                self.timer.as_mut().reset(next);
+                self.timer_armed = true;
+                self.timer_target = Some(t);
+                if self.timer.as_mut().poll(cx).is_ready() {
+                    self.timer_armed = false;
+                    progress = true;
+                }
+            }
+            if progress {
+                return Poll::Ready(false);
+            }
+        }
+        Poll::Pending
+    }
+
+    /// Cancels every running request handler as soon as QUIC starts closing or
+    /// draining (rather than waiting `3 * PTO`), and drops stale buffered
+    /// datagrams so `Draining`/`Closed` stays silent and `Closing` emits
+    /// `CONNECTION_CLOSE` instead of pre-close application data (RFC 9000
+    /// sections 10.2.1 and 10.2.2).
+    fn on_close_transition(&mut self, drop_unsent_if_closing: bool) {
+        if self.quic.is_closing() && !self.requests_cancelled_on_close {
+            self.requests_cancelled_on_close = true;
+            if drop_unsent_if_closing {
+                self.unsent = None;
+                self.writable_wait = None;
+            }
+            for request in self.requests.values() {
+                if request.shared.is_reset().is_none() {
+                    request.shared.reset(code::REQUEST_CANCELLED);
+                }
+            }
+        }
+        if matches!(self.quic.state(), State::Draining { .. } | State::Closed) {
+            self.unsent = None;
+            self.writable_wait = None;
         }
     }
 
@@ -353,6 +500,13 @@ impl Driver {
         }
         for id in ready {
             loop {
+                // Check peer RESET_STREAM before the inbound backpressure gate
+                // so a client cancelling a paused upload aborts the handler at once.
+                if let Some(error) = self.quic.streams().take_reset(id) {
+                    self.h3.on_reset(id, error, Instant::now())?;
+                    self.paused.retain(|&p| p != id);
+                    break;
+                }
                 if self
                     .requests
                     .get(&id)
@@ -363,21 +517,20 @@ impl Driver {
                     }
                     break;
                 }
-                let read = self.quic.streams().read(id, &mut self.read_buf);
+                let read = self.quic.streams().read_chunk(id, &mut self.read_buf);
                 match read {
-                    Some(Read::Data(n)) => {
-                        let data = self.read_buf[..n].to_vec();
-                        self.h3.recv(id, &data, false)?;
+                    Some(ReadChunk::Data { len, fin }) => {
+                        self.h3.recv(id, &self.read_buf[..len], fin)?;
+                        if fin {
+                            break;
+                        }
                     }
-                    Some(Read::Finished) => {
-                        self.h3.recv(id, &[], true)?;
-                        break;
-                    }
-                    Some(Read::Reset(error)) => {
+                    Some(ReadChunk::Reset(error)) => {
                         self.h3.on_reset(id, error, Instant::now())?;
+                        self.paused.retain(|&p| p != id);
                         break;
                     }
-                    Some(Read::Blocked) | None => break,
+                    Some(ReadChunk::Blocked) | None => break,
                 }
                 self.dispatch();
             }
@@ -492,6 +645,13 @@ impl Driver {
                         request.shared.reset(code);
                     }
                 }
+                Action::Reset { stream, code } => {
+                    self.quic
+                        .trace_mut()
+                        .record("h3 reset stream={a} code={b:x}", stream, code);
+                    self.quic.streams().reset(stream, code);
+                    self.outgoing.remove(&stream);
+                }
                 Action::StopReading { stream, code } => self.quic.streams().stop(stream, code),
             }
         }
@@ -563,6 +723,13 @@ impl Driver {
                         // RFC 9114 section 4.1: a complete response may stop
                         // the rest of the request with H3_NO_ERROR.
                         self.quic.streams().stop(stream, code::NO_ERROR);
+                    } else if let Some(reset_code) = request.shared.is_reset() {
+                        // RFC 9114 sections 4.1.1 and 8.1: echo the client or
+                        // stream reset code rather than reporting an internal error.
+                        let streams = self.quic.streams();
+                        streams.reset(stream, reset_code);
+                        streams.stop(stream, reset_code);
+                        self.outgoing.remove(&stream);
                     } else {
                         // The handler gave up mid-response.
                         self.quic
@@ -644,16 +811,52 @@ impl Driver {
     /// Sends datagrams until QUIC has none or the socket is full. Ready(true)
     /// if any went out.
     fn send_datagrams(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
+        // RFC 9000 section 10.2.2: a Draining or Closed connection MUST NOT
+        // transmit any packets, even one retained from before the transition.
+        if matches!(self.quic.state(), State::Draining { .. } | State::Closed) {
+            self.unsent = None;
+            self.writable_wait = None;
+            return Poll::Ready(false);
+        }
         let mut sent = false;
+        let mut would_block_retries = 0u8;
         loop {
-            if let Some(to) = self.unsent {
-                match self.socket.poll_send_to(cx, &self.transmit, to) {
-                    // A failed send is a lost datagram; QUIC recovers.
-                    Poll::Ready(_) => {
+            if let Some(fut) = self.writable_wait.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => self.writable_wait = None,
+                    // Socket/runtime error: drop the unsent datagram and let
+                    // QUIC recover or close.
+                    Poll::Ready(Err(_)) => {
+                        self.writable_wait = None;
                         self.unsent = None;
                         sent = true;
+                        continue;
                     }
-                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if let Some(to) = self.unsent {
+                match self.socket.try_send_to(&self.transmit, to) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if would_block_retries >= 4 {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        would_block_retries += 1;
+                        // Multiple drivers share one `Arc<UdpSocket>`.
+                        // `UdpSocket::poll_send_to` keeps only one write waker
+                        // and overwrites concurrent waiters; `writable()` uses
+                        // Tokio's multi-waiter readiness list so every driver
+                        // wakes when the socket becomes writable again.
+                        self.writable_wait = Some(self.socket.wait_writable());
+                        continue;
+                    }
+                    // A failed send is a lost datagram; QUIC recovers.
+                    Ok(_) | Err(_) => {
+                        self.unsent = None;
+                        would_block_retries = 0;
+                        sent = true;
+                    }
                 }
             }
             match self.quic.poll_transmit(Instant::now(), &mut self.transmit) {
@@ -750,5 +953,1368 @@ fn report(quic: &Connection) {
     if let Some((blame, signature)) = anomalous {
         let detail = format!("connection from {} (SNI {sni}), {summary}", quic.remote());
         anomaly(blame, &signature, &detail, Some(quic.trace()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+        time::{Duration, Instant},
+    };
+
+    use caph_codec::base64::pem;
+    use caph_http::{
+        h3::{
+            code,
+            frame::{self, FrameReader, Item, kind},
+            setting, stream_type,
+        },
+        io::{read_buf, write_all},
+        qpack,
+    };
+    use caph_quic::{
+        cid,
+        conn::{self, Connection, MIN_DATAGRAM_SIZE, State},
+        crypto::{self, OneRttKeys, TAG_LEN},
+        frame::{self as qframe, Frame},
+        packet::{self, ConnectionId, Kind, Parsed},
+        params::TransportParams,
+        ranges::RangeSet,
+        streams::Reassembly,
+        varint::Reader,
+    };
+    use caph_tls::selfsigned;
+    use rustls::{
+        RootCertStore,
+        pki_types::{CertificateDer, ServerName},
+        quic::{self as tls_quic, KeyChange, Keys, Version},
+    };
+    use tokio::{
+        net::TcpListener,
+        sync::{Notify, mpsc},
+    };
+
+    use super::*;
+
+    struct CountWake(AtomicUsize);
+
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Arc<CountWake>, Waker) {
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        (counter, waker)
+    }
+
+    #[derive(Default)]
+    struct MockSocketState {
+        blocked: bool,
+        sent: Vec<(SocketAddr, Vec<u8>)>,
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedMockSocket {
+        state: Arc<Mutex<MockSocketState>>,
+        notify: Arc<Notify>,
+    }
+
+    impl SharedMockSocket {
+        fn new(blocked: bool) -> SharedMockSocket {
+            SharedMockSocket {
+                state: Arc::new(Mutex::new(MockSocketState {
+                    blocked,
+                    sent: Vec::new(),
+                })),
+                notify: Arc::new(Notify::new()),
+            }
+        }
+
+        fn unblock(&self) {
+            self.state.lock().unwrap().blocked = false;
+            self.notify.notify_waiters();
+        }
+
+        fn take_sent(&self) -> Vec<(SocketAddr, Vec<u8>)> {
+            std::mem::take(&mut self.state.lock().unwrap().sent)
+        }
+    }
+
+    impl DatagramSend for SharedMockSocket {
+        fn try_send_to(&self, buf: &[u8], to: SocketAddr) -> io::Result<usize> {
+            let mut state = self.state.lock().unwrap();
+            if state.blocked {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            state.sent.push((to, buf.to_vec()));
+            Ok(buf.len())
+        }
+
+        fn wait_writable(&self) -> WritableFuture {
+            let state = Arc::clone(&self.state);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                loop {
+                    let mut notified = std::pin::pin!(notify.notified());
+                    notified.as_mut().enable();
+                    if !state.lock().unwrap().blocked {
+                        return Ok(());
+                    }
+                    notified.await;
+                }
+            })
+        }
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static NEXT_TEST_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_server(extra_routes: &str) -> (TempDir, Arc<Server>, Arc<rustls::ClientConfig>) {
+        let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("caph-h3-driver-test-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let issued = selfsigned::generate(&["h3.test"], Duration::from_secs(3600), &[]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pem("CERTIFICATE", &issued.cert_der)).unwrap();
+        std::fs::write(dir.join("key.pem"), pem("PRIVATE KEY", &issued.key_pkcs8)).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+        let client_tls = caph_tls::config::client_config(roots, &[b"h3"]).unwrap();
+
+        let d = dir.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n}}\n\
+             h3.test {{\n  tls {d}/cert.pem {d}/key.pem\n  respond /hello \"hello\"\n{extra_routes}\n}}\n"
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let server = Server::new(config).unwrap();
+        (TempDir(dir), server, client_tls)
+    }
+
+    enum ClientAction {
+        Stream {
+            id: u64,
+            offset: u64,
+            data: Vec<u8>,
+            fin: bool,
+        },
+        Reset {
+            id: u64,
+            error: u64,
+            final_size: u64,
+        },
+        Close {
+            application: bool,
+            error: u64,
+        },
+    }
+
+    struct TestClient {
+        tls: tls_quic::ClientConnection,
+        keys: [Option<Keys>; 2],
+        one_rtt: Option<OneRttKeys>,
+        level: usize,
+        crypto_out: [Vec<u8>; 3],
+        crypto_sent: [u64; 3],
+        crypto_in: [Reassembly; 3],
+        next_pn: [u64; 3],
+        received: [RangeSet; 3],
+        ack_owed: [bool; 3],
+        scid: ConnectionId,
+        dcid: ConnectionId,
+        stream_offsets: HashMap<u64, u64>,
+        actions: VecDeque<ClientAction>,
+        streams: HashMap<u64, (Vec<u8>, bool)>,
+        resets: Vec<(u64, u64)>,
+        max_streams_bidi: Vec<u64>,
+        closed: Option<u64>,
+        goaway_before_close: Option<u64>,
+        stream0_at_close: Option<(Vec<u8>, bool)>,
+    }
+
+    impl TestClient {
+        fn new(config: Arc<rustls::ClientConfig>) -> TestClient {
+            let scid = cid::generate();
+            let dcid = ConnectionId::new(&cid::random::<12>()).unwrap();
+            let mut params = Vec::new();
+            TransportParams {
+                initial_source_connection_id: Some(scid),
+                initial_max_data: 4 << 20,
+                initial_max_stream_data_bidi_local: 4 << 20,
+                initial_max_stream_data_uni: 1 << 16,
+                initial_max_streams_uni: 4,
+                max_idle_timeout: 30_000,
+                ..TransportParams::default()
+            }
+            .encode(&mut params);
+            let name = ServerName::try_from("h3.test").unwrap();
+            let tls = tls_quic::ClientConnection::new(config, Version::V1, name, params).unwrap();
+            let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+                .tls13()
+                .and_then(|s| s.quic_suite())
+                .unwrap();
+            let mut client = TestClient {
+                tls,
+                keys: [
+                    Some(suite.keys(dcid.as_slice(), rustls::Side::Client, Version::V1)),
+                    None,
+                ],
+                one_rtt: None,
+                level: 0,
+                crypto_out: Default::default(),
+                crypto_sent: [0; 3],
+                crypto_in: Default::default(),
+                next_pn: [0; 3],
+                received: Default::default(),
+                ack_owed: [false; 3],
+                scid,
+                dcid,
+                stream_offsets: HashMap::new(),
+                actions: VecDeque::new(),
+                streams: HashMap::new(),
+                resets: Vec::new(),
+                max_streams_bidi: Vec::new(),
+                closed: None,
+                goaway_before_close: None,
+                stream0_at_close: None,
+            };
+            client.drive_tls();
+            client
+        }
+
+        fn drive_tls(&mut self) {
+            loop {
+                let mut out = Vec::new();
+                let change = self.tls.write_hs(&mut out);
+                self.crypto_out[self.level].extend_from_slice(&out);
+                match change {
+                    Some(KeyChange::Handshake { keys }) => {
+                        self.keys[1] = Some(keys);
+                        self.level = 1;
+                    }
+                    Some(KeyChange::OneRtt { keys, next }) => {
+                        self.one_rtt = Some(OneRttKeys::new(keys, next));
+                        self.level = 2;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        fn send_stream(&mut self, id: u64, data: &[u8], fin: bool) {
+            let mut pos = 0;
+            if data.is_empty() {
+                let offset = *self.stream_offsets.entry(id).or_insert(0);
+                self.actions.push_back(ClientAction::Stream {
+                    id,
+                    offset,
+                    data: Vec::new(),
+                    fin,
+                });
+                return;
+            }
+            while pos < data.len() {
+                let end = (pos + 8192).min(data.len());
+                let offset = *self.stream_offsets.entry(id).or_insert(0);
+                let chunk_fin = fin && end == data.len();
+                self.actions.push_back(ClientAction::Stream {
+                    id,
+                    offset,
+                    data: data[pos..end].to_vec(),
+                    fin: chunk_fin,
+                });
+                *self.stream_offsets.get_mut(&id).unwrap() += (end - pos) as u64;
+                pos = end;
+            }
+        }
+
+        fn send_reset(&mut self, id: u64, error: u64) {
+            let final_size = *self.stream_offsets.get(&id).unwrap_or(&0);
+            self.actions.push_back(ClientAction::Reset {
+                id,
+                error,
+                final_size,
+            });
+        }
+
+        fn send_close(&mut self, application: bool, error: u64) {
+            self.actions
+                .push_back(ClientAction::Close { application, error });
+        }
+
+        fn datagram(&mut self) -> Option<Vec<u8>> {
+            let mut buf = Vec::new();
+            let mut initial = false;
+            for level in 0..3 {
+                let has_keys = if level == 2 {
+                    self.one_rtt.is_some() && !self.tls.is_handshaking()
+                } else {
+                    self.keys[level].is_some()
+                };
+                let has_actions = level == 2 && !self.actions.is_empty();
+                if !has_keys
+                    || (self.crypto_out[level].is_empty() && !self.ack_owed[level] && !has_actions)
+                {
+                    continue;
+                }
+                let start = buf.len();
+                let pn = self.next_pn[level];
+                self.next_pn[level] += 1;
+                let (length_at, pn_at) = if level == 2 {
+                    let phase = self.one_rtt.as_ref().unwrap().phase();
+                    (
+                        None,
+                        packet::write_short_header(&mut buf, &self.dcid, false, phase, pn, 2),
+                    )
+                } else {
+                    let kind = if level == 0 {
+                        Kind::Initial
+                    } else {
+                        Kind::Handshake
+                    };
+                    let (l, p) =
+                        packet::write_long_header(&mut buf, kind, &self.dcid, &self.scid, pn, 2);
+                    (Some(l), p)
+                };
+                let header_end = buf.len();
+                if !self.received[level].is_empty() {
+                    qframe::write_ack(&mut buf, &self.received[level], 0);
+                    self.ack_owed[level] = false;
+                }
+                let room = (MIN_DATAGRAM_SIZE - TAG_LEN).saturating_sub(buf.len() + 8);
+                let n = self.crypto_out[level].len().min(room);
+                if n > 0 {
+                    let data: Vec<u8> = self.crypto_out[level].drain(..n).collect();
+                    qframe::write_crypto(&mut buf, self.crypto_sent[level], &data);
+                    self.crypto_sent[level] += n as u64;
+                    initial |= level == 0;
+                }
+                if level == 2
+                    && let Some(action) = self.actions.pop_front()
+                {
+                    match action {
+                        ClientAction::Stream {
+                            id,
+                            offset,
+                            data,
+                            fin,
+                        } => qframe::write_stream(&mut buf, id, offset, &data, fin, true),
+                        ClientAction::Reset {
+                            id,
+                            error,
+                            final_size,
+                        } => qframe::write_reset_stream(&mut buf, id, error, final_size),
+                        ClientAction::Close { application, error } => {
+                            qframe::write_connection_close(&mut buf, application, error, 0, b"");
+                        }
+                    }
+                }
+                if initial && level == 0 {
+                    let target = MIN_DATAGRAM_SIZE - TAG_LEN;
+                    buf.resize(target.max(buf.len()), 0);
+                }
+                if buf.len() < pn_at + 4 {
+                    buf.resize(pn_at + 4, 0);
+                }
+                if let Some(at) = length_at {
+                    let length = buf.len() - pn_at + TAG_LEN;
+                    packet::patch_length(&mut buf, at, length);
+                }
+                if level == 2 {
+                    self.one_rtt
+                        .as_mut()
+                        .unwrap()
+                        .seal(&mut buf, start, pn_at, header_end, pn);
+                } else {
+                    let keys = self.keys[level].as_ref().unwrap();
+                    crypto::seal(
+                        &mut buf,
+                        start,
+                        pn_at,
+                        header_end,
+                        pn,
+                        &*keys.local.packet,
+                        &*keys.local.header,
+                    );
+                }
+            }
+            (!buf.is_empty()).then_some(buf)
+        }
+
+        fn receive(&mut self, mut datagram: Vec<u8>) {
+            let mut offset = 0;
+            while offset < datagram.len() {
+                let packet = &mut datagram[offset..];
+                let Some(Parsed::Packet(header)) = packet::parse(packet, cid::LOCAL_CID_LEN) else {
+                    return;
+                };
+                let (kind, scid, pn_offset, end) =
+                    (header.kind, header.scid, header.pn_offset, header.end);
+                offset += end;
+                let packet = &mut packet[..end];
+                let level = match kind {
+                    Kind::Initial => 0,
+                    Kind::Handshake => 1,
+                    _ => 2,
+                };
+                if level < 2 {
+                    self.dcid = scid;
+                }
+                let largest = self.received[level].max();
+                let (unmasked, len) = if level == 2 {
+                    let keys = self.one_rtt.as_mut().unwrap();
+                    let u =
+                        crypto::unmask(packet, pn_offset, largest, keys.header_remote()).unwrap();
+                    let (len, _) = keys.open(packet, &u).expect("1-RTT packet opens");
+                    (u, len)
+                } else {
+                    let keys = self.keys[level].as_ref().expect("keys for level");
+                    let u =
+                        crypto::unmask(packet, pn_offset, largest, &*keys.remote.header).unwrap();
+                    let len = crypto::open(packet, &u, &*keys.remote.packet).expect("packet opens");
+                    (u, len)
+                };
+                self.received[level].insert(unmasked.pn..unmasked.pn + 1);
+                let payload = packet[unmasked.header_end..unmasked.header_end + len].to_vec();
+                let mut r = Reader::new(&payload);
+                while !r.is_empty() {
+                    let frame = qframe::parse(&mut r).expect("server frames parse");
+                    if frame.is_ack_eliciting() {
+                        self.ack_owed[level] = true;
+                    }
+                    match frame {
+                        Frame::Crypto { offset, data } => {
+                            self.crypto_in[level].insert(offset, data);
+                            let n = self.crypto_in[level].readable();
+                            if n > 0 {
+                                self.tls
+                                    .read_hs(self.crypto_in[level].peek())
+                                    .expect("server TLS valid");
+                                self.crypto_in[level].consume(n);
+                                self.drive_tls();
+                            }
+                        }
+                        Frame::Stream {
+                            id,
+                            offset,
+                            data,
+                            fin,
+                        } => {
+                            let entry = self.streams.entry(id).or_default();
+                            let end = offset as usize + data.len();
+                            if entry.0.len() < end {
+                                entry.0.resize(end, 0);
+                            }
+                            entry.0[offset as usize..end].copy_from_slice(data);
+                            entry.1 |= fin;
+                        }
+                        Frame::ResetStream { id, error, .. } => self.resets.push((id, error)),
+                        Frame::MaxStreams { bidi: true, max } => self.max_streams_bidi.push(max),
+                        Frame::ConnectionClose { error, .. } if self.closed.is_none() => {
+                            self.goaway_before_close = parse_control_goaway(&self.streams);
+                            self.stream0_at_close = self.streams.get(&0).cloned();
+                            self.closed = Some(error);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_control_goaway(streams: &HashMap<u64, (Vec<u8>, bool)>) -> Option<u64> {
+        let (bytes, _) = streams.get(&3)?;
+        let (ty, used) = frame::read_varint(bytes)?;
+        assert_eq!(ty, stream_type::CONTROL);
+        let mut reader = FrameReader::default();
+        reader.push(&bytes[used..]);
+        while let Some(item) = reader
+            .next(16 * 1024, h3::H3Error::new(code::EXCESSIVE_LOAD, ""))
+            .ok()?
+        {
+            if let Item::Frame {
+                ty: kind::GOAWAY,
+                payload,
+            } = item
+            {
+                return frame::single_varint(&payload).ok();
+            }
+        }
+        None
+    }
+
+    fn h3_headers(fields: &[(&str, &str)]) -> Vec<u8> {
+        let mut section = Vec::new();
+        qpack::encode(
+            fields.iter().map(|(n, v)| (n.as_bytes(), v.as_bytes())),
+            &mut section,
+        );
+        let mut out = Vec::new();
+        frame::write_headers(&mut out, &section);
+        out
+    }
+
+    fn h3_data(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        h3s::data_header(payload.len(), &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn h3_control_settings() -> Vec<u8> {
+        let mut out = vec![stream_type::CONTROL as u8];
+        frame::write_settings(&mut out, &[(setting::MAX_FIELD_SECTION_SIZE, 64 * 1024)]);
+        out
+    }
+
+    fn decode_h3_response_body(bytes: &[u8]) -> Vec<u8> {
+        let mut reader = FrameReader::default();
+        reader.push(bytes);
+        let mut body = Vec::new();
+        while let Some(item) = reader
+            .next(64 * 1024, h3::H3Error::new(code::EXCESSIVE_LOAD, ""))
+            .unwrap()
+        {
+            if let Item::Data(chunk) = item {
+                body.extend_from_slice(&chunk);
+            }
+        }
+        body
+    }
+
+    struct Harness {
+        _dir: TempDir,
+        server: Arc<Server>,
+        socket: SharedMockSocket,
+        client: Box<TestClient>,
+        driver: Box<Driver<SharedMockSocket>>,
+        datagrams_tx: mpsc::Sender<Datagram>,
+        _routes_rx: UnboundedReceiver<RouteEvent>,
+        remote: SocketAddr,
+    }
+
+    impl Harness {
+        fn new(extra_routes: &str, socket: SharedMockSocket) -> Box<Harness> {
+            let (dir, server, client_tls) = test_server(extra_routes);
+            let mut client = Box::new(TestClient::new(client_tls));
+            let remote: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+            let config = Arc::new(conn::Config::new(Arc::clone(&server.quic_tls)));
+            let local = cid::generate();
+            let quic = Connection::new(
+                config,
+                remote,
+                client.dcid,
+                client.scid,
+                local,
+                Instant::now(),
+            )
+            .unwrap();
+            let (datagrams_tx, datagrams_rx) = mpsc::channel(1024);
+            let (routes_tx, routes_rx) = mpsc::unbounded_channel();
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let caps = server.admission.caps(&server.current().config.global);
+            let admitted = server.admission.admit_unvalidated(caps).unwrap();
+            let conn_guard = ConnGuard::new(Arc::clone(&server));
+            let shutdown_signal = {
+                let mut signal = server.shutdown_signal();
+                Box::pin(async move {
+                    loop {
+                        if *signal.borrow_and_update() {
+                            return;
+                        }
+                        if signal.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                })
+            };
+            let mut driver = Box::new(Driver {
+                server: Arc::clone(&server),
+                info: None,
+                port: 8443,
+                socket: socket.clone(),
+                handle: 1,
+                original_dcid: quic.original_dcid(),
+                remote,
+                quic,
+                h3: h3::Connection::new(h3::Config::default()),
+                datagrams: datagrams_rx,
+                routes: routes_tx,
+                commands,
+                commands_tx,
+                requests: HashMap::new(),
+                outgoing: HashMap::new(),
+                resume: Vec::new(),
+                paused: Vec::new(),
+                control: None,
+                timer: Box::pin(tokio::time::sleep_until(tokio::time::Instant::now())),
+                timer_armed: false,
+                timer_target: None,
+                transmit: Vec::with_capacity(1500),
+                unsent: None,
+                writable_wait: None,
+                read_buf: Vec::new(),
+                shutdown_signal,
+                shutting_down: false,
+                shutdown_timer: None,
+                shutdown_drain_tightened: false,
+                requests_cancelled_on_close: false,
+                admitted,
+                _conn_guard: conn_guard,
+                claimed: false,
+            });
+            while let Some(data) = client.datagram() {
+                datagrams_tx.try_send(Datagram { data, remote }).unwrap();
+            }
+            let (_, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            let _ = driver.poll(&mut cx);
+            Box::new(Harness {
+                _dir: dir,
+                server,
+                socket,
+                client,
+                driver,
+                datagrams_tx,
+                _routes_rx: routes_rx,
+                remote,
+            })
+        }
+
+        /// Pumps packets between `client` and `driver` until quiescent.
+        async fn pump(&mut self) {
+            let (_, waker) = counting_waker();
+            for _ in 0..400 {
+                let mut moved = false;
+                for (_, datagram) in self.socket.take_sent() {
+                    self.client.receive(datagram);
+                    moved = true;
+                }
+                for _ in 0..32 {
+                    let Some(data) = self.client.datagram() else {
+                        break;
+                    };
+                    self.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: self.remote,
+                        })
+                        .unwrap();
+                    moved = true;
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = self.driver.poll(&mut cx);
+                for (_, datagram) in self.socket.take_sent() {
+                    self.client.receive(datagram);
+                    moved = true;
+                }
+                if !moved {
+                    tokio::task::yield_now().await;
+                    let mut cx = Context::from_waker(&waker);
+                    let _ = self.driver.poll(&mut cx);
+                    if self.socket.state.lock().unwrap().sent.is_empty()
+                        && self.client.actions.is_empty()
+                        && !self.client.ack_owed.iter().any(|&a| a)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        async fn establish_h3(&mut self) {
+            self.pump().await;
+            assert!(self.driver.quic.is_established());
+            self.client.send_stream(2, &h3_control_settings(), false);
+            self.pump().await;
+            assert!(
+                self.client.streams.contains_key(&3),
+                "server control stream SETTINGS received"
+            );
+        }
+    }
+
+    fn run_rt<F: Future<Output = ()>>(fut: F) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut);
+    }
+
+    #[test]
+    fn get_with_fin_omits_chunked_te_and_critical_uni_fin_closes() {
+        run_rt(async {
+            // Capture the exact HTTP/1.1 request head forwarded to upstream.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let raw_head = Arc::new(Mutex::new(String::new()));
+            let raw_head_srv = Arc::clone(&raw_head);
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if read_buf(&mut stream, &mut buf).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                    }
+                    *raw_head_srv.lock().unwrap() = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = write_all(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+                }
+            });
+
+            let mut h = Harness::new(
+                &format!("  proxy /check/* {upstream}"),
+                SharedMockSocket::new(false),
+            );
+            h.establish_h3().await;
+            let get = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/check/get"),
+            ]);
+            h.client.send_stream(0, &get, true);
+            for _ in 0..20 {
+                h.pump().await;
+                if h.client.streams.get(&0).is_some_and(|(_, fin)| *fin) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let (resp, fin) = h.client.streams.get(&0).expect("response on stream 0");
+            assert!(*fin);
+            assert_eq!(decode_h3_response_body(resp), b"ok");
+            let head = raw_head.lock().unwrap().to_ascii_lowercase();
+            assert!(head.starts_with("get /check/get http/1.1\r\n"), "{head}");
+            assert!(
+                !head.contains("transfer-encoding"),
+                "H3 GET+FIN must not inject Transfer-Encoding: chunked: {head}"
+            );
+
+            // Critical uni stream (control stream 2) closing via 0-byte FIN must
+            // trigger H3_CLOSED_CRITICAL_STREAM (0x104).
+            h.client.send_stream(2, &[], true);
+            h.pump().await;
+            assert_eq!(
+                h.client.closed,
+                Some(code::CLOSED_CRITICAL_STREAM),
+                "0-byte FIN on control stream must close with H3_CLOSED_CRITICAL_STREAM"
+            );
+        });
+
+        // Critical uni stream closing via data+FIN in one frame must also trigger 0x104.
+        run_rt(async {
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.pump().await;
+            assert!(h.driver.quic.is_established());
+            h.client.send_stream(2, &h3_control_settings(), true);
+            h.pump().await;
+            assert_eq!(
+                h.client.closed,
+                Some(code::CLOSED_CRITICAL_STREAM),
+                "data+FIN on control stream must close with H3_CLOSED_CRITICAL_STREAM"
+            );
+        });
+    }
+
+    #[test]
+    fn concurrent_drivers_under_send_backpressure_never_lose_wakeups() {
+        run_rt(async {
+            let shared_socket = SharedMockSocket::new(true);
+            let mut a = Harness::new("", shared_socket.clone());
+            let mut b = Harness::new("", shared_socket.clone());
+
+            let (wakes_a, waker_a) = counting_waker();
+            let (wakes_b, waker_b) = counting_waker();
+            let mut cx_a = Context::from_waker(&waker_a);
+            let mut cx_b = Context::from_waker(&waker_b);
+            assert_eq!(a.driver.poll(&mut cx_a), Poll::Pending);
+            assert_eq!(b.driver.poll(&mut cx_b), Poll::Pending);
+            assert!(a.driver.unsent.is_some());
+            assert!(b.driver.unsent.is_some());
+            assert!(shared_socket.take_sent().is_empty());
+
+            // Unblocking the shared socket once must wake BOTH parked drivers.
+            wakes_a.0.store(0, Ordering::SeqCst);
+            wakes_b.0.store(0, Ordering::SeqCst);
+            shared_socket.unblock();
+            assert!(wakes_a.0.load(Ordering::SeqCst) > 0, "driver A must wake");
+            assert!(wakes_b.0.load(Ordering::SeqCst) > 0, "driver B must wake");
+
+            let _ = a.driver.poll(&mut cx_a);
+            let sent_a = shared_socket.take_sent();
+            let _ = b.driver.poll(&mut cx_b);
+            let sent_b = shared_socket.take_sent();
+            assert!(!sent_a.is_empty(), "driver A flushed after wakeup");
+            assert!(!sent_b.is_empty(), "driver B flushed after wakeup");
+
+            // Also verify real Arc<UdpSocket>::wait_writable supports concurrent
+            // tasks sharing one socket without self-recursion or lost readiness.
+            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let u1 = Arc::clone(&udp);
+            let u2 = Arc::clone(&udp);
+            let t1 = tokio::spawn(async move { DatagramSend::wait_writable(&u1).await });
+            let t2 = tokio::spawn(async move { DatagramSend::wait_writable(&u2).await });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                t1.await.unwrap().unwrap();
+                t2.await.unwrap().unwrap();
+            })
+            .await
+            .expect("both concurrent UdpSocket writable waiters complete");
+        });
+    }
+
+    #[test]
+    fn graceful_shutdown_delivers_goaway_and_drains_inflight_response() {
+        // (a) Idle H3 connection receives GOAWAY(0) BEFORE CONNECTION_CLOSE(NO_ERROR).
+        run_rt(async {
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.establish_h3().await;
+            h.server.begin_shutdown();
+            h.pump().await;
+            assert_eq!(h.client.closed, Some(code::NO_ERROR));
+            assert_eq!(
+                h.client.goaway_before_close,
+                Some(0),
+                "idle H3 connection must receive GOAWAY(0) before CONNECTION_CLOSE"
+            );
+        });
+
+        // (b) In-flight 512 KiB response finishes intact before CONNECTION_CLOSE.
+        run_rt(async {
+            let body = vec![0x5a; 512 * 1024];
+            let body_srv = body.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let (head_sent_tx, head_sent_rx) = tokio::sync::oneshot::channel();
+            let release_tail = Arc::new(Notify::new());
+            let release_tail_srv = Arc::clone(&release_tail);
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        if read_buf(&mut stream, &mut buf).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_srv.len()
+                    );
+                    write_all(&mut stream, head.as_bytes()).await.unwrap();
+                    write_all(&mut stream, &body_srv[..64 * 1024])
+                        .await
+                        .unwrap();
+                    let _ = head_sent_tx.send(());
+                    release_tail_srv.notified().await;
+                    let _ = write_all(&mut stream, &body_srv[64 * 1024..]).await;
+                }
+            });
+
+            let mut h = Harness::new(
+                &format!("  proxy /large/* {upstream}"),
+                SharedMockSocket::new(false),
+            );
+            h.establish_h3().await;
+            let req = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/large/body"),
+            ]);
+            h.client.send_stream(0, &req, true);
+            for _ in 0..80 {
+                h.pump().await;
+                if h.client
+                    .streams
+                    .get(&0)
+                    .is_some_and(|(bytes, _)| !bytes.is_empty())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(5), head_sent_rx)
+                .await
+                .expect("upstream sent initial head")
+                .unwrap();
+            // Trigger graceful shutdown mid-response, then let the tail finish.
+            h.server.begin_shutdown();
+            h.pump().await;
+            assert_eq!(
+                h.client.closed, None,
+                "must not send CONNECTION_CLOSE while response is still in flight"
+            );
+            release_tail.notify_one();
+            for _ in 0..400 {
+                h.pump().await;
+                if h.client.closed.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(h.client.closed, Some(code::NO_ERROR));
+            assert_eq!(h.client.goaway_before_close, Some(4));
+            let (raw, fin) = h
+                .client
+                .stream0_at_close
+                .as_ref()
+                .expect("stream 0 arrived before close");
+            assert!(*fin, "response FIN must arrive before CONNECTION_CLOSE");
+            assert_eq!(decode_h3_response_body(raw), body);
+        });
+    }
+
+    #[test]
+    fn backpressured_reset_stream_cancels_immediately() {
+        run_rt(async {
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.establish_h3().await;
+            let mut payload = h3_headers(&[
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/hello"),
+            ]);
+            // Send > INBOUND_LIMIT (256 KiB) without FIN and poll synchronously
+            // on the current-thread runtime so the spawned task does not drain
+            // inbound bytes before stream 0 hits INBOUND_LIMIT and pauses.
+            payload.extend_from_slice(&h3_data(&vec![b'a'; 300 * 1024]));
+            h.client.send_stream(0, &payload, false);
+            let (_, waker) = counting_waker();
+            while !h.client.actions.is_empty() {
+                for _ in 0..32 {
+                    let Some(data) = h.client.datagram() else {
+                        break;
+                    };
+                    h.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: h.remote,
+                        })
+                        .unwrap();
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = h.driver.poll(&mut cx);
+                for (_, datagram) in h.socket.take_sent() {
+                    h.client.receive(datagram);
+                }
+            }
+            assert!(
+                h.driver.paused.contains(&0),
+                "stream 0 must be backpressure-paused before RESET_STREAM (state={:?}, inbound={:?}, paused={:?}, trace={})",
+                h.driver.quic.state(),
+                h.driver.requests.get(&0).map(|r| r.inbound),
+                h.driver.paused,
+                h.driver.quic.trace().render(),
+            );
+            assert!(h.driver.requests.get(&0).unwrap().inbound >= INBOUND_LIMIT);
+            let shared = Arc::clone(&h.driver.requests.get(&0).unwrap().shared);
+            assert_eq!(shared.is_reset(), None);
+
+            // Cancel via RESET_STREAM without STOP_SENDING while still paused
+            // (zero Command::Release ever sent).
+            h.client.send_reset(0, code::REQUEST_CANCELLED);
+            while let Some(data) = h.client.datagram() {
+                h.datagrams_tx
+                    .try_send(Datagram {
+                        data,
+                        remote: h.remote,
+                    })
+                    .unwrap();
+            }
+            let mut cx = Context::from_waker(&waker);
+            let _ = h.driver.poll(&mut cx);
+            assert_eq!(
+                shared.is_reset(),
+                Some(code::REQUEST_CANCELLED),
+                "backpressured RESET_STREAM must cancel handler immediately"
+            );
+            assert!(
+                !h.driver.paused.contains(&0),
+                "reset clears paused backpressure entry"
+            );
+        });
+    }
+
+    #[test]
+    fn early_reset_stream_before_headers_reclaims_max_streams() {
+        run_rt(async {
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.establish_h3().await;
+            // Stream 0: 0-byte RESET_STREAM before any STREAM frame.
+            h.client.send_reset(0, code::REQUEST_CANCELLED);
+            // Stream 4: partial HEADERS, then RESET_STREAM before headers complete.
+            let partial = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/hello"),
+            ]);
+            h.client
+                .send_stream(4, &partial[..partial.len() - 1], false);
+            h.pump().await;
+            h.client.send_reset(4, code::REQUEST_CANCELLED);
+            h.pump().await;
+
+            assert!(
+                h.client.resets.contains(&(0, code::REQUEST_CANCELLED)),
+                "unseen stream 0 send half must be reset: {:?}",
+                h.client.resets
+            );
+            assert!(
+                h.client.resets.contains(&(4, code::REQUEST_CANCELLED)),
+                "unannounced stream 4 send half must be reset: {:?}",
+                h.client.resets
+            );
+            assert!(
+                h.client.max_streams_bidi.contains(&130),
+                "both MAX_STREAMS slots must be reclaimed (128 -> 130): {:?}",
+                h.client.max_streams_bidi
+            );
+        });
+    }
+
+    #[test]
+    fn connection_close_cancels_immediately_and_client_reset_echoes_code() {
+        // (a) CONNECTION_CLOSE cancels active handlers immediately while still Draining.
+        run_rt(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = accepted_tx.send(());
+                    let mut buf = Vec::new();
+                    while read_buf(&mut stream, &mut buf).await.unwrap_or(0) > 0 {}
+                    let _ = closed_tx.send(());
+                }
+            });
+
+            let mut h = Harness::new(
+                &format!("  proxy /slow/* {upstream}"),
+                SharedMockSocket::new(false),
+            );
+            h.establish_h3().await;
+            let req = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/slow/hang"),
+            ]);
+            h.client.send_stream(0, &req, true);
+            for _ in 0..40 {
+                h.pump().await;
+                if h.driver.requests.contains_key(&0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+                .await
+                .expect("upstream accepted request")
+                .unwrap();
+            let shared = Arc::clone(&h.driver.requests.get(&0).unwrap().shared);
+
+            h.client.send_close(true, code::NO_ERROR);
+            h.pump().await;
+            assert!(matches!(h.driver.quic.state(), State::Draining { .. }));
+            assert_eq!(
+                shared.is_reset(),
+                Some(code::REQUEST_CANCELLED),
+                "active request must cancel immediately on CONNECTION_CLOSE, not after 3*PTO"
+            );
+            tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .expect("upstream closed immediately")
+                .unwrap();
+        });
+
+        // (b) Client RESET_STREAM(H3_REQUEST_CANCELLED) makes Command::Done echo
+        // H3_REQUEST_CANCELLED instead of H3_INTERNAL_ERROR (and no "gave up" trace).
+        run_rt(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = Vec::new();
+                    while read_buf(&mut stream, &mut buf).await.unwrap_or(0) > 0 {}
+                }
+            });
+
+            let mut h = Harness::new(
+                &format!("  proxy /slow/* {upstream}"),
+                SharedMockSocket::new(false),
+            );
+            h.establish_h3().await;
+            let req = h3_headers(&[
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/slow/post"),
+            ]);
+            h.client.send_stream(0, &req, false);
+            for _ in 0..20 {
+                h.pump().await;
+                if h.driver.requests.contains_key(&0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(h.driver.requests.contains_key(&0));
+
+            h.client.send_reset(0, code::REQUEST_CANCELLED);
+            for _ in 0..40 {
+                h.pump().await;
+                if !h.client.resets.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                h.client.resets,
+                vec![(0, code::REQUEST_CANCELLED)],
+                "server must echo H3_REQUEST_CANCELLED, never H3_INTERNAL_ERROR"
+            );
+            let trace = h.driver.quic.trace().render();
+            assert!(
+                !trace.contains("h3 handler gave up"),
+                "client cancel must not log handler-gave-up: {trace}"
+            );
+        });
+    }
+
+    #[test]
+    fn timer_waker_survives_early_sleep_wakeup_and_pending_send() {
+        run_rt(async {
+            // Establish H3, then block the socket and feed 1-RTT packets until
+            // QUIC arms its short delayed-ACK timer (MAX_ACK_DELAY = 25ms)
+            // behind a Pending socket send.
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.establish_h3().await;
+            h.socket.state.lock().unwrap().blocked = true;
+            let (wakes, waker) = counting_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut before = None;
+            for _ in 0..4 {
+                h.client.send_stream(0, &[], false);
+                while let Some(data) = h.client.datagram() {
+                    h.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: h.remote,
+                        })
+                        .unwrap();
+                }
+                assert_eq!(h.driver.poll(&mut cx), Poll::Pending);
+                if let Some(t) = h.driver.quic.poll_timeout()
+                    && t.saturating_duration_since(Instant::now()) < Duration::from_millis(200)
+                {
+                    before = Some(t);
+                    break;
+                }
+            }
+            let before = before.expect("short delayed-ACK timer armed");
+            let wait = before.saturating_duration_since(Instant::now()) + Duration::from_millis(20);
+            // Wait until Tokio's Sleep genuinely fires.
+            tokio::time::sleep(wait).await;
+            assert!(wakes.0.load(Ordering::SeqCst) > 0, "initial Sleep fired");
+
+            // Simulate Sleep firing while `now < before` (early wakeup / clock
+            // skew): `handle_timeout(early)` leaves `after == before && after > now`.
+            // `poll_timer` MUST re-arm and register a waker before Pending.
+            wakes.0.store(0, Ordering::SeqCst);
+            let early = before.checked_sub(Duration::from_millis(10)).unwrap();
+            assert_eq!(h.driver.poll_timer(&mut cx, early), Poll::Pending);
+            assert_eq!(h.driver.quic.poll_timeout(), Some(before));
+            assert!(h.driver.timer_armed);
+            assert_eq!(h.driver.timer_target, Some(before));
+            let deferred_deadline = h.driver.timer.deadline();
+
+            // An unrelated repoll while QUIC still reports the same `before`
+            // target must NOT overwrite the 50ms deferred retry back to `before`.
+            assert_eq!(h.driver.poll_timer(&mut cx, early), Poll::Pending);
+            assert_eq!(
+                h.driver.timer.deadline(),
+                deferred_deadline,
+                "unrelated repoll must preserve deferred 50ms retry deadline"
+            );
+
+            // Re-armed timer must fire and wake the counting waker (~50ms).
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                wakes.0.load(Ordering::SeqCst) > 0,
+                "re-armed timer waker must fire after after == before && after > now"
+            );
+
+            // Also verify the Pending-send path (`after == before && after <= now`):
+            // poll_timer with `now >= before` while socket is still blocked keeps
+            // the timer waker registered instead of dropping it.
+            wakes.0.store(0, Ordering::SeqCst);
+            assert_eq!(h.driver.poll_timer(&mut cx, Instant::now()), Poll::Pending);
+            assert!(h.driver.timer_armed);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                wakes.0.load(Ordering::SeqCst) > 0,
+                "timer waker must fire again while transmit-cleared timer waits behind Pending send"
+            );
+        });
+    }
+
+    #[test]
+    fn draining_clears_unsent_datagram_and_stays_silent_after_unblock() {
+        // (a) Peer CONNECTION_CLOSE while a datagram is parked in `self.unsent`:
+        // entering Draining must drop `unsent` and send 0 packets when unblocked
+        // (RFC 9000 section 10.2.2).
+        run_rt(async {
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.establish_h3().await;
+            h.socket.state.lock().unwrap().blocked = true;
+            // Trigger an outbound response so the driver parks a datagram in `unsent`.
+            let get = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/hello"),
+            ]);
+            h.client.send_stream(0, &get, true);
+            let (_, waker) = counting_waker();
+            for _ in 0..40 {
+                while let Some(data) = h.client.datagram() {
+                    h.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: h.remote,
+                        })
+                        .unwrap();
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = h.driver.poll(&mut cx);
+                if h.driver.unsent.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                h.driver.unsent.is_some(),
+                "datagram parked behind WouldBlock"
+            );
+            assert!(h.driver.writable_wait.is_some());
+            assert!(h.socket.take_sent().is_empty());
+
+            // Peer sends CONNECTION_CLOSE -> driver enters Draining.
+            h.client.send_close(true, code::NO_ERROR);
+            while let Some(data) = h.client.datagram() {
+                h.datagrams_tx
+                    .try_send(Datagram {
+                        data,
+                        remote: h.remote,
+                    })
+                    .unwrap();
+            }
+            let mut cx = Context::from_waker(&waker);
+            let _ = h.driver.poll(&mut cx);
+            assert!(matches!(h.driver.quic.state(), State::Draining { .. }));
+            assert!(h.driver.unsent.is_none());
+            assert!(h.driver.writable_wait.is_none());
+
+            // Unblocking UDP and repolling must transmit zero packets.
+            h.socket.unblock();
+            let _ = h.driver.poll(&mut cx);
+            assert!(
+                h.socket.take_sent().is_empty(),
+                "Draining connection must transmit 0 packets after unblock"
+            );
+        });
+
+        // (b) Local close transition while a pre-close application packet is parked
+        // in `self.unsent`: stale packet is dropped so CONNECTION_CLOSE goes out
+        // when unblocked (RFC 9000 section 10.2.1).
+        run_rt(async {
+            let mut h = Harness::new("", SharedMockSocket::new(false));
+            h.establish_h3().await;
+            h.socket.state.lock().unwrap().blocked = true;
+            let get = h3_headers(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/hello"),
+            ]);
+            h.client.send_stream(0, &get, true);
+            let (_, waker) = counting_waker();
+            for _ in 0..40 {
+                while let Some(data) = h.client.datagram() {
+                    h.datagrams_tx
+                        .try_send(Datagram {
+                            data,
+                            remote: h.remote,
+                        })
+                        .unwrap();
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = h.driver.poll(&mut cx);
+                if h.driver.unsent.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(h.driver.unsent.is_some(), "stale app packet parked");
+
+            // Close critical control stream so the server locally enters Closing.
+            h.client.send_stream(2, &[], true);
+            while let Some(data) = h.client.datagram() {
+                h.datagrams_tx
+                    .try_send(Datagram {
+                        data,
+                        remote: h.remote,
+                    })
+                    .unwrap();
+            }
+            let mut cx = Context::from_waker(&waker);
+            let _ = h.driver.poll(&mut cx);
+            assert!(matches!(h.driver.quic.state(), State::Closing { .. }));
+
+            // Unblock UDP: the transmitted packet must carry CONNECTION_CLOSE
+            // (0x104) rather than the discarded pre-close application packet.
+            h.socket.unblock();
+            let _ = h.driver.poll(&mut cx);
+            let sent = h.socket.take_sent();
+            assert_eq!(sent.len(), 1, "only CONNECTION_CLOSE should be sent");
+            h.client.receive(sent[0].1.clone());
+            assert_eq!(h.client.closed, Some(code::CLOSED_CRITICAL_STREAM));
+            assert!(
+                !h.client.streams.contains_key(&0),
+                "stale pre-close application packet must not have been transmitted"
+            );
+        });
     }
 }

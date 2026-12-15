@@ -7,13 +7,16 @@
 //! a socket resumes on real readiness (bytes, EOF or an error).
 
 use super::{Park, Registry};
-use crate::{admission::Admitted, server::Resumed};
+use crate::{
+    admission::Admitted,
+    server::{ConnGuard, Resumed},
+};
 use caph_http::buf::RecvBuf;
 use std::{
     collections::VecDeque,
     future::Future,
     net::SocketAddr,
-    sync::{Arc, Weak, atomic::Ordering},
+    sync::{Arc, Weak},
     task::{Context, Wake, Waker},
     time::{Duration, Instant},
 };
@@ -29,6 +32,7 @@ pub(crate) const WARM_FOR: Duration = Duration::from_secs(5);
 struct Warm {
     stream: TcpStream,
     admitted: Admitted,
+    conn: ConnGuard,
     peer: SocketAddr,
     port: u16,
     deadline: Instant,
@@ -139,17 +143,24 @@ impl Registry {
         self: &Arc<Self>,
         stream: TcpStream,
         admitted: Admitted,
+        conn: ConnGuard,
         peer: SocketAddr,
         port: u16,
         park: Park,
     ) {
         let mut warm = self.warm.lock().unwrap();
+        // Re-check under the lock so a concurrent shutdown drain on a
+        // multi-threaded runtime cannot exit before this entry is inserted.
+        if self.shared.is_shutting_down() {
+            return;
+        }
         let first = warm.next_cooling().is_none();
         let generation = warm.generation;
         warm.generation = generation.wrapping_add(1);
         let index = warm.insert(Warm {
             stream,
             admitted,
+            conn,
             peer,
             port,
             deadline: park.deadline,
@@ -177,16 +188,9 @@ impl Registry {
         }
     }
 
-    fn close_warm(&self, entry: Warm) {
-        drop(entry);
-        self.shared.connections.fetch_sub(1, Ordering::Relaxed);
-    }
-
     pub(super) fn close_all_warm(&self) {
-        let warm = std::mem::take(&mut *self.warm.lock().unwrap());
-        for entry in warm.slots.into_iter().flatten() {
-            self.close_warm(entry);
-        }
+        // Dropping every `Warm` releases both its `Admitted` and `ConnGuard`.
+        drop(std::mem::take(&mut *self.warm.lock().unwrap()));
     }
 
     /// Resumes warm sockets their wakers reported and moves the ones quiet
@@ -205,7 +209,7 @@ impl Registry {
             };
             drop(warm);
             if self.shared.is_shutting_down() || entry.deadline <= Instant::now() {
-                self.close_warm(entry);
+                drop(entry);
                 continue;
             }
             let resumed = Resumed {
@@ -218,6 +222,7 @@ impl Registry {
                 entry.peer,
                 entry.port,
                 entry.admitted,
+                entry.conn,
                 resumed,
             );
         }
@@ -238,12 +243,15 @@ impl Registry {
                 cold: entry.cold,
                 warm: false,
             };
-            match entry.stream.into_std() {
-                Ok(stream) => self.park_cold(stream, entry.admitted, entry.peer, entry.port, park),
-                Err(_) => {
-                    drop(entry.admitted);
-                    self.shared.connections.fetch_sub(1, Ordering::Relaxed);
-                }
+            if let Ok(stream) = entry.stream.into_std() {
+                self.park_cold(
+                    stream,
+                    entry.admitted,
+                    entry.conn,
+                    entry.peer,
+                    entry.port,
+                    park,
+                );
             }
         }
     }

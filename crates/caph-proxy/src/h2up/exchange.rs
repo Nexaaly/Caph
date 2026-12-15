@@ -19,7 +19,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     time::Duration,
 };
@@ -86,7 +86,6 @@ pub(crate) async fn exchange<D: Downstream>(
                 return fail_or_stale(d, request, spec, status, error, None, &mut hooks).await;
             }
         };
-    let deadline = tokio::time::Instant::now() + spec.timeouts.response_header;
     let no_error = ClientError::default();
 
     if !has_body {
@@ -94,7 +93,16 @@ pub(crate) async fn exchange<D: Downstream>(
         // no body to lose: try once more, on another connection.
         let mut retry = true;
         loop {
-            match wait_head(d, &stream, request, deadline).await {
+            let (waited, elapsed) = wait_head(
+                d,
+                &stream,
+                request,
+                spec.timeouts.response_header,
+                spec.timeouts.idle,
+                None,
+            )
+            .await;
+            match waited {
                 Waited::Failed(Some(Ending::Reset(ErrorCode::RefusedStream))) if retry => {
                     retry = false;
                     drop((stream, in_flight));
@@ -111,7 +119,8 @@ pub(crate) async fn exchange<D: Downstream>(
                 }
                 waited => {
                     let outcome = conclude(
-                        d, &stream, waited, spec, request, &upstream, deadline, &no_error, hooks,
+                        d, &stream, waited, elapsed, spec, request, &upstream, &no_error, true,
+                        hooks,
                     )
                     .await;
                     drop(in_flight);
@@ -121,18 +130,27 @@ pub(crate) async fn exchange<D: Downstream>(
         }
     }
     let label = Some(Arc::clone(&upstream.label));
-    if d.continue_100().await.is_err() {
-        return client_failed(d, request, 400, label).await;
+    match tokio::time::timeout(request.body_idle, d.continue_100()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) | Err(_) => {
+            // Partial `100 Continue` bytes may already be on the wire: reset
+            // the upstream stream and close without writing a second response.
+            stream.abort(ErrorCode::Cancel);
+            drop(in_flight);
+            return Ok(gone(label));
+        }
     }
     let idle = request.body_idle;
     let outcome = match d.detach_body() {
         // Full duplex: the body goes up while the response comes down.
         Some(mut body) => {
             let client_error = ClientError::default();
+            let upload_state = UploadState::default();
             let upload = std::pin::pin!(async {
                 if let Err(status) = send_body(&mut body, &stream, idle).await {
                     client_error.set(status);
                 }
+                upload_state.finish();
                 std::future::pending::<()>().await
             });
             let respond = respond(
@@ -141,8 +159,9 @@ pub(crate) async fn exchange<D: Downstream>(
                 spec,
                 request,
                 &upstream,
-                deadline,
+                Some(&upload_state),
                 &client_error,
+                true,
                 hooks,
             );
             match race(respond, upload).await {
@@ -153,9 +172,20 @@ pub(crate) async fn exchange<D: Downstream>(
         // HTTP/1: the body first, then the response.
         None => match send_body(d, &stream, idle).await {
             Err(status) => client_failed(d, request, status, label).await,
-            Ok(()) => {
+            Ok(request_complete) => {
                 let (up, error) = (&upstream, &no_error);
-                respond(d, &stream, spec, request, up, deadline, error, hooks).await
+                respond(
+                    d,
+                    &stream,
+                    spec,
+                    request,
+                    up,
+                    None,
+                    error,
+                    request_complete,
+                    hooks,
+                )
+                .await
             }
         },
     };
@@ -163,25 +193,60 @@ pub(crate) async fn exchange<D: Downstream>(
     outcome
 }
 
-/// Streams the request body up. A failure of the client's body resets the
-/// upstream stream and returns the client's status (400, or 408 for a
-/// timeout); the upstream stopping to read is not an error here, since it
-/// may have answered already.
+/// Streams the request body up. Returns `Ok(true)` when the whole client body
+/// was consumed, `Ok(false)` when the upstream stopped reading early (leaving
+/// unread request bytes on an HTTP/1 connection), or `Err(status)` when the
+/// client's body broke (400, or 408 for a timeout), resetting the upstream.
 async fn send_body<S: BodySource + ?Sized>(
     body: &mut S,
     stream: &H2Stream,
     idle: Duration,
-) -> Result<(), u16> {
+) -> Result<bool, u16> {
     match pump(body, &mut stream.upload(), idle, None).await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(PumpError {
             side: Side::Sink, ..
-        }) => Ok(()),
+        }) => Ok(false),
         Err(e) => {
             stream.abort(ErrorCode::Cancel);
             Err(if e.timed_out { 408 } else { 400 })
         }
     }
+}
+
+/// Signals `wait_head` once a full-duplex upload finishes so `response_header`
+/// does not falsely expire during a legitimate long client-streaming upload.
+#[derive(Default)]
+struct UploadState {
+    done: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl UploadState {
+    fn finish(&self) {
+        self.done.store(true, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    async fn wait(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_done() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+fn header_deadline(limit: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(limit)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400))
 }
 
 /// The status a broken client body earned (400, 408), set by the upload
@@ -209,16 +274,59 @@ enum Waited {
 }
 
 /// Waits for the final response head, relaying 103 Early Hints.
+/// Returns the head outcome and how long the upstream took once ready to reply.
 async fn wait_head<D: Downstream>(
     d: &mut D,
     stream: &H2Stream,
     request: &Request<'_>,
-    deadline: tokio::time::Instant,
-) -> Waited {
+    response_header: Duration,
+    idle: Duration,
+    upload: Option<&UploadState>,
+) -> (Waited, Duration) {
+    let mut started = tokio::time::Instant::now();
+    let mut deadline = upload.is_none().then(|| header_deadline(response_header));
     loop {
-        match stream.head(deadline).await {
-            Ok(Answer::Final(head)) => return Waited::Head(head),
+        if deadline.is_none()
+            && let Some(upload) = upload
+            && upload.is_done()
+        {
+            started = tokio::time::Instant::now();
+            deadline = Some(header_deadline(response_header));
+        }
+        let next = match (deadline, upload) {
+            (Some(deadline), _) => stream.head(deadline).await,
+            (None, Some(upload)) => {
+                // Cancel safety: `H2Stream::head` does not pop `slot.interim`
+                // or `slot.head` until it returns `Ok`, so dropping it when
+                // `upload.wait()` completes loses nothing.
+                let far = header_deadline(Duration::from_secs(365 * 86_400));
+                match race(stream.head(far), upload.wait()).await {
+                    Either::Left(result) => result,
+                    Either::Right(()) => {
+                        started = tokio::time::Instant::now();
+                        deadline = Some(header_deadline(response_header));
+                        continue;
+                    }
+                }
+            }
+            (None, None) => unreachable!("deadline set when upload is None"),
+        };
+        match next {
+            Ok(Answer::Final(head)) => return (Waited::Head(head), started.elapsed()),
             Ok(Answer::Interim(103, fields)) => {
+                let limit = match deadline {
+                    Some(dl) => {
+                        let Some(left) = dl.checked_duration_since(tokio::time::Instant::now())
+                        else {
+                            return (Waited::Failed(None), started.elapsed());
+                        };
+                        if left.is_zero() {
+                            return (Waited::Failed(None), started.elapsed());
+                        }
+                        idle.min(left)
+                    }
+                    None => idle,
+                };
                 let rules = Rules::new(&[], &[]);
                 let write_fields = |sink: &mut dyn FieldSink| {
                     response_fields(
@@ -230,12 +338,15 @@ async fn wait_head<D: Downstream>(
                         request.vars,
                     );
                 };
-                if d.interim(103, &write_fields).await.is_err() {
-                    return Waited::ClientGone;
+                if !matches!(
+                    tokio::time::timeout(limit, d.interim(103, &write_fields)).await,
+                    Ok(Ok(()))
+                ) {
+                    return (Waited::ClientGone, started.elapsed());
                 }
             }
             Ok(Answer::Interim(..)) => {}
-            Err(ending) => return Waited::Failed(ending),
+            Err(ending) => return (Waited::Failed(ending), started.elapsed()),
         }
     }
 }
@@ -248,20 +359,30 @@ async fn respond<D: Downstream>(
     spec: &ProxySpec,
     request: &Request<'_>,
     upstream: &Upstream,
-    deadline: tokio::time::Instant,
+    upload: Option<&UploadState>,
     client_error: &ClientError,
+    request_complete: bool,
     hooks: Option<&mut Hooks<'_>>,
 ) -> io::Result<Outcome> {
-    let waited = wait_head(d, stream, request, deadline).await;
+    let (waited, elapsed) = wait_head(
+        d,
+        stream,
+        request,
+        spec.timeouts.response_header,
+        spec.timeouts.idle,
+        upload,
+    )
+    .await;
     conclude(
         d,
         stream,
         waited,
+        elapsed,
         spec,
         request,
         upstream,
-        deadline,
         client_error,
+        request_complete,
         hooks,
     )
     .await
@@ -274,11 +395,12 @@ async fn conclude<D: Downstream>(
     d: &mut D,
     stream: &H2Stream,
     waited: Waited,
+    elapsed: Duration,
     spec: &ProxySpec,
     request: &Request<'_>,
     upstream: &Upstream,
-    deadline: tokio::time::Instant,
     client_error: &ClientError,
+    request_complete: bool,
     mut hooks: Option<&mut Hooks<'_>>,
 ) -> io::Result<Outcome> {
     let label = Some(Arc::clone(&upstream.label));
@@ -300,10 +422,7 @@ async fn conclude<D: Downstream>(
         }
     };
     if matches!(spec.balance, caph_config::Balance::P2cEwma) {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        upstream
-            .latency
-            .observe(spec.timeouts.response_header.saturating_sub(left));
+        upstream.latency.observe(elapsed);
     }
     match head.status {
         status @ 502..=504 => gateway_failed(upstream, status_reason(status)),
@@ -329,10 +448,22 @@ async fn conclude<D: Downstream>(
             }
         }
     }
-    relay(d, stream, head, spec, request, label, hooks).await
+    relay(
+        d,
+        stream,
+        head,
+        spec,
+        request,
+        label,
+        client_error,
+        request_complete,
+        hooks,
+    )
+    .await
 }
 
 /// Sends the response head and body to the client.
+#[allow(clippy::too_many_arguments)]
 async fn relay<D: Downstream>(
     d: &mut D,
     stream: &H2Stream,
@@ -340,6 +471,8 @@ async fn relay<D: Downstream>(
     spec: &ProxySpec,
     request: &Request<'_>,
     label: Option<Arc<str>>,
+    client_error: &ClientError,
+    request_complete: bool,
     mut hooks: Option<&mut Hooks<'_>>,
 ) -> io::Result<Outcome> {
     let status = head.status;
@@ -382,7 +515,11 @@ async fn relay<D: Downstream>(
         Some(n) => BodyLength::Known(n),
         None => BodyLength::Unknown,
     };
-    let keep_alive = request.keep_alive && (length != BodyLength::Unknown || d.can_stream());
+    // RFC 9112 section 9.6: if an HTTP/1 client's request body was not fully
+    // consumed, the connection must close so unread body bytes cannot
+    // desynchronize the next request.
+    let keep_alive =
+        request.keep_alive && request_complete && (length != BodyLength::Unknown || d.can_stream());
     let start = ResponseStart {
         status,
         reason: b"",
@@ -419,16 +556,21 @@ async fn relay<D: Downstream>(
                 request.vars,
             );
         };
-        d.start(&start, &write_fields).await?;
+        caph_http::io::timeout(spec.timeouts.idle, d.start(&start, &write_fields)).await??;
     } else {
         let write_fields = |sink: &mut dyn FieldSink| {
             response_fields(sink, true, headers(), hop, &rules, request.vars);
         };
-        d.start(&start, &write_fields).await?;
+        caph_http::io::timeout(spec.timeouts.idle, d.start(&start, &write_fields)).await??;
     }
 
     let (pumped, no_trailers) = if bodiless {
-        (d.end(b"").await.map(|()| 0).map_err(PumpError::sink), true)
+        let ended = match tokio::time::timeout(spec.timeouts.idle, d.end(b"")).await {
+            Ok(Ok(())) => Ok(0),
+            Ok(Err(e)) => Err(PumpError::sink(e)),
+            Err(_) => Err(PumpError::sink("write timed out")),
+        };
+        (ended, true)
     } else {
         let mut compressor = coding.map(|c| encode::Stream::new(c, content_length));
         let writer = hooks.as_deref_mut().and_then(Hooks::writer);
@@ -445,7 +587,7 @@ async fn relay<D: Downstream>(
     let (bytes_out, body_ok) = match pumped {
         Ok(bytes) => (bytes, true),
         Err(e) => {
-            if e.side == Side::Source {
+            if e.side == Side::Source && client_error.get().is_none() {
                 caph_obs::warn!(
                     "upstream {} broke off a response: {}",
                     label.as_deref().unwrap_or("?"),
@@ -597,6 +739,11 @@ async fn stream_on(
                         {
                             return Err((504, "connection_timeout"));
                         }
+                        if let Some(Some(failure)) =
+                            *dial.failure.lock().unwrap_or_else(|p| p.into_inner())
+                        {
+                            return Err(failure);
+                        }
                     }
                 }
             }
@@ -606,14 +753,32 @@ async fn stream_on(
                     dial: Arc::clone(&dial),
                     finished: false,
                 };
-                let result =
-                    H2Conn::connect(upstream, spec.timeouts.connect, spec.timeouts.keepalive).await;
+                let result = H2Conn::connect(
+                    upstream,
+                    spec.timeouts.connect,
+                    spec.timeouts.idle,
+                    spec.timeouts.keepalive,
+                )
+                .await;
+                // Open the dialer's own stream before exposing the connection
+                // to waiters, so concurrent threads sharing slot 0 cannot fill
+                // a small MAX_CONCURRENT_STREAMS connection first.
+                let opened = result.map(|conn| {
+                    let open = conn.open(fields, end_stream);
+                    (conn, open)
+                });
                 let mut slot = upstream.h2_here();
                 slot.dialing = None;
-                let failure = match &result {
-                    Ok(conn) => {
+                let failure = match &opened {
+                    Ok((conn, super::Open::Full)) if !conn.is_usable() => {
                         connected(upstream);
-                        slot.conns.push(Arc::clone(conn));
+                        Some((503, "destination_unavailable"))
+                    }
+                    Ok((conn, _)) => {
+                        connected(upstream);
+                        if conn.is_usable() {
+                            slot.conns.push(Arc::clone(conn));
+                        }
                         None
                     }
                     Err(e) => Some(connect_failed(upstream, e)),
@@ -621,15 +786,12 @@ async fn stream_on(
                 *dial.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(failure);
                 dial.done.notify_waiters();
                 guard.finished = true;
-                match (result, failure) {
-                    (Ok(conn), _) => {
-                        drop(slot);
-                        return match conn.open(fields, end_stream) {
-                            super::Open::Stream(stream) => Ok(stream),
-                            super::Open::Invalid => Err((400, "http_request_error")),
-                            super::Open::Full => Err((502, "http_request_error")),
-                        };
-                    }
+                drop(slot);
+                match (opened, failure) {
+                    (Ok((_, super::Open::Stream(stream))), _) => return Ok(stream),
+                    (Ok((_, super::Open::Invalid)), _) => return Err((400, "http_request_error")),
+                    (Ok((_, super::Open::Full)), Some(failure)) => return Err(failure),
+                    (Ok((_, super::Open::Full)), None) => continue,
                     (Err(_), failure) => return Err(failure.expect("set on error")),
                 }
             }

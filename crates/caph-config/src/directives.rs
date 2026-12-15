@@ -379,6 +379,15 @@ pub(crate) fn header_op(d: &Directive, args: &[Token]) -> Result<HeaderOp, Confi
         )
         .with_hint("header rules cannot set framing or connection fields; remove this rule"));
     }
+    if action == HeaderAction::Add && field.eq_ignore_ascii_case("host") {
+        // RFC 9112 section 3.2: an HTTP/1.1 request must carry at most one Host
+        // field; appending a second one produces a malformed or ambiguous request.
+        return Err(ConfigError::at(
+            &name.pos,
+            format!("cannot add a second `{field}` header (RFC 9112 section 3.2)"),
+        )
+        .with_hint("use `Host <value>` without `+` to replace the Host header"));
+    }
     let value = match (action, value) {
         (HeaderAction::Remove, []) => Template::literal(""),
         (HeaderAction::Remove, [extra, ..]) => {
@@ -500,6 +509,14 @@ mod tests {
         let e = site("  header -Keep-Alive").unwrap_err();
         assert!(e.hint.unwrap().contains("framing or connection"));
         assert!(site("  proxy 10.0.0.2:8080 {\n    header_up Host internal.test\n  }").is_ok());
+        for bad_host in ["header_up +Host internal.test", "header_up +host a.test"] {
+            let e = site(&format!("  proxy 10.0.0.2:8080 {{\n    {bad_host}\n  }}")).unwrap_err();
+            assert!(
+                e.message.contains("cannot add a second"),
+                "{bad_host}: {}",
+                e.message
+            );
+        }
     }
 
     #[test]

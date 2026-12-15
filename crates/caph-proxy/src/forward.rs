@@ -291,7 +291,7 @@ pub(crate) async fn exchange<D: Downstream>(
             up_buf,
             &response,
             websocket,
-            websocket_key.as_deref(),
+            websocket_key.as_deref().map(str::as_bytes),
             spec,
             request,
             label,
@@ -492,14 +492,49 @@ pub(crate) async fn exchange<D: Downstream>(
 /// A response we generate: status and RFC 9209 Proxy-Status error.
 pub(crate) type Failure = (u16, &'static str);
 
-/// A WebSocket opening handshake: an HTTP/1.1 upgrade, or an HTTP/2 or
-/// HTTP/3 extended CONNECT, which `caph_http::fields` rebuilds as one (a
-/// regular HTTP/2 or HTTP/3 request cannot carry `upgrade`).
+/// A WebSocket opening handshake: an RFC 6455 HTTP/1.1 upgrade, or an
+/// HTTP/2 or HTTP/3 extended CONNECT, which `caph_http::fields` rebuilds
+/// as one (a regular HTTP/2 or HTTP/3 request cannot carry `upgrade`).
 pub(crate) fn is_websocket<D: Downstream>(d: &D) -> bool {
-    d.protocol() != Protocol::Http10
-        && d.head()
-            .upgrade()
-            .is_some_and(|u| u.eq_ignore_ascii_case(b"websocket"))
+    if d.protocol() == Protocol::Http10 {
+        return false;
+    }
+    let head = d.head();
+    if !head
+        .upgrade()
+        .is_some_and(|u| u.eq_ignore_ascii_case(b"websocket"))
+    {
+        return false;
+    }
+    // RFC 6455 section 4.1 / RFC 9931: an opening handshake must be a bodiless
+    // GET with a single `Upgrade: websocket` and `Sec-WebSocket-Version: 13`;
+    // HTTP/1.1 upgrades must also carry a single valid 16-byte base64
+    // `Sec-WebSocket-Key` not marked hop-by-hop in `Connection`.
+    if head.method() != b"GET" || head.framing() != Framing::None {
+        return false;
+    }
+    let single = |name: &[u8]| {
+        let mut values = head
+            .headers()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v);
+        let first = values.next()?;
+        values.next().is_none().then_some(first)
+    };
+    if !single(b"upgrade").is_some_and(|u| u.eq_ignore_ascii_case(b"websocket")) {
+        return false;
+    }
+    if head.is_hop_by_hop(b"sec-websocket-version")
+        || single(b"sec-websocket-version") != Some(b"13")
+    {
+        return false;
+    }
+    if d.protocol() == Protocol::Http11 {
+        !head.is_hop_by_hop(b"sec-websocket-key")
+            && single(b"sec-websocket-key").is_some_and(websocket::is_valid_key)
+    } else {
+        true
+    }
 }
 
 /// Writes the request head sent upstream, in either protocol's form.
@@ -997,5 +1032,112 @@ mod tests {
 
             upstream_task.abort();
         });
+    }
+
+    #[test]
+    fn is_websocket_enforces_rfc_6455_handshake_invariants() {
+        struct ProtoDown {
+            head: caph_http::h1::RequestHead,
+            info: ConnInfo,
+            protocol: Protocol,
+        }
+        impl BodySource for ProtoDown {
+            fn try_next(
+                &mut self,
+            ) -> Result<crate::downstream::Next<'_>, crate::downstream::BodyFailure> {
+                Ok(crate::downstream::Next::End)
+            }
+            async fn fill(&mut self, _: Duration) -> Result<(), crate::downstream::BodyFailure> {
+                Ok(())
+            }
+            fn trailers(&self) -> &[u8] {
+                b""
+            }
+        }
+        impl crate::downstream::BodySink for ProtoDown {
+            async fn data(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            async fn end(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Downstream for ProtoDown {
+            type Body = crate::downstream::NoBody;
+            fn detach_body(&mut self) -> Option<Self::Body> {
+                None
+            }
+            fn head(&self) -> &caph_http::h1::RequestHead {
+                &self.head
+            }
+            fn info(&self) -> &ConnInfo {
+                &self.info
+            }
+            fn protocol(&self) -> Protocol {
+                self.protocol
+            }
+            async fn continue_100(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            async fn discard_body(&mut self) -> bool {
+                true
+            }
+            async fn interim(
+                &mut self,
+                _: u16,
+                _: crate::downstream::Fields<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            async fn start(
+                &mut self,
+                _: &ResponseStart<'_>,
+                _: crate::downstream::Fields<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let make = |raw: &[u8], protocol: Protocol| {
+            let mut head = caph_http::h1::RequestHead::new();
+            head.parse(raw, &caph_http::h1::Limits::default()).unwrap();
+            ProtoDown {
+                head,
+                info: ConnInfo::new("127.0.0.1:1234".parse().unwrap(), 8080, false, None),
+                protocol,
+            }
+        };
+
+        let valid_h1 = b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        assert!(is_websocket(&make(valid_h1, Protocol::Http11)));
+        assert!(!is_websocket(&make(valid_h1, Protocol::Http10)));
+
+        // Extended CONNECT (H2/H3) omits Sec-WebSocket-Key and still validates.
+        let valid_h2 = b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        assert!(is_websocket(&make(valid_h2, Protocol::Http2)));
+        assert!(is_websocket(&make(valid_h2, Protocol::Http3)));
+        assert!(!is_websocket(&make(valid_h2, Protocol::Http11)));
+
+        // Non-GET, body framing, wrong/missing/duplicate version or key,
+        // Connection-stripped key/version, and duplicate Upgrade are all rejected.
+        for bad in [
+            &b"POST /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"[..],
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nContent-Length: 0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nContent-Length: 5\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: k\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade, Sec-WebSocket-Key\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        ] {
+            assert!(
+                !is_websocket(&make(bad, Protocol::Http11)),
+                "accepted invalid handshake: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

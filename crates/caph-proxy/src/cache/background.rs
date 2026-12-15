@@ -112,7 +112,12 @@ pub(super) fn revalidate<D: Downstream>(
         let Handler::Proxy(spec) = &config.sites[site].routes[index].handler else {
             return;
         };
-        let fields: Vec<(&[u8], &[u8])> = head.headers().collect();
+        let fields: Vec<(&[u8], &[u8])> = head
+            .headers()
+            .filter(|(name, _)| {
+                !crate::headers::is_stripped_client_header(name, trusted, head.is_hop_by_hop(name))
+            })
+            .collect();
         let req = caph_cache::Request {
             method: b"GET",
             scheme: info.scheme().as_bytes(),

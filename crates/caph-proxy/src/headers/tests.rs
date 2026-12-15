@@ -329,3 +329,46 @@ fn default_host_rule_does_not_duplicate_generated_host() {
     assert!(!text.contains("fallback.internal"), "{text}");
     assert!(!text.contains("1.1 fallback"), "{text}");
 }
+
+#[test]
+fn untrusted_clients_cannot_send_url_or_host_override_headers() {
+    let overrides: &[(&[u8], &[u8])] = &[
+        (b"X-Original-URL", b"/admin"),
+        (b"X-Rewrite-URL", b"/admin"),
+        (b"X-Forwarded-Prefix", b"/internal"),
+        (b"X-Host", b"evil.test"),
+        (b"X-HTTP-Host-Override", b"evil.test"),
+        (b"X-Original-Host", b"evil.test"),
+    ];
+    let untrusted = request(false, overrides, &Rules::new(&[], &[]));
+    for (name, _) in overrides {
+        let name_str = std::str::from_utf8(name).unwrap();
+        assert!(
+            !untrusted.contains(&format!("{name_str}:")),
+            "{name_str} leaked from untrusted peer: {untrusted}"
+        );
+        assert!(is_stripped_client_header(name, false, false));
+        assert!(!is_stripped_client_header(name, true, false));
+    }
+    assert!(
+        !untrusted.contains("/admin")
+            && !untrusted.contains("/internal")
+            && !untrusted.contains("evil.test"),
+        "{untrusted}"
+    );
+    // Trusted proxies may still pass override headers.
+    let trusted = request(true, overrides, &Rules::new(&[], &[]));
+    for (name, _) in overrides {
+        let name_str = std::str::from_utf8(name).unwrap();
+        assert!(
+            trusted.contains(&format!("{name_str}:")),
+            "{name_str} missing from trusted proxy: {trusted}"
+        );
+    }
+    // Hop-by-hop, underscore, Proxy, and untrusted X-Forwarded-* are stripped.
+    assert!(is_stripped_client_header(b"Accept-Language", false, true));
+    assert!(is_stripped_client_header(b"X_Custom", true, false));
+    assert!(is_stripped_client_header(b"Proxy", true, false));
+    assert!(is_stripped_client_header(b"X-Forwarded-Host", false, false));
+    assert!(!is_stripped_client_header(b"X-Forwarded-Host", true, false));
+}

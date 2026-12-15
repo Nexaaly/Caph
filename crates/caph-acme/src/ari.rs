@@ -23,7 +23,10 @@ use caph_codec::{
 };
 use caph_tls::x509::CertInfo;
 
-use crate::{client::HttpClient, protocol::retry_after};
+use crate::{
+    client::{HttpClient, Url},
+    protocol::retry_after,
+};
 
 /// Next check after a long-term failure, or when the server sent no usable
 /// `Retry-After` (section 4.3.3).
@@ -81,6 +84,32 @@ pub fn cert_id(info: &CertInfo) -> Option<String> {
     ))
 }
 
+/// Builds and validates `<renewalInfo>/<id>` (RFC 9773 section 4.1), ensuring
+/// the certificate id stays strictly within the base URL's origin and path.
+fn build_url(renewal_info: &str, id: &str) -> Result<String, AriError> {
+    if id.is_empty()
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(AriError::LongTerm(format!(
+            "invalid ARI certificate id `{id}`"
+        )));
+    }
+    let base = Url::parse(renewal_info).map_err(AriError::LongTerm)?;
+    let url = format!("{}/{id}", renewal_info.trim_end_matches('/'));
+    let full = Url::parse(&url).map_err(AriError::LongTerm)?;
+    if !base.same_origin(&full) {
+        return Err(AriError::LongTerm(format!(
+            "ARI URL `{url}` leaves renewalInfo origin"
+        )));
+    }
+    Ok(url)
+}
+
 /// Fetches renewal information for the certificate `id` from the CA's
 /// `renewalInfo` URL.
 pub async fn fetch(
@@ -88,7 +117,7 @@ pub async fn fetch(
     renewal_info: &str,
     id: &str,
 ) -> Result<RenewalInfo, AriError> {
-    let url = format!("{}/{id}", renewal_info.trim_end_matches('/'));
+    let url = build_url(renewal_info, id)?;
     let response = http
         .request("GET", &url, None, "application/json", b"")
         .await
@@ -275,6 +304,31 @@ mod tests {
             assert!((0.0..1.0).contains(&fraction), "{fraction}");
             let t = choose(&window, fraction);
             assert!(window.start <= t && t < window.end);
+        }
+    }
+
+    #[test]
+    fn build_url_rejects_malformed_ids_and_non_https_bases() {
+        assert_eq!(
+            build_url(
+                "https://acme.example.com/ari/",
+                "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"
+            )
+            .unwrap(),
+            "https://acme.example.com/ari/aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE"
+        );
+        for (base, id) in [
+            ("http://acme.example.com/ari", "abc.def"),
+            ("https://acme.example.com/ari", ""),
+            ("https://acme.example.com/ari", "../secret"),
+            ("https://acme.example.com/ari", "a/b"),
+            ("https://acme.example.com/ari", "a?x=1"),
+            ("https://acme.example.com", "@evil.example/x"),
+        ] {
+            assert!(
+                build_url(base, id).is_err(),
+                "accepted bad ARI URL ({base}, {id})"
+            );
         }
     }
 }

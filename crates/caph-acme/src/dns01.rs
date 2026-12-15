@@ -334,6 +334,17 @@ pub async fn delegation(resolver: &Resolver, dns: &DnsSettings) -> Link<IpAddr> 
         Err(_) => None,
     };
     match address {
+        // When using the system resolver (production), refuse to probe
+        // non-global/loopback/link-local/private/unspecified/multicast IPs on
+        // port 53 so a poisoned NS A/AAAA record cannot bounce probes locally.
+        // An explicit `dns.resolver` (local test harnesses) keeps loopback
+        // reachable.
+        Some(ip) if dns.resolver.is_none() && !crate::client::is_global_ip(ip) => {
+            Link::Broken(format!(
+                "{} resolves to non-global address {ip}: point its A or AAAA record at this server's public address",
+                dns.ns
+            ))
+        }
         Some(ip) => Link::Ok(ip),
         None => Link::Broken(format!(
             "{} has no A or AAAA record: add one pointing at this server",
@@ -464,6 +475,99 @@ mod tests {
             };
             assert_eq!(delegation(&resolver, &dns).await, Link::Ok(IpAddr::V6(v6)));
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn delegation_rejects_non_global_ns_ips_without_explicit_resolver() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (ip, expect_ok) in [
+                ("127.0.0.1".parse::<IpAddr>().unwrap(), false),
+                ("169.254.169.254".parse::<IpAddr>().unwrap(), false),
+                ("10.0.0.1".parse::<IpAddr>().unwrap(), false),
+                ("0.0.0.0".parse::<IpAddr>().unwrap(), false),
+                ("224.0.0.1".parse::<IpAddr>().unwrap(), false),
+                ("::1".parse::<IpAddr>().unwrap(), false),
+                ("fe80::1".parse::<IpAddr>().unwrap(), false),
+                ("::".parse::<IpAddr>().unwrap(), false),
+                ("ff02::1".parse::<IpAddr>().unwrap(), false),
+                ("93.184.216.34".parse::<IpAddr>().unwrap(), true),
+                ("2606:4700::53".parse::<IpAddr>().unwrap(), true),
+            ] {
+                let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = sock.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    for _ in 0..4 {
+                        let Ok(Ok((n, peer))) =
+                            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+                                .await
+                        else {
+                            break;
+                        };
+                        let mut msg = wire::parse(&buf[..n]).unwrap();
+                        let q = msg.questions[0].clone();
+                        msg.header.flags = 0x8000;
+                        msg.header.ar = 0;
+                        msg.additional.clear();
+                        let answer = match (q.kind, ip) {
+                            (wire::NS, _) => Some(wire::Record {
+                                name: q.name.clone(),
+                                kind: wire::NS,
+                                class: 1,
+                                ttl: 60,
+                                data: Data::Name(Name::parse("ns.example.test").unwrap()),
+                            }),
+                            (wire::A, IpAddr::V4(v4)) => Some(wire::Record {
+                                name: q.name.clone(),
+                                kind: wire::A,
+                                class: 1,
+                                ttl: 60,
+                                data: Data::A(v4),
+                            }),
+                            (wire::AAAA, IpAddr::V6(v6)) => Some(wire::Record {
+                                name: q.name.clone(),
+                                kind: wire::AAAA,
+                                class: 1,
+                                ttl: 60,
+                                data: Data::AAAA(v6),
+                            }),
+                            _ => None,
+                        };
+                        msg.header.an = u16::from(answer.is_some());
+                        let mut out = Vec::new();
+                        msg.header.write(&mut out);
+                        wire::put_name(&mut out, &q.name).unwrap();
+                        out.extend(q.kind.to_be_bytes());
+                        out.extend(1u16.to_be_bytes());
+                        if let Some(rec) = answer {
+                            wire::put_record(&mut out, &rec, None).unwrap();
+                        }
+                        let _ = sock.send_to(&out, peer).await;
+                    }
+                });
+                let resolver = Resolver::new(vec![addr]);
+                let dns = DnsSettings {
+                    zone: "acme.example.test".into(),
+                    ns: "ns.example.test".into(),
+                    wildcard: Vec::new(),
+                    resolver: None,
+                };
+                let got = delegation(&resolver, &dns).await;
+                if expect_ok {
+                    assert_eq!(got, Link::Ok(ip), "expected global {ip} to succeed");
+                } else {
+                    assert!(
+                        matches!(got, Link::Broken(ref why) if why.contains("non-global address")),
+                        "expected non-global {ip} to be rejected, got {got:?}"
+                    );
+                }
+                server.abort();
+            }
         });
     }
 

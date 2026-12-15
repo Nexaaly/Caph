@@ -7,6 +7,7 @@
 //! and keeps walking, and the first other match answers.
 
 use std::{
+    cell::RefCell,
     io,
     net::SocketAddr,
     sync::{Arc, atomic::Ordering},
@@ -18,7 +19,7 @@ use caph_http::{
     buf::RecvBuf,
     h1::Limits,
     io::shutdown,
-    uri::{TargetForm, parse_target},
+    uri::{ParsedTarget, TargetForm, parse_target_ref},
 };
 use caph_obs::tasks::Heartbeat;
 use tokio::{net::TcpListener, sync::watch};
@@ -513,6 +514,338 @@ async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Du
     .await;
 }
 
+/// Initial capacity of a pooled per-request routing buffer: fits typical
+/// canonical target, host header, lowercased host, and IPv6 remote without
+/// reallocating.
+const ROUTING_BUF_INIT_CAP: usize = 256;
+/// Buffers grown beyond this capacity (e.g. multi-KiB targets) are freed on
+/// drop rather than retained in the worker-local pool.
+const ROUTING_BUF_MAX_CAP: usize = 1024;
+/// Maximum idle routing buffers kept per worker thread.
+const ROUTING_POOL_PER_THREAD: usize = 64;
+
+thread_local! {
+    static ROUTING_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_routing_buf() -> Vec<u8> {
+    ROUTING_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Vec::with_capacity(ROUTING_BUF_INIT_CAP))
+}
+
+fn give_back_routing_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > ROUTING_BUF_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    #[cfg(feature = "idle-profile")]
+    if std::env::var_os("CAPH_PROFILE_NO_POOL").is_some() {
+        return;
+    }
+    // `try_with`: during thread teardown the pool may already be gone.
+    let _ = ROUTING_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < ROUTING_POOL_PER_THREAD {
+            pool.push(buf);
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    fn slice(self, buf: &[u8]) -> &[u8] {
+        &buf[self.start as usize..self.end as usize]
+    }
+
+    fn text(self, buf: &[u8]) -> &str {
+        std::str::from_utf8(self.slice(buf)).expect("utf-8 span in RequestBuf")
+    }
+}
+
+/// Contiguous, worker-pooled storage for the request-derived slices that must
+/// outlive borrowing `client` when handlers take `&mut D`.
+struct RequestBuf {
+    data: Vec<u8>,
+    base_len: u32,
+    host_header: Span,
+    host: Span,
+    remote: Span,
+    path: Span,
+    route_path: Span,
+    encoded: Span,
+    query: Option<Span>,
+    forward: Span,
+}
+
+impl Drop for RequestBuf {
+    fn drop(&mut self) {
+        give_back_routing_buf(std::mem::take(&mut self.data));
+    }
+}
+
+impl RequestBuf {
+    fn from_request(
+        host_header: &[u8],
+        host: &str,
+        remote: &str,
+        target: &ParsedTarget<'_>,
+    ) -> RequestBuf {
+        let mut req = RequestBuf {
+            data: take_routing_buf(),
+            base_len: 0,
+            host_header: Span::default(),
+            host: Span::default(),
+            remote: Span::default(),
+            path: Span::default(),
+            route_path: Span::default(),
+            encoded: Span::default(),
+            query: None,
+            forward: Span::default(),
+        };
+        req.host_header = req.push_bytes(host_header);
+        req.host = req.push_bytes(host.as_bytes());
+        req.remote = req.push_bytes(remote.as_bytes());
+        req.base_len = u32::try_from(req.data.len()).expect("routing buffer exceeded 4 GiB");
+        req.set_target(target, false);
+        req
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> Span {
+        let start = u32::try_from(self.data.len()).expect("routing buffer exceeded 4 GiB");
+        self.data.extend_from_slice(bytes);
+        let end = u32::try_from(self.data.len()).expect("routing buffer exceeded 4 GiB");
+        Span { start, end }
+    }
+
+    fn set_target(&mut self, target: &ParsedTarget<'_>, preserve_query: bool) {
+        if preserve_query
+            && target.query().is_none()
+            && let Some(old_query) = self.query
+        {
+            // Relocate the existing query in place so chained rewrites never
+            // accumulate dead target bytes or push the buffer past the pool cap.
+            let base = self.base_len as usize;
+            let enc_bytes = target.encoded_path().as_bytes();
+            let old_q_start = old_query.start as usize;
+            let old_q_end = old_query.end as usize;
+            let old_q_len = old_q_end - old_q_start;
+            let enc_end = base + enc_bytes.len();
+            let new_q_start = enc_end + 1;
+            let new_q_end = new_q_start + old_q_len;
+            if self.data.len() < new_q_end {
+                self.data.resize(new_q_end, 0);
+            }
+            self.data.copy_within(old_q_start..old_q_end, new_q_start);
+            self.data[base..enc_end].copy_from_slice(enc_bytes);
+            self.data[enc_end] = b'?';
+            self.data.truncate(new_q_end);
+            let enc = Span {
+                start: self.base_len,
+                end: u32::try_from(enc_end).expect("routing buffer exceeded 4 GiB"),
+            };
+            let q_start = u32::try_from(new_q_start).expect("routing buffer exceeded 4 GiB");
+            let q_end = u32::try_from(new_q_end).expect("routing buffer exceeded 4 GiB");
+            let path = if target.path() == enc_bytes {
+                enc
+            } else {
+                self.push_bytes(target.path())
+            };
+            let route_path = if target.route_path() == target.path() {
+                path
+            } else {
+                self.push_bytes(target.route_path())
+            };
+            self.path = path;
+            self.route_path = route_path;
+            self.encoded = enc;
+            self.query = Some(Span {
+                start: q_start,
+                end: q_end,
+            });
+            self.forward = Span {
+                start: enc.start,
+                end: q_end,
+            };
+            return;
+        }
+
+        self.data.truncate(self.base_len as usize);
+        match target {
+            ParsedTarget::Canonical { raw, path_len } => {
+                let full = self.push_bytes(raw.as_bytes());
+                let path_end =
+                    full.start + u32::try_from(*path_len).expect("routing buffer exceeded 4 GiB");
+                let path = Span {
+                    start: full.start,
+                    end: path_end,
+                };
+                self.path = path;
+                self.route_path = path;
+                self.encoded = path;
+                self.query = (*path_len < raw.len()).then_some(Span {
+                    start: path_end + 1,
+                    end: full.end,
+                });
+                self.forward = full;
+            }
+            ParsedTarget::Owned(owned) => {
+                let enc = self.push_bytes(owned.encoded_path.as_bytes());
+                let (query, forward) = match &owned.query {
+                    Some(q) => {
+                        self.data.push(b'?');
+                        let q_span = self.push_bytes(q.as_bytes());
+                        (
+                            Some(q_span),
+                            Span {
+                                start: enc.start,
+                                end: q_span.end,
+                            },
+                        )
+                    }
+                    None => (None, enc),
+                };
+                let path = if owned.path == owned.encoded_path.as_bytes() {
+                    enc
+                } else {
+                    self.push_bytes(&owned.path)
+                };
+                let route_path = if owned.route_path == owned.path {
+                    path
+                } else {
+                    self.push_bytes(&owned.route_path)
+                };
+                self.path = path;
+                self.route_path = route_path;
+                self.encoded = enc;
+                self.query = query;
+                self.forward = forward;
+            }
+        }
+    }
+
+    fn host_header(&self) -> &[u8] {
+        self.host_header.slice(&self.data)
+    }
+
+    fn host(&self) -> &str {
+        self.host.text(&self.data)
+    }
+
+    fn remote(&self) -> &str {
+        self.remote.text(&self.data)
+    }
+
+    fn path(&self) -> &[u8] {
+        self.path.slice(&self.data)
+    }
+
+    fn route_path(&self) -> &[u8] {
+        self.route_path.slice(&self.data)
+    }
+
+    fn encoded(&self) -> &str {
+        self.encoded.text(&self.data)
+    }
+
+    fn query(&self) -> Option<&str> {
+        self.query.map(|q| q.text(&self.data))
+    }
+
+    fn forward_target(&self) -> &str {
+        self.forward.text(&self.data)
+    }
+
+    fn vars(&self, scheme: &'static str) -> RequestVars<'_> {
+        RequestVars {
+            path: self.encoded(),
+            query: self.query(),
+            host: self.host(),
+            scheme,
+            remote_host: self.remote(),
+        }
+    }
+}
+
+enum EarlyResponse {
+    Error(u16, bool),
+    OptionsOk,
+    Http01(String),
+}
+
+/// Parses and validates target, host, HTTP-01 challenge, and TLS SNI while
+/// borrowing directly from `client` (zero allocations on canonical paths),
+/// then packs the detached routing slices into one pooled buffer before any
+/// `.await` so `ParsedTarget` never lives inside the `serve_request` future.
+fn prepare_request<D: Downstream>(
+    shared: &Shared,
+    config: &caph_config::Config,
+    client: &D,
+    keep_alive: bool,
+) -> Result<(usize, RequestBuf), EarlyResponse> {
+    if client.head().method() == b"CONNECT" {
+        // A reverse proxy never tunnels arbitrary destinations.
+        return Err(EarlyResponse::Error(405, false));
+    }
+    let Ok(target) = parse_target_ref(client.head().target()) else {
+        return Err(EarlyResponse::Error(400, false));
+    };
+    match target.form() {
+        TargetForm::Authority => return Err(EarlyResponse::Error(405, false)),
+        TargetForm::Asterisk if client.head().method() == b"OPTIONS" => {
+            return Err(EarlyResponse::OptionsOk);
+        }
+        TargetForm::Asterisk => return Err(EarlyResponse::Error(400, false)),
+        TargetForm::Origin | TargetForm::Absolute => {}
+    }
+
+    // RFC 8555 section 8.3: HTTP-01 validation arrives over plain HTTP for
+    // any of our names, so answer it before host routing or HTTPS redirects.
+    if !client.info().tls
+        && matches!(client.head().method(), b"GET" | b"HEAD")
+        && let Some(key_authorization) = shared
+            .acme
+            .challenges
+            .http01_response(target.encoded_path())
+    {
+        return Err(EarlyResponse::Http01(key_authorization));
+    }
+
+    let raw_host = match target.authority() {
+        Some(authority) => authority.as_bytes(),
+        None => client.head().host().unwrap_or_default(),
+    };
+    let host = host_without_port(raw_host);
+    let Some(site_index) = config
+        .listener(client.info().port)
+        .and_then(|l| l.hosts.lookup(&host))
+    else {
+        // RFC 9110 section 15.5.20: not a host this listener answers for.
+        return Err(EarlyResponse::Error(421, keep_alive));
+    };
+    // RFC 9110 section 7.4: a TLS connection may only carry requests its
+    // certificate covers. Answer 421 when Host would need a different one;
+    // hosts sharing the certificate may share the connection (HTTP/2 coalescing).
+    if let Some(sni) = client.info().sni.as_deref()
+        && !sni.eq_ignore_ascii_case(&host)
+    {
+        let same_certificate = match (shared.certs.lookup(sni), shared.certs.lookup(&host)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+            _ => false,
+        };
+        if !same_certificate {
+            return Err(EarlyResponse::Error(421, false));
+        }
+    }
+    let req = RequestBuf::from_request(raw_host, &host, &client.info().remote, &target);
+    Ok((site_index, req))
+}
+
 /// Routes one request and runs its handler, whatever protocol it came on.
 pub async fn serve_request<D: Downstream>(
     shared: &Shared,
@@ -522,25 +855,22 @@ pub async fn serve_request<D: Downstream>(
     let config = &runtime.config;
     let keep_alive = client.head().keep_alive() && !shared.is_shutting_down();
     let scheme = client.info().scheme();
-    let empty_vars = RequestVars {
+    let empty_vars = || RequestVars {
         path: "/",
         query: None,
         host: "",
         scheme,
         remote_host: "",
     };
-    if client.head().method() == b"CONNECT" {
-        // A reverse proxy never tunnels arbitrary destinations.
-        return respond_local(client, &Local::error(405, None), &[], &empty_vars, false).await;
-    }
-    let Ok(target) = parse_target(client.head().target()) else {
-        return respond_local(client, &Local::error(400, None), &[], &empty_vars, false).await;
-    };
-    match target.form {
-        TargetForm::Authority => {
-            return respond_local(client, &Local::error(405, None), &[], &empty_vars, false).await;
+
+    let (site_index, mut req) = match prepare_request(shared, config, client, keep_alive) {
+        Ok(ready) => ready,
+        Err(EarlyResponse::Error(status, ka)) => {
+            let vars = empty_vars();
+            return respond_local(client, &Local::error(status, None), &[], &vars, ka).await;
         }
-        TargetForm::Asterisk if client.head().method() == b"OPTIONS" => {
+        Err(EarlyResponse::OptionsOk) => {
+            let vars = empty_vars();
             return respond_local(
                 client,
                 &Local {
@@ -548,94 +878,54 @@ pub async fn serve_request<D: Downstream>(
                     ..Local::default()
                 },
                 &[],
-                &empty_vars,
+                &vars,
                 keep_alive,
             )
             .await;
         }
-        TargetForm::Asterisk => {
-            return respond_local(client, &Local::error(400, None), &[], &empty_vars, false).await;
+        Err(EarlyResponse::Http01(key_authorization)) => {
+            let vars = empty_vars();
+            let local = Local {
+                status: 200,
+                body: key_authorization.as_bytes(),
+                ..Local::default()
+            };
+            return respond_local(client, &local, &[], &vars, keep_alive).await;
         }
-        TargetForm::Origin | TargetForm::Absolute => {}
-    }
-
-    // RFC 8555 section 8.3: HTTP-01 validation arrives over plain HTTP for
-    // any of our names, so answer it before host routing or HTTPS redirects.
-    if !client.info().tls
-        && matches!(client.head().method(), b"GET" | b"HEAD")
-        && let Some(key_authorization) =
-            shared.acme.challenges.http01_response(&target.encoded_path)
-    {
-        let local = Local {
-            status: 200,
-            body: key_authorization.as_bytes(),
-            ..Local::default()
-        };
-        return respond_local(client, &local, &[], &empty_vars, keep_alive).await;
-    }
-
-    let host_header: Vec<u8> = match &target.authority {
-        Some(authority) => authority.as_bytes().to_vec(),
-        None => client.head().host().unwrap_or_default().to_vec(),
     };
-    let host = host_without_port(&host_header);
-    let site_index = config
-        .listener(client.info().port)
-        .and_then(|l| l.hosts.lookup(&host));
-    let Some(site_index) = site_index else {
-        // RFC 9110 section 15.5.20: not a host this listener answers for.
-        return respond_local(
-            client,
-            &Local::error(421, None),
-            &[],
-            &empty_vars,
-            keep_alive,
-        )
-        .await;
-    };
-    // RFC 9110 section 7.4: a TLS connection may only carry requests its
-    // certificate covers. Answer 421 when Host would need a different one;
-    // hosts sharing the certificate may share the connection (HTTP/2 coalescing).
-    if let Some(sni) = client.info().sni.clone()
-        && !sni.eq_ignore_ascii_case(&host)
-    {
-        let same_certificate = match (shared.certs.lookup(&sni), shared.certs.lookup(&host)) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
-            _ => false,
-        };
-        if !same_certificate {
-            return respond_local(client, &Local::error(421, None), &[], &empty_vars, false).await;
-        }
-    }
+
     let site = &config.sites[site_index];
     let trusted = config.global.trusts(client.info().peer);
 
     // Routing ignores path parameters (`;x`), as Java upstreams do.
-    let mut route_path = target.route_path;
-    let mut path = target.path;
-    let mut encoded = target.encoded_path;
-    let mut query = target.query;
-    let remote = client.info().remote.clone();
     for (route_index, route) in site.routes.iter().enumerate() {
-        if !route.paths.matches(&route_path) {
+        if !route.paths.matches(req.route_path()) {
             continue;
         }
-        let vars = RequestVars {
-            path: &encoded,
-            query: query.as_deref(),
-            host: &host,
-            scheme,
-            remote_host: &remote,
-        };
         match &route.handler {
             Handler::Rewrite { to } => {
-                let rendered = to.render_string(&vars);
-                let Ok(new_target) = parse_target(rendered.as_bytes()) else {
-                    caph_obs::warn!(
-                        "rewrite at {}:{} produced an invalid path `{rendered}`",
-                        route.pos.file,
-                        route.pos.line
-                    );
+                let invalid_rewrite = {
+                    let rendered = {
+                        let vars = req.vars(scheme);
+                        to.render_string(&vars)
+                    };
+                    match parse_target_ref(rendered.as_bytes()) {
+                        Ok(new_target) => {
+                            req.set_target(&new_target, true);
+                            false
+                        }
+                        Err(_) => {
+                            caph_obs::warn!(
+                                "rewrite at {}:{} produced an invalid path `{rendered}`",
+                                route.pos.file,
+                                route.pos.line
+                            );
+                            true
+                        }
+                    }
+                };
+                if invalid_rewrite {
+                    let vars = req.vars(scheme);
                     return respond_local(
                         client,
                         &Local::error(500, None),
@@ -644,25 +934,16 @@ pub async fn serve_request<D: Downstream>(
                         false,
                     )
                     .await;
-                };
-                route_path = new_target.route_path;
-                path = new_target.path;
-                encoded = new_target.encoded_path;
-                if new_target.query.is_some() {
-                    query = new_target.query;
                 }
             }
             Handler::Proxy(spec) => {
                 let proxy = runtime
                     .proxy(site_index, route_index)
                     .expect("every proxy route has a runtime");
-                let forward_target = match &query {
-                    Some(q) => format!("{encoded}?{q}"),
-                    None => encoded.clone(),
-                };
+                let vars = req.vars(scheme);
                 let request = Request {
-                    target: &forward_target,
-                    host_header: &host_header,
+                    target: req.forward_target(),
+                    host_header: req.host_header(),
                     vars: &vars,
                     site_rules: &site.response_headers,
                     trusted,
@@ -674,6 +955,7 @@ pub async fn serve_request<D: Downstream>(
                 return forward::proxy(client, spec, proxy, &request).await;
             }
             Handler::Respond { status, body } => {
+                let vars = req.vars(scheme);
                 let rendered;
                 let body = match body.as_literal() {
                     Some(text) => text,
@@ -693,11 +975,12 @@ pub async fn serve_request<D: Downstream>(
             }
             Handler::Files(spec) => {
                 let keep_alive = keep_alive && client.discard_body().await;
+                let vars = req.vars(scheme);
                 let request = files::FileRequest {
                     spec,
-                    path: &path,
-                    encoded: &encoded,
-                    query: query.as_deref(),
+                    path: req.path(),
+                    encoded: req.encoded(),
+                    query: req.query(),
                     rules: &site.response_headers,
                     vars: &vars,
                     keep_alive,
@@ -707,6 +990,7 @@ pub async fn serve_request<D: Downstream>(
                 return files::serve(client, &request).await;
             }
             Handler::Redirect { to, status } => {
+                let vars = req.vars(scheme);
                 let location = to.render_string(&vars);
                 let local = Local {
                     status: *status,
@@ -719,13 +1003,7 @@ pub async fn serve_request<D: Downstream>(
             }
         }
     }
-    let vars = RequestVars {
-        path: &encoded,
-        query: query.as_deref(),
-        host: &host,
-        scheme,
-        remote_host: &remote,
-    };
+    let vars = req.vars(scheme);
     respond_local(
         client,
         &Local::error(404, None),
@@ -813,10 +1091,12 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::{
-        ConnGuard, SHUTDOWN_TIMEOUT, STEADY_GAP, accept_loop, plain_burst_window, quiet_window,
-        serve_connection, serve_connection_with_shutdown, until_set,
+        ConnGuard, ROUTING_BUF_MAX_CAP, RequestBuf, SHUTDOWN_TIMEOUT, STEADY_GAP, accept_loop,
+        plain_burst_window, quiet_window, serve_connection, serve_connection_with_shutdown,
+        until_set,
     };
     use crate::{conn::Stream, runtime::Shared};
+    use caph_http::uri::parse_target_ref;
 
     fn test_shared() -> Arc<Shared> {
         let config = caph_config::load_str(
@@ -1070,5 +1350,126 @@ mod tests {
                 .expect("accept_loop exits when stop sender drops")
                 .unwrap();
         });
+    }
+
+    #[test]
+    fn request_buf_packs_targets_preserves_rewrite_queries_and_reuses_pool() {
+        let canonical = parse_target_ref(b"/api/v1/items?a=b").unwrap();
+        assert!(canonical.is_canonical());
+        let mut req =
+            RequestBuf::from_request(b"Example.COM:8080", "example.com", "127.0.0.1", &canonical);
+        assert_eq!(req.host_header(), b"Example.COM:8080");
+        assert_eq!(req.host(), "example.com");
+        assert_eq!(req.remote(), "127.0.0.1");
+        assert_eq!(req.path(), b"/api/v1/items");
+        assert_eq!(req.route_path(), b"/api/v1/items");
+        assert_eq!(req.encoded(), "/api/v1/items");
+        assert_eq!(req.query(), Some("a=b"));
+        assert_eq!(req.forward_target(), "/api/v1/items?a=b");
+
+        // Rewrite without query preserves the original query string.
+        let rewritten = parse_target_ref(b"/v2/items").unwrap();
+        req.set_target(&rewritten, true);
+        assert_eq!(req.path(), b"/v2/items");
+        assert_eq!(req.route_path(), b"/v2/items");
+        assert_eq!(req.encoded(), "/v2/items");
+        assert_eq!(req.query(), Some("a=b"));
+        assert_eq!(req.forward_target(), "/v2/items?a=b");
+
+        // Rewrite with its own query replaces the old query string.
+        let rewritten_q = parse_target_ref(b"/v3/items?x=1").unwrap();
+        req.set_target(&rewritten_q, true);
+        assert_eq!(req.encoded(), "/v3/items");
+        assert_eq!(req.query(), Some("x=1"));
+        assert_eq!(req.forward_target(), "/v3/items?x=1");
+
+        // Non-canonical target with path params and non-UTF-8 decoded bytes.
+        let complex = parse_target_ref(b"/admin;jsessionid=1/%FF?k=v").unwrap();
+        assert!(!complex.is_canonical());
+        req.set_target(&complex, false);
+        assert_eq!(req.path(), b"/admin;jsessionid=1/\xff");
+        assert_eq!(req.route_path(), b"/admin/\xff");
+        assert_eq!(req.encoded(), "/admin;jsessionid=1/%FF");
+        assert_eq!(req.query(), Some("k=v"));
+        assert_eq!(req.forward_target(), "/admin;jsessionid=1/%FF?k=v");
+
+        // Empty query preserved across rewrite.
+        let empty_q = parse_target_ref(b"/old?").unwrap();
+        req.set_target(&empty_q, false);
+        assert_eq!(req.query(), Some(""));
+        assert_eq!(req.forward_target(), "/old?");
+        let new_no_q = parse_target_ref(b"/new").unwrap();
+        req.set_target(&new_no_q, true);
+        assert_eq!(req.query(), Some(""));
+        assert_eq!(req.forward_target(), "/new?");
+
+        // Dropping returns a normal-sized buffer to the thread-local pool.
+        let ptr = req.data.as_ptr();
+        drop(req);
+        let root = parse_target_ref(b"/").unwrap();
+        let reused = RequestBuf::from_request(b"localhost", "localhost", "::1", &root);
+        assert_eq!(reused.data.as_ptr(), ptr, "pooled routing buffer reused");
+        assert_eq!(reused.query(), None);
+        assert_eq!(reused.forward_target(), "/");
+        drop(reused);
+
+        // Oversized routing buffers are freed instead of cached in the pool.
+        let big_path = format!("/{}", "a".repeat(ROUTING_BUF_MAX_CAP + 128));
+        let big = parse_target_ref(big_path.as_bytes()).unwrap();
+        let big_req = RequestBuf::from_request(b"localhost", "localhost", "127.0.0.1", &big);
+        assert!(big_req.data.capacity() > ROUTING_BUF_MAX_CAP);
+        drop(big_req);
+        let small = RequestBuf::from_request(b"localhost", "localhost", "127.0.0.1", &root);
+        assert!(small.data.capacity() <= ROUTING_BUF_MAX_CAP);
+    }
+
+    #[test]
+    fn chained_query_preserving_rewrites_relocate_in_place_and_stay_poolable() {
+        let query = format!("q={}", "0123456789abcdef".repeat(12)); // 194 B
+        let initial_path = format!("/initial/{}", "a".repeat(200)); // 209 B (~404 B total)
+        let initial_raw = format!("{initial_path}?{query}");
+        let initial = parse_target_ref(initial_raw.as_bytes()).unwrap();
+        let mut req =
+            RequestBuf::from_request(b"example.com", "example.com", "127.0.0.1", &initial);
+        assert!(req.data.capacity() <= ROUTING_BUF_MAX_CAP);
+
+        // Chain shorter, slightly longer (overlapping shift right), much longer,
+        // same-length, and non-canonical rewrites without replacing the query.
+        let steps = [
+            format!("/s/{}", "b".repeat(40)),
+            format!("/overlap/{}", "c".repeat(60)),
+            format!("/longer/{}", "d".repeat(210)),
+            format!("/same00/{}", "e".repeat(210)),
+            format!("/admin;p=1/{}", "f".repeat(120)),
+            format!("/final/{}", "g".repeat(190)),
+        ];
+        for step in &steps {
+            let parsed = parse_target_ref(step.as_bytes()).unwrap();
+            req.set_target(&parsed, true);
+            assert_eq!(req.encoded(), parsed.encoded_path());
+            assert_eq!(req.path(), parsed.path());
+            assert_eq!(req.route_path(), parsed.route_path());
+            assert_eq!(req.query(), Some(query.as_str()));
+            assert_eq!(
+                req.forward_target(),
+                format!("{}?{query}", parsed.encoded_path())
+            );
+            assert!(
+                req.data.capacity() <= ROUTING_BUF_MAX_CAP,
+                "chained rewrite grew capacity to {} > {ROUTING_BUF_MAX_CAP}",
+                req.data.capacity()
+            );
+        }
+
+        // Buffer stayed within ROUTING_BUF_MAX_CAP and returns to the pool.
+        let ptr = req.data.as_ptr();
+        drop(req);
+        let root = parse_target_ref(b"/").unwrap();
+        let reused = RequestBuf::from_request(b"example.com", "example.com", "127.0.0.1", &root);
+        assert_eq!(
+            reused.data.as_ptr(),
+            ptr,
+            "rewritten buffer must remain poolable"
+        );
     }
 }

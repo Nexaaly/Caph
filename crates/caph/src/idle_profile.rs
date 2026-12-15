@@ -91,13 +91,14 @@ pub fn snapshot() {
 }
 
 pub fn start() {
+    // Read env before spawning so startup env mutations remain single-threaded.
+    let trim_at = std::env::var("CAPH_PROFILE_TRIM_AT")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
     std::thread::Builder::new()
         .name("idle-profile sampler".into())
-        .spawn(|| {
-            let trim_at = std::env::var("CAPH_PROFILE_TRIM_AT")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok());
-            for tick in 1u64.. {
+        .spawn(move || {
+            for tick in 1u64..=u64::MAX {
                 std::thread::sleep(Duration::from_secs(2));
                 if trim_at == Some(tick * 2) {
                     println!("idle-profile malloc_trim={}", caph_sys::trim_heap());

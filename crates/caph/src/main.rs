@@ -49,10 +49,6 @@ use tokio::{
 };
 
 fn main() -> ExitCode {
-    #[cfg(feature = "idle-profile")]
-    if std::env::var_os("CAPH_IDLE_PROFILE").is_some() {
-        idle_profile::start();
-    }
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(message) => {
@@ -104,6 +100,12 @@ fn serve(
     if let Err(e) = caph_sys::disable_transparent_huge_pages() {
         eprintln!("caph: could not disable transparent huge pages: {e}");
     }
+    // Start the optional sampler thread only after `handover::receive()` has
+    // finished mutating the process environment on a single thread.
+    #[cfg(feature = "idle-profile")]
+    if std::env::var_os("CAPH_IDLE_PROFILE").is_some() {
+        idle_profile::start();
+    }
     let level = std::env::var("CAPH_LOG")
         .ok()
         .and_then(|l| Level::parse(&l))
@@ -118,12 +120,26 @@ fn serve(
     {
         Ok(runtime) => runtime,
         Err(e) => {
-            eprintln!("caph: cannot start runtime: {e}");
+            caph_obs::error!("cannot start runtime: {e}");
+            std::thread::sleep(Duration::from_millis(50));
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(config, config_path, inherited)) {
-        Ok(()) => ExitCode::SUCCESS,
+    let mut workers_slot: Option<Arc<Workers>> = None;
+    let result = runtime.block_on(run(config, config_path, inherited, &mut workers_slot));
+    // Drop worker threads outside the main Tokio runtime (never queued behind
+    // the main blocking pool), then bound main runtime teardown so a stuck
+    // blocking task cannot hang process exit forever.
+    drop(workers_slot);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    match result {
+        Ok(cleanup) => {
+            if let Some((admin_path, state_dir)) = cleanup {
+                let _ = std::fs::remove_file(&admin_path);
+                alerts::mark_stopped(&state_dir);
+            }
+            ExitCode::SUCCESS
+        }
         Err(message) => {
             caph_obs::error!("{message}");
             // Give the log writer a moment to flush before exiting.
@@ -141,7 +157,8 @@ async fn run(
     config: Config,
     config_path: Option<PathBuf>,
     inherited: Option<handover::Received>,
-) -> Result<(), String> {
+    workers_slot: &mut Option<Arc<Workers>>,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let admin_path = config.global.admin.clone();
     // Every client and upstream connection is a descriptor; the automatic
     // max_connections is derived from the limit, so raise it first.
@@ -227,6 +244,9 @@ async fn run(
         Workers::start(worker_count).map_err(|e| format!("cannot start worker threads: {e}"))?;
     caph_obs::info!("{} worker threads", workers.len());
     let workers = Arc::new(workers);
+    // Keep the final `Arc<Workers>` outside `block_on` so worker threads are
+    // joined directly on the main thread after `run` returns.
+    *workers_slot = Some(Arc::clone(&workers));
     let mut listeners = Listeners::with_workers(Arc::clone(&workers));
     let (quic_gate_tx, quic_gate_rx) = watch::channel(inherited.is_none());
     listeners.gate_quic(quic_gate_rx);
@@ -252,7 +272,8 @@ async fn run(
         None
     };
 
-    let (control_tx, mut control_rx) = mpsc::channel::<admin::ControlRequest>(4);
+    let (control_tx, control_rx) = mpsc::channel::<admin::ControlRequest>(4);
+    let mut control_rx = Some(control_rx);
     let admin_listener = match inherited_admin {
         Some(fd) => {
             let listener = std::os::unix::net::UnixListener::from(fd);
@@ -318,28 +339,28 @@ async fn run(
 
     let mut upgraded = false;
     let mut handover_error: Option<String> = None;
+    let mut hangup_open = true;
     loop {
-        use caph_http::io::{Either, race};
-        let event = race(
-            race(hangup.recv(), control_rx.recv()),
-            race(terminate.recv(), interrupt.recv()),
-        )
-        .await;
+        let shutdown = async {
+            let _ = caph_http::io::race(terminate.recv(), interrupt.recv()).await;
+        };
+        let Some(event) =
+            race_control_event(shutdown, hangup.recv(), &mut hangup_open, &mut control_rx).await
+        else {
+            continue;
+        };
         match event {
-            Either::Left(Either::Left(_)) => {
+            LoopEvent::Shutdown => break,
+            LoopEvent::Hangup => {
                 if let Err(message) = reload(&shared, &mut listeners, config_path.as_deref()).await
                 {
                     caph_obs::error!("reload failed, keeping the running config: {message}");
                 }
             }
-            Either::Left(Either::Right(Some(admin::ControlRequest::Reload(reply)))) => {
+            LoopEvent::Control(admin::ControlRequest::Reload(reply)) => {
                 let _ = reply.send(reload(&shared, &mut listeners, config_path.as_deref()).await);
             }
-            Either::Left(Either::Right(Some(admin::ControlRequest::Upgrade(
-                binary,
-                reply,
-                written,
-            )))) => {
+            LoopEvent::Control(admin::ControlRequest::Upgrade(binary, reply, written)) => {
                 let result = upgrade_prepare(
                     config_path.as_deref(),
                     binary.as_deref(),
@@ -354,7 +375,7 @@ async fn run(
                         if std::env::var_os("NOTIFY_SOCKET").is_some()
                             && !notify::notify(&format!("MAINPID={pid}"))
                         {
-                            pending.abort();
+                            let _ = tokio::task::spawn_blocking(move || pending.abort()).await;
                             // The replacement wrote its own running marker before
                             // becoming ready; restore ours since we continue running.
                             alerts::mark_running(&state_dir, true);
@@ -388,8 +409,6 @@ async fn run(
                     }
                 }
             }
-            Either::Left(Either::Right(None)) => {}
-            Either::Right(_) => break,
         }
     }
 
@@ -405,24 +424,28 @@ async fn run(
     shared.begin_shutdown();
     listeners.stop_all();
     admin_stop.send_replace(true);
-    if let Some(handle) = admin_handle {
+    if let Some(mut handle) = admin_handle
+        && tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+    {
+        // Admin may be sleeping in crash backoff; abort rather than stalling
+        // graceful shutdown before connection drain.
+        handle.abort();
         let _ = handle.await;
     }
     let started = Instant::now();
     while shared.connections.load(Ordering::Relaxed) > 0 && started.elapsed() < grace {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Stops the worker threads (after the drain) and waits for them.
+    // Release listener and local worker references; `serve()` drops the final
+    // `Arc<Workers>` outside `block_on` before cleaning up admin/marker files.
     drop(listeners);
     drop(workers);
-    if !upgraded && handover_error.is_none() {
-        let _ = std::fs::remove_file(&admin_path);
-        alerts::mark_stopped(&state_dir);
-    }
     if let Some(err) = handover_error {
         return Err(err);
     }
-    Ok(())
+    Ok((!upgraded).then_some((admin_path, state_dir)))
 }
 
 async fn upgrade_prepare(
@@ -486,4 +509,114 @@ async fn reload_from(
     let generation = listeners.reload(shared, config).await?;
     caph_obs::info!("reloaded config (generation {generation})");
     Ok(generation)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoopEvent<T> {
+    Shutdown,
+    Hangup,
+    Control(T),
+}
+
+/// Polls shutdown signals ahead of `SIGHUP` and the admin control channel so
+/// shutdown always wins ties, and disables closed sources instead of spinning.
+async fn race_control_event<T>(
+    shutdown: impl std::future::Future<Output = ()>,
+    hangup: impl std::future::Future<Output = Option<()>>,
+    hangup_open: &mut bool,
+    control: &mut Option<mpsc::Receiver<T>>,
+) -> Option<LoopEvent<T>> {
+    use caph_http::io::{Either, race};
+    let hangup_fut = async {
+        if *hangup_open {
+            hangup.await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let control_fut = async {
+        match control.as_mut() {
+            Some(rx) => rx.recv().await,
+            None => std::future::pending().await,
+        }
+    };
+    match race(shutdown, race(hangup_fut, control_fut)).await {
+        Either::Left(()) => Some(LoopEvent::Shutdown),
+        Either::Right(Either::Left(Some(()))) => Some(LoopEvent::Hangup),
+        Either::Right(Either::Left(None)) => {
+            *hangup_open = false;
+            None
+        }
+        Either::Right(Either::Right(Some(request))) => Some(LoopEvent::Control(request)),
+        Either::Right(Either::Right(None)) => {
+            *control = None;
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_control_channel_never_spins_or_starves_shutdown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = mpsc::channel::<u8>(1);
+            drop(tx);
+            let mut control = Some(rx);
+            let mut hangup_open = true;
+
+            // Ready shutdown must beat a closed control channel immediately.
+            let event = race_control_event(
+                std::future::ready(()),
+                std::future::pending(),
+                &mut hangup_open,
+                &mut control,
+            )
+            .await;
+            assert_eq!(event, Some(LoopEvent::Shutdown));
+
+            // With shutdown pending, closing control disables it once (no spin).
+            let event = race_control_event(
+                std::future::pending(),
+                std::future::pending(),
+                &mut hangup_open,
+                &mut control,
+            )
+            .await;
+            assert_eq!(event, None);
+            assert!(control.is_none());
+
+            // Subsequent poll waits quietly instead of spinning, and still hears shutdown.
+            let timed = tokio::time::timeout(
+                Duration::from_millis(30),
+                race_control_event(
+                    std::future::pending(),
+                    std::future::pending(),
+                    &mut hangup_open,
+                    &mut control,
+                ),
+            )
+            .await;
+            assert!(timed.is_err(), "closed control channel must not busy-spin");
+
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            stop_tx.send(()).unwrap();
+            let event = race_control_event(
+                async {
+                    let _ = stop_rx.await;
+                },
+                std::future::pending(),
+                &mut hangup_open,
+                &mut control,
+            )
+            .await;
+            assert_eq!(event, Some(LoopEvent::Shutdown));
+        });
+    }
 }

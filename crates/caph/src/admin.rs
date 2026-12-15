@@ -33,8 +33,13 @@ use caph_obs::tasks::Heartbeat;
 use caph_proxy::{Shared, supervise::TICK};
 use tokio::{
     net::UnixListener,
-    sync::{mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
 };
+
+/// Maximum concurrent requests handled on the admin socket.
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Bound for writing a reply back to an admin client.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A reload request from the admin socket to the main loop, which owns the
 /// listeners. The reply is the new generation or an error message.
@@ -77,12 +82,16 @@ pub async fn serve(
     beat: Heartbeat,
 ) {
     use caph_http::io::{Either, race};
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
     loop {
         beat.beat();
+        if *stop.borrow() {
+            return;
+        }
         // Cancel safety: `accept` is cancel-safe.
         let accepted = race(
             listener.accept(),
-            race(tokio::time::sleep(TICK), until_set(&mut stop)),
+            race(until_set(&mut stop), tokio::time::sleep(TICK)),
         )
         .await;
         let mut stream = match accepted {
@@ -93,8 +102,8 @@ pub async fn serve(
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
-            Either::Right(Either::Left(())) => continue, // heartbeat tick
-            Either::Right(Either::Right(())) => return,
+            Either::Right(Either::Left(())) => return,
+            Either::Right(Either::Right(())) => continue, // heartbeat tick
         };
         // Defense in depth against any bind-to-chmod race on a shared parent
         // directory: verify the connecting peer's kernel UID via SO_PEERCRED.
@@ -110,8 +119,13 @@ pub async fn serve(
                 continue;
             }
         }
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            caph_obs::warn!("admin socket: too many concurrent requests; rejecting connection");
+            continue;
+        };
         let (shared, requests) = (Arc::clone(&shared), requests.clone());
         tokio::spawn(async move {
+            let _permit = permit;
             let mut buf = RecvBuf::default();
             let mut head = RequestHead::new();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -252,7 +266,9 @@ pub async fn serve(
                 caph_http::status::reason(status),
                 body.len()
             );
-            let _ = write_all(&mut stream, response.as_bytes()).await;
+            let _ =
+                tokio::time::timeout(WRITE_TIMEOUT, write_all(&mut stream, response.as_bytes()))
+                    .await;
             if let Some(done) = upgrade_done {
                 let _ = done.send(());
             }
@@ -286,7 +302,8 @@ pub fn request(socket: &Path, method: &str, path: &str) -> Result<String, String
     let mut stream = StdUnixStream::connect(socket)
         .map_err(|e| format!("cannot reach caph at {}: {e}", socket.display()))?;
     let read_timeout = if path.starts_with("/upgrade") {
-        Duration::from_secs(30)
+        // Exceeds the server's 15s preflight check + 15s readiness + 5s stop budget.
+        Duration::from_secs(40)
     } else {
         Duration::from_secs(10)
     };
@@ -345,6 +362,40 @@ mod tests {
                 std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn serve_exits_immediately_when_stop_is_already_set() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-admin-stop-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let sock = dir.join("admin.sock");
+            let listener = Arc::new(listen(&sock).unwrap());
+            let accept_check = Arc::clone(&listener);
+            // Queue a pending connection before calling serve with stop=true.
+            let _queued = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            let config = caph_config::load_str("G", "", &|_| None).unwrap();
+            let shared = Shared::new(config).unwrap();
+            let (tx, mut rx) = mpsc::channel(4);
+            let (_stop_tx, stop_rx) = watch::channel(true);
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                serve(listener, shared, tx, stop_rx, Heartbeat::detached()),
+            )
+            .await
+            .expect("serve must stop without accepting when stop is already true");
+            assert!(rx.try_recv().is_err());
+            let (_accepted, _) =
+                tokio::time::timeout(Duration::from_secs(1), accept_check.accept())
+                    .await
+                    .expect("queued connection should remain unaccepted in backlog")
+                    .expect("accepting queued connection should succeed");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

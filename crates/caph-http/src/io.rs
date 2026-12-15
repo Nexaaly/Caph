@@ -44,14 +44,25 @@ where
     R: AsyncRead + ?Sized,
 {
     let len = buf.len();
-    let mut read_buf = ReadBuf::uninit(buf.spare_capacity_mut());
+    let spare = buf.spare_capacity_mut();
+    let spare_ptr = spare.as_ptr().cast::<u8>();
+    let spare_len = spare.len();
+    let mut read_buf = ReadBuf::uninit(spare);
     ready!(reader.poll_read(cx, &mut read_buf))?;
-    let filled = read_buf.filled().len();
-    // SAFETY: `ReadBuf::filled` covers exactly the bytes the reader has
-    // initialized at the start of the spare capacity, so extending the length
-    // by that amount only exposes initialized memory.
-    unsafe { buf.set_len(len + filled) };
-    Poll::Ready(Ok(filled))
+    let filled = read_buf.filled();
+    let n = filled.len();
+    // Guard against an `AsyncRead` implementation replacing `*read_buf` with a
+    // different buffer before returning.
+    assert!(
+        filled.as_ptr() == spare_ptr && n <= spare_len,
+        "AsyncRead replaced the ReadBuf passed to poll_read_buf"
+    );
+    // SAFETY: `filled` begins at `spare_ptr` (the start of `buf`'s spare
+    // capacity) with length `n <= spare_len`, and `ReadBuf::filled` covers
+    // only bytes initialized by `reader`, so `len + n <= buf.capacity()` and
+    // every byte up to `len + n` is initialized.
+    unsafe { buf.set_len(len + n) };
+    Poll::Ready(Ok(n))
 }
 
 pub async fn write_all<W>(writer: &mut W, mut data: &[u8]) -> io::Result<()>
@@ -215,6 +226,13 @@ pub async fn timeout<F: Future>(limit: Duration, future: F) -> io::Result<F::Out
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))
 }
 
+/// Per-poll byte budget for one direction of [`copy_bidirectional`], so a
+/// constantly ready stream (including non-coop streams) cannot starve the
+/// reverse direction or the idle timer.
+const MAX_COPY_PER_POLL: usize = 64 * 1024;
+/// Per-poll read/write step cap for small trickle writes on non-coop streams.
+const MAX_COPY_STEPS: usize = 32;
+
 /// One direction of a bidirectional copy.
 struct Pipe {
     buf: Box<[u8]>,
@@ -224,9 +242,6 @@ struct Pipe {
     need_flush: bool,
     shut_down: bool,
     total: u64,
-    /// Reading failed (the source is gone): this direction then ends like
-    /// an EOF, so the destination still hears the end.
-    read_error: Option<io::Error>,
 }
 
 impl Pipe {
@@ -239,7 +254,6 @@ impl Pipe {
             need_flush: false,
             shut_down: false,
             total: 0,
-            read_error: None,
         }
     }
 
@@ -255,6 +269,8 @@ impl Pipe {
         R: AsyncRead + ?Sized,
         W: AsyncWrite + ?Sized,
     {
+        let mut moved = 0usize;
+        let mut steps = 0usize;
         loop {
             if self.start == self.end && !self.read_done {
                 // Resume a buffered write flush (such as TlsStream ciphertext)
@@ -263,7 +279,12 @@ impl Pipe {
                     ready!(to.as_mut().poll_flush(cx))?;
                     self.need_flush = false;
                 }
+                if moved >= MAX_COPY_PER_POLL || steps >= MAX_COPY_STEPS {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
                 let mut read_buf = ReadBuf::new(&mut self.buf);
+                steps += 1;
                 match ready!(from.as_mut().poll_read(cx, &mut read_buf)) {
                     Ok(()) => {
                         let n = read_buf.filled().len();
@@ -274,19 +295,26 @@ impl Pipe {
                             self.end = n;
                         }
                     }
-                    Err(e) => {
-                        self.read_error = Some(e);
+                    Err(_) => {
+                        // Reading failed (the source is gone): end this
+                        // direction like EOF so the destination still hears it.
                         self.read_done = true;
                     }
                 }
             }
             while self.start < self.end {
+                if moved >= MAX_COPY_PER_POLL || steps >= MAX_COPY_STEPS {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                steps += 1;
                 let n = ready!(to.as_mut().poll_write(cx, &self.buf[self.start..self.end]))?;
                 if n == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }
                 self.start += n;
                 self.total += n as u64;
+                moved += n;
                 self.need_flush = true;
             }
             if self.read_done {
@@ -327,32 +355,42 @@ where
     let mut b_to_a = Pipe::new();
     let mut a_done = false;
     let mut b_done = false;
-    loop {
+    let mut last_activity = tokio::time::Instant::now();
+    // One pinned timer reused across the tunnel lifetime; reset lazily only
+    // when it fires instead of churning the timer wheel on every chunk.
+    let mut deadline = pin!(tokio::time::sleep(idle));
+    poll_fn(|cx| {
         let before = (a_to_b.total, b_to_a.total);
-        let step = poll_fn(|cx| {
-            if !a_done
-                && let Poll::Ready(_ended) =
-                    a_to_b.poll_copy(cx, Pin::new(&mut *a), Pin::new(&mut *b))
-            {
-                a_done = true;
-            }
-            if !b_done
-                && let Poll::Ready(_ended) =
-                    b_to_a.poll_copy(cx, Pin::new(&mut *b), Pin::new(&mut *a))
-            {
-                b_done = true;
-            }
-            if a_done && b_done || (a_to_b.total, b_to_a.total) != before {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        });
-        timeout(idle, step).await?;
-        if a_done && b_done {
-            return Ok((a_to_b.total, b_to_a.total));
+        if !a_done
+            && let Poll::Ready(_ended) = a_to_b.poll_copy(cx, Pin::new(&mut *a), Pin::new(&mut *b))
+        {
+            a_done = true;
         }
-    }
+        if !b_done
+            && let Poll::Ready(_ended) = b_to_a.poll_copy(cx, Pin::new(&mut *b), Pin::new(&mut *a))
+        {
+            b_done = true;
+        }
+        if a_done && b_done {
+            return Poll::Ready(Ok((a_to_b.total, b_to_a.total)));
+        }
+        if (a_to_b.total, b_to_a.total) != before {
+            last_activity = tokio::time::Instant::now();
+        }
+        if deadline.as_mut().poll(cx).is_ready()
+            && let Some(target) = last_activity.checked_add(idle)
+        {
+            if tokio::time::Instant::now() >= target {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+            }
+            deadline.as_mut().reset(target);
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+            }
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -573,6 +611,159 @@ mod tests {
             }
             drop(a_peer);
             relay.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "AsyncRead replaced the ReadBuf")]
+    fn poll_read_buf_rejects_replaced_read_buf() {
+        struct SwappingReader;
+
+        impl AsyncRead for SwappingReader {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                // `&mut []` is a distinct `&'static mut [u8]` slice (dangling
+                // non-null pointer), avoiding any heap leak in the test.
+                *buf = ReadBuf::new(&mut []);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut reader = SwappingReader;
+        let mut out = Vec::with_capacity(8);
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let _ = poll_read_buf(Pin::new(&mut reader), &mut cx, &mut out);
+    }
+
+    #[test]
+    fn copy_bidirectional_yields_between_directions_on_non_coop_streams() {
+        // Both sides are always immediately ready (no Tokio coop), so without a
+        // per-poll budget `a_to_b` would drain its entire payload before
+        // `b_to_a` ever runs once.
+        struct AlwaysReady<'a> {
+            to_read: usize,
+            written: &'a std::cell::Cell<usize>,
+        }
+
+        impl AsyncRead for AlwaysReady<'_> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let n = self.to_read.min(buf.remaining());
+                if n > 0 {
+                    buf.initialize_unfilled_to(n).fill(b'x');
+                    buf.advance(n);
+                    self.to_read -= n;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for AlwaysReady<'_> {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.written.set(self.written.get() + buf.len());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let _enter = rt.enter();
+        let a_written = std::cell::Cell::new(0);
+        let b_written = std::cell::Cell::new(0);
+        let mut a = AlwaysReady {
+            to_read: MAX_COPY_PER_POLL * 4,
+            written: &a_written,
+        };
+        let mut b = AlwaysReady {
+            to_read: MAX_COPY_PER_POLL * 2,
+            written: &b_written,
+        };
+        struct CountWake(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for CountWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        let mut fut = pin!(copy_bidirectional(&mut a, &mut b, Duration::from_secs(5)));
+        let counter = std::sync::Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        // First poll must stop at the per-poll budget, service BOTH sides,
+        // and self-wake via `cx.waker().wake_by_ref()` so the task is re-polled.
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(b_written.get(), MAX_COPY_PER_POLL);
+        assert_eq!(a_written.get(), MAX_COPY_PER_POLL);
+        assert!(
+            counter.0.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+            "both budgeted directions must register a self-wakeup"
+        );
+
+        // Subsequent polls finish cleanly with exact totals.
+        loop {
+            if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
+                assert_eq!(
+                    result.unwrap(),
+                    (
+                        (MAX_COPY_PER_POLL * 4) as u64,
+                        (MAX_COPY_PER_POLL * 2) as u64
+                    )
+                );
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn copy_bidirectional_reused_timer_extends_on_activity_and_times_out_when_idle() {
+        block_on(async {
+            let (mut c1, mut s1) = pair().await;
+            let (mut c2, mut s2) = pair().await;
+            let relay = tokio::spawn(async move {
+                copy_bidirectional(&mut s1, &mut c2, Duration::from_millis(120)).await
+            });
+            // Keep traffic moving past the initial 120 ms window; the reused
+            // timer must reset lazily and not fire early.
+            let mut got = Vec::new();
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                write_all(&mut c1, b"x").await.unwrap();
+                let before = got.len();
+                while got.len() == before {
+                    assert!(read_buf(&mut s2, &mut got).await.unwrap() > 0);
+                }
+            }
+            assert_eq!(got, b"xxxx");
+            // Now stop sending: idle timeout must fire promptly.
+            let started = tokio::time::Instant::now();
+            let err = relay.await.unwrap().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(1));
         });
     }
 }

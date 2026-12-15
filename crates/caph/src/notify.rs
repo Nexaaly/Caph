@@ -13,6 +13,11 @@ pub fn notify(state: &str) -> bool {
     let Ok(socket) = UnixDatagram::unbound() else {
         return false;
     };
+    // Never block the watchdog or control loop if systemd's notify socket
+    // buffer is congested.
+    if socket.set_nonblocking(true).is_err() {
+        return false;
+    }
     match target.strip_prefix('@') {
         Some(name) => {
             use std::os::linux::net::SocketAddrExt;
@@ -33,8 +38,12 @@ pub fn watchdog_interval() -> Option<Duration> {
     {
         return None;
     }
-    let usec: u64 = std::env::var("WATCHDOG_USEC").ok()?.parse().ok()?;
-    (usec > 0).then(|| Duration::from_micros(usec / 2))
+    parse_watchdog_usec(&std::env::var("WATCHDOG_USEC").ok()?)
+}
+
+fn parse_watchdog_usec(raw: &str) -> Option<Duration> {
+    let usec: u64 = raw.parse().ok()?;
+    (usec > 0).then(|| Duration::from_micros((usec / 2).max(1)))
 }
 
 #[cfg(test)]
@@ -61,5 +70,15 @@ mod tests {
         unsafe { std::env::remove_var("NOTIFY_SOCKET") };
         assert!(!notify("READY=1"), "outside systemd nothing is sent");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watchdog_interval_never_rounds_down_to_zero() {
+        assert_eq!(parse_watchdog_usec("0"), None);
+        assert_eq!(parse_watchdog_usec("1"), Some(Duration::from_micros(1)));
+        assert_eq!(
+            parse_watchdog_usec("60000000"),
+            Some(Duration::from_secs(30))
+        );
     }
 }

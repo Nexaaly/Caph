@@ -8,18 +8,21 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const BINARY: &str = env!("CARGO_BIN_EXE_caph");
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Home(PathBuf);
 
 impl Home {
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!(
-            "caph-completion-cli-{}-{}",
+            "caph-completion-cli-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

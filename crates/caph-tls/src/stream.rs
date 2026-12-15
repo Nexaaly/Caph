@@ -186,10 +186,20 @@ where
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
             Err(e) => return Poll::Ready(Err(e)),
         }
-        if let Err(e) = self.conn.process_new_packets() {
-            // rustls queued an alert explaining the failure; try to send it.
-            let _ = self.poll_flush_tls(cx);
-            return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+        match self.conn.process_new_packets() {
+            Ok(state) => {
+                // RFC 8446 section 6.1: record close_notify as soon as rustls
+                // processes it, even if a caller reads the exact remaining
+                // plaintext without issuing an extra EOF read afterwards.
+                if state.peer_has_closed() {
+                    self.peer_closed = true;
+                }
+            }
+            Err(e) => {
+                // rustls queued an alert explaining the failure; try to send it.
+                let _ = self.poll_flush_tls(cx);
+                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -206,6 +216,9 @@ where
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         // Plaintext is copied chunk by chunk into the uninitialized space,
         // so the caller's buffer is never zeroed first: zeroing a 16 KiB
@@ -215,11 +228,12 @@ where
         loop {
             let mut reader = this.conn.reader();
             match reader.fill_buf() {
-                // No plaintext left and a clean close_notify: EOF.
+                // No plaintext left and a clean close_notify: EOF (RFC 8446
+                // section 6.1). Record peer_closed even if earlier chunks were
+                // copied in the same poll_read, so an immediate shutdown still
+                // treats a closed peer socket as clean.
                 Ok([]) => {
-                    if copied == 0 && buf.remaining() > 0 {
-                        this.peer_closed = true;
-                    }
+                    this.peer_closed = true;
                     return Poll::Ready(Ok(()));
                 }
                 Ok(chunk) => {
@@ -244,7 +258,15 @@ where
                 return Poll::Ready(Err(e));
             }
             if this.read_eof {
-                return Poll::Ready(Ok(()));
+                // RFC 8446 section 6.1: EOF without close_notify is truncation.
+                return Poll::Ready(if this.peer_closed {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without TLS close_notify",
+                    ))
+                });
             }
             ready!(this.poll_fill(cx))?;
         }
@@ -284,6 +306,40 @@ where
     }
 }
 
+impl<IO, C, SD> TlsStream<IO, C>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    C: DerefMut<Target = ConnectionCommon<SD>> + Unpin,
+    SD: SideData + 'static,
+{
+    fn poll_write_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        is_empty: bool,
+        mut write: impl FnMut(&mut rustls::Writer<'_>) -> io::Result<usize>,
+    ) -> Poll<io::Result<usize>> {
+        let mut retried = false;
+        loop {
+            let accepted = write(&mut self.conn.writer())?;
+            match self.poll_flush_tls(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                // The socket is full; plaintext already accepted stays buffered.
+                Poll::Pending if accepted == 0 => return Poll::Pending,
+                Poll::Pending => {}
+            }
+            if accepted > 0 || is_empty {
+                return Poll::Ready(Ok(accepted));
+            }
+            if retried {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            retried = true;
+            // rustls's buffer was full and is now drained: offer the data once more.
+        }
+    }
+}
+
 impl<IO, C, SD> AsyncWrite for TlsStream<IO, C>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
@@ -295,26 +351,22 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let mut retried = false;
-        loop {
-            let accepted = this.conn.writer().write(buf)?;
-            match this.poll_flush_tls(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                // The socket is full; plaintext already accepted stays buffered.
-                Poll::Pending if accepted == 0 => return Poll::Pending,
-                Poll::Pending => {}
-            }
-            if accepted > 0 || buf.is_empty() {
-                return Poll::Ready(Ok(accepted));
-            }
-            if retried {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            retried = true;
-            // rustls's buffer was full and is now drained: offer the data once more.
-        }
+        self.get_mut()
+            .poll_write_with(cx, buf.is_empty(), |writer| writer.write(buf))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let is_empty = bufs.iter().all(|s| s.is_empty());
+        self.get_mut()
+            .poll_write_with(cx, is_empty, |writer| writer.write_vectored(bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -393,5 +445,370 @@ impl<IO: AsyncWrite + Unpin> Write for SyncIo<'_, '_, IO> {
             Poll::Ready(result) => result,
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CertStore, Certs, config, selfsigned, store::certified_key};
+    use caph_http::io::{flush, join, read_buf, shutdown, write_all, write_all_vectored};
+    use rustls::{
+        RootCertStore,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    };
+    use std::{
+        collections::VecDeque,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Waker,
+        time::Duration,
+    };
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn tls_configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+        let store = Arc::new(CertStore::new());
+        let issued = selfsigned::generate(&["unit.test"], Duration::from_secs(3600), &[]).unwrap();
+        let cert = CertificateDer::from(issued.cert_der);
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let key = certified_key(
+            vec![cert],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8)),
+        )
+        .unwrap();
+        let mut certs = Certs::default();
+        certs.insert("unit.test", key);
+        store.replace_files(certs);
+        (
+            config::server_config(store, &[b"http/1.1"]).unwrap(),
+            config::client_config(roots, &[b"http/1.1"]).unwrap(),
+        )
+    }
+
+    #[derive(Default)]
+    struct Half {
+        buf: VecDeque<u8>,
+        closed: bool,
+        /// Optional cap on queued bytes to exercise write backpressure.
+        limit: Option<usize>,
+        read_waker: Option<Waker>,
+        write_waker: Option<Waker>,
+    }
+
+    struct MemSide {
+        rx: Arc<Mutex<Half>>,
+        tx: Arc<Mutex<Half>>,
+        reads: Arc<AtomicUsize>,
+        writes: Arc<AtomicUsize>,
+        fail_tx_broken_pipe: bool,
+    }
+
+    fn mem_pair(tx_limit_a_to_b: Option<usize>) -> (MemSide, MemSide) {
+        let a_to_b = Arc::new(Mutex::new(Half {
+            limit: tx_limit_a_to_b,
+            ..Half::default()
+        }));
+        let b_to_a = Arc::new(Mutex::new(Half::default()));
+        (
+            MemSide {
+                rx: Arc::clone(&b_to_a),
+                tx: Arc::clone(&a_to_b),
+                reads: Arc::new(AtomicUsize::new(0)),
+                writes: Arc::new(AtomicUsize::new(0)),
+                fail_tx_broken_pipe: false,
+            },
+            MemSide {
+                rx: a_to_b,
+                tx: b_to_a,
+                reads: Arc::new(AtomicUsize::new(0)),
+                writes: Arc::new(AtomicUsize::new(0)),
+                fail_tx_broken_pipe: false,
+            },
+        )
+    }
+
+    impl AsyncRead for MemSide {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let mut rx = self.rx.lock().unwrap();
+            if rx.buf.is_empty() {
+                if rx.closed {
+                    return Poll::Ready(Ok(()));
+                }
+                rx.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let want = buf.remaining().min(rx.buf.len());
+            for _ in 0..want {
+                buf.put_slice(&[rx.buf.pop_front().unwrap()]);
+            }
+            if let Some(waker) = rx.write_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for MemSide {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            if self.fail_tx_broken_pipe {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let mut tx = self.tx.lock().unwrap();
+            let space = match tx.limit {
+                Some(limit) => limit.saturating_sub(tx.buf.len()),
+                None => buf.len(),
+            };
+            if space == 0 && !buf.is_empty() {
+                tx.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = buf.len().min(space);
+            tx.buf.extend(&buf[..n]);
+            if let Some(waker) = tx.read_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            if self.fail_tx_broken_pipe {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let mut tx = self.tx.lock().unwrap();
+            let total: usize = bufs.iter().map(|b| b.len()).sum();
+            let space = match tx.limit {
+                Some(limit) => limit.saturating_sub(tx.buf.len()),
+                None => total,
+            };
+            if space == 0 && total > 0 {
+                tx.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let mut left = space;
+            let mut wrote = 0;
+            for slice in bufs {
+                let n = slice.len().min(left);
+                tx.buf.extend(&slice[..n]);
+                wrote += n;
+                left -= n;
+                if left == 0 {
+                    break;
+                }
+            }
+            if let Some(waker) = tx.read_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(wrote))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.fail_tx_broken_pipe {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            let mut tx = self.tx.lock().unwrap();
+            tx.closed = true;
+            if let Some(waker) = tx.read_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn vectored_write_coalesces_slices_into_one_tls_record() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let server_writes = Arc::clone(&server_io.writes);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            assert!(Pin::new(&server_tls).is_write_vectored());
+            server_writes.store(0, Ordering::Relaxed);
+
+            write_all_vectored(&mut server_tls, &[b"5\r\n", b"hello", b"\r\n"])
+                .await
+                .unwrap();
+            flush(&mut server_tls).await.unwrap();
+            assert_eq!(
+                server_writes.load(Ordering::Relaxed),
+                1,
+                "all three chunk slices must encrypt and flush in one TLS record write"
+            );
+
+            let mut got = Vec::new();
+            while got.len() < 10 {
+                assert!(read_buf(&mut client_tls, &mut got).await.unwrap() > 0);
+            }
+            assert_eq!(got, b"5\r\nhello\r\n");
+        });
+    }
+
+    #[test]
+    fn coalesced_data_and_close_notify_marks_peer_closed_for_shutdown() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            write_all(&mut server_tls, b"ok").await.unwrap();
+            shutdown(&mut server_tls).await.unwrap();
+            drop(server_tls);
+
+            // Simulate the peer having closed its socket after sending close_notify.
+            client_tls.io.fail_tx_broken_pipe = true;
+
+            // One read drains "ok" and processes close_notify in the same call.
+            let mut got = Vec::new();
+            let n = read_buf(&mut client_tls, &mut got).await.unwrap();
+            assert_eq!((n, got.as_slice()), (2, b"ok".as_slice()));
+
+            // Immediate shutdown without a second read must still treat EPIPE as clean.
+            shutdown(&mut client_tls).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn exact_size_read_with_coalesced_close_notify_marks_peer_closed() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            write_all(&mut server_tls, b"ok").await.unwrap();
+            shutdown(&mut server_tls).await.unwrap();
+            drop(server_tls);
+
+            client_tls.io.fail_tx_broken_pipe = true;
+
+            // Exact 2-byte ReadBuf returns immediately when filled without a
+            // second `fill_buf()` iteration; `poll_fill` must still have
+            // recorded `peer_closed` from `IoState::peer_has_closed()`.
+            let mut exact = [0u8; 2];
+            poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(&mut exact);
+                Pin::new(&mut client_tls).poll_read(cx, &mut read_buf)
+            })
+            .await
+            .unwrap();
+            assert_eq!(&exact, b"ok");
+            shutdown(&mut client_tls).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn zero_capacity_read_buf_returns_ready_without_polling_transport() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let client_reads = Arc::clone(&client_io.reads);
+            let (_server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let mut client_tls = client_tls.unwrap();
+            client_reads.store(0, Ordering::Relaxed);
+
+            let mut empty = [];
+            let mut read_buf = ReadBuf::new(&mut empty);
+            let mut cx = Context::from_waker(Waker::noop());
+            let poll = Pin::new(&mut client_tls).poll_read(&mut cx, &mut read_buf);
+            assert!(matches!(poll, Poll::Ready(Ok(()))));
+            assert_eq!(client_reads.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn write_backpressure_registers_waker_and_drains_large_payload() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            // Tight 2 KiB transport cap forces rustls's 64 KiB send buffer to fill
+            // and poll_write to return Pending with a registered write waker.
+            let (server_io, client_io) = mem_pair(Some(2048));
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            let payload: Vec<u8> = (0..160_000u32).map(|i| (i % 251) as u8).collect();
+            let sent = payload.clone();
+            let writer = async move {
+                write_all(&mut server_tls, &sent).await.unwrap();
+                shutdown(&mut server_tls).await.unwrap();
+            };
+            let reader = async move {
+                let mut got = Vec::new();
+                while read_buf(&mut client_tls, &mut got).await.unwrap() > 0 {}
+                got
+            };
+            let ((), got) = join(writer, reader).await;
+            assert_eq!(got, payload);
+        });
     }
 }

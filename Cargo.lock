@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "caph"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "caph-acme",
@@ -46,7 +46,7 @@ dependencies = [
 
 [[package]]
 name = "caph-acme"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "caph-codec",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "caph-cache"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "caph-codec",
  "caph-http",
@@ -69,15 +69,15 @@ dependencies = [
 
 [[package]]
 name = "caph-codec"
-version = "1.0.2"
+version = "1.1.0"
 
 [[package]]
 name = "caph-config"
-version = "1.0.2"
+version = "1.1.0"
 
 [[package]]
 name = "caph-dns"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "caph-http",
@@ -87,14 +87,14 @@ dependencies = [
 
 [[package]]
 name = "caph-files"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "caph-codec",
 ]
 
 [[package]]
 name = "caph-http"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "caph-obs",
  "tokio",
@@ -102,14 +102,14 @@ dependencies = [
 
 [[package]]
 name = "caph-obs"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "caph-codec",
 ]
 
 [[package]]
 name = "caph-proxy"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "caph-acme",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "caph-quic"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "caph-obs",
@@ -139,11 +139,11 @@ dependencies = [
 
 [[package]]
 name = "caph-sys"
-version = "1.0.2"
+version = "1.1.0"
 
 [[package]]
 name = "caph-tls"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "caph-codec",

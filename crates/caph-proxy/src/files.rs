@@ -206,7 +206,8 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
         let reader = Arc::clone(&file);
         let len = open.len as usize;
         let body = tokio::task::spawn_blocking(move || {
-            let data = read_range(&reader, 0, len)?;
+            let mut data = Vec::new();
+            read_range_into(&reader, 0, len, &mut data)?;
             Ok::<_, io::Error>(encode::compress(coding, &data))
         })
         .await
@@ -268,26 +269,38 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
     })
 }
 
-/// Reads exactly `len` bytes at `offset`, or fails if the file shrank.
-fn read_range(file: &std::fs::File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut data = vec![0u8; len];
+/// Reads exactly `len` bytes at `offset` into `buf`, reusing its capacity
+/// across chunks, or fails if the file shrank.
+fn read_range_into(
+    file: &std::fs::File,
+    offset: u64,
+    len: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    buf.resize(len, 0);
     let mut filled = 0;
     while filled < len {
-        match file.read_at(&mut data[filled..], offset + filled as u64)? {
-            0 => {
+        match file.read_at(&mut buf[filled..len], offset + filled as u64) {
+            Ok(0) => {
+                buf.truncate(filled);
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "file shrank while serving",
                 ));
             }
-            n => filled += n,
+            Ok(n) => filled += n,
+            Err(e) => {
+                buf.truncate(filled);
+                return Err(e);
+            }
         }
     }
-    Ok(data)
+    Ok(())
 }
 
 /// Compresses and sends a large file in pieces; reading and compressing both
-/// happen on a blocking thread.
+/// happen on a blocking thread, reusing one read buffer and the encoder's own
+/// output buffer across chunks.
 async fn stream_compressed<D: Downstream>(
     d: &mut D,
     file: Arc<std::fs::File>,
@@ -296,35 +309,38 @@ async fn stream_compressed<D: Downstream>(
     idle: Duration,
 ) -> io::Result<u64> {
     let mut compressor = encode::Stream::new(coding, Some(len));
+    let mut read_buf = vec![0u8; len.min(CHUNK as u64) as usize];
     let mut offset = 0u64;
     let mut total = 0u64;
     loop {
         let reader = Arc::clone(&file);
         let want = (len - offset).min(CHUNK as u64) as usize;
         let done = offset + want as u64 == len;
-        let (back, chunk) = tokio::task::spawn_blocking(move || {
-            let data = read_range(&reader, offset, want)?;
-            let mut out = compressor.write(&data).to_vec();
-            if done {
-                out.extend_from_slice(compressor.finish());
-            }
-            Ok::<_, io::Error>((compressor, out))
+        let (back, buf) = tokio::task::spawn_blocking(move || {
+            read_range_into(&reader, offset, want, &mut read_buf)?;
+            compressor.write_chunk(&read_buf, done);
+            Ok::<_, io::Error>((compressor, read_buf))
         })
         .await
         .map_err(io::Error::other)??;
         compressor = back;
+        read_buf = buf;
         offset += want as u64;
-        total += chunk.len() as u64;
-        tokio::time::timeout(idle, d.data(&chunk))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))??;
+        let out = compressor.output();
+        if !out.is_empty() {
+            total += out.len() as u64;
+            tokio::time::timeout(idle, d.data(out))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))??;
+        }
         if done {
             return Ok(total);
         }
     }
 }
 
-/// Sends `file[start..end]`.
+/// Sends `file[start..end]`, reusing a single buffer capped to
+/// `(end - start).min(CHUNK)` across chunks.
 async fn stream<D: Downstream>(
     d: &mut D,
     file: Arc<std::fs::File>,
@@ -333,16 +349,20 @@ async fn stream<D: Downstream>(
     idle: Duration,
 ) -> io::Result<u64> {
     let mut offset = start;
+    let mut buf = vec![0u8; (end - start).min(CHUNK as u64) as usize];
     while offset < end {
         let want = (end - offset).min(CHUNK as u64) as usize;
         let reader = Arc::clone(&file);
         // A file truncated underneath us cannot meet the promised length, so
         // the error ends the connection rather than desynchronizing it.
-        let chunk = tokio::task::spawn_blocking(move || read_range(&reader, offset, want))
-            .await
-            .map_err(io::Error::other)??;
-        offset += chunk.len() as u64;
-        tokio::time::timeout(idle, d.data(&chunk))
+        buf = tokio::task::spawn_blocking(move || {
+            read_range_into(&reader, offset, want, &mut buf)?;
+            Ok::<_, io::Error>(buf)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        offset += buf.len() as u64;
+        tokio::time::timeout(idle, d.data(&buf))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))??;
     }
@@ -378,4 +398,537 @@ async fn send_local<D: Downstream>(
         keep_alive: request.keep_alive,
         upstream: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs::OpenOptions,
+        net::SocketAddr,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use caph_http::h1::{Limits, RequestHead};
+
+    use super::*;
+    use crate::{
+        downstream::{
+            BodyFailure, BodySink, BodySource, Cancellation, ConnInfo, Fields, Next, NoBody,
+            Protocol,
+        },
+        mux::Shared as MuxShared,
+    };
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            loop {
+                let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("caph-files-unit-{tag}-{}-{id}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return TempDir { path },
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("failed to create temp dir {}: {e}", path.display()),
+                }
+            }
+        }
+
+        fn write(&self, name: &str, data: &[u8]) -> PathBuf {
+            let file_path = self.path.join(name);
+            std::fs::write(&file_path, data).unwrap();
+            file_path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct MockDownstream {
+        head: RequestHead,
+        info: ConnInfo,
+        cancel: Option<Arc<MuxShared>>,
+        starts: Vec<(u16, BodyLength)>,
+        body: Vec<u8>,
+        chunk_ptrs: Vec<usize>,
+        chunk_lens: Vec<usize>,
+        stall_after: Option<usize>,
+        hook: Option<(usize, Box<dyn FnOnce() + Send>)>,
+        ended: bool,
+    }
+
+    impl MockDownstream {
+        fn new(raw_head: &[u8]) -> Self {
+            let mut head = RequestHead::new();
+            head.parse(raw_head, &Limits::default()).unwrap();
+            let info = ConnInfo::new(
+                "127.0.0.1:50100".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            MockDownstream {
+                head,
+                info,
+                cancel: None,
+                starts: Vec::new(),
+                body: Vec::new(),
+                chunk_ptrs: Vec::new(),
+                chunk_lens: Vec::new(),
+                stall_after: None,
+                hook: None,
+                ended: false,
+            }
+        }
+    }
+
+    impl BodySource for MockDownstream {
+        fn try_next(&mut self) -> Result<Next<'_>, BodyFailure> {
+            Ok(Next::End)
+        }
+
+        async fn fill(&mut self, _idle: Duration) -> Result<(), BodyFailure> {
+            Ok(())
+        }
+
+        fn trailers(&self) -> &[u8] {
+            b""
+        }
+    }
+
+    impl BodySink for MockDownstream {
+        async fn data(&mut self, bytes: &[u8]) -> io::Result<()> {
+            let chunk_index = self.chunk_lens.len();
+            if self.stall_after.is_some_and(|n| chunk_index >= n) {
+                return std::future::pending().await;
+            }
+            self.chunk_ptrs.push(bytes.as_ptr() as usize);
+            self.chunk_lens.push(bytes.len());
+            self.body.extend_from_slice(bytes);
+            if self.hook.as_ref().is_some_and(|(at, _)| *at == chunk_index) {
+                let (_, action) = self.hook.take().unwrap();
+                action();
+            }
+            Ok(())
+        }
+
+        async fn end(&mut self, _trailers: &[u8]) -> io::Result<()> {
+            self.ended = true;
+            Ok(())
+        }
+    }
+
+    impl Downstream for MockDownstream {
+        type Body = NoBody;
+
+        fn detach_body(&mut self) -> Option<Self::Body> {
+            None
+        }
+
+        fn head(&self) -> &RequestHead {
+            &self.head
+        }
+
+        fn info(&self) -> &ConnInfo {
+            &self.info
+        }
+
+        fn protocol(&self) -> Protocol {
+            Protocol::Http11
+        }
+
+        fn cancellation(&self) -> Cancellation {
+            match &self.cancel {
+                Some(shared) => Cancellation::of(Arc::clone(shared)),
+                None => Cancellation::never(),
+            }
+        }
+
+        async fn continue_100(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn discard_body(&mut self) -> bool {
+            true
+        }
+
+        async fn interim(&mut self, _status: u16, _fields: Fields<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn start(
+            &mut self,
+            response: &ResponseStart<'_>,
+            _fields: Fields<'_>,
+        ) -> io::Result<()> {
+            self.starts.push((response.status, response.length));
+            Ok(())
+        }
+    }
+
+    fn pattern_bytes(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(i >> 8) & 0xff) as u8)
+            .collect()
+    }
+
+    fn compressible_bytes(len: usize) -> Vec<u8> {
+        let line = b"<section>caph static file compression streaming check 0123456789</section>\n";
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let take = (len - out.len()).min(line.len());
+            out.extend_from_slice(&line[..take]);
+        }
+        out
+    }
+
+    fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push((state >> 24) as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn identity_stream_reuses_single_buffer_across_large_file_exact_eof_and_ranges() {
+        block_on(async {
+            let dir = TempDir::new("identity");
+            let full_len = 3 * CHUNK + 137;
+            let data = pattern_bytes(full_len);
+            let path = dir.write("large.bin", &data);
+            let file = Arc::new(std::fs::File::open(&path).unwrap());
+
+            // 1. Multi-chunk full file (> 256 KiB) with non-multiple tail.
+            let mut d = MockDownstream::new(b"GET /large.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let sent = stream(
+                &mut d,
+                Arc::clone(&file),
+                0,
+                full_len as u64,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, full_len as u64);
+            assert_eq!(d.body, data);
+            assert_eq!(d.chunk_lens, vec![CHUNK, CHUNK, CHUNK, 137]);
+            assert!(
+                d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]),
+                "identity stream must reuse one buffer across chunks: {:?}",
+                d.chunk_ptrs
+            );
+
+            // 2. Exact multiple of CHUNK (exact EOF with no extra read).
+            let exact_len = 2 * CHUNK;
+            let exact_path = dir.write("exact.bin", &data[..exact_len]);
+            let exact_file = Arc::new(std::fs::File::open(&exact_path).unwrap());
+            let mut d = MockDownstream::new(b"GET /exact.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let sent = stream(
+                &mut d,
+                Arc::clone(&exact_file),
+                0,
+                exact_len as u64,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, exact_len as u64);
+            assert_eq!(d.body, &data[..exact_len]);
+            assert_eq!(d.chunk_lens, vec![CHUNK, CHUNK]);
+            assert_eq!(d.chunk_ptrs[0], d.chunk_ptrs[1]);
+
+            // 3. Multi-chunk unaligned byte range.
+            let range_start = 12_345usize;
+            let range_end = range_start + 2 * CHUNK + 77;
+            let mut d = MockDownstream::new(b"GET /large.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let sent = stream(
+                &mut d,
+                Arc::clone(&file),
+                range_start as u64,
+                range_end as u64,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, (range_end - range_start) as u64);
+            assert_eq!(d.body, &data[range_start..range_end]);
+            assert_eq!(d.chunk_lens, vec![CHUNK, CHUNK, 77]);
+            assert!(d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]));
+
+            // 4. Small range (< CHUNK) caps initial buffer capacity to remaining.
+            let mut small_buf = Vec::new();
+            read_range_into(&file, 100, 150, &mut small_buf).unwrap();
+            assert_eq!(small_buf, &data[100..250]);
+            assert!(small_buf.capacity() < CHUNK);
+            let mut d = MockDownstream::new(b"GET /large.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let sent = stream(&mut d, Arc::clone(&file), 100, 250, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(sent, 150);
+            assert_eq!(d.body, &data[100..250]);
+            assert_eq!(d.chunk_lens, vec![150]);
+        });
+    }
+
+    #[test]
+    fn compressed_stream_reuses_output_buffer_and_matches_reference_for_all_codings() {
+        block_on(async {
+            let dir = TempDir::new("compressed");
+            let len = 3 * CHUNK + 4096;
+            let data = compressible_bytes(len);
+            let path = dir.write("big.html", &data);
+            let file = Arc::new(std::fs::File::open(&path).unwrap());
+
+            for coding in Coding::ALL {
+                let mut reference = encode::Stream::new(coding, Some(len as u64));
+                let mut expected = Vec::new();
+                for part in data.chunks(CHUNK) {
+                    expected.extend_from_slice(reference.write(part));
+                }
+                expected.extend_from_slice(reference.finish());
+
+                let mut d =
+                    MockDownstream::new(b"GET /big.html HTTP/1.1\r\nHost: app.test\r\n\r\n");
+                let total = stream_compressed(
+                    &mut d,
+                    Arc::clone(&file),
+                    len as u64,
+                    coding,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                assert_eq!(total, d.body.len() as u64, "{coding:?}");
+                assert_eq!(d.body, expected, "{coding:?} exact wire output");
+                assert!(d.body.len() < len / 10, "{coding:?} compression ratio");
+                assert!(
+                    d.chunk_ptrs.len() >= 2,
+                    "{coding:?} expected multiple emitted chunks"
+                );
+                assert!(
+                    d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]),
+                    "{coding:?} compressed output buffer pointer changed across chunks: {:?}",
+                    d.chunk_ptrs
+                );
+            }
+
+            // Incompressible data forces the encoder output buffer past its
+            // initial 16 KiB capacity and must still stream identically.
+            let random = pseudo_random_bytes(3 * CHUNK + 512);
+            let random_path = dir.write("random.txt", &random);
+            let random_file = Arc::new(std::fs::File::open(&random_path).unwrap());
+            for coding in [Coding::Gzip, Coding::Zstd] {
+                let mut reference = encode::Stream::new(coding, Some(random.len() as u64));
+                let mut expected = Vec::new();
+                for part in random.chunks(CHUNK) {
+                    expected.extend_from_slice(reference.write(part));
+                }
+                expected.extend_from_slice(reference.finish());
+
+                let mut d =
+                    MockDownstream::new(b"GET /random.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+                let total = stream_compressed(
+                    &mut d,
+                    Arc::clone(&random_file),
+                    random.len() as u64,
+                    coding,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                assert_eq!(total, expected.len() as u64, "{coding:?}");
+                assert_eq!(d.body, expected, "{coding:?} random parity");
+            }
+        });
+    }
+
+    #[test]
+    fn mid_read_truncation_returns_unexpected_eof_for_identity_and_compressed() {
+        block_on(async {
+            let dir = TempDir::new("truncate");
+            let full_len = 3 * CHUNK;
+            let data = compressible_bytes(full_len);
+
+            // Identity stream truncated after chunk 0.
+            let id_path = dir.write("id.bin", &data);
+            let id_file = Arc::new(std::fs::File::open(&id_path).unwrap());
+            let trunc_path = id_path.clone();
+            let mut d = MockDownstream::new(b"GET /id.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            d.hook = Some((
+                0,
+                Box::new(move || {
+                    let f = OpenOptions::new().write(true).open(&trunc_path).unwrap();
+                    f.set_len(CHUNK as u64 + 100).unwrap();
+                }),
+            ));
+            let err = stream(
+                &mut d,
+                Arc::clone(&id_file),
+                0,
+                full_len as u64,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+            // Compressed stream truncated after chunk 0.
+            let gz_path = dir.write("gz.html", &data);
+            let gz_file = Arc::new(std::fs::File::open(&gz_path).unwrap());
+            let trunc_path = gz_path.clone();
+            let mut d = MockDownstream::new(b"GET /gz.html HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            d.hook = Some((
+                0,
+                Box::new(move || {
+                    let f = OpenOptions::new().write(true).open(&trunc_path).unwrap();
+                    f.set_len(CHUNK as u64 + 100).unwrap();
+                }),
+            ));
+            let err = stream_compressed(
+                &mut d,
+                Arc::clone(&gz_file),
+                full_len as u64,
+                Coding::Gzip,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+            // Direct `read_range_into` truncates `buf` to bytes actually read on EOF.
+            let mut buf = vec![0xaa; 64];
+            let err = read_range_into(&id_file, CHUNK as u64, 256, &mut buf).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(buf.len(), 100);
+        });
+    }
+
+    #[test]
+    fn slow_reader_times_out_for_identity_and_compressed_streams() {
+        block_on(async {
+            let dir = TempDir::new("slow");
+            let full_len = 3 * CHUNK;
+            let data = compressible_bytes(full_len);
+            let path = dir.write("slow.html", &data);
+            let file = Arc::new(std::fs::File::open(&path).unwrap());
+
+            let mut d = MockDownstream::new(b"GET /slow.html HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            d.stall_after = Some(1);
+            let started = std::time::Instant::now();
+            let err = stream(
+                &mut d,
+                Arc::clone(&file),
+                0,
+                full_len as u64,
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            let mut d = MockDownstream::new(b"GET /slow.html HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            d.stall_after = Some(1);
+            let started = std::time::Instant::now();
+            let err = stream_compressed(
+                &mut d,
+                Arc::clone(&file),
+                full_len as u64,
+                Coding::Gzip,
+                Duration::from_millis(60),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn serve_cancels_pre_reset_and_mid_transfer_compressed_streams_cleanly() {
+        block_on(async {
+            let dir = TempDir::new("cancel");
+            // Exceeds BUFFER_COMPRESS_LIMIT (1 MiB) so gzip takes `stream_compressed`.
+            let big_len = 5 * CHUNK;
+            let data = compressible_bytes(big_len);
+            dir.write("huge.html", &data);
+
+            let spec = FilesSpec {
+                root: dir.path.clone(),
+                try_files: Vec::new(),
+                index: Vec::new(),
+            };
+            let encode = Encode {
+                codings: vec![Coding::Gzip],
+                minimum_length: 512,
+            };
+            let vars = RequestVars {
+                path: "/huge.html",
+                query: None,
+                host: "app.test",
+                scheme: "http",
+                remote_host: "127.0.0.1",
+            };
+            let req = FileRequest {
+                spec: &spec,
+                path: b"/huge.html",
+                encoded: "/huge.html",
+                query: None,
+                rules: &[],
+                vars: &vars,
+                keep_alive: true,
+                idle: Duration::from_secs(5),
+                encode: Some(&encode),
+            };
+
+            // 1. Pre-cancelled stream stops before starting response or touching disk.
+            let pre_shared = Arc::new(MuxShared::default());
+            pre_shared.reset(0x8);
+            let mut d = MockDownstream::new(
+                b"GET /huge.html HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: gzip\r\n\r\n",
+            );
+            d.cancel = Some(pre_shared);
+            let outcome = serve(&mut d, &req).await.unwrap();
+            assert_eq!(outcome.status, 499);
+            assert!(!outcome.keep_alive);
+            assert!(d.starts.is_empty());
+
+            // 2. Mid-transfer cancellation aborts streaming compressed body cleanly.
+            let mid_shared = Arc::new(MuxShared::default());
+            let trigger = Arc::clone(&mid_shared);
+            let mut d = MockDownstream::new(
+                b"GET /huge.html HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: gzip\r\n\r\n",
+            );
+            d.cancel = Some(mid_shared);
+            d.stall_after = Some(1);
+            d.hook = Some((0, Box::new(move || trigger.reset(0x8))));
+            let outcome = serve(&mut d, &req).await.unwrap();
+            assert_eq!(outcome.status, 499);
+            assert!(!outcome.keep_alive);
+            assert_eq!(d.starts, vec![(200, BodyLength::Unknown)]);
+            assert_eq!(d.chunk_lens.len(), 1);
+        });
+    }
 }

@@ -335,6 +335,35 @@ enum Encoder {
     Br(BrotliEncoder),
 }
 
+impl Encoder {
+    fn write(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        match self {
+            Encoder::Gzip(e) => e.write(data, out),
+            Encoder::Deflate(e) => e.write(data, out),
+            Encoder::Zstd(e) => e.write(data, out),
+            Encoder::Br(e) => e.write(data, out),
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        match self {
+            Encoder::Gzip(e) => e.flush(out),
+            Encoder::Deflate(e) => e.flush(out),
+            Encoder::Zstd(e) => e.flush(out),
+            Encoder::Br(e) => e.flush(out),
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        match self {
+            Encoder::Gzip(e) => e.finish(out),
+            Encoder::Deflate(e) => e.finish(out),
+            Encoder::Zstd(e) => e.finish(out),
+            Encoder::Br(e) => e.finish(out),
+        }
+    }
+}
+
 /// A streaming compressed body: compressed bytes come out of
 /// [`Stream::write`], [`Stream::flush`] and [`Stream::finish`], ready to
 /// frame as chunks or DATA frames.
@@ -361,35 +390,51 @@ impl Stream {
     /// Compresses `data`; the encoder may hold some of it back.
     pub fn write(&mut self, data: &[u8]) -> &[u8] {
         self.out.clear();
-        match &mut *self.encoder {
-            Encoder::Gzip(e) => e.write(data, &mut self.out),
-            Encoder::Deflate(e) => e.write(data, &mut self.out),
-            Encoder::Zstd(e) => e.write(data, &mut self.out),
-            Encoder::Br(e) => e.write(data, &mut self.out),
+        self.encoder.write(data, &mut self.out);
+        &self.out
+    }
+
+    /// Compresses `data` into the stream's reusable output buffer, appending
+    /// the finalizer bytes into the same buffer when `finish` is true so
+    /// callers do not have to copy `write` and `finish` outputs together.
+    pub fn write_chunk(&mut self, data: &[u8], finish: bool) -> &[u8] {
+        self.out.clear();
+        self.encoder.write(data, &mut self.out);
+        if finish {
+            self.encoder.finish(&mut self.out);
         }
         &self.out
+    }
+
+    /// Bytes produced by the most recent [`Stream::write`],
+    /// [`Stream::write_chunk`], [`Stream::flush`] or [`Stream::finish`] call.
+    pub fn output(&self) -> &[u8] {
+        &self.out
+    }
+
+    /// Moves out the current output buffer without copying; pair with
+    /// [`Stream::restore_output`] to reuse its capacity on the next chunk.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.out)
+    }
+
+    /// Restores a buffer previously removed with [`Stream::take_output`] so
+    /// subsequent writes reuse its allocation.
+    pub fn restore_output(&mut self, mut out: Vec<u8>) {
+        out.clear();
+        self.out = out;
     }
 
     /// Makes everything written so far decodable.
     pub fn flush(&mut self) -> &[u8] {
         self.out.clear();
-        match &mut *self.encoder {
-            Encoder::Gzip(e) => e.flush(&mut self.out),
-            Encoder::Deflate(e) => e.flush(&mut self.out),
-            Encoder::Zstd(e) => e.flush(&mut self.out),
-            Encoder::Br(e) => e.flush(&mut self.out),
-        }
+        self.encoder.flush(&mut self.out);
         &self.out
     }
 
     pub fn finish(&mut self) -> &[u8] {
         self.out.clear();
-        match &mut *self.encoder {
-            Encoder::Gzip(e) => e.finish(&mut self.out),
-            Encoder::Deflate(e) => e.finish(&mut self.out),
-            Encoder::Zstd(e) => e.finish(&mut self.out),
-            Encoder::Br(e) => e.finish(&mut self.out),
-        }
+        self.encoder.finish(&mut self.out);
         &self.out
     }
 }
@@ -642,5 +687,79 @@ mod tests {
                 "{coding:?}"
             );
         }
+    }
+
+    #[test]
+    fn write_chunk_matches_write_and_finish_and_reuses_output_buffer() {
+        let body: Vec<u8> = b"<p>caph reusable streaming output buffer check</p>\n".repeat(16_000);
+        let chunk_size = 150 * 1024;
+        for coding in Coding::ALL {
+            let mut reference = Stream::new(coding, Some(body.len() as u64));
+            let mut expected = Vec::new();
+            for part in body.chunks(chunk_size) {
+                expected.extend_from_slice(reference.write(part));
+            }
+            expected.extend_from_slice(reference.finish());
+
+            let mut stream = Stream::new(coding, Some(body.len() as u64));
+            let mut actual = Vec::new();
+            let mut ptrs = Vec::new();
+            let mut chunks = body.chunks(chunk_size).peekable();
+            while let Some(part) = chunks.next() {
+                let done = chunks.peek().is_none();
+                let ptr = {
+                    let out = stream.write_chunk(part, done);
+                    (!out.is_empty()).then_some(out.as_ptr() as usize)
+                };
+                if let Some(ptr) = ptr {
+                    ptrs.push(ptr);
+                }
+                actual.extend_from_slice(stream.output());
+            }
+            assert_eq!(actual, expected, "{coding:?} multi-chunk parity");
+            assert!(
+                ptrs.len() >= 2,
+                "{coding:?} expected multiple non-empty output chunks"
+            );
+            assert!(
+                ptrs.windows(2).all(|w| w[0] == w[1]),
+                "{coding:?} output buffer pointer changed across chunks: {ptrs:?}"
+            );
+
+            // Single-chunk finish in one call must match write + finish too.
+            let small = b"single chunk body for write_chunk".repeat(64);
+            let mut ref_single = Stream::new(coding, Some(small.len() as u64));
+            let mut expected_single = ref_single.write(&small).to_vec();
+            expected_single.extend_from_slice(ref_single.finish());
+
+            let mut single = Stream::new(coding, Some(small.len() as u64));
+            let actual_single = single.write_chunk(&small, true).to_vec();
+            assert_eq!(actual_single, expected_single, "{coding:?} single-chunk");
+        }
+    }
+
+    #[test]
+    fn take_and_restore_output_reuses_capacity_without_copying() {
+        let part1 = b"first chunk of compressible payload ".repeat(1500);
+        let part2 = b"second chunk of compressible payload ".repeat(1500);
+        let total = (part1.len() + part2.len()) as u64;
+
+        let mut reference = Stream::new(Coding::Gzip, Some(total));
+        let mut expected = reference.write(&part1).to_vec();
+        expected.extend_from_slice(reference.write(&part2));
+        expected.extend_from_slice(reference.finish());
+
+        let mut stream = Stream::new(Coding::Gzip, Some(total));
+        let ptr1 = stream.write_chunk(&part1, false).as_ptr();
+        let taken1 = stream.take_output();
+        assert_eq!(taken1.as_ptr(), ptr1, "take_output must move without copy");
+        assert!(stream.output().is_empty());
+
+        let mut actual = taken1.clone();
+        stream.restore_output(taken1);
+        let ptr2 = stream.write_chunk(&part2, true).as_ptr();
+        assert_eq!(ptr2, ptr1, "restore_output must reuse the same allocation");
+        actual.extend_from_slice(stream.output());
+        assert_eq!(actual, expected);
     }
 }

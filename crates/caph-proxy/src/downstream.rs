@@ -252,6 +252,12 @@ pub trait Downstream: BodySource + BodySink {
     fn info(&self) -> &ConnInfo;
     fn protocol(&self) -> Protocol;
 
+    /// True when this request arrived as an HTTP/2 or HTTP/3 extended CONNECT
+    /// (RFC 8441, RFC 9220) rather than an ordinary HTTP/1.1 request.
+    fn is_extended_connect(&self) -> bool {
+        false
+    }
+
     /// An owned signal for the client cancelling this request.
     fn cancellation(&self) -> Cancellation {
         Cancellation::never()
@@ -298,13 +304,15 @@ pub trait Downstream: BodySource + BodySink {
         async { Ok(None) }
     }
 
-    /// HTTP/1.1 only: after a 101 `start`, relays bytes both ways with an
-    /// upstream until either side closes. Returns bytes sent to the client, or
+    /// After a 101 `start` (translated to 200 on HTTP/2 and HTTP/3), relays
+    /// bytes both ways with an upstream until either side closes or goes idle.
+    /// Takes ownership of `early_from_upstream` so it can be freed before the
+    /// long-lived relay loop starts. Returns bytes sent to the client, or
     /// `None` where upgrades do not exist.
     fn tunnel(
         &mut self,
         _upstream: &mut crate::upconn::UpstreamStream,
-        _early_from_upstream: &[u8],
+        _early_from_upstream: Vec<u8>,
         _idle: Duration,
     ) -> impl Future<Output = io::Result<Option<u64>>> + Send {
         async { Ok(None) }

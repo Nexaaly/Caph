@@ -137,7 +137,7 @@ pub(crate) async fn proxy<D: Downstream>(
     request: &Request<'_>,
     cache: &Cache,
 ) -> io::Result<Outcome> {
-    if forward::is_websocket(d) {
+    if forward::is_websocket(d) || d.is_extended_connect() {
         return forward::exchange(d, spec, runtime, request, None).await;
     }
     let cacheable_method = matches!(d.head().method(), b"GET" | b"HEAD");
@@ -757,6 +757,7 @@ async fn serve_inner<D: Downstream>(
     let hop = |name: &[u8]| {
         name.eq_ignore_ascii_case(b"content-length")
             || name.eq_ignore_ascii_case(b"transfer-encoding")
+            || name.eq_ignore_ascii_case(b"http2-settings")
     };
     let write_idle = spec.timeouts.idle;
     if decision != (encode::Decision::Identity { vary: false }) {

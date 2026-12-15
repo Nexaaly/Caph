@@ -980,3 +980,369 @@ fn local_204_omits_content_length_and_body() {
         assert!(body.is_empty(), "{reply}");
     });
 }
+
+#[test]
+fn unsolicited_upstream_101_fails_502_and_does_not_poison_keep_alive_pool() {
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts2 = Arc::clone(&accepts);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = RecvBuf::default();
+                    let mut head = RequestHead::new();
+                    loop {
+                        let consumed = loop {
+                            if let Ok(Some(n)) = head.parse(buf.as_slice(), &Limits::default()) {
+                                break n;
+                            }
+                            match buf.read_from(&mut stream).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        };
+                        let target = head.target().to_vec();
+                        buf.consume(consumed);
+                        let reply = if target == b"/sneaky" {
+                            // Unsolicited 101 to a plain GET: stay open so a buggy
+                            // proxy that returned the socket to its keep-alive pool
+                            // would reuse it instead of dialing a fresh connection.
+                            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+                                .to_vec()
+                        } else {
+                            ok("plain-ok")
+                        };
+                        if write_all(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let caphfile = format!("http://app.test:8080 {{\n  proxy {up_addr}\n}}\n");
+        let (addr, _) = proxy(&caphfile).await;
+
+        // 1. Warm the upstream keep-alive pool (accept #1).
+        let warm = exchange(
+            addr,
+            b"GET /warm HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            warm.starts_with("HTTP/1.1 200") && warm.ends_with("plain-ok"),
+            "{warm}"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 2. Plain GET receives unsolicited 101: must fail closed with 502 and
+        //    discard the upstream socket instead of returning it to the pool.
+        let sneaky = exchange(
+            addr,
+            b"GET /sneaky HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(sneaky.starts_with("HTTP/1.1 502"), "{sneaky}");
+
+        // 3. Next plain GET must open a fresh upstream connection (accept #2).
+        let after = exchange(
+            addr,
+            b"GET /after HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            after.starts_with("HTTP/1.1 200") && after.ends_with("plain-ok"),
+            "{after}"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "101 socket must never be returned to the keep-alive pool"
+        );
+    });
+}
+
+#[test]
+fn websocket_pipelined_early_client_and_upstream_bytes_arrive_in_order() {
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let head_end = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                if read_buf(&mut stream, &mut buf).await.unwrap() == 0 {
+                    return;
+                }
+            };
+            // Send 101 head and early upstream tunnel bytes in a single write.
+            write_all(
+                &mut stream,
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\nUPSTREAM-EARLY-1|",
+            )
+            .await
+            .unwrap();
+            // Echo any client bytes already buffered behind the upgrade head,
+            // plus subsequent tunnel bytes.
+            if buf.len() > head_end {
+                write_all(&mut stream, &buf[head_end..]).await.unwrap();
+            }
+            let mut data = Vec::new();
+            while let Ok(n) = read_buf(&mut stream, &mut data).await {
+                if n == 0 {
+                    break;
+                }
+                if write_all(&mut stream, &data).await.is_err() {
+                    break;
+                }
+                data.clear();
+            }
+        });
+
+        let caphfile = format!("http://app.test:8080 {{\n  proxy {up_addr}\n}}\n");
+        let (addr, _) = proxy(&caphfile).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Send upgrade head and pipelined client bytes in a single write.
+        write_all(
+            &mut client,
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\nCLIENT-EARLY-1|",
+        )
+        .await
+        .unwrap();
+
+        let mut got = Vec::new();
+        read_until(&mut client, &mut got, b"CLIENT-EARLY-1|").await;
+        let split = got
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("101 head");
+        let head = String::from_utf8_lossy(&got[..split]);
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert_eq!(
+            &got[split + 4..],
+            b"UPSTREAM-EARLY-1|CLIENT-EARLY-1|",
+            "early upstream bytes must precede echoed early client bytes intact"
+        );
+        // Post-handshake tunnel traffic continues cleanly.
+        write_all(&mut client, b"LATER-FRAME").await.unwrap();
+        read_until(&mut client, &mut got, b"LATER-FRAME").await;
+        assert_eq!(
+            &got[split + 4..],
+            b"UPSTREAM-EARLY-1|CLIENT-EARLY-1|LATER-FRAME"
+        );
+    });
+}
+
+#[test]
+fn websocket_strips_client_claims_and_preserves_origin() {
+    block_on(async {
+        let up = upstream(Arc::new(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec()
+        }))
+        .await;
+        let (addr, _) = proxy(&site(&up, "")).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_all(
+            &mut stream,
+            concat!(
+                "GET /ws HTTP/1.1\r\n",
+                "Host: app.test\r\n",
+                "Connection: Upgrade\r\n",
+                "Upgrade: websocket\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Origin: https://app.example\r\n",
+                "X-Forwarded-For: 1.2.3.4\r\n",
+                "X-Forwarded-Proto: https\r\n",
+                "X-Forwarded-Host: evil.test\r\n",
+                "X-Real-IP: 5.6.7.8\r\n",
+                "Forwarded: for=9.9.9.9\r\n",
+                "X_Forwarded_For: 8.8.8.8\r\n",
+                "Proxy: http://evil.test\r\n",
+                "True-Client-IP: 7.7.7.7\r\n",
+                "CF-Connecting-IP: 6.6.6.6\r\n",
+                "\r\n",
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let head = read_until_quiet(&mut stream).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+
+        let seen = up.seen.lock().unwrap()[0].clone();
+        assert_eq!(
+            seen.header("origin").as_deref(),
+            Some("https://app.example")
+        );
+        assert_eq!(seen.header("x-forwarded-for").as_deref(), Some("127.0.0.1"));
+        assert_eq!(seen.header("x-forwarded-proto").as_deref(), Some("http"));
+        assert_eq!(seen.header("x-forwarded-host").as_deref(), Some("app.test"));
+        for forbidden in [
+            "x-real-ip",
+            "forwarded",
+            "x_forwarded_for",
+            "proxy",
+            "true-client-ip",
+            "cf-connecting-ip",
+        ] {
+            assert!(
+                seen.header(forbidden).is_none(),
+                "forged `{forbidden}` leaked to upstream on WebSocket upgrade:\n{}",
+                seen.head
+            );
+        }
+        assert!(
+            !seen.head.to_ascii_lowercase().contains("evil.test"),
+            "forged host claim leaked to upstream:\n{}",
+            seen.head
+        );
+    });
+}
+
+#[test]
+fn websocket_handshake_header_validation_edge_cases() {
+    block_on(async {
+        let up = upstream(Arc::new(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec()
+        }))
+        .await;
+        let (addr, _) = proxy(&site(&up, "")).await;
+
+        // Every malformed handshake below must NOT be treated as a WebSocket
+        // upgrade: `Upgrade` is stripped before upstream, and upstream's 101
+        // fails closed with 502.
+        let invalid_requests: &[(&str, &[u8])] = &[
+            (
+                "duplicate Upgrade",
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ),
+            (
+                "multi-protocol Upgrade",
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket, h2c\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ),
+            (
+                "duplicate Sec-WebSocket-Key",
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ),
+            (
+                "duplicate Sec-WebSocket-Version",
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ),
+            (
+                "Content-Length: 0 on WS GET",
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "non-zero Content-Length on WS GET",
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 4\r\n\r\nbody",
+            ),
+        ];
+        for (label, raw) in invalid_requests {
+            let reply = exchange(addr, raw).await;
+            assert!(
+                reply.starts_with("HTTP/1.1 502"),
+                "{label}: expected 502, got {reply}"
+            );
+            let seen = up.seen.lock().unwrap().last().unwrap().clone();
+            assert!(
+                seen.header("upgrade").is_none(),
+                "{label}: invalid upgrade must not forward Upgrade:\n{}",
+                seen.head
+            );
+        }
+
+        // Upstream 101 missing `Connection: Upgrade` must fail closed with 502.
+        let bad_up = upstream(Arc::new(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec()
+        }))
+        .await;
+        let (bad_addr, _) = proxy(&site(&bad_up, "")).await;
+        let reply = exchange(
+            bad_addr,
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+
+        // Multiple Connection headers (`keep-alive` + `Upgrade`, as browsers send)
+        // must succeed and open the tunnel.
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_all(
+            &mut stream,
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let head = read_until_quiet(&mut stream).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        write_all(&mut stream, b"multi-conn-ok").await.unwrap();
+        assert_eq!(read_until_quiet(&mut stream).await, "multi-conn-ok");
+    });
+}
+
+#[test]
+fn lone_http2_settings_is_stripped_without_connection_nomination() {
+    block_on(async {
+        let up = upstream(Arc::new(|_| ok("clean"))).await;
+        let (addr, _) = proxy(&site(&up, "")).await;
+        let reply = exchange(
+            addr,
+            b"GET / HTTP/1.1\r\nHost: app.test\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            reply.starts_with("HTTP/1.1 200") && reply.ends_with("clean"),
+            "{reply}"
+        );
+        let seen = up.seen.lock().unwrap()[0].clone();
+        assert!(
+            seen.header("http2-settings").is_none(),
+            "lone HTTP2-Settings must be stripped before upstream:\n{}",
+            seen.head
+        );
+    });
+}
+
+#[test]
+fn h1_websocket_idle_timeout_closes_cleanly() {
+    block_on(async {
+        let up = upstream(Arc::new(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec()
+        }))
+        .await;
+        let caphfile = format!(
+            "http://app.test:8080 {{\n  proxy {} {{\n    timeout {{\n      idle 120ms\n    }}\n  }}\n}}\n",
+            up.addr
+        );
+        let (addr, _) = proxy(&caphfile).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        write_all(
+            &mut stream,
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        read_until(&mut stream, &mut got, b"\r\n\r\n").await;
+        assert!(got.starts_with(b"HTTP/1.1 101"));
+        write_all(&mut stream, b"ping").await.unwrap();
+        read_until(&mut stream, &mut got, b"ping").await;
+
+        // Go silent: the proxy must close the idle tunnel promptly.
+        let started = tokio::time::Instant::now();
+        let mut tail = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), read_buf(&mut stream, &mut tail))
+            .await
+            .expect("idle tunnel closed within timeout")
+            .unwrap();
+        assert_eq!(n, 0, "expected clean EOF on idle timeout, got {tail:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    });
+}

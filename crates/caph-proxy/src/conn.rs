@@ -8,7 +8,7 @@ use caph_config::ServerTimeouts;
 use caph_http::{
     buf::{RecvBuf, Scratch},
     h1::{Decoder, Framing, HeadError, Limits, RequestHead, Version, write},
-    io::{ReadReady, copy_bidirectional, read_ready, write_all},
+    io::{ReadReady, copy_bidirectional_until_idle, read_ready, write_all},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -538,7 +538,7 @@ impl<S: Stream> Downstream for Client<S> {
     async fn tunnel(
         &mut self,
         upstream: &mut crate::upconn::UpstreamStream,
-        early_from_upstream: &[u8],
+        early_from_upstream: Vec<u8>,
         idle: Duration,
     ) -> std::io::Result<Option<u64>> {
         let timed = |res: Result<std::io::Result<()>, tokio::time::error::Elapsed>| {
@@ -549,20 +549,27 @@ impl<S: Stream> Downstream for Client<S> {
                 ))
             })
         };
+        let early_len = early_from_upstream.len() as u64;
         // Bytes either side already sent past the heads belong to the tunnel;
         // flush both directions under `idle` so buffered streams (TLS) do not
-        // hold early frames when entering `copy_bidirectional`.
+        // hold early frames when entering `copy_bidirectional_until_idle`.
         timed(
             tokio::time::timeout(idle, async {
                 self.write_pending_head().await?;
                 if !early_from_upstream.is_empty() {
-                    write_all(&mut self.stream, early_from_upstream).await?;
+                    write_all(&mut self.stream, &early_from_upstream).await?;
                 }
                 caph_http::io::flush(&mut self.stream).await
             })
             .await,
         )?;
+        drop(early_from_upstream);
         let early_client = self.buf.take_all();
+        // Release per-request buffers before entering a long-lived tunnel so
+        // idle WebSocket connections do not pin unused header storage.
+        self.buf.release();
+        self.body_chunk = None;
+        self.out = Vec::new();
         if !early_client.is_empty() {
             timed(
                 tokio::time::timeout(idle, async {
@@ -572,10 +579,9 @@ impl<S: Stream> Downstream for Client<S> {
                 .await,
             )?;
         }
-        let copied = copy_bidirectional(&mut self.stream, upstream, idle).await;
-        Ok(Some(
-            copied.map(|(_, to_client)| to_client).unwrap_or(0) + early_from_upstream.len() as u64,
-        ))
+        drop(early_client);
+        let done = copy_bidirectional_until_idle(&mut self.stream, upstream, idle).await;
+        Ok(Some(done.b_to_a.saturating_add(early_len)))
     }
 }
 
@@ -915,6 +921,13 @@ mod tests {
             let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
 
             let mut client = Client::new(DeferredFlush::new(), test_info());
+            let mut req = &b"GET /ws HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            client.buf.read_from(&mut req).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            assert!(client.buf.capacity() > 0);
             client
                 .start(
                     &ResponseStart {
@@ -930,25 +943,71 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert!(client.out.capacity() > 0);
             let copied = client
-                .tunnel(&mut upstream, b"EARLY_FRAME", Duration::from_secs(2))
+                .tunnel(
+                    &mut upstream,
+                    b"EARLY_FRAME".to_vec(),
+                    Duration::from_secs(2),
+                )
                 .await
                 .unwrap();
             assert!(client.stream.buffered.is_empty());
             assert!(client.stream.flushed.ends_with(b"EARLY_FRAME"));
             assert_eq!(copied, Some(11));
+            assert_eq!(client.buf.capacity(), 0, "recv buffer released for tunnel");
+            assert_eq!(client.out.capacity(), 0, "out buffer released for tunnel");
 
             // Stalled client write during pre-relay tunnel setup must time out.
             let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (_stalled_peer, _) = listener.accept().await.unwrap();
             let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
             let mut stalled = DeferredFlush::new();
             stalled.stall_writes = true;
             let mut client = Client::new(stalled, test_info());
             let err = client
-                .tunnel(&mut upstream, b"STALLED", Duration::from_millis(50))
+                .tunnel(
+                    &mut upstream,
+                    b"STALLED".to_vec(),
+                    Duration::from_millis(50),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+            // An active H1 tunnel that hits idle timeout still reports all
+            // upstream-to-client bytes (early + relayed) as `Ok(Some(bytes_out))`.
+            let c_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let c_addr = c_listener.local_addr().unwrap();
+            let mut client_peer = tokio::net::TcpStream::connect(c_addr).await.unwrap();
+            let (client_side, _) = c_listener.accept().await.unwrap();
+            let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut up_peer, _) = listener.accept().await.unwrap();
+            let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
+            let mut client = Client::new(client_side, test_info());
+            let relay = tokio::spawn(async move {
+                client
+                    .tunnel(&mut upstream, b"EARLY".to_vec(), Duration::from_millis(80))
+                    .await
+            });
+            caph_http::io::write_all(&mut up_peer, b"RELAYED")
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while got.len() < 12 {
+                assert!(
+                    caph_http::io::read_buf(&mut client_peer, &mut got)
+                        .await
+                        .unwrap()
+                        > 0
+                );
+            }
+            assert_eq!(got, b"EARLYRELAYED");
+            // Keep both peers open without sending more: idle timeout ends the
+            // tunnel cleanly and returns the full 12 upstream-to-client bytes.
+            let bytes_out = relay.await.unwrap().unwrap();
+            assert_eq!(bytes_out, Some(12));
+            drop((client_peer, up_peer));
         });
     }
 

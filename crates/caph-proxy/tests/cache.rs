@@ -1783,3 +1783,172 @@ fn cache_strips_untrusted_override_headers_and_aligns_vary_with_upstream() {
         );
     });
 }
+
+#[test]
+fn websocket_upgrade_bypasses_cached_entry_and_does_not_poison_cache() {
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits2);
+                tokio::spawn(async move {
+                    let mut buf = RecvBuf::default();
+                    let mut head = RequestHead::new();
+                    loop {
+                        let consumed = loop {
+                            if let Ok(Some(n)) = head.parse(buf.as_slice(), &Limits::default()) {
+                                break n;
+                            }
+                            match buf.read_from(&mut stream).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        };
+                        let is_ws = head
+                            .upgrade()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(b"websocket"));
+                        buf.consume(consumed);
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if is_ws {
+                            let reply = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+                            if write_all(&mut stream, reply).await.is_err() {
+                                return;
+                            }
+                            let mut data = Vec::new();
+                            while let Ok(n) = read_buf(&mut stream, &mut data).await {
+                                if n == 0 || write_all(&mut stream, &data).await.is_err() {
+                                    break;
+                                }
+                                data.clear();
+                            }
+                            return;
+                        }
+                        let reply = response("Cache-Control: max-age=60\r\n", "cached-page");
+                        if write_all(&mut stream, &reply).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let caphfile = format!("http://app.test:8080 {{\n  cache\n  proxy {up_addr}\n}}\n");
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy_listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        std::mem::forget(stop);
+        tokio::spawn(accept_loop(shared, proxy_listener, 8080, false, stopped));
+
+        // 1. Prime cache for `/live` and verify second GET is a cache hit.
+        let first = get(addr, "/live").await;
+        assert_eq!(
+            (first.status, first.body.as_slice()),
+            (200, &b"cached-page"[..])
+        );
+        let second = get(addr, "/live").await;
+        assert_eq!(
+            (second.status, second.body.as_slice()),
+            (200, &b"cached-page"[..])
+        );
+        assert!(
+            second.cache_status().starts_with("Caph; hit;"),
+            "{}",
+            second.head
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 2. Valid WebSocket upgrade to `/live` must bypass the cached 200 entry
+        //    and open the tunnel to upstream.
+        let mut ws = TcpStream::connect(addr).await.unwrap();
+        write_all(
+            &mut ws,
+            b"GET /live HTTP/1.1\r\nHost: app.test:8080\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = Vec::new();
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), read_buf(&mut ws, &mut raw))
+                    .await
+                    .expect("101 head")
+                    .unwrap()
+                    > 0
+            );
+        }
+        assert!(
+            raw.starts_with(b"HTTP/1.1 101"),
+            "WebSocket upgrade must bypass cache, got: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        write_all(&mut ws, b"ws-ok").await.unwrap();
+        let mut echo = Vec::new();
+        while echo.len() < 5 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), read_buf(&mut ws, &mut echo))
+                    .await
+                    .expect("echo")
+                    .unwrap()
+                    > 0
+            );
+        }
+        assert_eq!(echo, b"ws-ok");
+        drop(ws);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 3. Subsequent plain GET still hits the intact cached 200 entry.
+        let after = get(addr, "/live").await;
+        assert_eq!(
+            (after.status, after.body.as_slice()),
+            (200, &b"cached-page"[..])
+        );
+        assert!(
+            after.cache_status().starts_with("Caph; hit;"),
+            "{}",
+            after.head
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn cached_response_strips_lone_http2_settings_on_miss_and_hit() {
+    block_on(async {
+        let up = upstream(always(
+            "Cache-Control: max-age=60\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n",
+            "cached-body",
+        ))
+        .await;
+        let (addr, _, _) = proxy(&up, "  cache").await;
+
+        let miss = get(addr, "/h2s").await;
+        assert_eq!(
+            (miss.status, miss.body.as_slice()),
+            (200, &b"cached-body"[..])
+        );
+        assert_eq!(miss.cache_status(), "Caph; fwd=uri-miss");
+        assert!(
+            miss.header("http2-settings").is_none(),
+            "lone HTTP2-Settings must be stripped on cache MISS: {}",
+            miss.head
+        );
+
+        let hit = get(addr, "/h2s").await;
+        assert_eq!(
+            (hit.status, hit.body.as_slice()),
+            (200, &b"cached-body"[..])
+        );
+        assert!(hit.cache_status().starts_with("Caph; hit;"), "{}", hit.head);
+        assert!(
+            hit.header("http2-settings").is_none(),
+            "lone HTTP2-Settings must not be stored or served on cache HIT: {}",
+            hit.head
+        );
+        assert_eq!(up.count(), 1);
+    });
+}

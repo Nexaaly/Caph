@@ -305,6 +305,9 @@ pub struct MuxStream {
     id: u64,
     protocol: Protocol,
     head: RequestHead,
+    /// True when the request opened as an HTTP/2 or HTTP/3 extended CONNECT
+    /// (RFC 8441, RFC 9220) rather than a regular request.
+    extended_connect: bool,
     info: Arc<ConnInfo>,
     shared: Arc<Shared>,
     commands: UnboundedSender<Command>,
@@ -332,6 +335,7 @@ impl MuxStream {
         protocol: Protocol,
         id: u64,
         head: RequestHead,
+        extended_connect: bool,
         info: Arc<ConnInfo>,
         shared: Arc<Shared>,
         commands: UnboundedSender<Command>,
@@ -347,6 +351,7 @@ impl MuxStream {
             id,
             protocol,
             head,
+            extended_connect,
             info,
             shared,
             commands,
@@ -560,20 +565,31 @@ impl Downstream for MuxStream {
     async fn tunnel(
         &mut self,
         upstream: &mut crate::upconn::UpstreamStream,
-        early_from_upstream: &[u8],
+        early_from_upstream: Vec<u8>,
         idle: Duration,
     ) -> io::Result<Option<u64>> {
-        self.data(early_from_upstream).await?;
+        let early_len = early_from_upstream.len() as u64;
+        self.data(&early_from_upstream).await?;
+        drop(early_from_upstream);
         let Some(body) = self.body.as_mut() else {
             return Ok(None);
         };
-        let mut io = crate::mux_io::MuxIo::new(body);
-        let copied = caph_http::io::copy_bidirectional(&mut io, upstream, idle).await;
-        // The relay ended the stream (END_STREAM or a reset).
-        self.finished = true;
-        Ok(Some(
-            copied.map(|(_, to_client)| to_client).unwrap_or(0) + early_from_upstream.len() as u64,
-        ))
+        let (done, io_ended) = {
+            let mut io = crate::mux_io::MuxIo::new(body);
+            let done = caph_http::io::copy_bidirectional_until_idle(&mut io, upstream, idle).await;
+            (done, io.is_ended())
+        };
+        if !io_ended && self.shared.is_reset().is_none() {
+            // RFC 8441 section 5 / RFC 9220: finish the sending half cleanly
+            // with END_STREAM / FIN on idle timeout so H2 and H3 drivers close
+            // the stream with NO_ERROR instead of reporting INTERNAL_ERROR on
+            // `Command::Done`.
+            let _ = self.end(b"").await;
+        } else {
+            // The relay ended the stream (END_STREAM or a reset).
+            self.finished = true;
+        }
+        Ok(Some(done.b_to_a.saturating_add(early_len)))
     }
 
     fn detach_body(&mut self) -> Option<MuxBody> {
@@ -582,6 +598,10 @@ impl Downstream for MuxStream {
 
     fn head(&self) -> &RequestHead {
         &self.head
+    }
+
+    fn is_extended_connect(&self) -> bool {
+        self.extended_connect
     }
 
     fn cancellation(&self) -> Cancellation {
@@ -620,6 +640,12 @@ impl Downstream for MuxStream {
     /// connection to stop after the response (RST_STREAM or STOP_SENDING
     /// with NO_ERROR). The connection always carries on.
     async fn discard_body(&mut self) -> bool {
+        if self.extended_connect {
+            // RFC 8441 section 5 / RFC 9220: an extended CONNECT stream stays
+            // open until the server responds, so draining would always stall
+            // for `DISCARD_WAIT` before sending a local rejection.
+            return true;
+        }
         let deadline = tokio::time::Instant::now() + DISCARD_WAIT;
         let mut discarded = 0;
         loop {
@@ -806,7 +832,7 @@ mod tests {
             let info = Arc::new(info);
             let shared = Arc::new(Shared::default());
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let mut stream = MuxStream::new(Protocol::Http3, 4, head, info, shared, tx);
+            let mut stream = MuxStream::new(Protocol::Http3, 4, head, false, info, shared, tx);
 
             let start = ResponseStart {
                 status: 200,
@@ -943,5 +969,92 @@ mod tests {
             }
             assert_eq!(reassembled, expected);
         }
+    }
+
+    #[test]
+    fn extended_connect_discard_body_skips_wait_and_tunnel_idle_ends_cleanly() {
+        use std::time::Instant;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut head = RequestHead::new();
+            head.parse(
+                b"GET /ws HTTP/1.1\r\nHost: app.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                &caph_http::h1::Limits::default(),
+            )
+            .unwrap();
+            let info = Arc::new(ConnInfo::new(
+                "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+                443,
+                true,
+                None,
+            ));
+
+            // 1. Extended CONNECT `discard_body` returns immediately even while
+            //    the request stream stays open (never stalls for 250 ms DISCARD_WAIT).
+            let shared = Arc::new(Shared::default());
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut reject_stream = MuxStream::new(
+                Protocol::Http2,
+                1,
+                head.clone(),
+                true,
+                Arc::clone(&info),
+                shared,
+                tx,
+            );
+            let started = Instant::now();
+            assert!(reject_stream.discard_body().await);
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "extended CONNECT discard_body stalled for {:?}",
+                started.elapsed()
+            );
+
+            // 2. Idle timeout on a live MuxStream tunnel sends `Command::End`
+            //    before `Command::Done` and reports non-zero `bytes_out`.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = listener.local_addr().unwrap();
+            let up_tcp = TcpStream::connect(up_addr).await.unwrap();
+            let (mut up_peer, _) = listener.accept().await.unwrap();
+            let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
+
+            let shared = Arc::new(Shared::default());
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut stream = MuxStream::new(Protocol::Http3, 4, head, true, info, shared, tx);
+            caph_http::io::write_all(&mut up_peer, b"RELAYED")
+                .await
+                .unwrap();
+
+            let bytes_out = stream
+                .tunnel(&mut upstream, b"EARLY".to_vec(), Duration::from_millis(80))
+                .await
+                .unwrap();
+            assert_eq!(bytes_out, Some(12));
+            drop(stream);
+
+            let mut payload = Vec::new();
+            let mut saw_end = false;
+            let mut saw_done = false;
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Command::Data { data, .. } => payload.extend_from_slice(data.as_slice()),
+                    Command::End { stream: 4, .. } => {
+                        assert!(!saw_done, "Command::End must precede Command::Done");
+                        saw_end = true;
+                    }
+                    Command::Done { stream: 4 } => saw_done = true,
+                    _ => {}
+                }
+            }
+            assert_eq!(payload, b"EARLYRELAYED");
+            assert!(saw_end, "idle timeout must send Command::End for clean FIN");
+            assert!(saw_done);
+            drop(up_peer);
+        });
     }
 }

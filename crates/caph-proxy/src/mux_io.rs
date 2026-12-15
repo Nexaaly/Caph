@@ -48,6 +48,10 @@ impl<'a> MuxIo<'a> {
         }
     }
 
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended
+    }
+
     fn reset(&self) -> Option<io::Error> {
         self.body.shared.is_reset().map(|code| {
             io::Error::new(

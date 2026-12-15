@@ -400,6 +400,7 @@ impl<S: Stream> Driver<S> {
                     Protocol::Http2,
                     u64::from(stream),
                     request.head,
+                    request.websocket,
                     Arc::clone(&self.info),
                     shared,
                     self.commands_tx.clone(),
@@ -821,7 +822,7 @@ mod tests {
                 false,
                 None,
             ));
-            let stream = MuxStream::new(Protocol::Http2, 1, head, info, shared, tx);
+            let stream = MuxStream::new(Protocol::Http2, 1, head, false, info, shared, tx);
             let ran = Arc::new(AtomicBool::new(false));
             let ran_flag = Arc::clone(&ran);
             run_stream_with(stream, |_| async move {
@@ -893,6 +894,140 @@ mod tests {
             assert_eq!(body.len(), body_len);
             assert!(body.iter().all(|&b| b == b'x'));
             assert!(saw_end);
+        });
+    }
+
+    #[test]
+    fn extended_connect_idle_timeout_closes_with_end_stream_and_no_error() {
+        block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let up_task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if caph_http::io::read_buf(&mut sock, &mut head).await.unwrap() == 0 {
+                        return;
+                    }
+                }
+                let text = String::from_utf8_lossy(&head);
+                let key = text
+                    .lines()
+                    .find_map(|l| {
+                        let (n, v) = l.split_once(':')?;
+                        n.eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .expect("upstream received synthetic Sec-WebSocket-Key");
+                let accept = crate::websocket::accept_for(key.as_bytes());
+                let reply = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                caph_http::io::write_all(&mut sock, reply.as_bytes())
+                    .await
+                    .unwrap();
+                // Echo one small payload, then stay quiet past the route idle timeout.
+                let mut payload = Vec::new();
+                while payload.len() < 4 {
+                    if caph_http::io::read_buf(&mut sock, &mut payload)
+                        .await
+                        .unwrap()
+                        == 0
+                    {
+                        return;
+                    }
+                }
+                caph_http::io::write_all(&mut sock, &payload).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            });
+
+            let caphfile = format!(
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  proxy {upstream} {{\n    timeout {{\n      idle 80ms\n    }}\n  }}\n}}\n"
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12349".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut encoder = Encoder::new();
+            let mut block = Vec::new();
+            encoder.encode(
+                [
+                    (&b":method"[..], &b"CONNECT"[..]),
+                    (b":protocol", b"websocket"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", b"/ws"),
+                    (b"sec-websocket-version", b"13"),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            frame::settings(&mut init, &[]);
+            frame::headers(&mut init, 1, &block, false, 16_384);
+            frame::data(&mut init, 1, b"ping", false);
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            // Wait for echoed DATA + END_STREAM after the 80 ms idle timeout.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let frames = parse_frames(&peer.written());
+                let saw_end = frames.iter().any(|(kind, flags, stream, _)| {
+                    *stream == 1 && *kind == frame::DATA && (*flags & frame::END_STREAM) != 0
+                });
+                let saw_reset = frames
+                    .iter()
+                    .any(|(kind, _, stream, _)| *stream == 1 && *kind == frame::RST_STREAM);
+                if saw_end && saw_reset {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "H2 extended CONNECT idle timeout must close with END_STREAM + NO_ERROR: {frames:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            peer.close_input();
+            let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
+            up_task.abort();
+
+            let frames = parse_frames(&peer.written());
+            let mut data = Vec::new();
+            let mut resets = Vec::new();
+            let mut saw_end = false;
+            for (kind, flags, stream, payload) in &frames {
+                if *stream != 1 {
+                    continue;
+                }
+                match *kind {
+                    frame::DATA => {
+                        data.extend_from_slice(payload);
+                        if (*flags & frame::END_STREAM) != 0 {
+                            saw_end = true;
+                        }
+                    }
+                    frame::RST_STREAM if payload.len() == 4 => {
+                        resets.push(u32::from_be_bytes(payload.as_slice().try_into().unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(data, b"ping");
+            assert!(saw_end, "idle timeout must emit END_STREAM on stream 1");
+            assert_eq!(
+                resets,
+                vec![0],
+                "idle timeout must reset unread request half with NO_ERROR, never INTERNAL_ERROR"
+            );
         });
     }
 }

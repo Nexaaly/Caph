@@ -85,7 +85,8 @@ pub enum Framing {
 }
 
 /// Header names that belong to one connection and are never forwarded
-/// (RFC 9110 section 7.6.1). `content-length` is re-derived by us instead.
+/// (RFC 9110 section 7.6.1, RFC 9113 section 3.2). `content-length` is
+/// re-derived by us instead.
 const HOP_BY_HOP: &[&[u8]] = &[
     b"connection",
     b"keep-alive",
@@ -94,6 +95,7 @@ const HOP_BY_HOP: &[&[u8]] = &[
     b"trailer",
     b"transfer-encoding",
     b"upgrade",
+    b"http2-settings",
     b"content-length",
 ];
 
@@ -1117,6 +1119,10 @@ mod tests {
         assert!(!head.keep_alive());
         assert!(head.is_hop_by_hop(b"x-secret"));
         assert!(head.is_hop_by_hop(b"Transfer-Encoding"));
+        assert!(
+            head.is_hop_by_hop(b"HTTP2-Settings"),
+            "HTTP2-Settings must be stripped even without Connection nomination"
+        );
         assert!(
             !head.is_hop_by_hop(b"host"),
             "Connection must not remove Host"

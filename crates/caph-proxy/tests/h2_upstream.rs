@@ -470,3 +470,53 @@ fn shared_dial_failure_does_not_storm_and_small_max_streams_serves_all() {
             let _ = stop_cap.send(true);
         });
 }
+
+#[test]
+fn h2_upstream_rejects_websocket_upgrade_with_502() {
+    use caph_http::h2::{PREFACE, frame};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let streams_seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&streams_seen);
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                if !read_exact_h2(&mut sock, &mut buf, PREFACE.len()).await {
+                    return;
+                }
+                buf.drain(..PREFACE.len());
+                let mut settings = Vec::new();
+                frame::settings(&mut settings, &[]);
+                let _ = write_all(&mut sock, &settings).await;
+                while let Some((h, _)) = read_h2_frame(&mut sock, &mut buf).await {
+                    if h.kind == frame::HEADERS {
+                        seen_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let (addr, stop) = front_h2c(up_addr, "").await;
+        let (head, _) = exchange(
+            addr,
+            b"GET /ws HTTP/1.1\r\nHost: front.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("http/1.1 502"), "{head}");
+        assert!(
+            head.contains("proxy-status: caph; error=http_upgrade_failed"),
+            "expected http_upgrade_failed Proxy-Status: {head}"
+        );
+        assert_eq!(
+            streams_seen.load(Ordering::SeqCst),
+            0,
+            "WebSocket upgrade must fail closed before reaching h2up"
+        );
+        server.abort();
+        let _ = stop.send(true);
+    });
+}

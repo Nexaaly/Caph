@@ -731,6 +731,7 @@ fn storable<'a>(fields: Fields<'a>) -> Vec<(&'a [u8], &'a [u8])> {
                     b"trailer",
                     b"transfer-encoding",
                     b"upgrade",
+                    b"http2-settings",
                     b"proxy-connection",
                 ]
                 .iter()
@@ -770,5 +771,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn storable_strips_hop_by_hop_and_lone_http2_settings() {
+        let fields: &[(&[u8], &[u8])] = &[
+            (b"Content-Type", b"text/plain"),
+            (b"HTTP2-Settings", b"AAMAAABkAAQCAAAAAAIAAAAA"),
+            (b"Upgrade", b"h2c"),
+            (b"Cache-Control", b"max-age=60"),
+        ];
+        let kept = storable(fields);
+        assert_eq!(
+            kept,
+            vec![
+                (&b"Content-Type"[..], &b"text/plain"[..]),
+                (b"Cache-Control", b"max-age=60"),
+            ]
+        );
     }
 }

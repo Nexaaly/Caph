@@ -18,14 +18,12 @@ use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
 };
 use caph_config::ProxySpec;
-use caph_http::{
-    buf::RecvBuf,
-    h1::{ResponseHead, Version},
-};
+use caph_http::{buf::RecvBuf, h1::Version};
 
 use crate::{
     downstream::{BodyLength, Downstream, FieldSink, ResponseStart},
     forward::{Outcome, Request, fail},
+    h1up::PooledResponseHead,
     headers::{Rules, response_fields},
     upconn::UpstreamStream,
 };
@@ -68,7 +66,7 @@ pub(crate) async fn tunnel<D: Downstream>(
     d: &mut D,
     mut stream: UpstreamStream,
     mut up_buf: RecvBuf,
-    response: &ResponseHead,
+    response: PooledResponseHead,
     websocket: bool,
     websocket_key: Option<&[u8]>,
     spec: &ProxySpec,
@@ -109,41 +107,50 @@ pub(crate) async fn tunnel<D: Downstream>(
         Some(key) => accept_for(key),
         None => return fail(d, request, 502, "http_upgrade_failed", label).await,
     };
-    let mut accepts = response
-        .headers()
-        .filter(|(n, _)| n.eq_ignore_ascii_case(b"sec-websocket-accept"))
-        .map(|(_, v)| v);
-    if accepts.next() != Some(expected.as_bytes()) || accepts.next().is_some() {
+    let valid_accept = {
+        let mut accepts = response
+            .headers()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(b"sec-websocket-accept"))
+            .map(|(_, v)| v);
+        accepts.next() == Some(expected.as_bytes()) && accepts.next().is_none()
+    };
+    if !valid_accept {
         return fail(d, request, 502, "http_upgrade_failed", label).await;
     }
-    let rules = Rules::new(&spec.header_down, request.site_rules);
-    let hop = |name: &[u8]| response.is_hop_by_hop(name);
-    let write_fields = |sink: &mut dyn FieldSink| {
-        response_fields(sink, true, response.headers(), hop, &rules, request.vars);
-    };
-    caph_http::io::timeout(
-        spec.timeouts.idle,
-        d.start(
-            &ResponseStart {
-                status: 101,
-                reason: response.reason(),
-                length: BodyLength::None,
-                bodiless_length: None,
-                keep_alive: true,
-                upgrade: response.upgrade(),
-                flush: true,
-            },
-            &write_fields,
-        ),
-    )
-    .await??;
+    {
+        let rules = Rules::new(&spec.header_down, request.site_rules);
+        let hop = |name: &[u8]| response.is_hop_by_hop(name);
+        let write_fields = |sink: &mut dyn FieldSink| {
+            response_fields(sink, true, response.headers(), hop, &rules, request.vars);
+        };
+        caph_http::io::timeout(
+            spec.timeouts.idle,
+            d.start(
+                &ResponseStart {
+                    status: 101,
+                    reason: response.reason(),
+                    length: BodyLength::None,
+                    bodiless_length: None,
+                    keep_alive: true,
+                    upgrade: response.upgrade(),
+                    flush: true,
+                },
+                &write_fields,
+            ),
+        )
+        .await??;
+    }
+    // Return the upstream header and receive buffers to their thread-local
+    // pools before entering a long-lived tunnel.
+    drop(response);
     let early_up = up_buf.take_all();
+    drop(up_buf);
     let bytes_out = d
-        .tunnel(&mut stream, &early_up, spec.timeouts.idle)
+        .tunnel(&mut stream, early_up, spec.timeouts.idle)
         .await?
         .unwrap_or(0);
     Ok(Outcome {
-        status: 101,
+        status: if d.is_extended_connect() { 200 } else { 101 },
         bytes_out,
         keep_alive: false,
         upstream: label,
@@ -200,6 +207,7 @@ mod tests {
         struct MockDown {
             head: RequestHead,
             info: ConnInfo,
+            extended_connect: bool,
             stall_start: bool,
             statuses: Vec<u16>,
         }
@@ -232,6 +240,9 @@ mod tests {
             }
             fn head(&self) -> &RequestHead {
                 &self.head
+            }
+            fn is_extended_connect(&self) -> bool {
+                self.extended_connect
             }
             fn info(&self) -> &ConnInfo {
                 &self.info
@@ -315,13 +326,14 @@ mod tests {
                 b"HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, Sec-WebSocket-Accept\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
             ] {
-                let mut resp = ResponseHead::new();
+                let mut resp = PooledResponseHead::take();
                 resp.parse(raw, &Limits::default()).unwrap();
                 let up = TcpStream::connect(addr).await.unwrap();
                 let _peer = listener.accept().await.unwrap();
                 let mut d = MockDown {
                     head: req_head.clone(),
                     info: info.clone(),
+                    extended_connect: false,
                     stall_start: false,
                     statuses: Vec::new(),
                 };
@@ -329,7 +341,7 @@ mod tests {
                     &mut d,
                     UpstreamStream::Plain(up),
                     RecvBuf::default(),
-                    &resp,
+                    resp,
                     true,
                     None,
                     spec,
@@ -343,7 +355,7 @@ mod tests {
             }
 
             // 2. Stalled `d.start` on valid 101 times out under `spec.timeouts.idle`.
-            let mut valid = ResponseHead::new();
+            let mut valid = PooledResponseHead::take();
             valid
                 .parse(
                     b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
@@ -353,8 +365,9 @@ mod tests {
             let up = TcpStream::connect(addr).await.unwrap();
             let _peer = listener.accept().await.unwrap();
             let mut d = MockDown {
-                head: req_head,
-                info,
+                head: req_head.clone(),
+                info: info.clone(),
+                extended_connect: false,
                 stall_start: true,
                 statuses: Vec::new(),
             };
@@ -363,7 +376,7 @@ mod tests {
                 &mut d,
                 UpstreamStream::Plain(up),
                 RecvBuf::default(),
-                &valid,
+                valid,
                 true,
                 None,
                 spec,
@@ -375,6 +388,40 @@ mod tests {
             .expect("stalled start must time out");
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert!(started.elapsed() < Duration::from_secs(1));
+
+            // 3. Outcome status logs 101 for H1 and 200 for extended CONNECT.
+            for (extended_connect, expected_status) in [(false, 101u16), (true, 200u16)] {
+                let mut valid = PooledResponseHead::take();
+                valid
+                    .parse(
+                        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                        &Limits::default(),
+                    )
+                    .unwrap();
+                let up = TcpStream::connect(addr).await.unwrap();
+                let _peer = listener.accept().await.unwrap();
+                let mut d = MockDown {
+                    head: req_head.clone(),
+                    info: info.clone(),
+                    extended_connect,
+                    stall_start: false,
+                    statuses: Vec::new(),
+                };
+                let outcome = tunnel(
+                    &mut d,
+                    UpstreamStream::Plain(up),
+                    RecvBuf::default(),
+                    valid,
+                    true,
+                    None,
+                    spec,
+                    &req,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(outcome.status, expected_status);
+            }
         });
     }
 }

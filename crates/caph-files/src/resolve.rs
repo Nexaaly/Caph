@@ -82,11 +82,15 @@ pub fn resolve(options: &Options<'_>, request_path: &[u8]) -> io::Result<Resolut
     let slash = request_path.ends_with(b"/");
 
     // `about.html/` must stat as `about.html` (ENOTDIR otherwise) so that
-    // the redirect below can remove the slash.
+    // the redirect below can remove the slash. Treat PermissionDenied like
+    // NotFound (matching `open_contained`) so unreadable subdirectories do not
+    // become a 500 vs 404 existence oracle.
     let path = join(&root, effective.strip_suffix(b"/").unwrap_or(&effective));
     let meta = match std::fs::metadata(&path) {
         Ok(meta) => meta,
-        Err(e) if is_missing(&e) => return Ok(Resolution::NotFound),
+        Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(Resolution::NotFound);
+        }
         Err(e) => return Err(e),
     };
     if meta.is_dir() {
@@ -367,5 +371,30 @@ mod tests {
         .unwrap();
         assert_eq!(body(found), "about");
         fs::remove_file(current).unwrap();
+    }
+
+    #[test]
+    fn unreadable_directory_maps_permission_denied_to_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let site = Site::new("perm");
+        let locked = site.0.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let secret = locked.join("secret.txt");
+        fs::write(&secret, "hidden").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Only verify when the current UID cannot bypass mode 000 (non-root).
+        let is_denied = fs::metadata(&secret)
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+        if is_denied {
+            assert!(matches!(
+                resolve_with(&site, &[], "/locked/secret.txt"),
+                Resolution::NotFound
+            ));
+        }
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

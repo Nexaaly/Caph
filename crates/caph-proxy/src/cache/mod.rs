@@ -64,8 +64,28 @@ thread_local! {
     static TEST_PROMOTE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Request headers that ask backend frameworks (Rails, Spring, Symfony,
+/// Express, ASP.NET) to reinterpret a `GET` or `HEAD` as another HTTP method.
+/// Requests carrying one bypass cache lookup and storage so they cannot poison
+/// the cache under the plain URI key.
+const METHOD_OVERRIDES: &[&[u8]] = &[
+    b"x-http-method-override",
+    b"x-method-override",
+    b"x-http-method",
+];
+
+fn has_method_override(head: &caph_http::h1::RequestHead) -> bool {
+    head.headers().any(|(name, _)| {
+        METHOD_OVERRIDES
+            .iter()
+            .any(|override_name| name.eq_ignore_ascii_case(override_name))
+    })
+}
+
 /// Runs `f` with a borrowed `caph_cache::Request` view of `d.head()`, keeping
 /// up to [`INLINE_HEADERS`] pairs on the stack and never crossing an `.await`.
+/// Strips hop-by-hop, `Proxy`/underscore, and untrusted client-claim fields so
+/// `Vary` evaluation matches the headers the upstream actually receives.
 fn with_borrowed_request<D: Downstream, R>(
     d: &D,
     request: &Request<'_>,
@@ -76,6 +96,13 @@ fn with_borrowed_request<D: Downstream, R>(
     let mut len = 0usize;
     let mut overflow: Option<Vec<(&[u8], &[u8])>> = None;
     for (name, v) in d.head().headers() {
+        if crate::headers::is_stripped_client_header(
+            name,
+            request.trusted,
+            d.head().is_hop_by_hop(name),
+        ) {
+            continue;
+        }
         if let Some(vec) = overflow.as_mut() {
             vec.push((name, v));
         } else if len < INLINE_HEADERS {
@@ -110,7 +137,16 @@ pub(crate) async fn proxy<D: Downstream>(
     request: &Request<'_>,
     cache: &Cache,
 ) -> io::Result<Outcome> {
-    if forward::is_websocket(d) {
+    let cacheable_method = matches!(d.head().method(), b"GET" | b"HEAD");
+    // RFC 9110 section 9.3.1 / RFC 9111 section 3: a GET or HEAD carrying body
+    // framing (fat GET) or a framework method-override header cannot safely
+    // share the plain URI cache key. Bypass lookup and storage directly;
+    // unsafe methods (POST, PUT, DELETE) still enter `Hooks` below for
+    // RFC 9111 section 4.4 invalidation.
+    if forward::is_websocket(d)
+        || (cacheable_method
+            && (d.head().framing() != Framing::None || has_method_override(d.head())))
+    {
         return forward::exchange(d, spec, runtime, request, None).await;
     }
     let mut now = SystemTime::now();
@@ -170,6 +206,13 @@ pub(crate) async fn proxy<D: Downstream>(
     let method_end = bytes.len();
     let mut header_count = 0usize;
     for (name, v) in d.head().headers() {
+        if crate::headers::is_stripped_client_header(
+            name,
+            request.trusted,
+            d.head().is_hop_by_hop(name),
+        ) {
+            continue;
+        }
         header_count += 1;
         bytes.extend_from_slice(name);
         bytes.extend_from_slice(v);
@@ -177,6 +220,13 @@ pub(crate) async fn proxy<D: Downstream>(
     let mut fields = Vec::with_capacity(header_count);
     let mut at = method_end;
     for (name, v) in d.head().headers() {
+        if crate::headers::is_stripped_client_header(
+            name,
+            request.trusted,
+            d.head().is_hop_by_hop(name),
+        ) {
+            continue;
+        }
         let (name_end, value_end) = (at + name.len(), at + name.len() + v.len());
         fields.push((&bytes[at..name_end], &bytes[name_end..value_end]));
         at = value_end;

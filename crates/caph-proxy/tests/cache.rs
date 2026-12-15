@@ -1476,3 +1476,272 @@ fn compressed_cache_derivatives_reuse_gate_headers_validators_and_invalidation()
         );
     });
 }
+
+async fn send_raw(addr: SocketAddr, raw: &str) -> Reply {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    write_all(&mut stream, raw.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    while tokio::time::timeout(Duration::from_secs(5), read_buf(&mut stream, &mut out))
+        .await
+        .expect("reply in time")
+        .unwrap()
+        > 0
+    {}
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let status = head[9..12].parse().unwrap();
+    let mut body = out[split..].to_vec();
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        body = dechunk(&body);
+    }
+    Reply { status, head, body }
+}
+
+#[test]
+fn fat_get_and_method_override_bypass_cache_without_poisoning() {
+    block_on(async {
+        let up = upstream(Arc::new(|head| {
+            let lower = head.to_ascii_lowercase();
+            if head.starts_with("POST ") {
+                return (Duration::ZERO, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec());
+            }
+            let body = if lower.contains("content-length:") || lower.contains("transfer-encoding:")
+            {
+                "from-fat-get"
+            } else if lower.contains("x-http-method-override:")
+                || lower.contains("x-method-override:")
+                || lower.contains("x-http-method:")
+            {
+                "from-override"
+            } else {
+                "clean"
+            };
+            (
+                Duration::ZERO,
+                response("Cache-Control: max-age=60\r\n", body),
+            )
+        }))
+        .await;
+        let (addr, _, _) = proxy(&up, "  cache").await;
+
+        // 1. Fat GET (Content-Length > 0, Content-Length: 0, chunked) and fat HEAD
+        //    must neither store into nor hit the cache.
+        let fat = send_raw(
+            addr,
+            "GET /page HTTP/1.1\r\nHost: app.test:8080\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison",
+        )
+        .await;
+        assert_eq!(
+            (fat.status, fat.body.as_slice()),
+            (200, &b"from-fat-get"[..])
+        );
+        assert_eq!(fat.cache_status(), "");
+
+        let chunked = send_raw(
+            addr,
+            "GET /page HTTP/1.1\r\nHost: app.test:8080\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\npoison\r\n0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            (chunked.status, chunked.body.as_slice()),
+            (200, &b"from-fat-get"[..])
+        );
+        assert_eq!(chunked.cache_status(), "");
+
+        let zero = send(addr, "GET", "/page", "Content-Length: 0\r\n").await;
+        assert_eq!(
+            (zero.status, zero.body.as_slice()),
+            (200, &b"from-fat-get"[..])
+        );
+        assert_eq!(zero.cache_status(), "");
+
+        let fat_head = send_raw(
+            addr,
+            "HEAD /page HTTP/1.1\r\nHost: app.test:8080\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc",
+        )
+        .await;
+        assert_eq!(fat_head.status, 200);
+        assert_eq!(fat_head.cache_status(), "");
+
+        // Plain GET populates cleanly and subsequent plain GET hits.
+        let clean1 = get(addr, "/page").await;
+        assert_eq!(
+            (clean1.status, clean1.body.as_slice()),
+            (200, &b"clean"[..])
+        );
+        assert_eq!(clean1.cache_status(), "Caph; fwd=uri-miss");
+        let clean2 = get(addr, "/page").await;
+        assert_eq!(
+            (clean2.status, clean2.body.as_slice()),
+            (200, &b"clean"[..])
+        );
+        assert!(clean2.cache_status().starts_with("Caph; hit;"));
+
+        // Fat GET on an already-cached URI bypasses the stored entry without overwriting it.
+        let fat_after = send_raw(
+            addr,
+            "GET /page HTTP/1.1\r\nHost: app.test:8080\r\nContent-Length: 6\r\nConnection: close\r\n\r\npoison",
+        )
+        .await;
+        assert_eq!(fat_after.body, b"from-fat-get");
+        assert_eq!(fat_after.cache_status(), "");
+        assert_eq!(get(addr, "/page").await.body, b"clean");
+
+        // 2. Method-override headers bypass cache lookup and storage.
+        for header_line in [
+            "X-HTTP-Method-Override: POST\r\n",
+            "X-Method-Override: PUT\r\n",
+            "X-HTTP-Method: DELETE\r\n",
+        ] {
+            let r = send(addr, "GET", "/override", header_line).await;
+            assert_eq!(r.body, b"from-override", "{header_line}");
+            assert_eq!(r.cache_status(), "", "{header_line}");
+        }
+        let clean_ov = get(addr, "/override").await;
+        assert_eq!(clean_ov.body, b"clean");
+        assert_eq!(clean_ov.cache_status(), "Caph; fwd=uri-miss");
+        let bypass_cached =
+            send(addr, "GET", "/override", "X-HTTP-Method-Override: POST\r\n").await;
+        assert_eq!(bypass_cached.body, b"from-override");
+        assert_eq!(bypass_cached.cache_status(), "");
+        assert!(
+            get(addr, "/override")
+                .await
+                .cache_status()
+                .starts_with("Caph; hit;")
+        );
+
+        // 3. POST with a body still runs RFC 9111 §4.4 invalidation.
+        let before = up.count();
+        let post = send_raw(
+            addr,
+            "POST /page HTTP/1.1\r\nHost: app.test:8080\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody",
+        )
+        .await;
+        assert_eq!(post.status, 204);
+        let after = get(addr, "/page").await;
+        assert_eq!(after.cache_status(), "Caph; fwd=uri-miss");
+        assert_eq!(up.count(), before + 2);
+    });
+}
+
+#[test]
+fn cache_strips_untrusted_override_headers_and_aligns_vary_with_upstream() {
+    block_on(async {
+        let up = upstream(Arc::new(|head| {
+            let field = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (n, v) = line.split_once(':')?;
+                    n.eq_ignore_ascii_case(name).then(|| v.trim().to_owned())
+                })
+            };
+            if head.starts_with("GET /overrides ") {
+                let leaked = [
+                    "x-original-url",
+                    "x-rewrite-url",
+                    "x-forwarded-prefix",
+                    "x-host",
+                    "x-http-host-override",
+                    "x-original-host",
+                ]
+                .iter()
+                .filter(|name| field(name).is_some())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(",");
+                let body = if leaked.is_empty() {
+                    "clean".to_owned()
+                } else {
+                    format!("leaked:{leaked}")
+                };
+                return (
+                    Duration::ZERO,
+                    response("Cache-Control: max-age=60\r\n", &body),
+                );
+            }
+            if head.starts_with("GET /vary-hop ") {
+                let lang = field("accept-language").unwrap_or_else(|| "default".into());
+                return (
+                    Duration::ZERO,
+                    response(
+                        "Cache-Control: max-age=60\r\nVary: Accept-Language\r\n",
+                        &lang,
+                    ),
+                );
+            }
+            let scheme = field("x-forwarded-scheme").unwrap_or_else(|| "none".into());
+            let custom = field("x_custom").unwrap_or_else(|| "none".into());
+            let body = format!("{scheme}|{custom}");
+            (
+                Duration::ZERO,
+                response(
+                    "Cache-Control: max-age=60\r\nVary: X-Forwarded-Scheme, X_Custom\r\n",
+                    &body,
+                ),
+            )
+        }))
+        .await;
+        let (addr, _, _) = proxy(&up, "  cache").await;
+
+        // 1. Untrusted URL/Host override headers never reach the upstream.
+        let r = send(
+            addr,
+            "GET",
+            "/overrides",
+            concat!(
+                "X-Original-URL: /admin\r\n",
+                "X-Rewrite-URL: /admin\r\n",
+                "X-Forwarded-Prefix: /admin\r\n",
+                "X-Host: evil.test\r\n",
+                "X-HTTP-Host-Override: evil.test\r\n",
+                "X-Original-Host: evil.test\r\n",
+            ),
+        )
+        .await;
+        assert_eq!(r.body, b"clean");
+
+        // 2. A client naming `Accept-Language` in `Connection:` causes it to be
+        //    stripped before the upstream; the cache must also ignore it in Vary
+        //    so `"default"` is NOT stored under `Accept-Language: fr`.
+        let stripped = send_raw(
+            addr,
+            "GET /vary-hop HTTP/1.1\r\nHost: app.test:8080\r\nConnection: close, accept-language\r\nAccept-Language: fr\r\n\r\n",
+        )
+        .await;
+        assert_eq!(stripped.body, b"default");
+        assert_eq!(stripped.cache_status(), "Caph; fwd=uri-miss");
+
+        // A plain client without Accept-Language gets a hit on `"default"`.
+        let plain = get(addr, "/vary-hop").await;
+        assert_eq!(plain.body, b"default");
+        assert!(plain.cache_status().starts_with("Caph; hit;"));
+
+        // A legitimate French client must NOT receive `"default"`; it misses and gets `"fr"`.
+        let fr = send(addr, "GET", "/vary-hop", "Accept-Language: fr\r\n").await;
+        assert_eq!(fr.body, b"fr");
+        assert_eq!(fr.cache_status(), "Caph; fwd=uri-miss");
+
+        // 3. Untrusted CLIENT_CLAIMS and underscore headers are stripped from
+        //    both upstream and Vary, so forged values share the clean entry.
+        let forged = send(
+            addr,
+            "GET",
+            "/vary-claims",
+            "X-Forwarded-Scheme: https\r\nX_Custom: spoofed\r\n",
+        )
+        .await;
+        assert_eq!(forged.body, b"none|none");
+        assert_eq!(forged.cache_status(), "Caph; fwd=uri-miss");
+
+        let clean = get(addr, "/vary-claims").await;
+        assert_eq!(clean.body, b"none|none");
+        assert!(
+            clean.cache_status().starts_with("Caph; hit;"),
+            "stripped forged headers must not split Vary: {}",
+            clean.head
+        );
+    });
+}

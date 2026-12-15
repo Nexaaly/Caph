@@ -786,7 +786,9 @@ pub fn is_field_vchar(b: u8) -> bool {
 }
 
 /// `uri-host [ ":" port ]` with a conservative character set: registered
-/// names, IPv4, and bracketed IPv6. Anything else could confuse routing.
+/// names, IPv4, and bracketed IPv6 (RFC 9110 section 7.2, RFC 3986 section 3.2).
+/// Rejects dot-only names (`.` / `..`) and port `0`; anything ambiguous could
+/// confuse routing.
 pub(crate) fn valid_host(host: &[u8]) -> bool {
     if host.is_empty() || host.len() > 255 {
         return false;
@@ -811,9 +813,10 @@ pub(crate) fn valid_host(host: &[u8]) -> bool {
     };
     if name.is_empty()
         || (name[0] != b'['
-            && !name
+            && (!name
                 .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'))
+                .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+                || name.iter().all(|&b| b == b'.')))
     {
         return false;
     }
@@ -823,10 +826,11 @@ pub(crate) fn valid_host(host: &[u8]) -> bool {
             !digits.is_empty()
                 && digits.len() <= 5
                 && digits.iter().all(u8::is_ascii_digit)
-                && digits
-                    .iter()
-                    .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0'))
-                    <= u32::from(u16::MAX)
+                && (1..=u32::from(u16::MAX)).contains(
+                    &digits
+                        .iter()
+                        .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0')),
+                )
         }
         _ => false,
     }
@@ -1050,6 +1054,13 @@ mod tests {
         rejects("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 400);
         rejects("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", 400);
         rejects("GET / HTTP/1.1\r\nHost: a:99999x\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: [::1]:0\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com:00000\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: .\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: ..\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: ..:80\r\n\r\n", 400);
+        assert!(request("GET / HTTP/1.1\r\nHost: example.com.\r\n\r\n").is_ok());
         assert!(request("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n").is_ok());
         assert!(request("GET / HTTP/1.0\r\n\r\n").is_ok());
     }

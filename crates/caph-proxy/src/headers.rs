@@ -27,11 +27,13 @@ const REGENERATED_UP: &[&[u8]] = &[
     b"expect",
 ];
 
-/// Client-sent fields that claim to describe the client or its connection
-/// (address, scheme, port). Frameworks trust them as if a proxy had set them
-/// (Rack, Spring's ForwardedHeaderFilter, gunicorn's secure scheme headers),
-/// so from anyone but a trusted proxy they are forgeries: our own
-/// `X-Forwarded-*` are then the only such facts the upstream sees.
+/// Client-sent fields that claim to describe the client, its connection
+/// (address, scheme, port), or an alternate target host/path. Frameworks and
+/// web servers trust them as if a proxy had set them (Rack, Spring's
+/// ForwardedHeaderFilter, Symfony, IIS/ASP.NET, gunicorn), so from anyone but
+/// a trusted proxy they are forgeries that can poison shared caches or bypass
+/// path/host rules: our own `X-Forwarded-*` are then the only such facts the
+/// upstream sees.
 const CLIENT_CLAIMS: &[&[u8]] = &[
     b"forwarded", // RFC 7239
     b"forwarded-for",
@@ -40,7 +42,13 @@ const CLIENT_CLAIMS: &[&[u8]] = &[
     b"x-forwarded-scheme",
     b"x-forwarded-port",
     b"x-forwarded-server",
+    b"x-forwarded-prefix",
     b"x-original-forwarded-for",
+    b"x-original-url",
+    b"x-rewrite-url",
+    b"x-host",
+    b"x-http-host-override",
+    b"x-original-host",
     b"x-url-scheme",
     b"front-end-https",
     b"x-real-ip",
@@ -60,6 +68,20 @@ const CLIENT_CLAIMS: &[&[u8]] = &[
 /// these by default for the same reason.
 fn never_forwarded(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"proxy") || name.contains(&b'_')
+}
+
+/// Whether a client request header is stripped before forwarding to an
+/// upstream: RFC 9110 section 7.6.1 hop-by-hop fields, `Proxy`/underscore
+/// names, or forged forwarding/routing claims from an untrusted peer. Shared
+/// with the cache so `Vary` keys match the headers the upstream actually sees.
+pub(crate) fn is_stripped_client_header(name: &[u8], trusted: bool, is_hop_by_hop: bool) -> bool {
+    is_hop_by_hop
+        || never_forwarded(name)
+        || (!trusted
+            && (CLIENT_CLAIMS.iter().any(|c| name.eq_ignore_ascii_case(c))
+                || name.eq_ignore_ascii_case(b"x-forwarded-for")
+                || name.eq_ignore_ascii_case(b"x-forwarded-proto")
+                || name.eq_ignore_ascii_case(b"x-forwarded-host")))
 }
 
 /// Header rules in application order; later rules override earlier ones.

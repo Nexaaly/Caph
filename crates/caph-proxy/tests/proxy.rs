@@ -621,20 +621,54 @@ fn http10_clients_get_close_delimited_bodies() {
 #[test]
 fn websocket_upgrades_are_tunneled() {
     block_on(async {
-        let up = upstream(Arc::new(|_| b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\n".to_vec())).await;
+        let up = upstream(Arc::new(|_| b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec())).await;
         let (addr, _) = proxy(&site(&up, "")).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
-        write_all(&mut stream, b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
+        write_all(&mut stream, b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
         let head = read_until_quiet(&mut stream).await;
         assert!(head.starts_with("HTTP/1.1 101"), "{head}");
         assert!(
-            head.contains("Upgrade: websocket\r\n") && head.contains("Sec-WebSocket-Accept: x\r\n"),
+            head.contains("Upgrade: websocket\r\n")
+                && head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"),
             "{head}"
         );
         write_all(&mut stream, b"frame-bytes").await.unwrap();
         assert_eq!(read_until_quiet(&mut stream).await, "frame-bytes");
         let seen = up.seen.lock().unwrap()[0].clone();
         assert_eq!(seen.header("upgrade").as_deref(), Some("websocket"));
+    });
+}
+
+#[test]
+fn h1_websocket_rejects_mismatched_accept_and_invalid_upgrades() {
+    block_on(async {
+        let up = upstream(Arc::new(|_| {
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n\r\n".to_vec()
+        }))
+        .await;
+        let (addr, _) = proxy(&site(&up, "")).await;
+
+        // Valid H1 handshake, bogus upstream Sec-WebSocket-Accept -> 502 fail closed.
+        let reply = exchange(
+            addr,
+            b"GET /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+
+        // Invalid POST upgrade must not forward Upgrade and must fail closed on 101.
+        let reply = exchange(
+            addr,
+            b"POST /ws HTTP/1.1\r\nHost: app.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 502"), "{reply}");
+        let seen = up.seen.lock().unwrap().last().unwrap().clone();
+        assert!(
+            seen.header("upgrade").is_none(),
+            "invalid upgrade must not be forwarded: {}",
+            seen.head
+        );
     });
 }
 

@@ -54,6 +54,17 @@ impl Session<'_> {
         method: Method,
         challenges: &Arc<Challenges>,
     ) -> Result<()> {
+        let max_authz = super::max_authorizations(names.len());
+        if urls.len() > max_authz {
+            return Err(AcmeError::Other(format!(
+                "the CA returned {} authorizations for {} identifier(s) (limit {max_authz})",
+                urls.len(),
+                names.len()
+            )));
+        }
+        for url in urls {
+            self.check_url(url, "authorization")?;
+        }
         let mut pending = Vec::new();
         for url in urls {
             let (_, authz) = self.post_signed(url, None).await?;
@@ -107,10 +118,12 @@ impl Session<'_> {
                     Answer::Dns(challenges.publish_txt(base, dns01_value(&key_authorization)))
                 }
             };
+            let challenge_url = field(challenge, "url")?;
+            self.check_url(challenge_url, "challenge")?;
             pending.push(Pending {
                 url: url.clone(),
                 identifier,
-                challenge: field(challenge, "url")?.to_owned(),
+                challenge: challenge_url.to_owned(),
                 _answer: answer,
             });
         }
@@ -170,5 +183,63 @@ mod tests {
             caph_codec::json::parse(r#"{"identifier":{"type":"dns","value":"example.com"}}"#)
                 .unwrap();
         assert_eq!(identifier(&plain).unwrap(), "example.com");
+    }
+
+    #[test]
+    fn authorize_all_rejects_excessive_and_off_origin_urls_before_network() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let http = crate::client::HttpClient::new(rustls::RootCertStore::empty()).unwrap();
+            let key = crate::jws::AccountKey::generate().unwrap();
+            let origin = crate::client::Url::parse("https://acme.example.com/directory").unwrap();
+            let directory = super::super::Directory {
+                origin,
+                new_nonce: "https://acme.example.com/nonce".into(),
+                new_account: "https://acme.example.com/acct".into(),
+                new_order: "https://acme.example.com/order".into(),
+                profiles: Vec::new(),
+                renewal_info: None,
+                external_account_required: false,
+                caa_identities: Vec::new(),
+            };
+            let mut session = Session {
+                http: &http,
+                key: &key,
+                directory,
+                kid: Some("https://acme.example.com/acct/1".into()),
+                nonce: None,
+            };
+            let challenges = Arc::new(Challenges::default());
+
+            // More than names.len().max(1) * 2 authorization URLs fails immediately.
+            let too_many = vec![
+                "https://acme.example.com/a/1".into(),
+                "https://acme.example.com/a/2".into(),
+                "https://acme.example.com/a/3".into(),
+            ];
+            let err = session
+                .authorize_all(&too_many, &["a.example"], Method::Http01, &challenges)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("too many") || err.to_string().contains("limit 2"),
+                "{err}"
+            );
+
+            // Off-origin authorization URL fails before any network call.
+            let off_origin = vec!["https://169.254.169.254/latest/meta-data".into()];
+            let err = session
+                .authorize_all(&off_origin, &["a.example"], Method::Http01, &challenges)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("leaves the configured ACME directory origin"),
+                "{err}"
+            );
+        });
     }
 }

@@ -7,7 +7,12 @@
 //! a User-Agent; responses are capped at [`MAX_BODY`] because a certificate
 //! chain or an order object is a few kilobytes.
 
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use caph_http::{
     h1::{
@@ -25,6 +30,9 @@ const USER_AGENT: &str = concat!("caph/", env!("CARGO_PKG_VERSION"));
 /// unreachable IPv6 AAAA) still leaves time to fall back to the remaining
 /// addresses inside the whole-request deadline (RFC 8305).
 const CONNECT_PER_ADDR: Duration = Duration::from_secs(5);
+/// Upper bound on resolved addresses tried per request so a DNS response with
+/// dozens of A/AAAA records cannot stall or amplify outbound dials.
+const MAX_CONNECT_ADDRS: usize = 8;
 
 pub struct HttpClient {
     tls: Arc<ClientConfig>,
@@ -58,7 +66,7 @@ impl Response {
 }
 
 /// The parts of an `https://` URL we need to send a request.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
     pub host: String,
     pub port: u16,
@@ -77,7 +85,11 @@ impl Url {
             None => (rest, "/".to_owned()),
         };
         let target = target.split('#').next().unwrap_or("/").to_owned();
-        if authority.contains('@') || target.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        if authority.contains('@')
+            || authority.contains('\\')
+            || authority.bytes().any(|b| b <= b' ' || b == 0x7f)
+            || target.bytes().any(|b| b <= b' ' || b == 0x7f)
+        {
             return Err(format!("unsupported URL `{url}`"));
         }
         let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
@@ -98,11 +110,14 @@ impl Url {
                 None => (authority, None),
             }
         };
-        let port = match port {
+        let port: u16 = match port {
             Some(p) => p.parse().map_err(|_| format!("bad port in `{url}`"))?,
             None => 443,
         };
-        if host.is_empty() {
+        if port == 0 {
+            return Err(format!("bad port in `{url}`"));
+        }
+        if host.is_empty() || host.bytes().all(|b| b == b'.') {
             return Err(format!("missing host in `{url}`"));
         }
         Ok(Url {
@@ -110,6 +125,13 @@ impl Url {
             port,
             target,
         })
+    }
+
+    /// Whether two `https://` URLs share the same origin `(host, port)`
+    /// (RFC 6454 section 4).
+    pub fn same_origin(&self, other: &Url) -> bool {
+        self.host.trim_end_matches('.') == other.host.trim_end_matches('.')
+            && self.port == other.port
     }
 
     fn host_header(&self) -> String {
@@ -253,11 +275,123 @@ impl HttpClient {
     }
 }
 
-/// Resolves `host` and connects to the first address that answers, bounding
-/// each address so a blackholed first address does not consume the whole
-/// request timeout.
+/// Whether `ip` is globally routable (excludes loopback, link-local, RFC 1918
+/// private, CGNAT, ULA, unspecified, multicast, broadcast, documentation,
+/// reserved, and IPv4-mapped IPv6 ranges per RFC 6890 and RFC 4291).
+pub(crate) fn is_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_global_v4(v4),
+        IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
+fn is_global_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0 // 0.0.0.0/8 ("this network", RFC 1122 section 3.2.1.3)
+        || ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10/8, 172.16/12, 192.168/16 (RFC 1918)
+        || ip.is_link_local() // 169.254.0.0/16 (RFC 3927, cloud metadata)
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 shared/CGNAT (RFC 6598)
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol (RFC 6890)
+        || ip.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24 (RFC 5737)
+        || (a == 198 && (b & 0xfe) == 18) // 198.18.0.0/15 benchmarking (RFC 2544)
+        || ip.is_multicast() // 224.0.0.0/4
+        || a >= 240) // 240.0.0.0/4 reserved & 255.255.255.255 broadcast
+}
+
+fn is_global_v6(ip: Ipv6Addr) -> bool {
+    if ip.to_ipv4_mapped().is_some() {
+        // Reject IPv4-mapped IPv6 addresses (::ffff:0:0/96, RFC 4291 section 2.5.5.2).
+        return false;
+    }
+    let seg = ip.segments();
+    // Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052): permit only when the
+    // embedded IPv4 address is itself globally routable.
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
+        let embedded = Ipv4Addr::from((u32::from(seg[6]) << 16) | u32::from(seg[7]));
+        return is_global_v4(embedded);
+    }
+    // Only RFC 4291 global unicast (2000::/3) is globally routable, minus
+    // IANA special-purpose allocations (RFC 6890).
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    !(seg[0] == 0x2001
+        && (seg[1] == 0x0db8 // documentation (RFC 3849)
+            || seg[1] == 0x0002 // benchmarking (RFC 5180)
+            || seg[1] == 0x0000 // Teredo / IETF special (RFC 4380)
+            || (seg[1] & 0xfff0) == 0x0010 // ORCHID (RFC 4843)
+            || (seg[1] & 0xfff0) == 0x0020)) // ORCHIDv2 (RFC 7343)
+}
+
+/// Addresses that are never valid outbound TCP targets, even for local/private
+/// test CAs (unspecified, multicast, broadcast/reserved, IPv4-mapped IPv6).
+fn is_always_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.octets()[0] == 0 || v4.is_multicast() || v4.is_broadcast() || v4.octets()[0] >= 240
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.to_ipv4_mapped().is_some(),
+    }
+}
+
+/// Whether `host` explicitly names a local or private CA (such as Pebble on
+/// `localhost`, a single-label container name, a `.local`/`.internal`/`.home.arpa`
+/// host, or a loopback/private IP literal). Public DNS hosts must resolve only
+/// to globally routable IPs so DNS rebinding or hostile responses cannot pivot
+/// outbound ACME traffic onto loopback, link-local metadata, or private ranges.
+pub(crate) fn allows_non_global_peer(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return !is_always_disallowed_ip(ip);
+    }
+    h.eq_ignore_ascii_case("localhost")
+        || h.ends_with(".localhost")
+        || !h.contains('.')
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".home.arpa")
+}
+
+/// Filters resolved socket addresses for `host` before dialing and caps the
+/// list at [`MAX_CONNECT_ADDRS`].
+fn filter_connect_addrs(host: &str, addrs: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "host name did not resolve",
+        ));
+    }
+    let allow_non_global = allows_non_global_peer(host);
+    let mut allowed = Vec::with_capacity(addrs.len().min(MAX_CONNECT_ADDRS));
+    for addr in addrs {
+        let ok = if allow_non_global {
+            !is_always_disallowed_ip(addr.ip())
+        } else {
+            is_global_ip(addr.ip())
+        };
+        if ok {
+            allowed.push(addr);
+            if allowed.len() == MAX_CONNECT_ADDRS {
+                break;
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refused non-global resolved address for `{host}`"),
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Resolves `host` and connects to the first allowed address that answers,
+/// bounding each address so a blackholed first address does not consume the
+/// whole request timeout.
 async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let addrs = filter_connect_addrs(host, addrs)?;
     connect_addrs_with(&addrs, CONNECT_PER_ADDR, TcpStream::connect).await
 }
 
@@ -271,7 +405,7 @@ where
     Fut: std::future::Future<Output = io::Result<TcpStream>>,
 {
     let mut last = io::Error::new(io::ErrorKind::NotFound, "host name did not resolve");
-    for &addr in addrs {
+    for &addr in addrs.iter().take(MAX_CONNECT_ADDRS) {
         match timeout(per_addr, dial(addr)).await {
             Ok(Ok(stream)) => {
                 stream.set_nodelay(true)?;
@@ -322,7 +456,128 @@ mod tests {
         assert!(Url::parse("https://user@a.test/").is_err());
         assert!(Url::parse("https://a.test/a b").is_err());
         assert!(Url::parse("https://:443/").is_err());
+        assert!(Url::parse("https://a.test:0/").is_err());
+        assert!(Url::parse("https://../dir").is_err());
+        assert!(Url::parse("https://a.test\\b.test/").is_err());
         assert!(Url::parse("https://[::1]evil.test/").is_err());
+
+        let base = Url::parse("https://acme-v02.api.letsencrypt.org/directory").unwrap();
+        assert!(base.same_origin(
+            &Url::parse("https://ACME-V02.API.LETSENCRYPT.ORG:443/acme/new-order").unwrap()
+        ));
+        assert!(base.same_origin(
+            &Url::parse("https://acme-v02.api.letsencrypt.org./acme/new-nonce").unwrap()
+        ));
+        assert!(
+            !base.same_origin(&Url::parse("https://acme-v02.api.letsencrypt.org:8443/x").unwrap())
+        );
+        assert!(!base.same_origin(&Url::parse("https://169.254.169.254/latest").unwrap()));
+    }
+
+    #[test]
+    fn ip_filter_blocks_non_global_addresses_for_public_hosts_and_caps_attempts() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:1.1.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "2001:db8::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_global_ip(ip), "expected non-global rejection for {ip}");
+        }
+        for public in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700::1111",
+            "2a01:4f8::1",
+            "64:ff9b::1.1.1.1",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert!(is_global_ip(ip), "expected global IP {ip} to be allowed");
+        }
+
+        // Public CA host: non-global resolved IPs are rejected before connect.
+        let err = filter_connect_addrs(
+            "acme-v02.api.letsencrypt.org",
+            vec![
+                "127.0.0.1:443".parse().unwrap(),
+                "169.254.169.254:443".parse().unwrap(),
+                "[::ffff:127.0.0.1]:443".parse().unwrap(),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Local/private Pebble and internal CAs remain permitted.
+        for local_host in ["localhost", "pebble", "ca.internal", "127.0.0.1", "::1"] {
+            let addrs = filter_connect_addrs(
+                local_host,
+                vec![
+                    "127.0.0.1:14000".parse().unwrap(),
+                    "[::1]:14000".parse().unwrap(),
+                ],
+            )
+            .unwrap();
+            assert_eq!(addrs.len(), 2, "{local_host}");
+        }
+        // Unspecified/IPv4-mapped addresses remain disallowed even for localhost.
+        assert_eq!(
+            filter_connect_addrs(
+                "localhost",
+                vec![
+                    "0.0.0.0:14000".parse().unwrap(),
+                    "[::ffff:127.0.0.1]:14000".parse().unwrap(),
+                ]
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        // Resolved addresses are capped at MAX_CONNECT_ADDRS (8).
+        let many: Vec<SocketAddr> = (1..=20)
+            .map(|i| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, i)), 443))
+            .collect();
+        let filtered = filter_connect_addrs("acme.example.com", many.clone()).unwrap();
+        assert_eq!(filtered.len(), MAX_CONNECT_ADDRS);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut tried = 0usize;
+            let res = connect_addrs_with(&many, Duration::from_millis(20), |_| {
+                tried += 1;
+                async { Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused")) }
+            })
+            .await;
+            assert!(res.is_err());
+            assert_eq!(tried, MAX_CONNECT_ADDRS);
+        });
     }
 
     #[test]

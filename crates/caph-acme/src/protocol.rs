@@ -33,7 +33,7 @@ use rustls::{
 
 use crate::{
     challenge::Challenges,
-    client::{HttpClient, Response},
+    client::{HttpClient, Response, Url},
     csr,
     jws::{AccountKey, Signer},
 };
@@ -122,6 +122,9 @@ type Result<T> = std::result::Result<T, AcmeError>;
 /// The directory resource (RFC 8555 section 7.1.1).
 #[derive(Debug)]
 pub struct Directory {
+    /// Origin of the configured directory URL; every CA-returned resource URL
+    /// in this session must stay on the same `(https, host, port)` origin.
+    pub(crate) origin: Url,
     pub new_nonce: String,
     pub new_account: String,
     pub new_order: String,
@@ -152,43 +155,76 @@ pub struct Session<'a> {
 
 impl Directory {
     pub async fn fetch(http: &HttpClient, url: &str) -> Result<Directory> {
+        let origin = Url::parse(url)?;
         let response = http.request("GET", url, None, ACCEPT_JSON, b"").await?;
         let body = json_body(&response)?;
         if response.status != 200 {
             return Err(problem(&response, &body));
         }
-        let url = |name: &str| body.get(name).and_then(Value::as_str).map(str::to_owned);
-        let required = |name: &str| -> Result<String> {
-            url(name).ok_or_else(|| AcmeError::Other(format!("ACME directory has no `{name}`")))
-        };
-        let meta = body.get("meta");
-        Ok(Directory {
-            new_nonce: required("newNonce")?,
-            new_account: required("newAccount")?,
-            new_order: required("newOrder")?,
-            profiles: meta
-                .and_then(|m| m.get("profiles"))
-                .and_then(Value::as_object)
-                .map(|p| p.iter().map(|(name, _)| name.clone()).collect())
-                .unwrap_or_default(),
-            renewal_info: url("renewalInfo").filter(|u| u.starts_with("https://")),
-            external_account_required: meta
-                .and_then(|m| m.get("externalAccountRequired"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            caa_identities: meta
-                .and_then(|m| m.get("caaIdentities"))
-                .and_then(Value::as_array)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|id| is_caa_identity(id))
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        })
+        parse_directory(origin, &body)
     }
+}
+
+fn parse_directory(origin: Url, body: &Value) -> Result<Directory> {
+    let url = |name: &str| body.get(name).and_then(Value::as_str).map(str::to_owned);
+    let required = |name: &str| -> Result<String> {
+        let value =
+            url(name).ok_or_else(|| AcmeError::Other(format!("ACME directory has no `{name}`")))?;
+        check_same_origin(&origin, &value, name)?;
+        Ok(value)
+    };
+    let meta = body.get("meta");
+    Ok(Directory {
+        new_nonce: required("newNonce")?,
+        new_account: required("newAccount")?,
+        new_order: required("newOrder")?,
+        profiles: meta
+            .and_then(|m| m.get("profiles"))
+            .and_then(Value::as_object)
+            .map(|p| p.iter().map(|(name, _)| name.clone()).collect())
+            .unwrap_or_default(),
+        renewal_info: url("renewalInfo")
+            .filter(|u| check_same_origin(&origin, u, "renewalInfo").is_ok()),
+        external_account_required: meta
+            .and_then(|m| m.get("externalAccountRequired"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        caa_identities: meta
+            .and_then(|m| m.get("caaIdentities"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|id| is_caa_identity(id))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        origin,
+    })
+}
+
+/// Ensures a CA-supplied resource URL uses `https://` and stays on the same
+/// origin `(host, port)` as the configured ACME directory (RFC 6454 section 4),
+/// preventing a compromised or malicious CA from redirecting requests to
+/// internal services or third-party hosts.
+pub(super) fn check_same_origin(origin: &Url, candidate: &str, what: &str) -> Result<()> {
+    let parsed = Url::parse(candidate)
+        .map_err(|e| AcmeError::Other(format!("{what} URL is invalid: {e}")))?;
+    if !origin.same_origin(&parsed) {
+        return Err(AcmeError::Other(format!(
+            "{what} URL `{candidate}` leaves the configured ACME directory origin `{}:{}`",
+            origin.host, origin.port
+        )));
+    }
+    Ok(())
+}
+
+/// Upper bound on authorization URLs an order for `names` identifiers may
+/// carry (2 per identifier, minimum 2) so a hostile CA cannot force unbounded
+/// authorization fetches.
+pub(super) fn max_authorizations(names: usize) -> usize {
+    names.max(1).saturating_mul(2)
 }
 
 /// A CAA issuer domain (RFC 8659 section 4.2) we can quote safely in a
@@ -223,6 +259,11 @@ impl<'a> Session<'a> {
         })
     }
 
+    /// Verifies `candidate` stays on this session's configured directory origin.
+    pub(super) fn check_url(&self, candidate: &str, what: &str) -> Result<()> {
+        check_same_origin(&self.directory.origin, candidate, what)
+    }
+
     /// Registers the account key, or finds the account it already belongs to,
     /// and remembers the account URL for signing (RFC 8555 section 7.3).
     pub async fn account(&mut self, email: Option<&str>) -> Result<()> {
@@ -245,6 +286,7 @@ impl<'a> Session<'a> {
         let kid = response
             .header("location")
             .ok_or("newAccount response has no Location")?;
+        self.check_url(kid, "newAccount Location")?;
         self.kid = Some(kid.to_owned());
         Ok(())
     }
@@ -313,8 +355,20 @@ impl<'a> Session<'a> {
             .header("location")
             .ok_or("newOrder response has no Location")?
             .to_owned();
+        self.check_url(&order_url, "newOrder Location")?;
 
         let authorizations = string_list(&body, "authorizations")?;
+        let max_authz = max_authorizations(names.len());
+        if authorizations.len() > max_authz {
+            return Err(AcmeError::Other(format!(
+                "the CA returned {} authorizations for {} identifier(s) (limit {max_authz})",
+                authorizations.len(),
+                names.len()
+            )));
+        }
+        for url in &authorizations {
+            self.check_url(url, "authorization")?;
+        }
         self.authorize_all(&authorizations, names, method, challenges)
             .await?;
 
@@ -324,6 +378,7 @@ impl<'a> Session<'a> {
             })
             .await?;
         let finalize = field(&order, "finalize")?.to_owned();
+        self.check_url(&finalize, "order finalize")?;
         let csr_names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
         let request = tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = csr_names.iter().map(String::as_str).collect();
@@ -342,6 +397,7 @@ impl<'a> Session<'a> {
             })
             .await?;
         let certificate_url = field(&order, "certificate")?.to_owned();
+        self.check_url(&certificate_url, "order certificate")?;
 
         let kid = self.kid()?;
         let response = self
@@ -436,6 +492,7 @@ impl<'a> Session<'a> {
         signer: Signer<'_>,
         accept: &str,
     ) -> Result<Response> {
+        self.check_url(url, "ACME request")?;
         for _ in 0..BAD_NONCE_RETRIES {
             let nonce = self.take_nonce().await?;
             let body = self.key.sign(url, &nonce, signer, payload)?;
@@ -465,6 +522,7 @@ impl<'a> Session<'a> {
         if let Some(nonce) = self.nonce.take() {
             return Ok(nonce);
         }
+        self.check_url(&self.directory.new_nonce, "newNonce")?;
         let response = self
             .http
             .request("HEAD", &self.directory.new_nonce, None, ACCEPT_JSON, b"")
@@ -719,5 +777,74 @@ mod tests {
             poll_wait(Some(parsed), Duration::from_secs(1)),
             MAX_POLL_WAIT
         );
+    }
+
+    #[test]
+    fn directory_and_resource_urls_are_pinned_to_configured_origin() {
+        let origin = Url::parse("https://acme.example.com/directory").unwrap();
+        let valid_body = json::parse(
+            r#"{
+                "newNonce": "https://acme.example.com/acme/new-nonce",
+                "newAccount": "https://acme.example.com/acme/new-acct",
+                "newOrder": "https://acme.example.com/acme/new-order",
+                "renewalInfo": "https://acme.example.com/draft-ietf-acme-ari/renewalInfo"
+            }"#,
+        )
+        .unwrap();
+        let dir = parse_directory(origin.clone(), &valid_body).unwrap();
+        assert_eq!(
+            dir.renewal_info.as_deref(),
+            Some("https://acme.example.com/draft-ietf-acme-ari/renewalInfo")
+        );
+
+        // Cross-origin renewalInfo is ignored rather than followed.
+        let cross_ari = json::parse(
+            r#"{
+                "newNonce": "https://acme.example.com/acme/new-nonce",
+                "newAccount": "https://acme.example.com/acme/new-acct",
+                "newOrder": "https://acme.example.com/acme/new-order",
+                "renewalInfo": "https://169.254.169.254/latest/meta-data"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_directory(origin.clone(), &cross_ari)
+                .unwrap()
+                .renewal_info,
+            None
+        );
+
+        // Cross-origin required directory URLs fail closed.
+        for bad_body in [
+            r#"{"newNonce":"https://169.254.169.254/n","newAccount":"https://acme.example.com/a","newOrder":"https://acme.example.com/o"}"#,
+            r#"{"newNonce":"https://acme.example.com/n","newAccount":"https://acme.example.com:8443/a","newOrder":"https://acme.example.com/o"}"#,
+            r#"{"newNonce":"https://acme.example.com/n","newAccount":"https://acme.example.com/a","newOrder":"https://evil.example/o"}"#,
+            r#"{"newNonce":"http://acme.example.com/n","newAccount":"https://acme.example.com/a","newOrder":"https://acme.example.com/o"}"#,
+        ] {
+            let parsed = json::parse(bad_body).unwrap();
+            assert!(
+                parse_directory(origin.clone(), &parsed).is_err(),
+                "accepted cross-origin directory: {bad_body}"
+            );
+        }
+
+        // Individual CA-returned URLs must stay on origin.
+        assert!(check_same_origin(&origin, "https://acme.example.com/order/1", "order").is_ok());
+        for bad in [
+            "https://169.254.169.254/latest/meta-data",
+            "https://127.0.0.1/admin",
+            "https://acme.example.com:8443/order/1",
+            "http://acme.example.com/order/1",
+            "https://acme.example.com@evil.example/order/1",
+        ] {
+            assert!(
+                check_same_origin(&origin, bad, "order").is_err(),
+                "accepted off-origin URL {bad}"
+            );
+        }
+
+        assert_eq!(max_authorizations(0), 2);
+        assert_eq!(max_authorizations(1), 2);
+        assert_eq!(max_authorizations(5), 10);
     }
 }

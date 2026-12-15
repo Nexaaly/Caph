@@ -519,3 +519,71 @@ fn a_refreshed_fill_wakes_waiters_to_look_again() {
         assert!(waiter.wait(Duration::from_millis(20)).await);
     });
 }
+
+#[test]
+fn writer_abort_immediately_frees_chunks_and_wakes_collapsed_waiters() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct CountWaker(AtomicUsize);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cache = Cache::new(4096, 512, 1);
+        let r = request(b"GET", b"/stream", &[], 100);
+        let h = head(200, &[(b"cache-control", b"max-age=60")], 100);
+        let Lookup::Fill(filler) = cache.lookup(&r) else {
+            panic!("expected fill")
+        };
+        let Lookup::Wait(mut waiter) = cache.lookup(&r) else {
+            panic!("expected wait")
+        };
+        let mut writer = filler.begin(&r, &h).unwrap();
+        assert!(writer.push(&[b'a'; 128]));
+        assert_eq!(writer.buffered_chunks(), 1);
+
+        // Poll the collapsed waiter to `Pending` BEFORE aborting so we prove
+        // live wakeup rather than an already-completed watch state.
+        let wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let mut wait_fut = Box::pin(waiter.wait(Duration::from_secs(5)));
+        assert_eq!(
+            wait_fut.as_mut().poll(&mut cx),
+            Poll::Pending,
+            "collapsed waiter must park while fill is active"
+        );
+
+        // Exceeding max_entry must abort immediately while `writer` is still alive.
+        assert!(!writer.push(&[b'b'; 512]));
+        assert_eq!(writer.buffered_chunks(), 0, "chunks released on abort");
+        assert_eq!(writer.buffered_bytes(), 0);
+        // Smaller post-abort chunks must not allocate or re-buffer.
+        assert!(!writer.push(b"tiny"));
+        assert_eq!(writer.buffered_chunks(), 0);
+
+        // Waiter waker fired and future resolves immediately without dropping `writer`.
+        assert!(
+            wakes.0.load(Ordering::SeqCst) > 0,
+            "aborting writer must wake parked collapsed waiter immediately"
+        );
+        assert_eq!(
+            wait_fut.as_mut().poll(&mut cx),
+            Poll::Ready(false),
+            "parked waiter resolves to false while writer is still alive"
+        );
+        assert!(!writer.finish());
+    });
+}

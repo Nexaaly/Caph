@@ -520,3 +520,379 @@ fn rejected_revalidation_304_is_not_relayed_to_unconditional_client() {
         );
     });
 }
+
+#[test]
+fn reload_cancels_in_flight_stale_while_revalidate_before_poisoning_reused_cache() {
+    block_on(async {
+        let old_up = upstream(Arc::new(|head: &str| {
+            let conditional = head.to_ascii_lowercase().contains("if-none-match:");
+            let (delay, body) = if conditional {
+                (Duration::from_millis(300), "stale-from-old-upstream")
+            } else {
+                (Duration::ZERO, "v1")
+            };
+            (
+                delay,
+                response(
+                    "Cache-Control: max-age=0, stale-while-revalidate=60\r\nETag: \"v1\"\r\n",
+                    body,
+                ),
+            )
+        }))
+        .await;
+        let new_up = upstream(always(
+            "Cache-Control: max-age=60\r\nETag: \"v2\"\r\n",
+            "fresh-from-new-upstream",
+        ))
+        .await;
+        let (addr, shared, _) = proxy(&old_up, "  cache").await;
+        assert_eq!(get(addr, "/doc").await.body, b"v1");
+
+        // Trigger background SWR refresh against `old_up` (300ms delay).
+        assert_eq!(get(addr, "/doc").await.body, b"v1");
+        for _ in 0..50 {
+            if old_up.count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            old_up.count(),
+            2,
+            "background SWR refresh reached old upstream before reload"
+        );
+
+        // Reload the site to `new_up` with identical `cache` settings (cache is reused).
+        let reloaded = format!(
+            "http://app.test:8080 {{\n  cache\n  proxy 127.0.0.1:{}\n}}\n",
+            new_up.addr.port()
+        );
+        let config = caph_config::load_str("Caphfile", &reloaded, &|_| None).unwrap();
+        shared.reload(config).unwrap();
+
+        // Wait past `old_up`'s 300ms reply delay: the cancelled SWR must NOT
+        // have written `stale-from-old-upstream` into the reused cache.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let after = get(addr, "/doc").await;
+        assert_eq!(after.body, b"v1", "old SWR must not overwrite reused cache");
+        // Wait for the new generation's SWR refresh against `new_up`.
+        let mut refreshed = false;
+        for _ in 0..50 {
+            if get(addr, "/doc").await.body == b"fresh-from-new-upstream" {
+                refreshed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refreshed, "new route refreshes cleanly");
+    });
+}
+
+#[test]
+fn streaming_oversized_fill_wakes_collapsed_waiter_immediately() {
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let started_tx = Arc::clone(&first_started);
+        let overflow_gate = Arc::new(tokio::sync::Notify::new());
+        let overflow = Arc::clone(&overflow_gate);
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let first_gate = Arc::clone(&release_first);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let started_tx = Arc::clone(&started_tx);
+                let overflow = Arc::clone(&overflow);
+                let first_gate = Arc::clone(&first_gate);
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = RecvBuf::default();
+                    let mut head = RequestHead::new();
+                    loop {
+                        if head
+                            .parse(buf.as_slice(), &Limits::default())
+                            .unwrap()
+                            .is_some()
+                        {
+                            break;
+                        }
+                        if buf.read_from(&mut stream).await.unwrap() == 0 {
+                            return;
+                        }
+                    }
+                    if n == 0 {
+                        // Start a chunked response under max_entry (4 KiB) so the
+                        // second request collapses onto the fill, then push past
+                        // max_entry while keeping the stream open.
+                        let small = "a".repeat(1024);
+                        let big = "b".repeat(4 * 1024);
+                        let head = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let chunk1 = format!("{:x}\r\n{small}\r\n", small.len());
+                        let chunk2 = format!("{:x}\r\n{big}\r\n", big.len());
+                        write_all(&mut stream, head.as_bytes()).await.unwrap();
+                        write_all(&mut stream, chunk1.as_bytes()).await.unwrap();
+                        started_tx.notify_one();
+                        overflow.notified().await;
+                        write_all(&mut stream, chunk2.as_bytes()).await.unwrap();
+                        first_gate.notified().await;
+                        let _ = write_all(&mut stream, b"0\r\n\r\n").await;
+                    } else {
+                        let _ = write_all(
+                            &mut stream,
+                            &response("Cache-Control: max-age=60\r\n", "small-second"),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+        let caphfile = format!(
+            "http://app.test:8080 {{\n  cache 64KiB {{\n    max_entry 4KiB\n  }}\n  proxy 127.0.0.1:{}\n}}\n",
+            up_addr.port()
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy_listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(accept_loop(shared, proxy_listener, 8080, false, stopped));
+
+        // First request holds the fill while streaming chunk1 (< max_entry).
+        let first = tokio::spawn(async move { get(addr, "/big").await });
+        tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first request reached upstream and sent chunk1");
+
+        // Send the second request and verify it actively parks on the fill
+        // without reaching the upstream or receiving any bytes yet.
+        let mut second_stream = TcpStream::connect(addr).await.unwrap();
+        write_all(
+            &mut second_stream,
+            b"GET /big HTTP/1.1\r\nHost: app.test:8080\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut second_out = Vec::new();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                read_buf(&mut second_stream, &mut second_out),
+            )
+            .await
+            .is_err(),
+            "second request must park on the active fill before overflow"
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "second collapsed onto first"
+        );
+
+        // Crossing max_entry must wake the collapsed waiter before the stream ends.
+        overflow_gate.notify_one();
+        while tokio::time::timeout(
+            Duration::from_millis(500),
+            read_buf(&mut second_stream, &mut second_out),
+        )
+        .await
+        .expect("collapsed waiter woke immediately after first fill aborted")
+        .unwrap()
+            > 0
+        {}
+        let split = second_out
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        assert_eq!(&second_out[split..], b"small-second");
+
+        release_first.notify_one();
+        let first = first.await.unwrap();
+        assert_eq!(first.body.len(), 5 * 1024);
+        let _ = stop.send(true);
+    });
+}
+
+#[test]
+fn reload_prevents_in_flight_foreground_fill_from_poisoning_reused_cache() {
+    block_on(async {
+        let old_entered = Arc::new(tokio::sync::Notify::new());
+        let entered_tx = Arc::clone(&old_entered);
+        let release_old = Arc::new(tokio::sync::Notify::new());
+        let release_rx = Arc::clone(&release_old);
+        let old_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = old_listener.accept().await {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                tokio::spawn(async move {
+                    let mut buf = RecvBuf::default();
+                    let mut head = RequestHead::new();
+                    loop {
+                        if head
+                            .parse(buf.as_slice(), &Limits::default())
+                            .unwrap()
+                            .is_some()
+                        {
+                            break;
+                        }
+                        if buf.read_from(&mut stream).await.unwrap() == 0 {
+                            return;
+                        }
+                    }
+                    entered_tx.notify_one();
+                    release_rx.notified().await;
+                    let _ = write_all(
+                        &mut stream,
+                        &response("Cache-Control: max-age=60\r\n", "from-old-upstream"),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let new_up = upstream(always("Cache-Control: max-age=60\r\n", "from-new-upstream")).await;
+        let initial = format!(
+            "http://app.test:8080 {{\n  cache\n  proxy 127.0.0.1:{}\n}}\n",
+            old_addr.port()
+        );
+        let config = caph_config::load_str("Caphfile", &initial, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy_listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            proxy_listener,
+            8080,
+            false,
+            stopped,
+        ));
+
+        // Start a foreground cache miss against the old upstream.
+        let first = tokio::spawn(async move { get(addr, "/fg").await });
+        tokio::time::timeout(Duration::from_secs(2), old_entered.notified())
+            .await
+            .expect("foreground request reached old upstream");
+
+        // Reload to the new upstream with identical `cache` settings (cache reused).
+        let reloaded = format!(
+            "http://app.test:8080 {{\n  cache\n  proxy 127.0.0.1:{}\n}}\n",
+            new_up.addr.port()
+        );
+        let config = caph_config::load_str("Caphfile", &reloaded, &|_| None).unwrap();
+        shared.reload(config).unwrap();
+
+        // Let the old foreground response finish: its own client gets the reply,
+        // but it must NOT store `from-old-upstream` into the reused cache.
+        release_old.notify_one();
+        let first = first.await.unwrap();
+        assert_eq!(first.body, b"from-old-upstream");
+
+        let second = get(addr, "/fg").await;
+        assert_eq!(
+            second.body, b"from-new-upstream",
+            "old-generation foreground fill must not poison reused cache after reload"
+        );
+        let _ = stop.send(true);
+    });
+}
+
+#[test]
+fn reload_retains_cache_without_suppressing_in_flight_post_invalidation() {
+    block_on(async {
+        let post_entered = Arc::new(tokio::sync::Notify::new());
+        let entered_tx = Arc::clone(&post_entered);
+        let release_post = Arc::new(tokio::sync::Notify::new());
+        let release_rx = Arc::clone(&release_post);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let get_count = Arc::clone(&gets);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                let get_count = Arc::clone(&get_count);
+                tokio::spawn(async move {
+                    let mut buf = RecvBuf::default();
+                    let mut head = RequestHead::new();
+                    loop {
+                        let consumed = loop {
+                            if let Ok(Some(n)) = head.parse(buf.as_slice(), &Limits::default()) {
+                                break n;
+                            }
+                            if buf.read_from(&mut stream).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                        };
+                        let is_post = head.method() == b"POST";
+                        buf.consume(consumed);
+                        if is_post {
+                            entered_tx.notify_one();
+                            release_rx.notified().await;
+                            let reply = b"HTTP/1.1 204 No Content\r\n\r\n";
+                            if write_all(&mut stream, reply).await.is_err() {
+                                return;
+                            }
+                        } else {
+                            let n = get_count.fetch_add(1, Ordering::SeqCst);
+                            let body = if n == 0 { "v1" } else { "v2" };
+                            let reply = response("Cache-Control: max-age=60\r\n", body);
+                            if write_all(&mut stream, &reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let caphfile = format!(
+            "http://app.test:8080 {{\n  cache\n  proxy 127.0.0.1:{}\n}}\n",
+            up_addr.port()
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy_listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            proxy_listener,
+            8080,
+            false,
+            stopped,
+        ));
+
+        // Populate GET /item and confirm it is served from cache.
+        assert_eq!(get(addr, "/item").await.body, b"v1");
+        assert_eq!(get(addr, "/item").await.body, b"v1");
+        assert_eq!(gets.load(Ordering::SeqCst), 1);
+
+        // Start an in-flight POST /item, then reload with identical cache settings
+        // so the cache instance is retained across generations.
+        let post = tokio::spawn(async move { send(addr, "POST", "/item", "").await });
+        tokio::time::timeout(Duration::from_secs(2), post_entered.notified())
+            .await
+            .expect("POST reached upstream");
+        let reloaded = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        shared.reload(reloaded).unwrap();
+
+        // Completing the POST must still invalidate GET /item (RFC 9111 §4.4).
+        release_post.notify_one();
+        let post_reply = post.await.unwrap();
+        assert_eq!(post_reply.status, 204);
+
+        let after = get(addr, "/item").await;
+        assert_eq!(
+            after.body, b"v2",
+            "reload must not suppress RFC 9111 §4.4 invalidation by an in-flight POST"
+        );
+        assert_eq!(gets.load(Ordering::SeqCst), 2);
+        let _ = stop.send(true);
+    });
+}

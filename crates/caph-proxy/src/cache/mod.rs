@@ -34,6 +34,7 @@ use std::{
 use caph_cache::{Cache, Conditional, Fill, Lookup, Served, Stale, Status, Text, Writer};
 use caph_config::ProxySpec;
 use caph_http::{buf::Scratch, h1::Framing};
+use tokio::sync::watch;
 
 use crate::{
     downstream::{BodyFailure, BodyLength, BodySource, Downstream, FieldSink, Next, ResponseStart},
@@ -102,6 +103,10 @@ pub(crate) async fn proxy<D: Downstream>(
             .unwrap_or(Lookup::Bypass);
     }
     let mut hooks = Hooks::new(cache, req);
+    match runtime.owner.upgrade() {
+        Some(owner) => hooks.guard(owner.reloads(), owner.generation, owner.shutdown_signal()),
+        None => hooks.mark_cancelled(),
+    }
     match lookup {
         Lookup::Hit(served) => return serve(d, &served, spec, request).await,
         Lookup::OnlyIfCached => return only_if_cached(d, request).await,
@@ -148,6 +153,62 @@ pub(crate) struct Hooks<'c> {
     member: Option<Text>,
     /// When the request went upstream (RFC 9111 section 4.2.3).
     request_time: Option<SystemTime>,
+    /// Guards positive cache mutations against racing a config reload or
+    /// process shutdown.
+    guard: ReloadGuard,
+}
+
+#[derive(Default)]
+struct ReloadGuard {
+    reloads: Option<(watch::Receiver<u64>, u64)>,
+    shutdown: Option<watch::Receiver<bool>>,
+    forced_cancel: bool,
+}
+
+impl ReloadGuard {
+    fn guard(
+        &mut self,
+        reloads: watch::Receiver<u64>,
+        generation: u64,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        self.reloads = Some((reloads, generation));
+        self.shutdown = Some(shutdown);
+    }
+
+    fn mark_cancelled(&mut self) {
+        self.forced_cancel = true;
+    }
+
+    /// Runs `f` while holding `reloads`'s watch read lock (and `shutdown`'s)
+    /// when this generation is still live. Holding the watch read lock across
+    /// the synchronous cache commit serializes it with `Shared::reload`'s
+    /// `reloads.send_replace(...)` write lock (lock order `current.write ->
+    /// watch.write` vs `watch.read -> shard.lock` is cycle-free and never
+    /// crosses an `.await`).
+    fn if_live<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if self.forced_cancel {
+            return None;
+        }
+        let reload = self
+            .reloads
+            .as_ref()
+            .map(|(rx, generation)| (rx.borrow(), *generation));
+        if reload
+            .as_ref()
+            .is_some_and(|(guard, generation)| **guard > *generation)
+        {
+            return None;
+        }
+        let shutdown = self.shutdown.as_ref().map(watch::Receiver::borrow);
+        if shutdown.as_ref().is_some_and(|guard| **guard) {
+            return None;
+        }
+        let out = f();
+        drop(shutdown);
+        drop(reload);
+        Some(out)
+    }
 }
 
 /// What `forward::exchange` does with the upstream's response head.
@@ -172,7 +233,21 @@ impl<'c> Hooks<'c> {
             status: None,
             member: None,
             request_time: None,
+            guard: ReloadGuard::default(),
         }
+    }
+
+    pub(super) fn guard(
+        &mut self,
+        reloads: watch::Receiver<u64>,
+        generation: u64,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        self.guard.guard(reloads, generation, shutdown);
+    }
+
+    fn mark_cancelled(&mut self) {
+        self.guard.mark_cancelled();
     }
 
     /// Forwarding to revalidate `stale`, holding the fill slot if given.
@@ -214,19 +289,36 @@ impl<'c> Hooks<'c> {
             request_time: self.request_time.unwrap_or(response_time),
             response_time,
         };
-        // RFC 9111 section 4.4 after an unsafe method; section 4.3.5 after a
-        // HEAD. Both return at once for other requests.
+        // RFC 9111 section 4.4: unsafe methods must invalidate the target URI
+        // even if a config reload retained this site's cache while the request
+        // was in flight.
         self.cache.invalidate(&self.req, head.status, &fields);
-        self.cache.observe_head(&self.req, &head);
+        // RFC 9111 section 4.3.5: positive cache updates after a HEAD (and
+        // refreshes/fills below) are serialized with `Shared::reload` via
+        // `ReloadGuard::if_live`.
+        let observed = self.guard.if_live(|| {
+            self.cache.observe_head(&self.req, &head);
+        });
+        if observed.is_none() {
+            self.fill = None;
+            self.writer = None;
+        }
         if let Some(stale) = &self.stale {
             if head.status == 304 {
                 // RFC 9111 section 4.3.4: still valid; the 304's fields
-                // update the stored ones. Only wake collapsed waiters as
+                // update the stored ones. Hold the reload watch read lock
+                // across `refresh_304` so a concurrent reload cannot race
+                // between check and commit; only wake collapsed waiters as
                 // refreshed when the updated entry was actually stored.
-                if let Some(served) = self.cache.refresh_304(&self.req, &stale.entry, &head) {
-                    if let Some(fill) = self.fill.take() {
+                if let Some(Some(served)) = self.guard.if_live(|| {
+                    let served = self.cache.refresh_304(&self.req, &stale.entry, &head);
+                    if served.is_some()
+                        && let Some(fill) = self.fill.take()
+                    {
                         fill.refreshed();
                     }
+                    served
+                }) {
                     return AtHead::Serve(served);
                 }
                 self.fill = None;
@@ -254,7 +346,10 @@ impl<'c> Hooks<'c> {
             }
         }
         if let Some(fill) = self.fill.take() {
-            self.writer = fill.begin(&self.req, &head);
+            self.writer = self
+                .guard
+                .if_live(|| fill.begin(&self.req, &head))
+                .flatten();
         }
         self.member = self.status.map(|s| s.member(None));
         AtHead::Relay
@@ -265,10 +360,13 @@ impl<'c> Hooks<'c> {
         self.writer.as_mut()
     }
 
-    /// The whole body arrived intact: store the response.
+    /// The whole body arrived intact: store the response if this generation is
+    /// still live, serialized against `Shared::reload` via `ReloadGuard`.
     pub(crate) fn complete(&mut self) {
         if let Some(writer) = self.writer.take() {
-            writer.finish();
+            let _ = self.guard.if_live(|| {
+                writer.finish();
+            });
         }
     }
 
@@ -345,6 +443,7 @@ pub(crate) async fn serve<D: Downstream>(
         name.eq_ignore_ascii_case(b"content-length")
             || name.eq_ignore_ascii_case(b"transfer-encoding")
     };
+    let write_idle = spec.timeouts.idle;
     if request.encode.is_some() {
         let (adjusted, kept) = Adjusted::apply(decision, served.fields(&computed));
         let write_fields = |sink: &mut dyn FieldSink| {
@@ -357,7 +456,9 @@ pub(crate) async fn serve<D: Downstream>(
                 request.vars,
             );
         };
-        d.start(&start, &write_fields).await?;
+        tokio::time::timeout(write_idle, d.start(&start, &write_fields))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))??;
     } else {
         let write_fields = |sink: &mut dyn FieldSink| {
             response_fields(
@@ -369,17 +470,23 @@ pub(crate) async fn serve<D: Downstream>(
                 request.vars,
             );
         };
-        d.start(&start, &write_fields).await?;
+        tokio::time::timeout(write_idle, d.start(&start, &write_fields))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write timed out"))??;
     }
     let pumped = if bodiless {
-        d.end(b"").await.map(|()| 0).map_err(PumpError::sink)
+        match tokio::time::timeout(write_idle, d.end(b"")).await {
+            Ok(Ok(())) => Ok(0),
+            Ok(Err(e)) => Err(PumpError::sink(e)),
+            Err(_) => Err(PumpError::sink("write timed out")),
+        }
     } else {
         let mut compressor = coding.map(|c| encode::Stream::new(c, Some(body_length)));
         let mut source = StoredBody {
             chunks: &entry.body,
             next: 0,
         };
-        pump(&mut source, d, spec.timeouts.idle, compressor.as_mut()).await
+        pump(&mut source, d, write_idle, compressor.as_mut()).await
     };
     let (bytes_out, body_ok) = match pumped {
         Ok(bytes) => (bytes, true),
@@ -454,10 +561,17 @@ impl<'w, 'c, S> Tee<'w, 'c, S> {
 impl<S: BodySource> BodySource for Tee<'_, '_, S> {
     fn try_next(&mut self) -> Result<Next<'_>, BodyFailure> {
         let next = self.inner.try_next()?;
-        if let (Next::Data(bytes), Some(writer)) = (&next, self.writer.as_deref_mut()) {
-            // Past the entry limit the writer stops storing by itself; the
-            // relay carries on.
-            writer.push(bytes);
+        if let Next::Data(bytes) = &next {
+            // Past the entry limit the writer frees its chunks and wakes
+            // collapsed waiters immediately; drop our handle so later chunks
+            // skip it altogether while the relay carries on.
+            let keep = match self.writer.as_deref_mut() {
+                Some(writer) => writer.push(bytes),
+                None => false,
+            };
+            if !keep {
+                self.writer = None;
+            }
         }
         Ok(next)
     }
@@ -471,5 +585,180 @@ impl<S: BodySource> BodySource for Tee<'_, '_, S> {
 
     fn trailers(&self) -> &[u8] {
         self.inner.trailers()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req<'a>(method: &'a [u8], target: &'a [u8], now: SystemTime) -> caph_cache::Request<'a> {
+        caph_cache::Request {
+            method,
+            scheme: b"http",
+            authority: b"app.test:8080",
+            target,
+            headers: &[],
+            now,
+        }
+    }
+
+    #[test]
+    fn reload_guard_serializes_commits_with_send_replace() {
+        let (reloads_tx, reloads_rx) = watch::channel(1u64);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut guard = ReloadGuard::default();
+        guard.guard(reloads_rx, 1, shutdown_rx);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (reloaded_tx, reloaded_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let reloader = scope.spawn(move || {
+                entered_rx.recv().unwrap();
+                reloads_tx.send_replace(2);
+                reloaded_tx.send(()).unwrap();
+            });
+
+            let ran = guard.if_live(|| {
+                entered_tx.send(()).unwrap();
+                // While `if_live` holds the watch read lock across the
+                // synchronous cache commit, `send_replace(2)` must block.
+                assert!(
+                    reloaded_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                    "send_replace must wait until live cache commit drops watch read lock"
+                );
+                let _ = release_tx.send(());
+                42
+            });
+            assert_eq!(ran, Some(42));
+            release_rx.recv().unwrap();
+            reloaded_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("send_replace completes once commit releases watch read lock");
+            reloader.join().unwrap();
+        });
+
+        // Once generation 2 is published, generation 1 can no longer commit.
+        assert_eq!(guard.if_live(|| 99), None);
+    }
+
+    #[test]
+    fn reload_blocks_full_insert_and_304_refresh_while_allowing_unsafe_invalidation() {
+        let cache = Cache::new(64 << 10, 8 << 10, 1);
+        let now = SystemTime::now();
+        let (reloads_tx, reloads_rx) = watch::channel(1u64);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // 1. Full-response insert started before reload must NOT commit after reload.
+        let r_full = req(b"GET", b"/full", now);
+        let Lookup::Fill(fill) = cache.lookup(&r_full) else {
+            panic!("expected fill for /full");
+        };
+        let mut hooks = Hooks::new(&cache, r_full);
+        hooks.guard(reloads_rx.clone(), 1, shutdown_rx.clone());
+        hooks.fill = Some(fill);
+        hooks.sending();
+        assert!(matches!(
+            hooks.head(
+                200,
+                [(b"cache-control".as_slice(), b"max-age=60".as_slice())].into_iter()
+            ),
+            AtHead::Relay
+        ));
+        assert!(hooks.writer().unwrap().push(b"from-gen-1"));
+        reloads_tx.send_replace(2);
+        hooks.complete();
+        assert!(
+            matches!(cache.lookup(&req(b"GET", b"/full", now)), Lookup::Fill(_)),
+            "post-reload complete() must not commit full response from old generation"
+        );
+
+        // 2. Stale 304 revalidation at gen 2: reload to gen 3 before head(304)
+        // must still serve the client safely via merged_for_304 without updating
+        // the stored entry in the reused cache.
+        let r_stale = req(b"GET", b"/stale", now);
+        let Lookup::Fill(fill) = cache.lookup(&r_stale) else {
+            panic!("expected fill for /stale");
+        };
+        let mut writer = fill
+            .begin(
+                &r_stale,
+                &caph_cache::ResponseHead {
+                    status: 200,
+                    headers: &[(b"cache-control", b"max-age=0"), (b"etag", b"\"v1\"")],
+                    request_time: now,
+                    response_time: now,
+                },
+            )
+            .unwrap();
+        assert!(writer.push(b"v1-body"));
+        assert!(writer.finish());
+
+        let Lookup::Stale(stale, fill) = cache.lookup(&req(b"GET", b"/stale", now)) else {
+            panic!("expected stale entry for /stale");
+        };
+        let mut hooks = Hooks::new(&cache, req(b"GET", b"/stale", now));
+        hooks.guard(reloads_rx.clone(), 2, shutdown_rx.clone());
+        hooks.revalidating(stale, fill);
+        hooks.sending();
+        reloads_tx.send_replace(3);
+        let at_head = hooks.head(
+            304,
+            [
+                (b"etag".as_slice(), b"\"v1\"".as_slice()),
+                (b"cache-control".as_slice(), b"max-age=600".as_slice()),
+            ]
+            .into_iter(),
+        );
+        assert!(
+            matches!(at_head, AtHead::Serve(_)),
+            "cancelled 304 revalidation must still serve merged response to unconditional client"
+        );
+        assert!(
+            matches!(
+                cache.lookup(&req(b"GET", b"/stale", now)),
+                Lookup::Stale(_, _)
+            ),
+            "post-reload 304 must NOT refresh the entry in the reused cache"
+        );
+
+        // 3. Unsafe-method invalidation (RFC 9111 §4.4) must STILL invalidate
+        // a retained cache even after reload bumped the generation.
+        let r_item = req(b"GET", b"/item", now);
+        let Lookup::Fill(fill) = cache.lookup(&r_item) else {
+            panic!("expected fill for /item");
+        };
+        let mut writer = fill
+            .begin(
+                &r_item,
+                &caph_cache::ResponseHead {
+                    status: 200,
+                    headers: &[(b"cache-control", b"max-age=60")],
+                    request_time: now,
+                    response_time: now,
+                },
+            )
+            .unwrap();
+        assert!(writer.push(b"cached-item"));
+        assert!(writer.finish());
+        assert!(matches!(
+            cache.lookup(&req(b"GET", b"/item", now)),
+            Lookup::Hit(_)
+        ));
+
+        let mut post_hooks = Hooks::new(&cache, req(b"POST", b"/item", now));
+        post_hooks.guard(reloads_rx, 3, shutdown_rx);
+        post_hooks.sending();
+        reloads_tx.send_replace(4);
+        assert!(matches!(
+            post_hooks.head(204, std::iter::empty()),
+            AtHead::Relay
+        ));
+        assert!(
+            matches!(cache.lookup(&req(b"GET", b"/item", now)), Lookup::Fill(_)),
+            "in-flight POST after reload must still invalidate the retained cache entry"
+        );
     }
 }

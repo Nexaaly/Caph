@@ -52,6 +52,15 @@ const BAD_NONCE_RETRIES: usize = 10;
 /// Longest time to wait for an authorization or order to leave a
 /// transitional state before giving up this attempt.
 const POLL_LIMIT: Duration = Duration::from_secs(180);
+/// Bounds on a single ACME poll sleep (RFC 8555 section 7.5.1, RFC 9110
+/// section 10.2.3): prevents tight loops on `Retry-After: 0` or skewed past
+/// dates while bounding maximum wait per poll.
+const MIN_POLL_WAIT: Duration = Duration::from_millis(500);
+const MAX_POLL_WAIT: Duration = Duration::from_secs(30);
+/// Upper bound on any parsed `Retry-After` duration (365 days): preserves
+/// long CA rate limits (docs/caphfile.md) while preventing `Instant` /
+/// `SystemTime` overflow panics on absurd headers like `u64::MAX`.
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 #[derive(Debug)]
 pub enum AcmeError {
@@ -315,7 +324,13 @@ impl<'a> Session<'a> {
             })
             .await?;
         let finalize = field(&order, "finalize")?.to_owned();
-        let request = csr::generate(names)?;
+        let csr_names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
+        let request = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = csr_names.iter().map(String::as_str).collect();
+            csr::generate(&refs)
+        })
+        .await
+        .map_err(|e| format!("CSR generation task failed: {e}"))??;
         let payload = Value::Object(vec![(
             "csr".into(),
             Value::string(base64::encode_url(&request.der)),
@@ -379,9 +394,7 @@ impl<'a> Session<'a> {
                     "{what} still {status} after {POLL_LIMIT:?}"
                 )));
             }
-            let wait = retry_after(&response)
-                .unwrap_or(delay)
-                .min(Duration::from_secs(30));
+            let wait = poll_wait(retry_after(&response), delay);
             tokio::time::sleep(wait).await;
             delay = (delay * 2).min(Duration::from_secs(5));
         }
@@ -514,13 +527,24 @@ fn problem(response: &Response, body: &Value) -> AcmeError {
     })
 }
 
-/// `Retry-After` as delay-seconds or an HTTP date (RFC 9110 section 10.2.3).
+/// `Retry-After` as delay-seconds or an HTTP date (RFC 9110 section 10.2.3),
+/// bounded so arithmetic with `Instant::now()` cannot overflow.
 pub(crate) fn retry_after(response: &Response) -> Option<Duration> {
     let value = response.header("retry-after")?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
     }
-    parse_http_date(value).map(|at| at.duration_since(SystemTime::now()).unwrap_or_default())
+    parse_http_date(value).map(|at| {
+        at.duration_since(SystemTime::now())
+            .unwrap_or_default()
+            .min(MAX_RETRY_AFTER)
+    })
+}
+
+fn poll_wait(header: Option<Duration>, default: Duration) -> Duration {
+    header
+        .unwrap_or(default)
+        .clamp(MIN_POLL_WAIT, MAX_POLL_WAIT)
 }
 
 fn field<'v>(value: &'v Value, name: &str) -> Result<&'v str> {
@@ -651,5 +675,49 @@ mod tests {
             .unwrap();
         assert!(err.to_string().contains("does not match its key"), "{err}");
         assert!(check_issued("", &issued.key_pkcs8, &["a.test"]).is_err());
+    }
+
+    #[test]
+    fn retry_after_and_poll_wait_clamp_zero_past_dates_and_huge_values() {
+        let zero = response(200, &[("retry-after", "0")], "{}");
+        assert_eq!(retry_after(&zero), Some(Duration::ZERO));
+        assert_eq!(
+            poll_wait(retry_after(&zero), Duration::from_secs(1)),
+            MIN_POLL_WAIT
+        );
+
+        let past = response(
+            200,
+            &[("retry-after", "Thu, 01 Jan 1970 00:00:00 GMT")],
+            "{}",
+        );
+        assert_eq!(retry_after(&past), Some(Duration::ZERO));
+        assert_eq!(
+            poll_wait(retry_after(&past), Duration::from_secs(1)),
+            MIN_POLL_WAIT
+        );
+
+        // A 14-day CA rate limit is preserved intact while poll_wait still caps
+        // individual order/authz poll sleeps at MAX_POLL_WAIT.
+        let fourteen_days = Duration::from_secs(14 * 24 * 60 * 60);
+        let rate_limit = response(
+            429,
+            &[("retry-after", &fourteen_days.as_secs().to_string())],
+            "{}",
+        );
+        assert_eq!(retry_after(&rate_limit), Some(fourteen_days));
+        assert_eq!(
+            poll_wait(retry_after(&rate_limit), Duration::from_secs(1)),
+            MAX_POLL_WAIT
+        );
+
+        let huge = response(200, &[("retry-after", "18446744073709551615")], "{}");
+        let parsed = retry_after(&huge).unwrap();
+        assert_eq!(parsed, MAX_RETRY_AFTER);
+        assert!(std::time::Instant::now().checked_add(parsed).is_some());
+        assert_eq!(
+            poll_wait(Some(parsed), Duration::from_secs(1)),
+            MAX_POLL_WAIT
+        );
     }
 }

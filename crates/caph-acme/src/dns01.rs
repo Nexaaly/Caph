@@ -30,6 +30,7 @@ use caph_dns::{
     resolve::{Outcome, Resolver},
     wire::{self, Data, Name},
 };
+use caph_http::io::race;
 use caph_obs::tasks::Heartbeat;
 
 use crate::manager::{DnsSettings, Manager, Readiness};
@@ -62,23 +63,42 @@ pub async fn run(manager: Arc<Manager>, beat: Heartbeat, answering: impl Fn() ->
     let mut tokens: BTreeMap<String, VecDeque<(Instant, String)>> = BTreeMap::new();
     // Inconclusive results in a row, per base.
     let mut inconclusive: BTreeMap<String, u32> = BTreeMap::new();
+    let mut last_dns_gen: Option<u64> = None;
     loop {
         beat.beat();
-        let (Some(dns), bases) = (manager.dns_settings(), manager.dns_bases()) else {
-            tokio::time::sleep(TICK).await;
+        let (dns_gen, dns, bases) = manager.dns_snapshot();
+        if last_dns_gen != Some(dns_gen) {
+            // DnsSettings changed (zone, NS, or resolver): discard the old
+            // schedule and probe tokens so every base is re-checked right away.
+            due.clear();
+            tokens.clear();
+            inconclusive.clear();
+            last_dns_gen = Some(dns_gen);
+        }
+        let Some(dns) = dns else {
+            let _ = race(tokio::time::sleep(TICK), manager.dns_wake().notified()).await;
             continue;
         };
         if !answering() {
-            tokio::time::sleep(LISTENER_POLL).await;
+            let _ = race(
+                tokio::time::sleep(LISTENER_POLL),
+                manager.dns_wake().notified(),
+            )
+            .await;
             continue;
         }
         let resolver = match dns.resolver {
             Some(address) => Resolver::new(vec![address]),
-            None => match Resolver::system() {
-                Ok(resolver) => resolver,
-                Err(e) => {
+            None => match tokio::task::spawn_blocking(Resolver::system).await {
+                Ok(Ok(resolver)) => resolver,
+                Ok(Err(e)) => {
                     caph_obs::warn!("acme: no resolver for DNS readiness checks: {e:?}");
-                    tokio::time::sleep(TICK).await;
+                    let _ = race(tokio::time::sleep(TICK), manager.dns_wake().notified()).await;
+                    continue;
+                }
+                Err(e) => {
+                    caph_obs::warn!("acme: system resolver lookup task failed: {e}");
+                    let _ = race(tokio::time::sleep(TICK), manager.dns_wake().notified()).await;
                     continue;
                 }
             },
@@ -87,9 +107,14 @@ pub async fn run(manager: Arc<Manager>, beat: Heartbeat, answering: impl Fn() ->
         tokens.retain(|base, _| bases.contains(base));
         inconclusive.retain(|base, _| bases.contains(base));
         let now = Instant::now();
+        let mut reloaded = false;
         for base in &bases {
             if due.get(base).is_some_and(|at| *at > now) {
                 continue;
+            }
+            if manager.dns_generation() != dns_gen {
+                reloaded = true;
+                break;
             }
             beat.beat();
             let value = random_value();
@@ -100,15 +125,25 @@ pub async fn run(manager: Arc<Manager>, beat: Heartbeat, answering: impl Fn() ->
             let published = manager.challenges.publish_txt(base, value);
             let diagnosis = diagnose(&resolver, &dns, base, &expected).await;
             drop(published);
+            if manager.dns_generation() != dns_gen {
+                reloaded = true;
+                break;
+            }
             let again = match diagnosis {
                 Diagnosis::Ready => {
                     inconclusive.remove(base);
-                    manager.set_readiness(base, Readiness::Ready);
+                    if !manager.set_readiness_for(dns_gen, base, Readiness::Ready) {
+                        reloaded = true;
+                        break;
+                    }
                     READY_AGAIN
                 }
                 Diagnosis::NotReady(why) => {
                     inconclusive.remove(base);
-                    manager.set_readiness(base, Readiness::NotReady(why));
+                    if !manager.set_readiness_for(dns_gen, base, Readiness::NotReady(why)) {
+                        reloaded = true;
+                        break;
+                    }
                     NOT_READY_AGAIN
                 }
                 Diagnosis::Inconclusive(why) => {
@@ -120,13 +155,16 @@ pub async fn run(manager: Arc<Manager>, beat: Heartbeat, answering: impl Fn() ->
             };
             due.insert(base.clone(), Instant::now() + again);
         }
+        if reloaded {
+            continue;
+        }
         let next = due
             .values()
             .map(|at| at.saturating_duration_since(Instant::now()))
             .min()
             .unwrap_or(TICK)
             .clamp(Duration::from_secs(1), TICK);
-        tokio::time::sleep(next).await;
+        let _ = race(tokio::time::sleep(next), manager.dns_wake().notified()).await;
     }
 }
 
@@ -426,6 +464,126 @@ mod tests {
             };
             assert_eq!(delegation(&resolver, &dns).await, Link::Ok(IpAddr::V6(v6)));
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn reloading_dns_settings_invalidates_probe_schedule_and_reprobes_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let manager = Manager::new(Arc::new(caph_tls::CertStore::new()));
+            let settings = crate::manager::Settings {
+                directory: "https://ca.test/dir".into(),
+                email: None,
+                profile: None,
+                ca_root: None,
+                storage: crate::storage::Storage::new("/nonexistent"),
+            };
+
+            // Resolver A returns NXDOMAIN for everything -> NotReady (10m due).
+            let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr_a = sock_a.local_addr().unwrap();
+            let server_a = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((n, peer)) = sock_a.recv_from(&mut buf).await {
+                    let mut msg = wire::parse(&buf[..n]).unwrap();
+                    let q = msg.questions[0].clone();
+                    msg.header.flags = 0x8003; // QR | NXDOMAIN
+                    msg.header.an = 0;
+                    msg.header.ns = 0;
+                    msg.header.ar = 0;
+                    let mut out = Vec::new();
+                    msg.header.write(&mut out);
+                    wire::put_name(&mut out, &q.name).unwrap();
+                    out.extend(q.kind.to_be_bytes());
+                    out.extend(1u16.to_be_bytes());
+                    let _ = sock_a.send_to(&out, peer).await;
+                }
+            });
+
+            // Resolver B returns the manager's published TXT value -> Ready.
+            let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr_b = sock_b.local_addr().unwrap();
+            let challenges = Arc::clone(&manager.challenges);
+            let server_b = tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                while let Ok((n, peer)) = sock_b.recv_from(&mut buf).await {
+                    let mut msg = wire::parse(&buf[..n]).unwrap();
+                    let q = msg.questions[0].clone();
+                    let values = challenges.dns01_txt("example.test");
+                    msg.header.flags = 0x8000;
+                    msg.header.an = values.len() as u16;
+                    msg.header.ns = 0;
+                    msg.header.ar = 0;
+                    let mut out = Vec::new();
+                    msg.header.write(&mut out);
+                    wire::put_name(&mut out, &q.name).unwrap();
+                    out.extend(q.kind.to_be_bytes());
+                    out.extend(1u16.to_be_bytes());
+                    for value in values {
+                        let rec = wire::Record {
+                            name: q.name.clone(),
+                            kind: wire::TXT,
+                            class: 1,
+                            ttl: 1,
+                            data: Data::Txt(vec![value.into_bytes()]),
+                        };
+                        wire::put_record(&mut out, &rec, None).unwrap();
+                    }
+                    let _ = sock_b.send_to(&out, peer).await;
+                }
+            });
+
+            let dns_a = DnsSettings {
+                zone: "acme.example.test".into(),
+                ns: "ns.example.test".into(),
+                wildcard: Vec::new(),
+                resolver: Some(addr_a),
+            };
+            manager.configure(settings.clone(), vec!["*.example.test".into()], Some(dns_a));
+            let probe = tokio::spawn(run(Arc::clone(&manager), Heartbeat::detached(), || true));
+
+            for _ in 0..100 {
+                if matches!(
+                    manager.dns_readiness().as_slice(),
+                    [(_, Readiness::NotReady(_))]
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(matches!(
+                manager.dns_readiness().as_slice(),
+                [(_, Readiness::NotReady(_))]
+            ));
+
+            // Reload switching resolver to B must wake immediately and bypass the
+            // 10-minute NOT_READY_AGAIN cooldown.
+            let dns_b = DnsSettings {
+                zone: "acme.example.test".into(),
+                ns: "ns.example.test".into(),
+                wildcard: Vec::new(),
+                resolver: Some(addr_b),
+            };
+            manager.configure(settings, vec!["*.example.test".into()], Some(dns_b));
+            for _ in 0..100 {
+                if manager.dns_readiness() == vec![("example.test".into(), Readiness::Ready)] {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                manager.dns_readiness(),
+                vec![("example.test".into(), Readiness::Ready)],
+                "reloaded DnsSettings must immediately re-probe and become Ready"
+            );
+
+            probe.abort();
+            server_a.abort();
+            server_b.abort();
         });
     }
 }

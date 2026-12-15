@@ -52,9 +52,14 @@ const ATTACK: &str = r#"
 import asyncio, ssl, sys
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
+from aioquic.h3 import exceptions as h3_exceptions
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated
+
+CLOSING_ERRORS = tuple(
+    e for e in (getattr(h3_exceptions, "InvalidConnectionStateError", None),) if e is not None
+)
 
 class Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
@@ -74,34 +79,40 @@ async def main(port, count, delay):
     sent = 0
     async with connect("127.0.0.1", port, configuration=config,
                        create_protocol=Client, wait_connected=True) as client:
+        is_closing = getattr(client._quic, "is_closing", lambda: False)
         for _ in range(count):
-            if client.closed is not None:
+            if client.closed is not None or is_closing():
                 break
             stream = client._quic.get_next_available_stream_id()
             # Stay within the stream limit we are given: the only lever left
             # is cancelling fast.
             waited = 0
-            while stream // 4 >= client._quic._remote_max_streams_bidi and client.closed is None:
+            while stream // 4 >= client._quic._remote_max_streams_bidi and client.closed is None and not is_closing():
                 await asyncio.sleep(0.001)
                 waited += 1
                 if waited == 3000:
                     print("stalled at", stream, "limit", client._quic._remote_max_streams_bidi, file=sys.stderr)
                     print(sent, "stalled")
                     return
-            if client.closed is not None:
+            if client.closed is not None or is_closing():
                 break
-            client.h3.send_headers(stream, [
-                (b":method", b"GET"), (b":scheme", b"https"),
-                (b":authority", b"localhost"), (b":path", b"/upload/slow"),
-            ], end_stream=True)
+            try:
+                client.h3.send_headers(stream, [
+                    (b":method", b"GET"), (b":scheme", b"https"),
+                    (b":authority", b"localhost"), (b":path", b"/upload/slow"),
+                ], end_stream=True)
+            except CLOSING_ERRORS:
+                break
             if delay:
                 client.transmit()
                 await asyncio.sleep(delay)  # let the handler reach the upstream
+            if client.closed is not None or is_closing():
+                break
             client._quic.stop_stream(stream, 0x10c)  # H3_REQUEST_CANCELLED
             client.transmit()
             sent += 1
             await asyncio.sleep(0.001)
-        for _ in range(100):
+        for _ in range(250):
             if client.closed is not None:
                 break
             await asyncio.sleep(0.02)

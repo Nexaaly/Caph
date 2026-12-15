@@ -157,10 +157,15 @@ const QUIC_CLIENTS: &str = r#"
 import asyncio, ssl, sys
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
+from aioquic.h3 import exceptions as h3_exceptions
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import DataReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ConnectionTerminated
+
+CLOSING_ERRORS = tuple(
+    e for e in (getattr(h3_exceptions, "InvalidConnectionStateError", None),) if e is not None
+)
 
 class Client(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
@@ -180,13 +185,18 @@ async def one(port, results, i, hold):
                                verify_mode=ssl.CERT_NONE, server_name="localhost")
     async with connect("127.0.0.1", port, configuration=config,
                        create_protocol=Client, wait_connected=True) as client:
-        stream = client._quic.get_next_available_stream_id()
-        client.h3.send_headers(stream, [
-            (b":method", b"GET"), (b":scheme", b"https"),
-            (b":authority", b"localhost"), (b":path", b"/"),
-        ], end_stream=True)
-        client.transmit()
-        for _ in range(100):
+        is_closing = getattr(client._quic, "is_closing", lambda: False)
+        if not is_closing():
+            stream = client._quic.get_next_available_stream_id()
+            try:
+                client.h3.send_headers(stream, [
+                    (b":method", b"GET"), (b":scheme", b"https"),
+                    (b":authority", b"localhost"), (b":path", b"/"),
+                ], end_stream=True)
+                client.transmit()
+            except CLOSING_ERRORS:
+                pass
+        for _ in range(250):
             if client.closed is not None or client.body:
                 break
             await asyncio.sleep(0.02)
@@ -201,6 +211,11 @@ async def main(port, count):
         tasks.append(asyncio.create_task(one(port, results, i, hold)))
         await asyncio.sleep(0.2)  # in order: the last one is over the share
     while None in results:
+        for t in tasks:
+            if t.done():
+                hold.set()
+                t.result()
+                raise RuntimeError("client task exited before recording a result")
         await asyncio.sleep(0.02)
     print(" ".join(results))
     hold.set()

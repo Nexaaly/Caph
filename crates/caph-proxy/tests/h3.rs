@@ -5,25 +5,26 @@
 
 mod common;
 
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
-use caph_proxy::{Shared, accept_loop};
+use caph_proxy::{Shared, accept_loop, h3::RetryPolicy};
 use common::{big, block_on, counting_upstream, run, shared, site, url};
 use tokio::{net::TcpListener, sync::watch};
 
-/// Serves the site over QUIC and, on the same live state, over TCP.
-async fn start(shared: &Arc<Shared>) -> (SocketAddr, SocketAddr) {
+/// Serves the site over QUIC (with `retry`) and, on the same live state, over TCP.
+async fn start_with_retry(shared: &Arc<Shared>, retry: RetryPolicy) -> (SocketAddr, SocketAddr) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let quic = socket.local_addr().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp = listener.local_addr().unwrap();
     let (stop, stopped) = watch::channel(false);
     std::mem::forget(stop);
-    tokio::spawn(caph_proxy::h3::endpoint(
+    tokio::spawn(caph_proxy::h3::endpoint_with_retry(
         Arc::clone(shared),
         socket,
         8443,
         stopped.clone(),
+        retry,
     ));
     tokio::spawn(accept_loop(
         Arc::clone(shared),
@@ -33,6 +34,11 @@ async fn start(shared: &Arc<Shared>) -> (SocketAddr, SocketAddr) {
         stopped,
     ));
     (quic, tcp)
+}
+
+/// Serves the site over QUIC and, on the same live state, over TCP.
+async fn start(shared: &Arc<Shared>) -> (SocketAddr, SocketAddr) {
+    start_with_retry(shared, RetryPolicy::Auto).await
 }
 
 async fn curl(addr: SocketAddr, cert: &Path, args: &[&str]) -> Vec<u8> {
@@ -189,5 +195,218 @@ fn curl_http3_get_does_not_send_chunked_transfer_encoding_upstream() {
             !head.contains("transfer-encoding"),
             "H3 GET must not inject Transfer-Encoding: chunked: {head}"
         );
+    });
+}
+
+/// Builds a 1200-byte padded QUIC v1 Initial datagram carrying `dcid`, `scid`,
+/// and `token` (for exercising stateless Retry and `INVALID_TOKEN` paths).
+fn padded_initial(dcid: &[u8], scid: &[u8], token: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1200);
+    out.push(0xc1); // Initial, 2-byte pn
+    out.extend_from_slice(&caph_quic::packet::VERSION_1.to_be_bytes());
+    out.push(dcid.len() as u8);
+    out.extend_from_slice(dcid);
+    out.push(scid.len() as u8);
+    out.extend_from_slice(scid);
+    caph_quic::varint::write(&mut out, token.len() as u64);
+    out.extend_from_slice(token);
+    let length_at = out.len();
+    out.extend_from_slice(&[0, 0]);
+    let pn_at = out.len();
+    out.extend_from_slice(&[0, 0]);
+    out.resize(1200, 0);
+    caph_quic::packet::patch_length(&mut out, length_at, 1200 - pn_at);
+    out
+}
+
+#[test]
+fn curl_http3_completes_requests_across_mandatory_retry() {
+    if !curl_has_http3() {
+        common::skip("no curl with HTTP/3");
+        return;
+    }
+    block_on(async {
+        let site = site("h3-curl-retry");
+        let upstream = counting_upstream().await;
+        let shared = shared(&site, upstream);
+        let (addr, _tcp) = start_with_retry(&shared, RetryPolicy::Always).await;
+        let cert = site.0.join("cert.pem");
+
+        // Verify a raw Initial without a token receives a valid stateless Retry
+        // packet without consuming an admission slot.
+        let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let odcid = caph_quic::packet::ConnectionId::new(&[0x42; 8]).unwrap();
+        let scid = caph_quic::packet::ConnectionId::new(&[0x24; 8]).unwrap();
+        probe_sock
+            .send_to(
+                &padded_initial(odcid.as_slice(), scid.as_slice(), &[]),
+                addr,
+            )
+            .await
+            .unwrap();
+        let mut reply = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), probe_sock.recv_from(&mut reply))
+            .await
+            .expect("Retry packet received")
+            .unwrap();
+        let parsed = caph_quic::retry::parse_retry_packet(&reply[..n], &odcid)
+            .expect("valid RFC 9001 Retry packet");
+        assert_eq!(parsed.dcid, scid);
+        assert_ne!(parsed.scid, odcid);
+        assert_eq!(
+            shared.admission.open(),
+            0,
+            "Retry must hold no connection state"
+        );
+
+        // Real curl --http3-only completes GET, 3 MB transfer, and multiplexed requests.
+        let out = curl(
+            addr,
+            &cert,
+            &["-w", "\n%{http_version}", &url(addr, "/hello")],
+        )
+        .await;
+        assert_eq!(String::from_utf8_lossy(&out), "hello\n3");
+
+        let out = curl(addr, &cert, &[&url(addr, "/big.bin")]).await;
+        assert!(out == big(), "big file over Retry: {} bytes", out.len());
+    });
+}
+
+#[test]
+fn spoofed_initial_flood_triggers_auto_retry_without_exhausting_max_connections() {
+    if !curl_has_http3() {
+        common::skip("no curl with HTTP/3");
+        return;
+    }
+    block_on(async {
+        let site = site("h3-retry-flood");
+        let d = site.0.display();
+        // Low max_connections (10) so Auto Retry activates at 5 unvalidated
+        // handshakes while leaving 5 free slots for genuine validated clients.
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  max_connections 10\n  max_connections_per_ip off\n  \
+             timeouts {{\n    read_header 10s\n  }}\n}}\n\
+             localhost {{\n  tls {d}/cert.pem {d}/key.pem\n  respond /hello \"hello\"\n}}\n"
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let (addr, _tcp) = start_with_retry(&shared, RetryPolicy::Auto).await;
+        let cert = site.0.join("cert.pem");
+
+        let flood_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut retries_seen = 0usize;
+        let mut saved_retry: Option<(Vec<u8>, caph_quic::packet::ConnectionId)> = None;
+        let mut reply = [0u8; 256];
+
+        // Send 30 spoofed padded Initials with distinct DCIDs and no token.
+        // The first 5 fill the unvalidated threshold (auto_handshake_threshold(10) == 5);
+        // the remaining 25 must receive stateless Retry packets and take 0 slots.
+        for i in 0u64..30 {
+            let dcid_bytes = (0x1000_0000_0000_0000u64 + i).to_be_bytes();
+            let scid_bytes = (0x2000_0000_0000_0000u64 + i).to_be_bytes();
+            let odcid = caph_quic::packet::ConnectionId::new(&dcid_bytes).unwrap();
+            flood_sock
+                .send_to(&padded_initial(&dcid_bytes, &scid_bytes, &[]), addr)
+                .await
+                .unwrap();
+            // Wait briefly for the endpoint to process each packet in order.
+            if i < 5 {
+                for _ in 0..50 {
+                    if shared.admission.open() > i as usize {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            } else {
+                let (n, _) =
+                    tokio::time::timeout(Duration::from_secs(2), flood_sock.recv_from(&mut reply))
+                        .await
+                        .expect("spoofed Initial past threshold gets stateless Retry")
+                        .unwrap();
+                let parsed = caph_quic::retry::parse_retry_packet(&reply[..n], &odcid)
+                    .expect("reply must be a valid Retry packet");
+                assert_ne!(parsed.scid, odcid);
+                if saved_retry.is_none() {
+                    saved_retry = Some((parsed.token.to_vec(), parsed.scid));
+                }
+                retries_seen += 1;
+            }
+        }
+        assert_eq!(retries_seen, 25);
+        assert_eq!(
+            shared.admission.open(),
+            5,
+            "spoofed Initial flood must not consume slots past Auto Retry threshold"
+        );
+        assert_eq!(shared.admission.stats().refused_total, 0);
+
+        // Sending Initials with invalid tokens must also consume 0 slots and
+        // receive compact stateless INVALID_TOKEN closes.
+        let mut invalid_closes = 0usize;
+        for i in 0u64..5 {
+            let dcid_bytes = (0x3000_0000_0000_0000u64 + i).to_be_bytes();
+            let scid_bytes = (0x4000_0000_0000_0000u64 + i).to_be_bytes();
+            flood_sock
+                .send_to(
+                    &padded_initial(&dcid_bytes, &scid_bytes, b"bogus-retry-token"),
+                    addr,
+                )
+                .await
+                .unwrap();
+            let (n, _) =
+                tokio::time::timeout(Duration::from_secs(2), flood_sock.recv_from(&mut reply))
+                    .await
+                    .expect("invalid token gets stateless INVALID_TOKEN close")
+                    .unwrap();
+            assert!(n < 120, "stateless close must not amplify: {n} bytes");
+            invalid_closes += 1;
+        }
+        assert_eq!(invalid_closes, 5);
+        assert_eq!(
+            shared.admission.open(),
+            5,
+            "invalid tokens must not consume max_connections"
+        );
+
+        // Replaying one captured valid token from a second port (so it does not
+        // match the first connection's initial route) must succeed at most once
+        // and reject every replay without consuming extra slots.
+        let (captured_token, captured_scid) = saved_retry.expect("captured Retry token");
+        let replay_sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let replay_sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let replay_pkt = padded_initial(captured_scid.as_slice(), &[0x77; 8], &captured_token);
+        replay_sock_a.send_to(&replay_pkt, addr).await.unwrap();
+        for _ in 0..50 {
+            if shared.admission.open() >= 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(shared.admission.open(), 6, "first valid use admitted");
+        // Replay on a fresh socket (same IP, different port) -> rejected statelessly!
+        replay_sock_b.send_to(&replay_pkt, addr).await.unwrap();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), replay_sock_b.recv_from(&mut reply))
+                .await
+                .expect("replayed token gets stateless INVALID_TOKEN close")
+                .unwrap();
+        assert!(n < 120, "replay close must be compact: {n} bytes");
+        assert_eq!(
+            shared.admission.open(),
+            6,
+            "replayed token must not consume another slot"
+        );
+
+        // Despite the active flood holding 6/10 slots and Auto Retry engaged,
+        // a genuine curl --http3-only client completes Retry and succeeds!
+        let out = curl(
+            addr,
+            &cert,
+            &["-w", "\n%{http_version}", &url(addr, "/hello")],
+        )
+        .await;
+        assert_eq!(String::from_utf8_lossy(&out), "hello\n3");
+        assert_eq!(shared.admission.stats().refused_total, 0);
     });
 }

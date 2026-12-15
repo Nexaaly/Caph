@@ -53,6 +53,14 @@ seed("h3_server", "request", bytes([0x06, 3, 0x00, 0x04, 0x00, 0xb0, 8, 0x01, 0x
 seed("quic_initial", "hello", bytes([1, 0, 0]))
 seed("quic_initial", "hello_ping", bytes([1, 0, 1, 0x01]))
 seed("quic_packets", "frames", bytes([0x02, 0x05, 0x00, 0x01, 0x02, 0x01, 0x01, 0x06, 0x00, 0x03, 0x61, 0x62, 0x63]))
+seed(
+    "quic_retry",
+    "rfc9001_a4",
+    bytes.fromhex(
+        "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba"
+    ),
+)
+seed("quic_retry", "roundtrip", bytes([0x11] * 8 + [2, 0, 0x11, 0x51, 0, 8] + [0x22] * 8 + [0x33] * 8 + [3, 0, 0, 4, 15, 3, 0, 3]))
 seed("quic_streams", "data", bytes([0, 0, 0, 0, 5]) + b"hello" + bytes([9, 0, 16, 0, 15, 0]))
 seed("uri", "dots", b"/a/./b/../c/%2e%2e/d;p=1/e?x=1&y")
 seed("uri", "absolute", b"http://A.test:80/x/%41?q")

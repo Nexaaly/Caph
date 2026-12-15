@@ -2,8 +2,13 @@
 //! data and its flushing under the peer's flow-control windows, releasing
 //! request body window, resets, and graceful shutdown.
 
-use super::{ClosedBy, Connection, End, Event, OUTPUT_HIGH_WATER, Phase, QUANTUM, Stream};
-use crate::h2::{ErrorCode, frame};
+use super::{
+    ClosedBy, Connection, End, Event, OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM, Stream,
+};
+use crate::{
+    h2::{ErrorCode, frame},
+    hpack::FieldList,
+};
 
 impl Connection {
     fn sendable(&mut self, id: u32) -> Option<&mut Stream> {
@@ -34,14 +39,13 @@ impl Connection {
         if !interim {
             stream.responded = true;
         }
-        let status_text = status.to_string();
-        let fields = [(&b":status"[..], status_text.as_bytes())]
-            .into_iter()
-            .chain(
-                fields
-                    .filter(|(name, _)| !connection_specific(name))
-                    .map(|(name, value)| -> (&[u8], &[u8]) { (name, value) }),
-            );
+        let mut status_buf = [0u8; 5];
+        let status_bytes = format_status(status, &mut status_buf);
+        let fields = [(&b":status"[..], status_bytes)].into_iter().chain(
+            fields
+                .filter(|(name, _)| !connection_specific(name))
+                .map(|(name, value)| -> (&[u8], &[u8]) { (name, value) }),
+        );
         self.block.clear();
         self.encoder.encode(fields, &mut self.block);
         frame::headers(
@@ -64,14 +68,27 @@ impl Connection {
 
     /// Queues response body bytes; [`Connection::flush`] sends them.
     pub fn queue_data(&mut self, id: u32, data: Vec<u8>) -> bool {
+        self.queue_data_at(id, data, 0)
+    }
+
+    /// Queues response body bytes starting at `offset` within `data` without
+    /// copying the payload; [`Connection::flush`] sends `&data[offset..]`.
+    /// Returns `false` if `offset > data.len()` or the stream cannot accept data.
+    pub fn queue_data_at(&mut self, id: u32, data: Vec<u8>, offset: usize) -> bool {
+        if offset > data.len() {
+            return false;
+        }
         let Some(stream) = self.sendable(id) else {
             return false;
         };
         if !stream.responded || stream.end.is_some() {
             return false;
         }
-        if !data.is_empty() {
-            stream.pending.push_back(data);
+        if offset < data.len() {
+            stream.pending.push_back(PendingChunk {
+                data,
+                start: offset,
+            });
             if !stream.scheduled {
                 stream.scheduled = true;
                 self.ready.push_back(id);
@@ -92,14 +109,16 @@ impl Connection {
         if !stream.responded || stream.end.is_some() {
             return false;
         }
-        let trailers: Vec<(Vec<u8>, Vec<u8>)> = trailers
-            .filter(|(name, _)| !connection_specific(name))
-            .map(|(n, v)| (n.to_vec(), v.to_vec()))
-            .collect();
-        stream.end = Some(if trailers.is_empty() {
+        let mut packed = FieldList::default();
+        for (name, value) in trailers {
+            if !connection_specific(name) {
+                packed.push(name, value);
+            }
+        }
+        stream.end = Some(if packed.is_empty() {
             End::Plain
         } else {
-            End::Trailers(trailers)
+            End::Trailers(packed)
         });
         if !stream.scheduled {
             stream.scheduled = true;
@@ -131,6 +150,7 @@ impl Connection {
             stream.recv_open = false;
             stream.send_open = false;
             stream.pending.clear();
+            stream.offset = 0;
             stream.end = None;
             self.after_close(id);
         }
@@ -183,7 +203,7 @@ impl Connection {
     /// allow, one quantum per stream in turn.
     pub fn flush(&mut self) {
         let mut turns = self.ready.len();
-        while turns > 0 && self.out.len() < OUTPUT_HIGH_WATER {
+        while turns > 0 && self.pending_output_len() < OUTPUT_HIGH_WATER {
             turns -= 1;
             let Some(id) = self.ready.pop_front() else {
                 break;
@@ -204,7 +224,7 @@ impl Connection {
                     if available <= 0 || sent >= QUANTUM {
                         break;
                     }
-                    let rest = &front[stream.offset..];
+                    let rest = &front.data[front.start + stream.offset..];
                     let n = rest
                         .len()
                         .min(available as usize)
@@ -217,7 +237,7 @@ impl Connection {
                     self.send_window -= n as i64;
                     sent += n;
                     stream.offset += n;
-                    if stream.offset == front.len() {
+                    if front.start + stream.offset == front.data.len() {
                         stream.pending.pop_front();
                         stream.offset = 0;
                     }
@@ -236,8 +256,7 @@ impl Connection {
                     }
                     Some(End::Trailers(fields)) => {
                         self.block.clear();
-                        let fields = fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice()));
-                        self.encoder.encode(fields, &mut self.block);
+                        self.encoder.encode(fields.iter(), &mut self.block);
                         frame::headers(&mut self.out, id, &self.block, true, max_frame);
                         finished = true;
                     }
@@ -287,15 +306,184 @@ impl Connection {
     }
 }
 
+/// Formats an HTTP status code into a stack buffer (3 digits for normal
+/// 100..=999 codes, up to 5 digits for arbitrary `u16`).
+fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
+    if (100..=999).contains(&status) {
+        buf[0] = b'0' + (status / 100) as u8;
+        buf[1] = b'0' + ((status / 10) % 10) as u8;
+        buf[2] = b'0' + (status % 10) as u8;
+        return &buf[..3];
+    }
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (status % 10) as u8;
+        status /= 10;
+        if status == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
 /// Section 8.2.2: fields that never appear in HTTP/2.
 fn connection_specific(name: &[u8]) -> bool {
-    [
-        &b"connection"[..],
-        b"proxy-connection",
-        b"keep-alive",
-        b"transfer-encoding",
-        b"upgrade",
-    ]
-    .iter()
-    .any(|c| name.eq_ignore_ascii_case(c))
+    match name.len() {
+        7 => name.eq_ignore_ascii_case(b"upgrade"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{
+        h2::{Config, PREFACE, frame::FrameHeader},
+        hpack::{Decoder, Encoder},
+    };
+
+    #[test]
+    fn format_status_matches_to_string() {
+        for status in [0u16, 1, 99, 100, 200, 204, 304, 404, 503, 999, 1000, 65535] {
+            let mut buf = [0u8; 5];
+            assert_eq!(
+                format_status(status, &mut buf),
+                status.to_string().as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn queue_data_at_packed_trailers_and_output_cursor_round_trip() {
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut client_dec = Decoder::new(4096);
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        let mut req_block = Vec::new();
+        client_enc.encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":scheme", b"https"),
+                (b":authority", b"app.test"),
+                (b":path", b"/chunked"),
+            ]
+            .into_iter(),
+            &mut req_block,
+        );
+        frame::headers(&mut init, 1, &req_block, true, 16_384);
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        // Consume server preface + SETTINGS ACK via cursor API in tiny steps.
+        while !conn.output_slice().is_empty() {
+            let step = conn.output_slice().len().min(7);
+            conn.advance_output(step);
+        }
+        assert!(conn.output().is_empty());
+
+        assert!(
+            conn.send_response(
+                1,
+                200,
+                [
+                    (&b"content-type"[..], &b"application/octet-stream"[..]),
+                    (b"connection", b"close"),
+                ]
+                .into_iter(),
+                false,
+            )
+        );
+        // Out-of-bounds offset fails closed; empty slice at `offset == len` is accepted.
+        assert!(!conn.queue_data_at(1, vec![0xaa; 4], 5));
+        assert!(conn.queue_data_at(1, vec![0xaa; 4], 4));
+
+        // Queue two chunks with 9-byte leading headroom that must never leak.
+        let mut first = vec![0xde; 9];
+        let payload_a: Vec<u8> = (0..10_000).map(|i| (i * 13 % 251) as u8).collect();
+        first.extend_from_slice(&payload_a);
+        assert!(conn.queue_data_at(1, first, 9));
+
+        let mut second = vec![0xad; 9];
+        let payload_b: Vec<u8> = (0..12_000).map(|i| (i * 29 % 251) as u8).collect();
+        second.extend_from_slice(&payload_b);
+        assert!(conn.queue_data_at(1, second, 9));
+
+        assert!(
+            conn.queue_end(
+                1,
+                [
+                    (&b"Grpc-Status"[..], &b"0"[..]),
+                    (b"Transfer-Encoding", b"chunked"),
+                    (b"x-digest", b"sha256=ok"),
+                ]
+                .into_iter(),
+            )
+        );
+
+        let mut wire = Vec::new();
+        for _ in 0..8 {
+            conn.flush();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len().min(1024);
+                wire.extend_from_slice(&conn.output_slice()[..n]);
+                conn.advance_output(n);
+            }
+        }
+        assert!(conn.output_slice().is_empty());
+        assert!(!conn.has_pending_output());
+
+        let mut rest = wire.as_slice();
+        let mut headers = Vec::new();
+        let mut trailers = Vec::new();
+        let mut body = Vec::new();
+        let mut saw_end = false;
+        while rest.len() >= frame::HEADER_LEN {
+            let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + hdr.length as usize;
+            let payload = &rest[frame::HEADER_LEN..end];
+            rest = &rest[end..];
+            match hdr.kind {
+                frame::HEADERS => {
+                    let mut list = FieldList::default();
+                    client_dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                    let pairs: Vec<(Vec<u8>, Vec<u8>)> =
+                        list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                    if hdr.has(frame::END_STREAM) {
+                        trailers = pairs;
+                        saw_end = true;
+                    } else {
+                        headers = pairs;
+                    }
+                }
+                frame::DATA => body.extend_from_slice(payload),
+                _ => {}
+            }
+        }
+        assert!(rest.is_empty());
+        assert!(saw_end);
+        assert_eq!(
+            headers,
+            [
+                (b":status".to_vec(), b"200".to_vec()),
+                (
+                    b"content-type".to_vec(),
+                    b"application/octet-stream".to_vec()
+                ),
+            ]
+        );
+        let mut expected_body = payload_a;
+        expected_body.extend_from_slice(&payload_b);
+        assert_eq!(body, expected_body);
+        assert_eq!(
+            trailers,
+            [
+                (b"grpc-status".to_vec(), b"0".to_vec()),
+                (b"x-digest".to_vec(), b"sha256=ok".to_vec()),
+            ]
+        );
+    }
 }

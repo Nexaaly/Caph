@@ -624,3 +624,197 @@ fn reset_before_complete_headers_emits_reset_and_spends_cancel_budget() {
     }
     assert_eq!(err_at, Some((CANCEL_BURST as u64, code::EXCESSIVE_LOAD)));
 }
+
+#[test]
+fn encode_response_lower_matches_reference_across_counts_and_varint_tiers() {
+    let mut reference_section = Vec::new();
+    let mut reference_frame = Vec::new();
+    let mut out_lower = Vec::with_capacity(64 * 1024);
+    let mut out_mixed = Vec::new();
+
+    for count in [0usize, 1, 4, 8, 16, 64] {
+        let lower_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..count)
+            .map(|i| {
+                (
+                    format!("x-header-{i:02}").into_bytes(),
+                    format!("value-{i:02}-payload").into_bytes(),
+                )
+            })
+            .collect();
+        let mixed_pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..count)
+            .map(|i| {
+                (
+                    format!("X-Header-{i:02}").into_bytes(),
+                    format!("value-{i:02}-payload").into_bytes(),
+                )
+            })
+            .collect();
+
+        // Append after a non-empty prefix to verify `base > 0` in-place framing.
+        out_lower.clear();
+        out_lower.extend_from_slice(b"PRE");
+        let ptr_before = out_lower.as_ptr();
+        let cap_before = out_lower.capacity();
+        encode_response_lower(
+            200,
+            lower_pairs
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .chain([(&b"connection"[..], &b"keep-alive"[..])]),
+            &mut out_lower,
+        );
+        assert_eq!(
+            out_lower.as_ptr(),
+            ptr_before,
+            "pre-sized buffer reallocated"
+        );
+        assert_eq!(out_lower.capacity(), cap_before);
+        assert_eq!(&out_lower[..3], b"PRE");
+
+        out_mixed.clear();
+        encode_response(
+            200,
+            mixed_pairs
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .chain([
+                    (&b"Connection"[..], &b"close"[..]),
+                    (&b"Transfer-Encoding"[..], &b"chunked"[..]),
+                ]),
+            &mut out_mixed,
+        );
+
+        reference_section.clear();
+        reference_frame.clear();
+        qpack::encode(
+            std::iter::once((&b":status"[..], &b"200"[..])).chain(
+                lower_pairs
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            ),
+            &mut reference_section,
+        );
+        frame::write_headers(&mut reference_frame, &reference_section);
+
+        assert_eq!(&out_lower[3..], reference_frame.as_slice(), "count={count}");
+        assert_eq!(out_mixed, reference_frame, "mixed count={count}");
+
+        let mut reader = FrameReader::default();
+        reader.push(&out_lower[3..]);
+        let Some(Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        }) = reader.next(1 << 20, H3Error::new(0, "")).unwrap()
+        else {
+            panic!("expected HEADERS frame");
+        };
+        let mut decoded = FieldList::default();
+        qpack::decode(&payload, 1 << 20, &mut decoded).unwrap();
+        let expected: Vec<(&[u8], &[u8])> = std::iter::once((&b":status"[..], &b"200"[..]))
+            .chain(
+                lower_pairs
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            )
+            .collect();
+        assert_eq!(decoded.iter().collect::<Vec<_>>(), expected);
+    }
+
+    // Exercise the 4-byte varint length branch (section_len >= 16_384).
+    let huge_val = vec![b'z'; 20_000];
+    out_lower.clear();
+    encode_response_lower(200, [(&b"x-huge"[..], huge_val.as_slice())], &mut out_lower);
+    reference_section.clear();
+    reference_frame.clear();
+    qpack::encode(
+        [
+            (&b":status"[..], &b"200"[..]),
+            (&b"x-huge"[..], huge_val.as_slice()),
+        ],
+        &mut reference_section,
+    );
+    assert!(reference_section.len() >= 16_384);
+    frame::write_headers(&mut reference_frame, &reference_section);
+    assert_eq!(out_lower, reference_frame);
+}
+
+#[test]
+fn encode_trailers_lower_matches_encode_trailers_and_drops_connection_fields() {
+    let mut out_lower = Vec::with_capacity(4096);
+    let ptr_before = out_lower.as_ptr();
+    let cap_before = out_lower.capacity();
+
+    encode_trailers_lower(
+        [
+            (&b"grpc-status"[..], &b"0"[..]),
+            (&b"grpc-message"[..], &b"ok"[..]),
+            (&b"connection"[..], &b"close"[..]),
+            (&b"upgrade"[..], &b"h2c"[..]),
+        ],
+        &mut out_lower,
+    );
+    assert_eq!(out_lower.as_ptr(), ptr_before);
+    assert_eq!(out_lower.capacity(), cap_before);
+
+    let mut out_mixed = Vec::new();
+    encode_trailers(
+        [
+            (&b"Grpc-Status"[..], &b"0"[..]),
+            (&b"Grpc-Message"[..], &b"ok"[..]),
+            (&b"Keep-Alive"[..], &b"timeout=5"[..]),
+            (&b"Proxy-Connection"[..], &b"keep-alive"[..]),
+        ],
+        &mut out_mixed,
+    );
+    assert_eq!(out_lower, out_mixed);
+
+    let mut reader = FrameReader::default();
+    reader.push(&out_lower);
+    let Some(Item::Frame {
+        ty: kind::HEADERS,
+        payload,
+    }) = reader.next(4096, H3Error::new(0, "")).unwrap()
+    else {
+        panic!("expected trailing HEADERS");
+    };
+    let mut decoded = FieldList::default();
+    qpack::decode(&payload, 4096, &mut decoded).unwrap();
+    assert_eq!(
+        decoded.iter().collect::<Vec<_>>(),
+        [
+            (&b"grpc-status"[..], &b"0"[..]),
+            (&b"grpc-message"[..], &b"ok"[..]),
+        ]
+    );
+}
+
+#[test]
+fn data_header_bytes_and_status_formatting_cover_all_tiers() {
+    for (len, expected_hdr_len) in [
+        (0usize, 2),
+        (1, 2),
+        (63, 2),
+        (64, 3),
+        (16_383, 3),
+        (16_384, 5),
+        (1_073_741_823, 5),
+        (1_073_741_824, 9),
+    ] {
+        let mut stack = [0u8; 9];
+        let hdr = data_header_bytes(len, &mut stack);
+        assert_eq!(hdr.len(), expected_hdr_len, "len={len}");
+        let mut ref_out = Vec::new();
+        frame::write_header(&mut ref_out, kind::DATA, len);
+        assert_eq!(hdr, ref_out.as_slice(), "len={len}");
+    }
+
+    for status in [
+        0u16, 1, 99, 100, 200, 204, 304, 404, 431, 500, 999, 1000, 65535,
+    ] {
+        let mut buf = [0u8; 5];
+        assert_eq!(
+            format_status(status, &mut buf),
+            status.to_string().as_bytes()
+        );
+    }
+}

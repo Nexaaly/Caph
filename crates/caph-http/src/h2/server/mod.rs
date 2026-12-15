@@ -117,9 +117,17 @@ enum Phase {
 enum End {
     /// END_STREAM on the last DATA frame.
     Plain,
-    /// A trailer section with END_STREAM. Kept as fields and encoded only
-    /// when written: HPACK state follows the order blocks go on the wire.
-    Trailers(Vec<(Vec<u8>, Vec<u8>)>),
+    /// A trailer section with END_STREAM. Kept as packed fields and encoded
+    /// only when written: HPACK state follows the order blocks go on the wire.
+    Trailers(FieldList),
+}
+
+/// Queued response body bytes starting at `start` within `data`, allowing
+/// callers to reserve leading framing headroom without copying the payload.
+#[derive(Debug)]
+struct PendingChunk {
+    data: Vec<u8>,
+    start: usize,
 }
 
 #[derive(Debug)]
@@ -140,8 +148,8 @@ struct Stream {
     unreleased: usize,
     content_length: Option<u64>,
     received: u64,
-    pending: VecDeque<Vec<u8>>,
-    /// Bytes of `pending[0]` already sent.
+    pending: VecDeque<PendingChunk>,
+    /// Bytes of `pending[0]` past its `start` already sent.
     offset: usize,
     end: Option<End>,
     scheduled: bool,
@@ -183,6 +191,8 @@ pub struct Connection {
     config: Config,
     phase: Phase,
     out: Vec<u8>,
+    /// Read cursor into `out` for amortized partial socket writes.
+    out_offset: usize,
     decoder: Decoder,
     encoder: Encoder,
     fields: FieldList,
@@ -240,6 +250,7 @@ impl Connection {
             config,
             phase: Phase::Preface,
             out,
+            out_offset: 0,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
             fields: FieldList::default(),
@@ -275,9 +286,41 @@ impl Connection {
         &self.trace
     }
 
-    /// Bytes to write to the socket; the driver drains what it wrote.
+    fn pending_output_len(&self) -> usize {
+        self.out.len() - self.out_offset
+    }
+
+    /// Bytes to write to the socket; compacts any cursor-consumed prefix first
+    /// so direct callers always observe unwritten bytes from index 0.
     pub fn output(&mut self) -> &mut Vec<u8> {
+        if self.out_offset > 0 {
+            self.out.copy_within(self.out_offset.., 0);
+            self.out.truncate(self.out.len() - self.out_offset);
+            self.out_offset = 0;
+        }
         &mut self.out
+    }
+
+    /// Unwritten bytes queued for the socket. Pair with
+    /// [`Connection::advance_output`] to consume partial writes without
+    /// shifting the remaining buffer on every call.
+    pub fn output_slice(&self) -> &[u8] {
+        &self.out[self.out_offset..]
+    }
+
+    /// Marks `n` bytes of [`Connection::output_slice`] as written.
+    pub fn advance_output(&mut self, n: usize) {
+        self.out_offset = self.out_offset.saturating_add(n).min(self.out.len());
+        if self.out_offset == self.out.len() {
+            self.out.clear();
+            self.out_offset = 0;
+        } else if self.out_offset >= OUTPUT_HIGH_WATER / 2
+            || (self.out_offset >= 64 * 1024 && self.out_offset >= self.out.len() / 2)
+        {
+            self.out.copy_within(self.out_offset.., 0);
+            self.out.truncate(self.out.len() - self.out_offset);
+            self.out_offset = 0;
+        }
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -287,7 +330,7 @@ impl Connection {
     /// Whether the driver should read more input now: not after a
     /// connection error, and not while the peer is not reading our output.
     pub fn wants_read(&self) -> bool {
-        self.phase != Phase::Failed && self.out.len() < OUTPUT_HIGH_WATER
+        self.phase != Phase::Failed && self.pending_output_len() < OUTPUT_HIGH_WATER
     }
 
     /// The connection has nothing left to do once the output is written.
@@ -409,6 +452,7 @@ impl Connection {
                 stream.recv_open = false;
                 stream.send_open = false;
                 stream.pending.clear();
+                stream.offset = 0;
                 stream.end = None;
                 if was_open && !stream.app_done {
                     self.events.push_back(Event::Reset { stream: id, code });

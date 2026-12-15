@@ -175,19 +175,18 @@ impl<S: Stream> Driver<S> {
 
             // Write everything we can; a peer that stopped reading makes us
             // stop reading too (`wants_read`).
-            let out = self.conn.output();
             let mut wrote = false;
-            while !out.is_empty() {
-                match Pin::new(&mut self.io).poll_write(cx, out) {
+            while !self.conn.output_slice().is_empty() {
+                match Pin::new(&mut self.io).poll_write(cx, self.conn.output_slice()) {
                     Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(()),
                     Poll::Ready(Ok(n)) => {
-                        out.drain(..n);
+                        self.conn.advance_output(n);
                         wrote = true;
                     }
                     Poll::Pending => break,
                 }
             }
-            let out_empty = out.is_empty();
+            let out_empty = self.conn.output_slice().is_empty();
             let mut flush_pending = false;
             if out_empty {
                 match Pin::new(&mut self.io).poll_flush(cx) {
@@ -340,35 +339,31 @@ impl<S: Stream> Driver<S> {
                 status,
                 fields,
                 end,
-            } => {
-                let fields = fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice()));
-                (
-                    stream,
-                    self.conn.send_response(id(stream), status, fields, end),
-                )
-            }
+            } => (
+                stream,
+                self.conn
+                    .send_response(id(stream), status, fields.iter(), end),
+            ),
             Command::Interim {
                 stream,
                 status,
                 fields,
-            } => {
-                let fields = fields.iter().map(|(n, v)| (n.as_slice(), v.as_slice()));
-                (
-                    stream,
-                    self.conn.send_response(id(stream), status, fields, false),
-                )
-            }
+            } => (
+                stream,
+                self.conn
+                    .send_response(id(stream), status, fields.iter(), false),
+            ),
             Command::Data { stream, data } => {
                 let len = data.len();
-                let accepted = self.conn.queue_data(id(stream), data);
+                let (buf, start) = data.into_parts();
+                let accepted = self.conn.queue_data_at(id(stream), buf, start);
                 if !accepted && let Some(shared) = self.streams.get(&id(stream)) {
                     shared.queued.fetch_sub(len, Ordering::AcqRel);
                 }
                 (stream, accepted)
             }
             Command::End { stream, trailers } => {
-                let fields = trailers.iter().map(|(n, v)| (n.as_slice(), v.as_slice()));
-                (stream, self.conn.queue_end(id(stream), fields))
+                (stream, self.conn.queue_end(id(stream), trailers.iter()))
             }
             Command::Release { stream, bytes } => {
                 self.conn.release(id(stream), bytes);
@@ -844,6 +839,60 @@ mod tests {
                 "pre-reset stream must skip handler execution altogether"
             );
             assert!(saw_done, "dropping MuxStream must still release its slot");
+        });
+    }
+
+    #[test]
+    fn partial_socket_writes_deliver_headroom_payloads_intact() {
+        block_on(async {
+            // 50 KiB fits inside the default 65,535-byte H2 window while
+            // spanning multiple DATA frames and dozens of partial socket writes.
+            let body_len = 50 * 1024;
+            let server = test_server(2000, body_len);
+            let (io, peer) = mock_stream(Some(512));
+            let info = ConnInfo::new(
+                "127.0.0.1:12348".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            frame::settings(&mut init, &[]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+            peer.close_input();
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+            let feeder = peer.clone();
+            let trickle = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    feeder.set_write_budget(Some(512));
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), driver)
+                .await
+                .expect("driver completes under small partial socket writes")
+                .unwrap();
+            trickle.abort();
+
+            let frames = parse_frames(&peer.written());
+            let mut body = Vec::new();
+            let mut saw_end = false;
+            for (kind, flags, stream, payload) in &frames {
+                if *kind == frame::DATA && *stream == 1 {
+                    body.extend_from_slice(payload);
+                    if (*flags & frame::END_STREAM) != 0 {
+                        saw_end = true;
+                    }
+                }
+            }
+            assert_eq!(body.len(), body_len);
+            assert!(body.iter().all(|&b| b == b'x'));
+            assert!(saw_end);
         });
     }
 }

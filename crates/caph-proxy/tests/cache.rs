@@ -3,10 +3,14 @@
 //! behaviour it pins.
 
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    io::{Read, Write},
     net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     time::Duration,
 };
@@ -16,11 +20,65 @@ use caph_http::{
     h1::{Decoder, Limits, RequestHead, Step},
     io::{read_buf, write_all},
 };
-use caph_proxy::{Shared, accept_loop};
+use caph_proxy::{Shared, accept_loop, serve_connection};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::watch,
 };
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counted;
+
+fn record_allocation() {
+    let _ = COUNTING.try_with(|enabled| {
+        if enabled.get() {
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        }
+    });
+}
+
+// SAFETY: pointers and layouts are forwarded unchanged to `System`; the
+// counters live in const-initialized thread-local cells and do not allocate.
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc`'s contract.
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            record_allocation();
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            record_allocation();
+        }
+        p
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: caller upholds `GlobalAlloc::realloc`'s contract.
+        let p = unsafe { System.realloc(p, layout, size) };
+        if !p.is_null() {
+            record_allocation();
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: `p` came from `System` with matching `layout`.
+        unsafe { System.dealloc(p, layout) };
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counted = Counted;
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_multi_thread()
@@ -894,5 +952,527 @@ fn reload_retains_cache_without_suppressing_in_flight_post_invalidation() {
         );
         assert_eq!(gets.load(Ordering::SeqCst), 2);
         let _ = stop.send(true);
+    });
+}
+
+fn read_n_responses(stream: &mut std::net::TcpStream, count: usize, status_line: &[u8]) {
+    let mut buf = [0u8; 8192];
+    let mut received = Vec::new();
+    let mut seen_heads = 0usize;
+    let mut seen_ends = 0usize;
+    while seen_ends < count {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "premature close after {seen_ends}/{count}");
+        let from = received.len();
+        received.extend_from_slice(&buf[..n]);
+        seen_heads += received[from.saturating_sub(status_line.len() - 1)..]
+            .windows(status_line.len())
+            .filter(|w| *w == status_line)
+            .count();
+        let end_marker: &[u8] = if status_line == b"HTTP/1.1 304" {
+            b"\r\n\r\n"
+        } else {
+            b"\r\n\r\nok"
+        };
+        seen_ends += received[from.saturating_sub(end_marker.len() - 1)..]
+            .windows(end_marker.len())
+            .filter(|w| *w == end_marker)
+            .count();
+    }
+    assert_eq!(seen_heads, count);
+}
+
+fn build_request_with_headers(total_headers: usize, lang: &str, inm: Option<&str>) -> Vec<u8> {
+    let mut out = String::from("GET /fast HTTP/1.1\r\nHost: app.test:8080\r\n");
+    out.push_str(&format!("Accept-Language: {lang}\r\n"));
+    let mut used = 2usize;
+    if let Some(etag) = inm {
+        out.push_str(&format!("If-None-Match: {etag}\r\n"));
+        used += 1;
+    }
+    for i in used..total_headers {
+        out.push_str(&format!("X-H-{i}: val-{i}\r\n"));
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+fn measure_cached_burst(
+    request: Vec<u8>,
+    expected_status: &'static [u8],
+    shared: Arc<Shared>,
+) -> usize {
+    // 8 pipelined 64-header requests (~9.6 KiB) stay under RecvBuf's 16 KiB
+    // pooled capacity, so RecvBuf recycles cleanly between rounds.
+    const BATCH: usize = 8;
+    const ROUNDS: usize = 32;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let srv_shared = Arc::clone(&shared);
+        let conn = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            serve_connection(srv_shared, stream, peer, 8080, false, None).await;
+        });
+
+        let (warmed_tx, warmed_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (start_tx, start_rx) = mpsc::sync_channel(0);
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(proxy_addr).unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let batch_req = request.repeat(BATCH);
+            for _ in 0..4 {
+                stream.write_all(&batch_req).unwrap();
+                read_n_responses(&mut stream, BATCH, expected_status);
+            }
+            warmed_tx.send(()).unwrap();
+            start_rx.recv().unwrap();
+            for _ in 0..ROUNDS {
+                stream.write_all(&batch_req).unwrap();
+                read_n_responses(&mut stream, BATCH, expected_status);
+            }
+            done_tx.send(()).unwrap();
+            start_rx.recv().unwrap();
+        });
+
+        warmed_rx.await.unwrap();
+        ALLOCATIONS.with(|c| c.set(0));
+        COUNTING.with(|e| e.set(true));
+        start_tx.send(()).unwrap();
+        done_rx.await.unwrap();
+        COUNTING.with(|e| e.set(false));
+        let allocs = ALLOCATIONS.with(Cell::get);
+        start_tx.send(()).unwrap();
+        client.join().unwrap();
+        let _ = conn.await;
+        allocs
+    })
+}
+
+#[test]
+fn proxy_cache_hit_fast_path_scales_flat_from_4_to_64_headers_vary_and_304() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (up, shared) = runtime.block_on(async {
+        let up = upstream(Arc::new(|head: &str| {
+            let etag = if head.to_ascii_lowercase().contains("accept-language: fr") {
+                "\"v-fr\""
+            } else {
+                "\"v-en\""
+            };
+            (
+                Duration::ZERO,
+                response(
+                    &format!(
+                        "Cache-Control: max-age=60\r\nVary: Accept-Language\r\nETag: {etag}\r\n"
+                    ),
+                    "ok",
+                ),
+            )
+        }))
+        .await;
+        let caphfile = format!(
+            "http://app.test:8080 {{\n  cache\n  proxy 127.0.0.1:{}\n}}\n",
+            up.addr.port()
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        std::mem::forget(stop);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            listener,
+            8080,
+            false,
+            stopped,
+        ));
+        // Prime both Vary variants once.
+        assert_eq!(
+            send(addr, "GET", "/fast", "Accept-Language: en\r\n")
+                .await
+                .body,
+            b"ok"
+        );
+        assert_eq!(
+            send(addr, "GET", "/fast", "Accept-Language: fr\r\n")
+                .await
+                .body,
+            b"ok"
+        );
+        assert_eq!(up.count(), 2);
+        (up, shared)
+    });
+
+    let alloc_4 = measure_cached_burst(
+        build_request_with_headers(4, "en", None),
+        b"HTTP/1.1 200",
+        Arc::clone(&shared),
+    );
+    let alloc_64 = measure_cached_burst(
+        build_request_with_headers(64, "en", None),
+        b"HTTP/1.1 200",
+        Arc::clone(&shared),
+    );
+    let alloc_304_64 = measure_cached_burst(
+        build_request_with_headers(64, "fr", Some("\"v-fr\"")),
+        b"HTTP/1.1 304",
+        Arc::clone(&shared),
+    );
+    assert_eq!(up.count(), 2, "all measured bursts must hit cache");
+    eprintln!(
+        "cache-hit-cost (256 reqs): 4-hdr={alloc_4}, 64-hdr={alloc_64}, 64-hdr-304={alloc_304_64}"
+    );
+    // Any per-request header-list allocation or header-count-dependent copy in
+    // `cache::proxy` would grow significantly across 4 vs 64 headers.
+    assert!(
+        alloc_64 <= alloc_4 + 16,
+        "64-header cache hits added per-request allocations: 64-hdr={alloc_64} vs 4-hdr={alloc_4}"
+    );
+    assert!(
+        alloc_304_64 <= alloc_4 + 16,
+        "64-header Vary+304 cache hits added per-request allocations: 304={alloc_304_64} vs 4-hdr={alloc_4}"
+    );
+}
+
+#[test]
+fn compressed_cache_derivatives_reuse_gate_headers_validators_and_invalidation() {
+    block_on(async {
+        let text: &'static str = "compressible cached derivative text. ".repeat(120).leak();
+        let up = upstream(Arc::new(move |head: &str| {
+            if head.starts_with("POST ") {
+                return (Duration::ZERO, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec());
+            }
+            let fields = if head.starts_with("GET /no-transform") {
+                "Cache-Control: max-age=60\r\nCache-Control: no-transform\r\nContent-Type: text/plain\r\nETag: \"nt1\"\r\n"
+            } else if head.starts_with("GET /img.png") {
+                "Cache-Control: max-age=60\r\nContent-Type: image/png\r\nETag: \"img1\"\r\n"
+            } else if head.starts_with("GET /weak") {
+                "Cache-Control: max-age=60\r\nContent-Type: text/plain\r\nETag: W/\"w1\"\r\n"
+            } else if head.starts_with("GET /hot") {
+                "Cache-Control: max-age=60\r\nContent-Type: text/plain\r\nETag: \"v1\"\r\nVary: Origin\r\n"
+            } else {
+                "Cache-Control: max-age=60\r\nContent-Type: text/plain\r\n"
+            };
+            (Duration::ZERO, response(fields, text))
+        }))
+        .await;
+        let (addr, shared, _) = proxy(&up, "  encode zstd br gzip deflate\n  cache").await;
+        let cache = shared.caches.all()[0].2.clone();
+
+        // 1. One-hit entries must not store compressed derivatives.
+        for i in 0..4 {
+            let path = format!("/once-{i}");
+            assert_eq!(get(addr, &path).await.body, text.as_bytes());
+            let once = send(addr, "GET", &path, "Accept-Encoding: gzip\r\n").await;
+            assert_eq!(once.status, 200);
+            assert_eq!(once.header("content-encoding").as_deref(), Some("gzip"));
+            assert_eq!(
+                once.header("transfer-encoding").as_deref(),
+                Some("chunked"),
+                "first compressed hit streams without storing derivative"
+            );
+        }
+        assert_eq!(
+            cache.encoded_bytes(),
+            0,
+            "one-hit cache workloads must waste zero extra RAM"
+        );
+
+        // 2. Repeated compressible hits promote on the 2nd hit and serve cached
+        // derivative bytes identical to Hit 1 (RFC 9110 §8.8.1 strong ETag)
+        // with exact Content-Length on 2nd and later hits.
+        let up_before_hot = up.count();
+        let plain = send(addr, "GET", "/hot", "Origin: https://site.test\r\n").await;
+        assert_eq!(plain.body, text.as_bytes());
+        assert_eq!(plain.header("etag").as_deref(), Some("\"v1\""));
+        assert_eq!(up.count(), up_before_hot + 1);
+
+        let gz1 = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: gzip\r\n",
+        )
+        .await;
+        assert_eq!(gz1.status, 200);
+        assert_eq!(gz1.header("content-encoding").as_deref(), Some("gzip"));
+        assert_eq!(gz1.header("etag").as_deref(), Some("\"v1-gzip\""));
+        assert_eq!(
+            gz1.header("vary").as_deref(),
+            Some("Origin, Accept-Encoding")
+        );
+        assert_eq!(gz1.header("transfer-encoding").as_deref(), Some("chunked"));
+        assert!(gz1.body.starts_with(&[0x1f, 0x8b]));
+        assert!(gz1.body.len() < text.len() / 4);
+        assert_eq!(cache.encoded_bytes(), 0);
+
+        let gz2 = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: gzip\r\n",
+        )
+        .await;
+        assert_eq!(gz2.status, 200);
+        assert_eq!(gz2.header("content-encoding").as_deref(), Some("gzip"));
+        assert_eq!(gz2.header("etag").as_deref(), Some("\"v1-gzip\""));
+        assert_eq!(
+            gz2.header("vary").as_deref(),
+            Some("Origin, Accept-Encoding")
+        );
+        assert!(gz2.header("transfer-encoding").is_none());
+        assert_eq!(
+            gz2.header("content-length"),
+            Some(gz2.body.len().to_string())
+        );
+        assert_eq!(
+            gz1.body, gz2.body,
+            "gzip Hit 1 and promoted Hit 2 must match byte-for-byte under the same strong ETag"
+        );
+        assert_eq!(cache.encoded_bytes(), gz2.body.len());
+
+        // Subsequent gzip hits serve the stored derivative without touching upstream.
+        for _ in 0..3 {
+            let gzn = send(
+                addr,
+                "GET",
+                "/hot",
+                "Origin: https://site.test\r\nAccept-Encoding: gzip\r\n",
+            )
+            .await;
+            assert_eq!(gzn.status, 200);
+            assert_eq!(gzn.body, gz2.body);
+            assert_eq!(
+                gzn.header("content-length"),
+                Some(gz2.body.len().to_string())
+            );
+            assert!(gzn.cache_status().starts_with("Caph; hit"));
+        }
+
+        // Second and third codings (zstd and br) promote independently and match
+        // Hit 1 byte-for-byte under the same strong ETag.
+        let z1 = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: zstd\r\n",
+        )
+        .await;
+        assert_eq!(z1.header("content-encoding").as_deref(), Some("zstd"));
+        assert_eq!(z1.header("etag").as_deref(), Some("\"v1-zstd\""));
+        assert!(z1.body.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+        assert_eq!(cache.encoded_bytes(), gz2.body.len());
+
+        let z2 = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: zstd\r\n",
+        )
+        .await;
+        assert_eq!(z2.header("content-encoding").as_deref(), Some("zstd"));
+        assert_eq!(z2.header("etag").as_deref(), Some("\"v1-zstd\""));
+        assert_eq!(
+            z1.body, z2.body,
+            "zstd Hit 1 and promoted Hit 2 must match byte-for-byte under the same strong ETag"
+        );
+        assert_eq!(z2.header("content-length"), Some(z2.body.len().to_string()));
+        assert_eq!(cache.encoded_bytes(), gz2.body.len() + z2.body.len());
+
+        let br1 = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: br\r\n",
+        )
+        .await;
+        assert_eq!(br1.header("content-encoding").as_deref(), Some("br"));
+        assert_eq!(br1.header("etag").as_deref(), Some("\"v1-br\""));
+        let br2 = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: br\r\n",
+        )
+        .await;
+        assert_eq!(br2.header("content-encoding").as_deref(), Some("br"));
+        assert_eq!(br2.header("etag").as_deref(), Some("\"v1-br\""));
+        assert_eq!(
+            br1.body, br2.body,
+            "br Hit 1 and promoted Hit 2 must match byte-for-byte under the same strong ETag"
+        );
+        assert_eq!(
+            br2.header("content-length"),
+            Some(br2.body.len().to_string())
+        );
+        let hot_encoded_total = gz2.body.len() + z2.body.len() + br2.body.len();
+        assert_eq!(cache.encoded_bytes(), hot_encoded_total);
+
+        // Plain GET still serves authoritative uncompressed body & plain ETag.
+        let plain2 = send(addr, "GET", "/hot", "Origin: https://site.test\r\n").await;
+        assert_eq!(plain2.body, text.as_bytes());
+        assert!(plain2.header("content-encoding").is_none());
+        assert_eq!(plain2.header("etag").as_deref(), Some("\"v1\""));
+
+        // HEAD stays uncompressed with uncompressed Content-Length and empty body.
+        let head_reply = send(
+            addr,
+            "HEAD",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: gzip\r\n",
+        )
+        .await;
+        assert_eq!(head_reply.status, 200);
+        assert!(head_reply.header("content-encoding").is_none());
+        assert_eq!(
+            head_reply.header("content-length"),
+            Some(text.len().to_string())
+        );
+        assert!(head_reply.body.is_empty());
+
+        // 304 with matching encoded ETag returns 304 + encoded ETag + Vary.
+        let not_mod = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"v1-gzip\"\r\n",
+        )
+        .await;
+        assert_eq!(not_mod.status, 304);
+        assert!(not_mod.body.is_empty());
+        assert_eq!(not_mod.header("etag").as_deref(), Some("\"v1-gzip\""));
+        assert_eq!(
+            not_mod.header("vary").as_deref(),
+            Some("Origin, Accept-Encoding")
+        );
+        assert!(not_mod.header("content-encoding").is_none());
+        assert!(not_mod.header("content-length").is_none());
+        assert_eq!(up.count(), up_before_hot + 1);
+
+        // RFC 9110 §§13.1.2/15.4.5: client holding identity `"v1"` that asks for
+        // gzip must NOT receive a 304 carrying `"v1-gzip"` it never held.
+        let mismatch_identity = send(
+            addr,
+            "GET",
+            "/hot",
+            "Origin: https://site.test\r\nAccept-Encoding: gzip\r\nIf-None-Match: \"v1\"\r\n",
+        )
+        .await;
+        assert_eq!(mismatch_identity.status, 200);
+        assert_eq!(
+            mismatch_identity.header("content-encoding").as_deref(),
+            Some("gzip")
+        );
+        assert_eq!(
+            mismatch_identity.header("etag").as_deref(),
+            Some("\"v1-gzip\"")
+        );
+        assert_eq!(mismatch_identity.body, gz2.body);
+
+        // 3. Weak ETag remains unchanged on compressed 200 and 304 hits.
+        assert_eq!(get(addr, "/weak").await.body, text.as_bytes());
+        for _ in 0..2 {
+            let w = send(addr, "GET", "/weak", "Accept-Encoding: br\r\n").await;
+            assert_eq!(w.status, 200);
+            assert_eq!(w.header("content-encoding").as_deref(), Some("br"));
+            assert_eq!(w.header("etag").as_deref(), Some("W/\"w1\""));
+        }
+        let w304 = send(
+            addr,
+            "GET",
+            "/weak",
+            "Accept-Encoding: br\r\nIf-None-Match: W/\"w1\"\r\n",
+        )
+        .await;
+        assert_eq!(w304.status, 304);
+        assert_eq!(w304.header("etag").as_deref(), Some("W/\"w1\""));
+        assert_eq!(w304.header("vary").as_deref(), Some("Accept-Encoding"));
+        assert!(w304.body.is_empty());
+
+        // 4. Multi-line `Cache-Control: no-transform` and incompressible entries
+        // bypass compression, never store derivatives, and reject bogus `-gzip`
+        // If-None-Match validators (returning 200 instead of 304).
+        let before_nt = cache.encoded_bytes();
+        assert_eq!(get(addr, "/no-transform").await.body, text.as_bytes());
+        for _ in 0..4 {
+            let nt = send(addr, "GET", "/no-transform", "Accept-Encoding: gzip\r\n").await;
+            assert_eq!(nt.status, 200);
+            assert!(nt.header("content-encoding").is_none());
+            assert_eq!(nt.body, text.as_bytes());
+            assert_eq!(nt.header("etag").as_deref(), Some("\"nt1\""));
+        }
+        let nt_bogus_inm = send(
+            addr,
+            "GET",
+            "/no-transform",
+            "Accept-Encoding: gzip\r\nIf-None-Match: \"nt1-gzip\"\r\n",
+        )
+        .await;
+        assert_eq!(nt_bogus_inm.status, 200);
+        assert!(nt_bogus_inm.header("content-encoding").is_none());
+        assert_eq!(nt_bogus_inm.header("etag").as_deref(), Some("\"nt1\""));
+        assert_eq!(nt_bogus_inm.body, text.as_bytes());
+
+        let nt_plain_304 = send(
+            addr,
+            "GET",
+            "/no-transform",
+            "Accept-Encoding: gzip\r\nIf-None-Match: \"nt1\"\r\n",
+        )
+        .await;
+        assert_eq!(nt_plain_304.status, 304);
+        assert_eq!(nt_plain_304.header("etag").as_deref(), Some("\"nt1\""));
+
+        assert_eq!(get(addr, "/img.png").await.body, text.as_bytes());
+        let img_bogus_inm = send(
+            addr,
+            "GET",
+            "/img.png",
+            "Accept-Encoding: gzip\r\nIf-None-Match: \"img1-gzip\"\r\n",
+        )
+        .await;
+        assert_eq!(img_bogus_inm.status, 200);
+        assert!(img_bogus_inm.header("content-encoding").is_none());
+        assert_eq!(img_bogus_inm.header("etag").as_deref(), Some("\"img1\""));
+        assert_eq!(img_bogus_inm.body, text.as_bytes());
+
+        let img_plain_304 = send(
+            addr,
+            "GET",
+            "/img.png",
+            "Accept-Encoding: gzip\r\nIf-None-Match: \"img1\"\r\n",
+        )
+        .await;
+        assert_eq!(img_plain_304.status, 304);
+        assert_eq!(img_plain_304.header("etag").as_deref(), Some("\"img1\""));
+        assert_eq!(
+            cache.encoded_bytes(),
+            before_nt,
+            "no-transform and incompressible entries must never store compressed derivatives"
+        );
+
+        // 5. Unsafe-method invalidation clears `/hot`'s cached derivatives cleanly.
+        let before_post = cache.encoded_bytes();
+        let post = send(addr, "POST", "/hot", "").await;
+        assert_eq!(post.status, 204);
+        assert_eq!(
+            cache.encoded_bytes(),
+            before_post - hot_encoded_total,
+            "invalidation must refund compressed derivative bytes"
+        );
     });
 }

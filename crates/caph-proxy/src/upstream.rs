@@ -36,6 +36,9 @@ use crate::{
 const MAX_IDLE: usize = 256;
 /// How often host-name upstreams are re-resolved.
 const DNS_REFRESH: Duration = Duration::from_secs(30);
+/// Per-upstream bound on background DNS resolution so unreachable resolvers
+/// cannot starve the supervisor heartbeat.
+const DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub struct Registry {
@@ -47,12 +50,21 @@ impl Registry {
     /// settings new connections use (a reloaded CA file takes effect);
     /// pooled connections were verified when they were opened.
     pub fn get(&self, addr: &UpstreamAddr, tls: Option<Arc<TlsTarget>>) -> Arc<Upstream> {
-        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        let upstream = Arc::clone(
-            map.entry(addr.clone())
-                .or_insert_with(|| Arc::new(Upstream::new(addr.clone()))),
-        );
-        *upstream.tls.write().unwrap_or_else(|p| p.into_inner()) = tls;
+        let mut created = false;
+        let upstream = {
+            let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+            let upstream = Arc::clone(map.entry(addr.clone()).or_insert_with(|| {
+                created = true;
+                Arc::new(Upstream::new(addr.clone()))
+            }));
+            *upstream.tls.write().unwrap_or_else(|p| p.into_inner()) = tls;
+            upstream
+        };
+        if created && upstream.dynamic {
+            // Resolve outside `Registry::map` so slow DNS never blocks other
+            // callers reading the registry.
+            upstream.resolve();
+        }
         upstream
     }
 
@@ -90,9 +102,51 @@ impl Registry {
                 last_dns = Instant::now();
                 for upstream in upstreams.into_iter().filter(|u| u.dynamic) {
                     beat.beat();
-                    let _ = tokio::task::spawn_blocking(move || upstream.resolve()).await;
+                    let host = upstream.addr.host.clone();
+                    let port = upstream.addr.port;
+                    refresh_bounded(&upstream, DNS_RESOLVE_TIMEOUT, move || {
+                        lookup_addrs(&host, port)
+                    })
+                    .await;
+                    beat.beat();
                 }
             }
+        }
+    }
+}
+
+fn lookup_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+/// Runs a blocking DNS lookup with a hard timeout and publishes the result into
+/// `upstream` ONLY on the caller side if the lookup finished in time. A slow
+/// timed-out blocking thread holds no reference to `upstream`, so it can never
+/// later overwrite fresher addresses, and `JoinError` is not treated as success.
+async fn refresh_bounded<F>(upstream: &Upstream, limit: Duration, lookup: F) -> bool
+where
+    F: FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(lookup)).await {
+        Ok(Ok(Ok(addrs))) => {
+            upstream.publish_resolved(addrs);
+            true
+        }
+        Ok(Ok(Err(e))) => {
+            caph_obs::warn!("resolving upstream {} failed: {e}", upstream.label);
+            true
+        }
+        Ok(Err(e)) => {
+            caph_obs::warn!("resolving upstream {} task failed: {e}", upstream.label);
+            false
+        }
+        Err(_) => {
+            caph_obs::warn!(
+                "resolving upstream {} timed out after {}s",
+                upstream.label,
+                limit.as_secs()
+            );
+            false
         }
     }
 }
@@ -164,7 +218,7 @@ pub enum ConnectError {
 impl Upstream {
     fn new(addr: UpstreamAddr) -> Upstream {
         let literal = addr.host.parse::<IpAddr>().ok();
-        let upstream = Upstream {
+        Upstream {
             label: Arc::from(addr.label()),
             dynamic: literal.is_none(),
             resolved: RwLock::new(
@@ -181,23 +235,19 @@ impl Upstream {
             label_hash: crate::balance::label_hash(&addr.label()),
             health: Health::default(),
             addr,
-        };
-        if upstream.dynamic {
-            // First resolution happens once, at load, off the request path.
-            upstream.resolve();
         }
-        upstream
+    }
+
+    fn publish_resolved(&self, addrs: Vec<SocketAddr>) {
+        if !addrs.is_empty() {
+            *self.resolved.write().unwrap_or_else(|p| p.into_inner()) = addrs.into();
+        }
     }
 
     /// Blocking DNS lookup; call from startup or `spawn_blocking` only.
     fn resolve(&self) {
-        match (self.addr.host.as_str(), self.addr.port).to_socket_addrs() {
-            Ok(addrs) => {
-                let addrs: Arc<[SocketAddr]> = addrs.collect::<Vec<_>>().into();
-                if !addrs.is_empty() {
-                    *self.resolved.write().unwrap_or_else(|p| p.into_inner()) = addrs;
-                }
-            }
+        match lookup_addrs(&self.addr.host, self.addr.port) {
+            Ok(addrs) => self.publish_resolved(addrs),
             Err(e) => caph_obs::warn!("resolving upstream {} failed: {e}", self.label),
         }
     }
@@ -358,5 +408,69 @@ mod tests {
         assert_eq!(upstream.in_flight(), 1);
         drop(guard);
         assert_eq!(upstream.in_flight(), 0);
+    }
+
+    #[test]
+    fn bounded_resolve_times_out_and_never_overwrites_fresher_addresses() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let upstream = Upstream::new(UpstreamAddr {
+                host: "app.example.test".into(),
+                port: 9000,
+                tls: None,
+                transport: Default::default(),
+            });
+            let stale: SocketAddr = "127.0.0.99:9000".parse().unwrap();
+            let fresh: SocketAddr = "127.0.0.2:9000".parse().unwrap();
+
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let started = Instant::now();
+            let completed = refresh_bounded(&upstream, Duration::from_millis(50), move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                let _ = done_tx.send(());
+                Ok(vec![stale])
+            })
+            .await;
+            assert!(!completed, "stalled lookup must time out");
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "timeout returned promptly: {:?}",
+                started.elapsed()
+            );
+
+            // A newer refresh succeeds with `fresh`, then the slow timed-out
+            // thread finally finishes returning `stale`.
+            assert!(
+                refresh_bounded(&upstream, Duration::from_secs(1), move || Ok(vec![fresh])).await
+            );
+            assert_eq!(upstream.resolved.read().unwrap().as_ref(), &[fresh]);
+
+            let _ = release_tx.send(());
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("slow blocking thread finished");
+            tokio::task::yield_now().await;
+            assert_eq!(
+                upstream.resolved.read().unwrap().as_ref(),
+                &[fresh],
+                "timed-out blocking lookup must never overwrite fresher addresses"
+            );
+
+            // A panicking blocking lookup returns false and leaves addresses intact.
+            let panicked = refresh_bounded(
+                &upstream,
+                Duration::from_secs(1),
+                || -> io::Result<Vec<SocketAddr>> {
+                    panic!("simulated dns thread panic");
+                },
+            )
+            .await;
+            assert!(!panicked, "JoinError must not be treated as success");
+            assert_eq!(upstream.resolved.read().unwrap().as_ref(), &[fresh]);
+        });
     }
 }

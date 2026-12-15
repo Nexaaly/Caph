@@ -22,9 +22,13 @@
 //! renewal-information checks, which are cheap unauthenticated GETs.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -40,6 +44,7 @@ use crate::{
     schedule::RENEW_AT,
     state::{Job, Lookup, State},
     storage::{Storage, Stored},
+    units::{Units, wildcard_key},
 };
 
 pub use crate::state::Readiness;
@@ -80,6 +85,22 @@ pub struct Manager {
     pub challenges: Arc<Challenges>,
     state: Mutex<State>,
     wake: Notify,
+    /// Wakes the DNS-01 readiness probe loop when DNS settings or bases change.
+    dns_wake: Notify,
+    /// Incremented whenever the DNS validation chain settings (zone, ns,
+    /// resolver, or on/off) change so stale readiness verdicts are discarded.
+    dns_gen: AtomicU64,
+    /// Cached HTTPS client keyed by `ca_root` so ARI/ACME requests do not
+    /// re-read and re-parse system roots from disk on every call. Invalidated
+    /// on every `configure()` reload so rotating a CA PEM at the same path
+    /// takes effect immediately.
+    http_cache: Mutex<HttpCache>,
+}
+
+#[derive(Default)]
+struct HttpCache {
+    generation: u64,
+    entry: Option<(Option<PathBuf>, Arc<HttpClient>)>,
 }
 
 /// One certificate unit, for status output.
@@ -126,41 +147,92 @@ impl Manager {
             challenges: Arc::new(Challenges::default()),
             state: Mutex::new(State::default()),
             wake: Notify::new(),
+            dns_wake: Notify::new(),
+            dns_gen: AtomicU64::new(0),
+            http_cache: Mutex::new(HttpCache::default()),
         })
     }
 
     /// Sets the CA settings, DNS-01 settings and the names to manage. Units
     /// new to us, or all units when the CA or storage changed, are loaded
-    /// from disk now.
+    /// from disk outside `self.state` so concurrent DNS queries never block
+    /// behind disk I/O.
     pub fn configure(&self, settings: Settings, names: Vec<String>, dns: Option<DnsSettings>) {
-        let mut state = self.lock();
-        if state.settings.as_ref() != Some(&settings) {
-            state.units.clear();
-            state.renewal_info = Lookup::Unknown;
-            state.caa_identities.clear();
-            state.account = settings
-                .storage
-                .load_account_url(&settings.directory)
-                .unwrap_or_else(|e| {
-                    caph_obs::warn!("acme: ignoring the stored account URL: {e}");
-                    None
-                });
-        }
-        state.dns = dns;
-        let (storage, ca) = (&settings.storage, settings.directory.as_str());
-        state.set_names(names, |key| match storage.load_certificate(ca, key) {
-            Ok(cert) => cert,
-            Err(e) => {
-                caph_obs::warn!("acme: ignoring stored certificate: {e}");
-                None
+        let wanted = planned_unit_keys(&names, dns.as_ref());
+        let mut preloaded_account: Option<Option<String>> = None;
+        let mut preloaded_certs: HashMap<String, Option<Stored>> = HashMap::new();
+        let _settings_changed = loop {
+            let (need_account, missing_keys) = {
+                let state = self.lock();
+                let settings_changed = state.settings.as_ref() != Some(&settings);
+                let need_account = settings_changed && preloaded_account.is_none();
+                let missing_keys: Vec<String> = wanted
+                    .iter()
+                    .filter(|(key, identifiers)| {
+                        !preloaded_certs.contains_key(*key)
+                            && (settings_changed
+                                || state
+                                    .units
+                                    .get(*key)
+                                    .is_none_or(|unit| &unit.identifiers != *identifiers))
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                if !need_account && missing_keys.is_empty() {
+                    let mut state = state;
+                    if settings_changed {
+                        state.units.clear();
+                        state.renewal_info = Lookup::Unknown;
+                        state.caa_identities.clear();
+                        state.account = preloaded_account.take().flatten();
+                    }
+                    let chain_changed = dns_chain_changed(state.dns.as_ref(), dns.as_ref());
+                    state.dns = dns;
+                    if chain_changed {
+                        state.readiness.clear();
+                        self.dns_gen.fetch_add(1, Ordering::AcqRel);
+                    }
+                    state.set_names(names, |key| preloaded_certs.get(key).cloned().flatten());
+                    let bases = state.bases();
+                    state.readiness.retain(|base, _| bases.contains(base));
+                    state.settings = Some(settings);
+                    self.publish(&state);
+                    break settings_changed;
+                }
+                (need_account, missing_keys)
+            };
+            // Disk I/O runs completely outside `self.state`.
+            if need_account {
+                let loaded = settings
+                    .storage
+                    .load_account_url(&settings.directory)
+                    .unwrap_or_else(|e| {
+                        caph_obs::warn!("acme: ignoring the stored account URL: {e}");
+                        None
+                    });
+                preloaded_account = Some(loaded);
             }
-        });
-        let bases = state.bases();
-        state.readiness.retain(|base, _| bases.contains(base));
-        state.settings = Some(settings);
-        self.publish(&state);
-        drop(state);
+            for key in missing_keys {
+                let cert = match settings.storage.load_certificate(&settings.directory, &key) {
+                    Ok(cert) => cert,
+                    Err(e) => {
+                        caph_obs::warn!("acme: ignoring stored certificate: {e}");
+                        None
+                    }
+                };
+                preloaded_certs.insert(key, cert);
+            }
+        };
+        // Always invalidate on reload so rotating a private CA PEM at the same
+        // path takes effect without changing the path string; bumping
+        // `generation` prevents an in-flight build from re-caching an old PEM.
+        {
+            let mut cache = self.http_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.entry = None;
+        }
         self.wake.notify_one();
+        self.dns_wake.notify_one();
     }
 
     /// Issues, renews and checks renewal information forever. Spawn once per
@@ -200,6 +272,27 @@ impl Manager {
     /// Records what the readiness probe found for `base`.
     pub fn set_readiness(&self, base: &str, readiness: Readiness) {
         let mut state = self.lock();
+        self.apply_readiness(&mut state, base, readiness);
+    }
+
+    /// Records a probe verdict only if `DnsSettings` has not changed since
+    /// `generation`, so an in-flight probe from an earlier config cannot
+    /// overwrite a reloaded zone's readiness.
+    pub(crate) fn set_readiness_for(
+        &self,
+        generation: u64,
+        base: &str,
+        readiness: Readiness,
+    ) -> bool {
+        let mut state = self.lock();
+        if self.dns_gen.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        self.apply_readiness(&mut state, base, readiness);
+        true
+    }
+
+    fn apply_readiness(&self, state: &mut State, base: &str, readiness: Readiness) {
         let previous = state.readiness.insert(base.to_owned(), readiness.clone());
         if previous.as_ref() == Some(&readiness) {
             return;
@@ -220,8 +313,25 @@ impl Manager {
             }
             Readiness::Unknown => {}
         }
-        drop(state);
         self.wake.notify_one();
+    }
+
+    pub(crate) fn dns_generation(&self) -> u64 {
+        self.dns_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn dns_wake(&self) -> &Notify {
+        &self.dns_wake
+    }
+
+    pub(crate) fn dns_snapshot(&self) -> (u64, Option<DnsSettings>, Vec<String>) {
+        let state = self.lock();
+        let generation = self.dns_gen.load(Ordering::Acquire);
+        (
+            generation,
+            state.dns.clone(),
+            state.bases().into_iter().collect(),
+        )
     }
 
     /// The bases DNS-01 readiness is wanted for.
@@ -316,7 +426,10 @@ impl Manager {
         settings: &Settings,
         id: &str,
     ) -> Result<Option<RenewalInfo>, AriError> {
-        let http = http_client(settings).map_err(AriError::LongTerm)?;
+        let http = self
+            .http_client(settings)
+            .await
+            .map_err(AriError::LongTerm)?;
         let lookup = self.lock().renewal_info.clone();
         let url = match lookup {
             Lookup::Url(url) => url,
@@ -335,6 +448,28 @@ impl Manager {
         ari::fetch(&http, &url, id).await.map(Some)
     }
 
+    async fn http_client(&self, settings: &Settings) -> Result<Arc<HttpClient>, String> {
+        let key = settings.ca_root.clone();
+        let generation = {
+            let cache = self.http_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((cached_key, client)) = &cache.entry
+                && *cached_key == key
+            {
+                return Ok(Arc::clone(client));
+            }
+            cache.generation
+        };
+        let path = key.clone();
+        let client = tokio::task::spawn_blocking(move || ca_client(path.as_deref()).map(Arc::new))
+            .await
+            .map_err(|e| format!("HTTP client setup task failed: {e}"))??;
+        let mut cache = self.http_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.generation == generation {
+            cache.entry = Some((key, Arc::clone(&client)));
+        }
+        Ok(client)
+    }
+
     /// Remembers what the directory says: renewal information and the CA's
     /// CAA identities.
     fn learn(&self, settings: &Settings, directory: &Directory) {
@@ -347,16 +482,22 @@ impl Manager {
 
     /// Stores a newly learned account URL and says, once, how to lock
     /// issuance for the managed names to this account.
-    fn learn_account(&self, settings: &Settings, url: &str) {
-        let mut state = self.lock();
-        if state.settings.as_ref() != Some(settings) || state.account.as_deref() == Some(url) {
-            return;
-        }
-        state.account = Some(url.to_owned());
-        let caa = state.caa_identities.first().map(|id| caa_value(id, url));
-        drop(state);
-        if let Err(e) = settings.storage.save_account_url(&settings.directory, url) {
-            caph_obs::warn!("acme: cannot store the account URL: {e}");
+    async fn learn_account(&self, settings: &Settings, url: &str) {
+        let caa = {
+            let mut state = self.lock();
+            if state.settings.as_ref() != Some(settings) || state.account.as_deref() == Some(url) {
+                return;
+            }
+            state.account = Some(url.to_owned());
+            state.caa_identities.first().map(|id| caa_value(id, url))
+        };
+        let storage = settings.storage.clone();
+        let ca = settings.directory.clone();
+        let owned_url = url.to_owned();
+        match tokio::task::spawn_blocking(move || storage.save_account_url(&ca, &owned_url)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => caph_obs::warn!("acme: cannot store the account URL: {e}"),
+            Err(e) => caph_obs::warn!("acme: account URL save task failed: {e}"),
         }
         match caa {
             Some(caa) => caph_obs::info!(
@@ -366,21 +507,80 @@ impl Manager {
         }
     }
 
+    fn unit_matches(
+        &self,
+        settings: &Settings,
+        key: &str,
+        identifiers: &[String],
+        method: Method,
+        dns_gen: u64,
+    ) -> bool {
+        let state = self.lock();
+        state.settings.as_ref() == Some(settings)
+            && (method != Method::Dns01 || self.dns_gen.load(Ordering::Acquire) == dns_gen)
+            && state.method(key) == method
+            && state
+                .units
+                .get(key)
+                .is_some_and(|unit| unit.identifiers == identifiers)
+    }
+
     async fn renew(&self, settings: &Settings, key: &str) {
-        let (identifiers, method, current) = {
+        let (identifiers, method, current, dns_gen) = {
             let state = self.lock();
             let Some(unit) = state.units.get(key) else {
                 return;
             };
             let current = unit.plan.cert.as_ref().map(|c| c.info.clone());
-            (unit.identifiers.clone(), state.method(key), current)
+            (
+                unit.identifiers.clone(),
+                state.method(key),
+                current,
+                self.dns_gen.load(Ordering::Acquire),
+            )
         };
         let result = self
-            .renew_once(settings, key, &identifiers, method, current.as_ref())
+            .renew_once(
+                settings,
+                key,
+                &identifiers,
+                method,
+                dns_gen,
+                current.as_ref(),
+            )
             .await;
+        self.apply_renew_result(settings, key, &identifiers, method, dns_gen, result);
+    }
+
+    fn apply_renew_result(
+        &self,
+        settings: &Settings,
+        key: &str,
+        identifiers: &[String],
+        method: Method,
+        dns_gen: u64,
+        result: Result<Option<Stored>, AcmeError>,
+    ) {
         let mut state = self.lock();
         if state.settings.as_ref() != Some(settings) {
             return; // reconfigured meanwhile; the new settings decide
+        }
+        // Validate the job BEFORE mutating readiness or the unit's plan:
+        // marking DNS not-ready can switch an exact name's `state.method(key)`
+        // to HTTP-01, and a stale DNS-01 job from an older `dns_gen` must
+        // neither poison readiness nor apply backoff to a reconfigured unit.
+        if method == Method::Dns01 && self.dns_gen.load(Ordering::Acquire) != dns_gen {
+            return;
+        }
+        if state.method(key) != method {
+            return;
+        }
+        if !state
+            .units
+            .get(key)
+            .is_some_and(|unit| unit.identifiers == identifiers)
+        {
+            return;
         }
         if let Err(AcmeError::Problem(problem)) = &result
             && method == Method::Dns01
@@ -424,15 +624,31 @@ impl Manager {
         unit: &str,
         identifiers: &[String],
         method: Method,
+        dns_gen: u64,
         current: Option<&CertInfo>,
     ) -> Result<Option<Stored>, AcmeError> {
         let storage = &settings.storage;
         let ca = settings.directory.as_str();
-        let Some(_lock) = storage.lock(ca, unit)? else {
-            return Ok(None);
+        let (lock, existing) = {
+            let storage = storage.clone();
+            let ca = ca.to_owned();
+            let unit = unit.to_owned();
+            let locked = tokio::task::spawn_blocking(move || {
+                let Some(lock) = storage.lock(&ca, &unit)? else {
+                    return Ok::<_, String>(None);
+                };
+                let existing = storage.load_certificate(&ca, &unit)?;
+                Ok(Some((lock, existing)))
+            })
+            .await
+            .map_err(|e| format!("certificate lock task failed: {e}"))??;
+            let Some(locked) = locked else {
+                return Ok(None);
+            };
+            locked
         };
         // Another process may have renewed while we waited for the lock.
-        if let Some(stored) = storage.load_certificate(ca, unit)?
+        if let Some(stored) = existing
             && current.is_none_or(|c| {
                 stored.info.serial != c.serial && stored.info.not_after > c.not_after
             })
@@ -448,7 +664,7 @@ impl Manager {
             identifiers.join(", "),
             method.name()
         );
-        let http = http_client(settings)?;
+        let http = self.http_client(settings).await?;
         let key = {
             let storage = storage.clone();
             let ca = ca.to_owned();
@@ -460,7 +676,7 @@ impl Manager {
         self.learn(settings, &session.directory);
         session.account(settings.email.as_deref()).await?;
         if let Some(url) = session.account_url() {
-            self.learn_account(settings, url);
+            self.learn_account(settings, url).await;
         }
         let replaces = current.and_then(ari::cert_id);
         let issued = session
@@ -472,7 +688,24 @@ impl Manager {
                 replaces.as_deref(),
             )
             .await?;
-        storage.save_certificate(ca, unit, &issued.key_pkcs8, &issued.chain_pem)?;
+        if !self.unit_matches(settings, unit, identifiers, method, dns_gen) {
+            return Ok(None);
+        }
+        {
+            let storage = storage.clone();
+            let ca = ca.to_owned();
+            let unit = unit.to_owned();
+            let key_pkcs8 = issued.key_pkcs8;
+            let chain_pem = issued.chain_pem;
+            // Move `lock` into the blocking task so cancelling the async future
+            // mid-save cannot drop the file lock before `save_certificate` ends.
+            tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                storage.save_certificate(&ca, &unit, &key_pkcs8, &chain_pem)
+            })
+            .await
+            .map_err(|e| format!("certificate save task failed: {e}"))??;
+        }
         let info = caph_tls::x509::parse(&issued.certified.cert[0])
             .map_err(|e| format!("issued certificate: {e}"))?;
         Ok(Some(Stored {
@@ -486,14 +719,43 @@ impl Manager {
     }
 }
 
+/// Mirrors `State::set_names`'s unit planning so `configure` can preload
+/// certificates from disk before acquiring `self.state`.
+fn planned_unit_keys(names: &[String], dns: Option<&DnsSettings>) -> BTreeMap<String, Vec<String>> {
+    let planned = match dns {
+        Some(dns) => Units::plan(names, &dns.wildcard),
+        None => Units {
+            wildcards: BTreeMap::new(),
+            exacts: names
+                .iter()
+                .filter(|n| !n.starts_with("*."))
+                .cloned()
+                .collect(),
+        },
+    };
+    let mut keys: BTreeMap<String, Vec<String>> = planned
+        .exacts
+        .into_iter()
+        .map(|name| (name.clone(), vec![name]))
+        .collect();
+    for (base, identifiers) in planned.wildcards {
+        keys.insert(wildcard_key(&base), identifiers);
+    }
+    keys
+}
+
+fn dns_chain_changed(old: Option<&DnsSettings>, new: Option<&DnsSettings>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a.zone != b.zone || a.ns != b.ns || a.resolver != b.resolver,
+        _ => true,
+    }
+}
+
 /// The CAA `issue` value naming the CA and binding it to one account (RFC
 /// 8659 section 4.2, RFC 8657 section 3).
 fn caa_value(identity: &str, account: &str) -> String {
     format!("0 issue \"{identity}; accounturi={account}\"")
-}
-
-fn http_client(settings: &Settings) -> Result<HttpClient, String> {
-    ca_client(settings.ca_root.as_deref())
 }
 
 /// A client for the CA, trusting `ca_root` (`acme_ca_root`) or the system's
@@ -624,5 +886,211 @@ mod tests {
         manager.lock().renewal_info = Lookup::Absent;
         assert!(manager.next_job().is_none());
         assert!(manager.until_next_event() > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stale_renewal_does_not_overwrite_updated_unit_identifiers_or_clear_forced() {
+        let store = Arc::new(CertStore::new());
+        let manager = Manager::new(Arc::clone(&store));
+        let cfg = settings(Path::new("/nonexistent"));
+        let dns = DnsSettings {
+            zone: "acme.example.test".into(),
+            ns: "ns.example.test".into(),
+            wildcard: Vec::new(),
+            resolver: None,
+        };
+        // Initial wildcard unit covers only `*.a.test`.
+        manager.configure(cfg.clone(), vec!["*.a.test".into()], Some(dns.clone()));
+        let dns_gen = manager.dns_generation();
+        manager.set_readiness("a.test", Readiness::Ready);
+        let old_identifiers = vec!["*.a.test".to_owned()];
+
+        // Reload adds the apex `a.test`: unit `*.a.test` now requires both
+        // `a.test` and `*.a.test` (and its plan is due).
+        manager.configure(
+            cfg.clone(),
+            vec!["a.test".into(), "*.a.test".into()],
+            Some(dns),
+        );
+        // Simulate an in-flight issuance for the old `["*.a.test"]` finishing now.
+        let stale_cert = stored_for(&["*.a.test"], 90 * 86_400);
+        manager.apply_renew_result(
+            &cfg,
+            "*.a.test",
+            &old_identifiers,
+            Method::Dns01,
+            dns_gen,
+            Ok(Some(stale_cert)),
+        );
+        // Must NOT have installed the stale cert onto the updated unit.
+        assert!(store.lookup("*.a.test").is_none());
+        assert!(matches!(manager.next_job(), Some((_, Job::Issue(k))) if k == "*.a.test"));
+    }
+
+    #[test]
+    fn changing_dns_settings_bumps_generation_clears_readiness_and_rejects_stale_verdicts() {
+        let manager = Manager::new(Arc::new(CertStore::new()));
+        let cfg = settings(Path::new("/nonexistent"));
+        let dns_a = DnsSettings {
+            zone: "acme-a.example.test".into(),
+            ns: "ns-a.example.test".into(),
+            wildcard: Vec::new(),
+            resolver: None,
+        };
+        let dns_b = DnsSettings {
+            zone: "acme-b.example.test".into(),
+            ns: "ns-b.example.test".into(),
+            wildcard: Vec::new(),
+            resolver: None,
+        };
+        manager.configure(cfg.clone(), vec!["*.a.test".into()], Some(dns_a));
+        let gen_a = manager.dns_generation();
+        assert!(manager.set_readiness_for(gen_a, "a.test", Readiness::Ready));
+        assert_eq!(
+            manager.dns_readiness(),
+            vec![("a.test".into(), Readiness::Ready)]
+        );
+
+        manager.configure(cfg, vec!["*.a.test".into()], Some(dns_b));
+        let gen_b = manager.dns_generation();
+        assert_ne!(gen_a, gen_b);
+        assert_eq!(
+            manager.dns_readiness(),
+            vec![("a.test".into(), Readiness::Unknown)],
+            "changing zone clears old readiness"
+        );
+        assert!(
+            !manager.set_readiness_for(gen_a, "a.test", Readiness::Ready),
+            "stale verdict from old generation must be rejected"
+        );
+        assert_eq!(
+            manager.dns_readiness(),
+            vec![("a.test".into(), Readiness::Unknown)]
+        );
+        assert!(manager.set_readiness_for(gen_b, "a.test", Readiness::Ready));
+    }
+
+    #[test]
+    fn exact_name_dns01_failure_marks_not_ready_and_still_records_backoff() {
+        let manager = Manager::new(Arc::new(CertStore::new()));
+        let cfg = settings(Path::new("/nonexistent"));
+        let dns_a = DnsSettings {
+            zone: "acme-a.example.test".into(),
+            ns: "ns-a.example.test".into(),
+            wildcard: Vec::new(),
+            resolver: None,
+        };
+        manager.configure(cfg.clone(), vec!["a.test".into()], Some(dns_a));
+        let dns_gen = manager.dns_generation();
+        assert!(manager.set_readiness_for(dns_gen, "a.test", Readiness::Ready));
+        assert_eq!(manager.lock().method("a.test"), Method::Dns01);
+
+        let dns_err = AcmeError::Problem(crate::protocol::Problem {
+            status: 400,
+            kind: "urn:ietf:params:acme:error:dns".into(),
+            detail: "no TXT record found".into(),
+            retry_after: None,
+        });
+        manager.apply_renew_result(
+            &cfg,
+            "a.test",
+            &["a.test".to_owned()],
+            Method::Dns01,
+            dns_gen,
+            Err(dns_err),
+        );
+        assert_eq!(
+            manager.dns_readiness(),
+            vec![(
+                "a.test".into(),
+                Readiness::NotReady("no TXT record found".into())
+            )]
+        );
+        assert_eq!(
+            manager.lock().method("a.test"),
+            Method::Http01,
+            "exact name falls back to HTTP-01 once DNS is marked not ready"
+        );
+        let status = manager.status();
+        assert_eq!(status.len(), 1);
+        assert_eq!(
+            status[0].failures, 1,
+            "DNS-01 failure must still record failure/backoff despite fallback to HTTP-01"
+        );
+        assert!(status[0].retry_at.is_some());
+
+        // A stale DNS-01 failure after DNS chain reload must neither mark the
+        // new chain NotReady nor increment failures on a reconfigured unit.
+        let dns_b = DnsSettings {
+            zone: "acme-b.example.test".into(),
+            ns: "ns-b.example.test".into(),
+            wildcard: Vec::new(),
+            resolver: None,
+        };
+        manager.configure(cfg.clone(), vec!["*.b.test".into()], Some(dns_b));
+        let gen_b = manager.dns_generation();
+        assert!(manager.set_readiness_for(gen_b, "b.test", Readiness::Ready));
+        let stale_err = AcmeError::Problem(crate::protocol::Problem {
+            status: 400,
+            kind: "urn:ietf:params:acme:error:dns".into(),
+            detail: "stale failure from old zone".into(),
+            retry_after: None,
+        });
+        manager.apply_renew_result(
+            &cfg,
+            "*.b.test",
+            &["*.b.test".to_owned()],
+            Method::Dns01,
+            dns_gen,
+            Err(stale_err),
+        );
+        assert_eq!(
+            manager.dns_readiness(),
+            vec![("b.test".into(), Readiness::Ready)],
+            "stale DNS-01 failure must not poison new DNS generation"
+        );
+        assert_eq!(manager.status()[0].failures, 0);
+    }
+
+    #[test]
+    fn reload_invalidates_cached_http_client_for_same_ca_root_path() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("caph-acme-ca-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let ca_path = root.join("ca.pem");
+        let ca1 =
+            caph_tls::selfsigned::generate(&["ca.test"], Duration::from_secs(3600), &[]).unwrap();
+        std::fs::write(&ca_path, pem("CERTIFICATE", &ca1.cert_der)).unwrap();
+
+        let mut cfg = settings(&root);
+        cfg.ca_root = Some(ca_path.clone());
+        let manager = Manager::new(Arc::new(CertStore::new()));
+        manager.configure(cfg.clone(), vec!["a.test".into()], None);
+
+        rt.block_on(async {
+            let first = manager.http_client(&cfg).await.unwrap();
+            let cached = manager.http_client(&cfg).await.unwrap();
+            assert!(
+                Arc::ptr_eq(&first, &cached),
+                "unchanged config reuses cached client"
+            );
+
+            // Rotate PEM at the same path and reload with identical `Settings`.
+            let ca2 = caph_tls::selfsigned::generate(&["ca.test"], Duration::from_secs(7200), &[])
+                .unwrap();
+            std::fs::write(&ca_path, pem("CERTIFICATE", &ca2.cert_der)).unwrap();
+            manager.configure(cfg.clone(), vec!["a.test".into()], None);
+
+            let reloaded = manager.http_client(&cfg).await.unwrap();
+            assert!(
+                !Arc::ptr_eq(&first, &reloaded),
+                "reload must invalidate cached HttpClient even when ca_root path is unchanged"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

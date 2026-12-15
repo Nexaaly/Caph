@@ -99,8 +99,8 @@ impl<'a> Fill<'a> {
     }
 }
 
-impl Drop for Fill<'_> {
-    fn drop(&mut self) {
+impl Fill<'_> {
+    fn release(&mut self) {
         if self.done {
             return;
         }
@@ -119,6 +119,12 @@ impl Drop for Fill<'_> {
     }
 }
 
+impl Drop for Fill<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub struct Writer<'a> {
     fill: Fill<'a>,
     entry: Entry,
@@ -130,18 +136,40 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    /// Returns false when the entry limit is exceeded. Drop then releases waiters.
+    fn abort(&mut self) {
+        self.aborted = true;
+        self.chunks.clear();
+        self.chunks.shrink_to_fit();
+        self.bytes = 0;
+        self.fill.release();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_chunks(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Returns false when the entry limit is exceeded, immediately freeing
+    /// buffered chunks and releasing collapsed waiters.
     pub fn push(&mut self, chunk: &[u8]) -> bool {
+        if self.aborted {
+            return false;
+        }
         if self.entry.head_only && !chunk.is_empty() {
-            self.aborted = true;
+            self.abort();
             return false;
         }
         let Some(next) = self.bytes.checked_add(chunk.len()) else {
-            self.aborted = true;
+            self.abort();
             return false;
         };
         if next > self.fill.cache.max_entry {
-            self.aborted = true;
+            self.abort();
             return false;
         }
         self.chunks.push(Arc::from(chunk));

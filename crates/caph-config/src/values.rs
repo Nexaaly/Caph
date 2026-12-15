@@ -9,6 +9,11 @@ use crate::{
     model::{Cidr, Transport, UpstreamAddr, UpstreamTls},
 };
 
+/// Upper bound on any configured timeout or interval (`u32::MAX` seconds, ~136
+/// years): generous enough for any real config while guaranteeing
+/// `Instant::now() + d` and `SystemTime::now() + d` cannot overflow and panic.
+pub const MAX_DURATION: Duration = Duration::from_secs(u32::MAX as u64);
+
 /// `500ms`, `10s`, `5m`, `2h`.
 pub fn duration(token: &Token) -> Result<Duration, ConfigError> {
     let text = token.text.as_str();
@@ -17,14 +22,21 @@ pub fn duration(token: &Token) -> Result<Duration, ConfigError> {
         .unwrap_or(text.len());
     let (digits, unit) = text.split_at(split);
     let value: u64 = digits.parse().map_err(|_| bad_duration(token))?;
-    let seconds = match unit {
-        "ms" => return Ok(Duration::from_millis(value)),
-        "s" => value,
-        "m" => value.checked_mul(60).ok_or_else(|| bad_duration(token))?,
-        "h" => value.checked_mul(3600).ok_or_else(|| bad_duration(token))?,
+    let duration = match unit {
+        "ms" => Duration::from_millis(value),
+        "s" => Duration::from_secs(value),
+        "m" => Duration::from_secs(value.checked_mul(60).ok_or_else(|| bad_duration(token))?),
+        "h" => Duration::from_secs(value.checked_mul(3600).ok_or_else(|| bad_duration(token))?),
         _ => return Err(bad_duration(token)),
     };
-    Ok(Duration::from_secs(seconds))
+    if duration > MAX_DURATION {
+        return Err(ConfigError::at(
+            &token.pos,
+            format!("duration `{}` is too large", token.text),
+        )
+        .with_hint("use a duration of at most 4294967295s"));
+    }
+    Ok(duration)
 }
 
 fn bad_duration(token: &Token) -> ConfigError {
@@ -241,7 +253,21 @@ mod tests {
         assert_eq!(duration(&tok("30s")).unwrap(), Duration::from_secs(30));
         assert_eq!(duration(&tok("2m")).unwrap(), Duration::from_secs(120));
         assert_eq!(duration(&tok("1h")).unwrap(), Duration::from_secs(3600));
-        for bad in ["30", "s", "1.5s", "-1s", "10d"] {
+        assert_eq!(
+            duration(&tok("8761h")).unwrap(),
+            Duration::from_secs(8761 * 3600)
+        );
+        assert_eq!(duration(&tok("4294967295s")).unwrap(), MAX_DURATION);
+        for bad in [
+            "30",
+            "s",
+            "1.5s",
+            "-1s",
+            "10d",
+            "4294967296s",
+            "18446744073709551615s",
+            "18446744073709551615ms",
+        ] {
             assert!(duration(&tok(bad)).is_err(), "{bad}");
         }
     }

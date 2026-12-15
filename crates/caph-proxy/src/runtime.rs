@@ -42,6 +42,8 @@ pub struct Runtime {
     proxies: Vec<Vec<Option<ProxyRuntime>>>,
     /// `caches[site]` is `Some` for sites with `cache`.
     caches: Vec<Option<Arc<Cache>>>,
+    shutdown: watch::Receiver<bool>,
+    reloads: watch::Receiver<u64>,
 }
 
 /// Per-route balancing state; resets on reload, which is harmless.
@@ -80,6 +82,21 @@ impl Runtime {
     pub(crate) fn shared_cache(&self, site: usize) -> Option<Arc<Cache>> {
         self.caches.get(site)?.clone()
     }
+
+    pub(crate) fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown.clone()
+    }
+
+    pub(crate) fn reloads(&self) -> watch::Receiver<u64> {
+        self.reloads.clone()
+    }
+}
+
+fn shard_count(size: u64, max_entry: u64) -> usize {
+    // Each shard gets a fixed slice of the budget; four of the largest entries
+    // fit in one, and 16 shards keep lock contention low on a many-core host.
+    let divisor = max_entry.max(1).saturating_mul(4);
+    (size / divisor).clamp(1, 16) as usize
 }
 
 /// Every site's response cache, kept across reloads while the site's name
@@ -95,14 +112,11 @@ impl Caches {
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         let key = (site.to_owned(), spec.clone());
         Arc::clone(map.entry(key).or_insert_with(|| {
-            // Each shard gets a fixed slice of the budget; four of the
-            // largest entries fit in one, and 16 shards keep lock
-            // contention low on a many-core host.
-            let shards = (spec.size / (4 * spec.max_entry.max(1))).clamp(1, 16);
+            let shards = shard_count(spec.size, spec.max_entry);
             Arc::new(Cache::new(
                 usize::try_from(spec.size).unwrap_or(usize::MAX),
                 usize::try_from(spec.max_entry).unwrap_or(usize::MAX),
-                shards as usize,
+                shards,
             ))
         }))
     }
@@ -187,15 +201,17 @@ impl Shared {
         configure_acme(&acme, &config);
         let checks = Arc::new(Checks::default());
         let caches = Arc::new(Caches::default());
+        let (shutdown, _) = watch::channel(false);
+        let (reloads, _) = watch::channel(1);
         let runtime = build(
             config,
             1,
             (&upstreams, &checks, &caches),
             certificate_warnings,
             &upstream_tls,
+            shutdown.subscribe(),
+            reloads.subscribe(),
         );
-        let (shutdown, _) = watch::channel(false);
-        let (reloads, _) = watch::channel(1);
         Ok(Arc::new(Shared {
             current: RwLock::new(runtime),
             generation: AtomicU64::new(1),
@@ -243,11 +259,21 @@ impl Shared {
             (&self.upstreams, &self.checks, &self.caches),
             certificate_warnings,
             &upstream_tls,
+            self.shutdown.subscribe(),
+            self.reloads.subscribe(),
         );
         self.certs.replace_files(certs);
-        *self.current.write().unwrap_or_else(|p| p.into_inner()) = runtime;
-        self.generation.store(generation, Ordering::Release);
-        self.reloads.send_replace(generation);
+        // Publish the new generation and wake reload watchers while holding
+        // `current.write()` so (1) woken watchers like `dns::run` always read
+        // the new runtime once the lock drops, and (2) old-generation cache
+        // hooks already observe `reloads > old_gen` before any new-generation
+        // request can start on a reused cache.
+        {
+            let mut live = self.current.write().unwrap_or_else(|p| p.into_inner());
+            self.generation.store(generation, Ordering::Release);
+            self.reloads.send_replace(generation);
+            *live = runtime;
+        }
         Ok(generation)
     }
 
@@ -413,6 +439,8 @@ fn build(
     (registry, checks, caches): (&Registry, &Checks, &Caches),
     certificate_warnings: Vec<String>,
     upstream_tls: &HashMap<UpstreamAddr, Arc<TlsTarget>>,
+    shutdown: watch::Receiver<bool>,
+    reloads: watch::Receiver<u64>,
 ) -> Arc<Runtime> {
     let warnings: Vec<String> = config
         .warnings
@@ -496,6 +524,23 @@ fn build(
             loaded_at: SystemTime::now(),
             proxies,
             caches: site_caches,
+            shutdown,
+            reloads,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shard_count;
+
+    #[test]
+    fn cache_shard_count_handles_extreme_entry_limits_without_overflow() {
+        assert_eq!(shard_count(64 << 20, 1 << 20), 16);
+        assert_eq!(shard_count(8 << 20, 1 << 20), 2);
+        assert_eq!(shard_count(1 << 20, 1 << 62), 1);
+        assert_eq!(shard_count(u64::MAX, 1 << 62), 1);
+        assert_eq!(shard_count(u64::MAX, u64::MAX), 1);
+        assert_eq!(shard_count(0, 0), 1);
+    }
 }

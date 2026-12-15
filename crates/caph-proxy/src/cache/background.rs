@@ -6,11 +6,16 @@
 //! only one refreshes, and it stops if the entry was refreshed meanwhile.
 //! Its own timeouts bound it, like any exchange.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use caph_cache::{Fill, Stale};
 use caph_config::{Handler, RequestVars};
-use caph_http::h1::RequestHead;
+use caph_http::{h1::RequestHead, io::race};
+use tokio::sync::{Semaphore, watch};
 
 use super::Hooks;
 use crate::{
@@ -22,9 +27,40 @@ use crate::{
     runtime::ProxyRuntime,
 };
 
+/// Upper bound on concurrent stale-while-revalidate background refreshes.
+const MAX_REFRESHES: usize = 64;
+
+fn permits() -> &'static Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    PERMITS.get_or_init(|| Arc::new(Semaphore::new(MAX_REFRESHES)))
+}
+
+async fn until_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn until_reloaded(rx: &mut watch::Receiver<u64>, generation: u64) {
+    loop {
+        if *rx.borrow_and_update() > generation {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Starts the refresh of what `request` found stale, on `route`, holding `fill`
 /// continuously across `tokio::spawn` so concurrent requests never start a
-/// duplicate refresh.
+/// duplicate refresh. Bounded by [`MAX_REFRESHES`] and cancelled on reload or
+/// shutdown so an old route can never poison a reused cache.
 pub(super) fn revalidate<D: Downstream>(
     d: &D,
     request: &Request<'_>,
@@ -32,13 +68,25 @@ pub(super) fn revalidate<D: Downstream>(
     stale: Stale,
     fill: Fill<'_>,
 ) {
-    let Some(runtime) = route.owner.upgrade() else {
-        return; // a reload replaced the route; its successor refreshes on demand
-    };
-    let (site, index) = (route.site, route.route);
-    let Some(cache) = runtime.shared_cache(site) else {
+    let Ok(permit) = Arc::clone(permits()).try_acquire_owned() else {
         return;
     };
+    let (site, index) = (route.site, route.route);
+    let (generation, cache, mut shutdown, mut reloads) = {
+        let Some(runtime) = route.owner.upgrade() else {
+            return; // a reload replaced the route; its successor refreshes on demand
+        };
+        let Some(cache) = runtime.shared_cache(site) else {
+            return;
+        };
+        let shutdown = runtime.shutdown_signal();
+        let reloads = runtime.reloads();
+        if *shutdown.borrow() || *reloads.borrow() > runtime.generation {
+            return;
+        }
+        (runtime.generation, cache, shutdown, reloads)
+    };
+    let owner = route.owner.clone();
     let fill = fill.into_owned(Arc::clone(&cache));
     let head = d.head().clone();
     let info = d.info().clone();
@@ -50,6 +98,13 @@ pub(super) fn revalidate<D: Downstream>(
     let remote = request.vars.remote_host.to_owned();
     let (trusted, body_idle) = (request.trusted, request.body_idle);
     tokio::spawn(async move {
+        let _permit = permit;
+        if *shutdown.borrow() || *reloads.borrow() > generation {
+            return;
+        }
+        let Some(runtime) = owner.upgrade() else {
+            return;
+        };
         let config = &runtime.config;
         let Some(proxy) = runtime.proxy(site, index) else {
             return;
@@ -67,6 +122,7 @@ pub(super) fn revalidate<D: Downstream>(
             now: std::time::SystemTime::now(),
         };
         let mut hooks = Hooks::new(&cache, req);
+        hooks.guard(reloads.clone(), generation, shutdown.clone());
         hooks.revalidating(stale, Some(fill));
         let vars = RequestVars {
             path: &path,
@@ -86,8 +142,24 @@ pub(super) fn revalidate<D: Downstream>(
             encode: None,
             cache: None,
         };
-        let mut client = Discard { head: &head, info };
-        let _ = forward::exchange(&mut client, spec, proxy, &request, Some(&mut hooks)).await;
+        let mut client = Discard {
+            head: &head,
+            info,
+            reloads: reloads.clone(),
+            generation,
+            shutdown: shutdown.clone(),
+        };
+        let cancel = race(
+            until_shutdown(&mut shutdown),
+            until_reloaded(&mut reloads, generation),
+        );
+        // Cancel safety: dropping `exchange` closes its upstream connection
+        // and drops `hooks`/`fill` without storing into the reused cache.
+        let _ = race(
+            cancel,
+            forward::exchange(&mut client, spec, proxy, &request, Some(&mut hooks)),
+        )
+        .await;
     });
 }
 
@@ -96,6 +168,21 @@ pub(super) fn revalidate<D: Downstream>(
 struct Discard<'h> {
     head: &'h RequestHead,
     info: ConnInfo,
+    reloads: watch::Receiver<u64>,
+    generation: u64,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Discard<'_> {
+    fn check_live(&self) -> io::Result<()> {
+        if *self.shutdown.borrow() || *self.reloads.borrow() > self.generation {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "background refresh cancelled",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl BodySource for Discard<'_> {
@@ -114,11 +201,11 @@ impl BodySource for Discard<'_> {
 
 impl BodySink for Discard<'_> {
     async fn data(&mut self, _bytes: &[u8]) -> io::Result<()> {
-        Ok(())
+        self.check_live()
     }
 
     async fn end(&mut self, _trailers: &[u8]) -> io::Result<()> {
-        Ok(())
+        self.check_live()
     }
 }
 
@@ -150,7 +237,7 @@ impl Downstream for Discard<'_> {
     }
 
     async fn interim(&mut self, _status: u16, _fields: Fields<'_>) -> io::Result<()> {
-        Ok(())
+        self.check_live()
     }
 
     async fn start(
@@ -158,6 +245,6 @@ impl Downstream for Discard<'_> {
         _response: &ResponseStart<'_>,
         _fields: Fields<'_>,
     ) -> io::Result<()> {
-        Ok(())
+        self.check_live()
     }
 }

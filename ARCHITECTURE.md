@@ -108,11 +108,17 @@ conditionals are then answered from the refreshed entry. Invariants: a
 WebSocket upgrade never reaches the cache; nothing is sent to the client
 before the head decision, so a stored answer can still replace the
 upstream's. Within stale-while-revalidate the stale entry answers at once and
-`cache/background.rs` spawns the refresh: the same exchange and hooks, with a
-client (`Discard`) that keeps nothing; it re-claims the fill slot from the
-cache, so one refresh runs however many requests arrive, and reaches its
-route through a `Weak<Runtime>` each `ProxyRuntime` keeps (built with
-`Arc::new_cyclic`), so a reload in between simply cancels it.
+`cache/background.rs` spawns the refresh under a global concurrency cap
+(`MAX_REFRESHES`): the same exchange and hooks, with a client (`Discard`) that
+keeps nothing. It transfers the `Fill` slot continuously into the spawned task
+(`Fill::into_owned`) so one refresh runs however many requests arrive, reaches
+its route through a `Weak<Runtime>` (`Arc::new_cyclic`), and races the exchange
+against reload and shutdown watches so an old generation is cancelled instead
+of poisoning a reused cache. Both foreground and background `Hooks` serialize
+positive cache mutations (`observe_head`, `refresh_304`, `fill.begin`,
+`writer.finish`) with `Shared::reload` via a generation guard while still
+allowing in-flight unsafe methods to invalidate retained cache entries (RFC 9111
+section 4.4).
 
 A fresh hit allocates nothing (`tests/alloc.rs` counts): the lookup borrows the
 request's key (`key.rs`, `Borrow<dyn KeyLike>`, scheme and authority folded while

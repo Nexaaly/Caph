@@ -15,7 +15,7 @@ use caph_codec::time::rfc3339_millis;
 
 use crate::{
     ari::{self, AriError, RenewalInfo, Window},
-    protocol::AcmeError,
+    protocol::{AcmeError, MAX_RETRY_AFTER},
     storage::Stored,
 };
 
@@ -39,6 +39,11 @@ const ARI_BACKOFF: &[Duration] = &[
     Duration::from_secs(15 * 60),
     Duration::from_secs(60 * 60),
 ];
+
+fn deadline_after(now: Instant, wait: Duration) -> Instant {
+    now.checked_add(wait)
+        .unwrap_or_else(|| now + BACKOFF[BACKOFF.len() - 1])
+}
 
 #[derive(Default)]
 pub(crate) struct Plan {
@@ -144,7 +149,10 @@ impl Plan {
     /// is unchanged, otherwise chooses anew. Returns whether it changed.
     pub(crate) fn apply(&mut self, info: RenewalInfo, name: &str) -> bool {
         self.ari_failures = 0;
-        self.ari_check = Some(Instant::now() + info.recheck);
+        self.ari_check = Some(deadline_after(
+            Instant::now(),
+            info.recheck.min(MAX_RETRY_AFTER),
+        ));
         let Some(cert) = &self.cert else {
             return false;
         };
@@ -196,7 +204,7 @@ impl Plan {
             }
             AriError::LongTerm(_) => ari::LONG_TERM_RETRY,
         };
-        self.ari_check = Some(Instant::now() + wait);
+        self.ari_check = Some(deadline_after(Instant::now(), wait));
         caph_obs::warn!(
             "acme: renewal information for {name} unavailable, asking again in {}s: {error}",
             wait.as_secs()
@@ -231,12 +239,12 @@ impl Plan {
     }
 
     /// Backs off after a failed attempt, never sooner than a rate limit's
-    /// `Retry-After`.
+    /// `Retry-After` (clamped so huge CA values cannot overflow `Instant`).
     pub(crate) fn issue_failed(&mut self, error: &AcmeError, name: &str) {
-        let backoff = BACKOFF[self.failures.min(BACKOFF.len() - 1)]
-            .max(error.retry_after().unwrap_or_default());
+        let retry = error.retry_after().unwrap_or_default().min(MAX_RETRY_AFTER);
+        let backoff = BACKOFF[self.failures.min(BACKOFF.len() - 1)].max(retry);
         self.failures += 1;
-        self.not_before = Some(Instant::now() + backoff);
+        self.not_before = Some(deadline_after(Instant::now(), backoff));
         self.last_error = Some((SystemTime::now(), error.to_string()));
         caph_obs::error!(
             "acme: certificate for {name} failed (attempt {}), retrying in {}s: {error}",
@@ -446,5 +454,34 @@ pub(crate) mod tests {
             wait <= BACKOFF[0],
             "forced renewal must retry after backoff, not wait 60 days: {wait:?}"
         );
+    }
+
+    #[test]
+    fn huge_retry_after_does_not_panic_and_is_clamped() {
+        let mut plan = Plan::holding(None);
+        let fourteen_days = Duration::from_secs(14 * 24 * 60 * 60);
+        let rate_limit = AcmeError::Problem(crate::protocol::Problem {
+            status: 429,
+            kind: "urn:ietf:params:acme:error:rateLimited".into(),
+            detail: "two-week rate limit".into(),
+            retry_after: Some(fourteen_days),
+        });
+        plan.issue_failed(&rate_limit, "a.test");
+        let wait = plan.until_issue(Instant::now(), SystemTime::now());
+        assert!(
+            wait <= fourteen_days && wait >= fourteen_days - Duration::from_secs(5),
+            "valid >7d CA rate limit must be honored: {wait:?}"
+        );
+
+        let err = AcmeError::Problem(crate::protocol::Problem {
+            status: 429,
+            kind: "urn:ietf:params:acme:error:rateLimited".into(),
+            detail: "too many requests".into(),
+            retry_after: Some(Duration::MAX),
+        });
+        plan.issue_failed(&err, "a.test");
+        let wait = plan.until_issue(Instant::now(), SystemTime::now());
+        assert!(wait <= MAX_RETRY_AFTER, "clamped backoff: {wait:?}");
+        assert!(wait >= MAX_RETRY_AFTER - Duration::from_secs(5));
     }
 }

@@ -7,20 +7,24 @@
 //! a User-Agent; responses are capped at [`MAX_BODY`] because a certificate
 //! chain or an order object is a few kilobytes.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use caph_http::{
     h1::{
         body::{Decoder, Step},
         head::{Limits, ResponseHead},
     },
-    io::{read_buf, timeout, write_all},
+    io::{flush, read_buf, timeout, write_all},
 };
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::net::TcpStream;
 
 const MAX_BODY: usize = 1 << 20;
 const USER_AGENT: &str = concat!("caph/", env!("CARGO_PKG_VERSION"));
+/// Per-address TCP connect limit so a blackholed first address (such as an
+/// unreachable IPv6 AAAA) still leaves time to fall back to the remaining
+/// addresses inside the whole-request deadline (RFC 8305).
+const CONNECT_PER_ADDR: Duration = Duration::from_secs(5);
 
 pub struct HttpClient {
     tls: Arc<ClientConfig>,
@@ -179,6 +183,7 @@ impl HttpClient {
         let mut bytes = request.into_bytes();
         bytes.extend_from_slice(body);
         write_all(&mut stream, &bytes).await?;
+        flush(&mut stream).await?;
 
         let mut buf = Vec::with_capacity(8192);
         let mut head = ResponseHead::new();
@@ -248,15 +253,31 @@ impl HttpClient {
     }
 }
 
-/// Resolves `host` and connects to the first address that answers.
+/// Resolves `host` and connects to the first address that answers, bounding
+/// each address so a blackholed first address does not consume the whole
+/// request timeout.
 async fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    connect_addrs_with(&addrs, CONNECT_PER_ADDR, TcpStream::connect).await
+}
+
+async fn connect_addrs_with<F, Fut>(
+    addrs: &[SocketAddr],
+    per_addr: Duration,
+    mut dial: F,
+) -> io::Result<TcpStream>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<TcpStream>>,
+{
     let mut last = io::Error::new(io::ErrorKind::NotFound, "host name did not resolve");
-    for addr in tokio::net::lookup_host((host, port)).await? {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => {
+    for &addr in addrs {
+        match timeout(per_addr, dial(addr)).await {
+            Ok(Ok(stream)) => {
                 stream.set_nodelay(true)?;
                 return Ok(stream);
             }
+            Ok(Err(e)) => last = e,
             Err(e) => last = e,
         }
     }
@@ -302,5 +323,38 @@ mod tests {
         assert!(Url::parse("https://a.test/a b").is_err());
         assert!(Url::parse("https://:443/").is_err());
         assert!(Url::parse("https://[::1]evil.test/").is_err());
+    }
+
+    #[test]
+    fn blackholed_first_address_falls_back_to_second_within_per_addr_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let v4_addr = listener.local_addr().unwrap();
+            let blackhole: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+            let started = std::time::Instant::now();
+            let stream = connect_addrs_with(
+                &[blackhole, v4_addr],
+                Duration::from_millis(50),
+                |addr| async move {
+                    if addr == blackhole {
+                        std::future::pending::<io::Result<TcpStream>>().await
+                    } else {
+                        TcpStream::connect(addr).await
+                    }
+                },
+            )
+            .await
+            .expect("fell back to IPv4 listener");
+            assert_eq!(stream.peer_addr().unwrap(), v4_addr);
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "fallback took {:?}",
+                started.elapsed()
+            );
+        });
     }
 }

@@ -8,19 +8,22 @@
 //! - Retry tokens are encrypted and integrity-protected with ephemeral
 //!   256-bit AES-256-GCM keys rotated periodically (`current` plus `previous`
 //!   for in-flight retries across a rotation boundary).
-//! - Each token binds the canonicalized client IP (`to_canonical()`), the
-//!   Retry Source Connection ID (which becomes the retried Initial's wire
-//!   DCID), the Original Destination Connection ID, and the issue timestamp.
-//! - Anti-replay uses a fixed-capacity ring buffer indexed by an
-//!   open-addressed hash table with backward-shift deletion: O(1) expected
-//!   time, zero tombstones, and strictly bounded memory.
+//! - Each token binds the canonicalized client IP (`to_canonical()`) and UDP
+//!   source port (RFC 9000 section 8.1.4), the Retry Source Connection ID
+//!   (which becomes the retried Initial's wire DCID), the Original Destination
+//!   Connection ID, and the issue timestamp.
+//! - Anti-replay lives in `replay.rs`: a fixed-capacity ring buffer indexed by
+//!   an open-addressed hash table with backward-shift deletion.
 //! - Stateless rejection of invalid Retry tokens emits a compact,
 //!   non-ack-eliciting Initial `CONNECTION_CLOSE` (`INVALID_TOKEN`, `0x0b`),
 //!   respecting the RFC 9000 section 8.1 anti-amplification rule.
 
+mod replay;
+#[cfg(test)]
+mod tests;
+
 use std::{
-    hash::{BuildHasher, RandomState},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -30,6 +33,7 @@ use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
 };
 
+use self::replay::ReplayFilter;
 use crate::{
     crypto,
     error::code,
@@ -67,21 +71,21 @@ pub const DEFAULT_REPLAY_CAPACITY: usize = 16_384;
 /// Token kind prefix (RFC 9000 section 8.1.1: distinguishes Retry tokens from
 /// any future NEW_TOKEN format).
 const RETRY_TOKEN_VERSION: u8 = 0x01;
-const TOKEN_NONCE_LEN: usize = 12;
+pub(super) const TOKEN_NONCE_LEN: usize = 12;
 const TOKEN_TAG_LEN: usize = 16;
 /// Encrypted payload header: 8-byte BE issued_ms + 1-byte odcid_len.
 const PLAINTEXT_FIXED_LEN: usize = 8 + 1;
 const MIN_TOKEN_LEN: usize = 1 + TOKEN_NONCE_LEN + PLAINTEXT_FIXED_LEN + TOKEN_TAG_LEN;
 const MAX_PLAINTEXT_LEN: usize = PLAINTEXT_FIXED_LEN + MAX_CID_LEN;
 const MAX_TOKEN_LEN: usize = 1 + TOKEN_NONCE_LEN + MAX_PLAINTEXT_LEN + TOKEN_TAG_LEN;
-/// Max AAD: version (1) + ip_family (1) + ipv6 (16) + retry_scid_len (1) + retry_scid (20).
-const MAX_AAD_LEN: usize = 1 + 1 + 16 + 1 + MAX_CID_LEN;
+/// Max AAD: version (1) + ip_family (1) + ipv6 (16) + port (2) + retry_scid_len (1) + retry_scid (20).
+const MAX_AAD_LEN: usize = 1 + 1 + 16 + 2 + 1 + MAX_CID_LEN;
 
 /// Why a Retry token failed validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenError {
-    /// Malformed format, wrong version, bad tag, wrong client IP or DCID, or
-    /// sealed with an unknown or rotated-out key.
+    /// Malformed format, wrong version, bad tag, wrong client IP/port or DCID,
+    /// or sealed with an unknown or rotated-out key.
     Invalid,
     /// Valid cryptographic token whose lifetime has elapsed.
     Expired,
@@ -310,11 +314,11 @@ impl RetryTokens {
         }
     }
 
-    /// Seals a stateless Retry token binding `client_ip`, `odcid`,
-    /// `retry_scid`, and monotonic timestamp `now`.
+    /// Seals a stateless Retry token binding `remote` (canonical IP and UDP
+    /// source port), `odcid`, `retry_scid`, and monotonic timestamp `now`.
     pub fn seal(
         &mut self,
-        client_ip: IpAddr,
+        remote: SocketAddr,
         odcid: &ConnectionId,
         retry_scid: &ConnectionId,
         now: Instant,
@@ -333,7 +337,7 @@ impl RetryTokens {
         plaintext[9..9 + odcid.len()].copy_from_slice(odcid.as_slice());
         let plain_len = PLAINTEXT_FIXED_LEN + odcid.len();
 
-        let (aad_buf, aad_len) = encode_aad(client_ip, retry_scid);
+        let (aad_buf, aad_len) = encode_aad(remote, retry_scid);
         let tag = self
             .current
             .key
@@ -358,7 +362,7 @@ impl RetryTokens {
     pub fn open(
         &mut self,
         token: &[u8],
-        client_ip: IpAddr,
+        remote: SocketAddr,
         retry_scid: &ConnectionId,
         now: Instant,
     ) -> Result<ConnectionId, TokenError> {
@@ -373,7 +377,7 @@ impl RetryTokens {
             .try_into()
             .map_err(|_| TokenError::Invalid)?;
         let ct_and_tag = &token[1 + TOKEN_NONCE_LEN..];
-        let (aad_buf, aad_len) = encode_aad(client_ip, retry_scid);
+        let (aad_buf, aad_len) = encode_aad(remote, retry_scid);
         let aad = &aad_buf[..aad_len];
 
         let mut scratch = [0u8; MAX_PLAINTEXT_LEN + TOKEN_TAG_LEN];
@@ -482,13 +486,17 @@ fn open_with_key(
 }
 
 /// Encodes unambiguous AAD binding token version, canonical client IP
-/// (IPv4-mapped IPv6 normalized to IPv4), and `retry_scid`.
-fn encode_aad(client_ip: IpAddr, retry_scid: &ConnectionId) -> ([u8; MAX_AAD_LEN], usize) {
+/// (IPv4-mapped IPv6 normalized to IPv4), UDP source port, and `retry_scid`.
+///
+/// RFC 9000 section 8.1.4: Retry tokens immediately lift the 3x
+/// anti-amplification limit, so binding both source IP and port prevents
+/// shared-NAT amplification across hosts sharing one public IP.
+fn encode_aad(remote: SocketAddr, retry_scid: &ConnectionId) -> ([u8; MAX_AAD_LEN], usize) {
     let mut buf = [0u8; MAX_AAD_LEN];
     let mut pos = 0;
     buf[pos] = RETRY_TOKEN_VERSION;
     pos += 1;
-    match client_ip.to_canonical() {
+    match remote.ip().to_canonical() {
         IpAddr::V4(v4) => {
             buf[pos] = 4;
             pos += 1;
@@ -502,419 +510,11 @@ fn encode_aad(client_ip: IpAddr, retry_scid: &ConnectionId) -> ([u8; MAX_AAD_LEN
             pos += 16;
         }
     }
+    buf[pos..pos + 2].copy_from_slice(&remote.port().to_be_bytes());
+    pos += 2;
     buf[pos] = retry_scid.len() as u8;
     pos += 1;
     buf[pos..pos + retry_scid.len()].copy_from_slice(retry_scid.as_slice());
     pos += retry_scid.len();
     (buf, pos)
-}
-
-const EMPTY_SLOT: u32 = u32::MAX;
-
-/// Fixed-capacity FIFO set of 96-bit nonces backed by a ring buffer and an
-/// open-addressed linear-probing index table with backward-shift deletion.
-///
-/// Load factor never exceeds 0.5, there are no tombstones, and memory is
-/// allocated exactly once at construction.
-struct ReplayFilter {
-    ring: Box<[Option<[u8; TOKEN_NONCE_LEN]>]>,
-    /// Power-of-two open-addressed table mapping hashed nonces to ring indices.
-    table: Box<[u32]>,
-    hasher: RandomState,
-    cursor: usize,
-    len: usize,
-}
-
-impl ReplayFilter {
-    fn new(capacity: usize) -> ReplayFilter {
-        let cap = capacity.max(1);
-        let slots = cap
-            .checked_mul(2)
-            .and_then(usize::checked_next_power_of_two)
-            .expect("replay filter capacity within usize");
-        assert!(cap < EMPTY_SLOT as usize, "replay filter capacity fits u32");
-        ReplayFilter {
-            ring: vec![None; cap].into_boxed_slice(),
-            table: vec![EMPTY_SLOT; slots].into_boxed_slice(),
-            hasher: RandomState::new(),
-            cursor: 0,
-            len: 0,
-        }
-    }
-
-    fn capacity(&self) -> usize {
-        self.ring.len()
-    }
-
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn slot_of(&self, nonce: &[u8; TOKEN_NONCE_LEN]) -> usize {
-        (self.hasher.hash_one(nonce) as usize) & (self.table.len() - 1)
-    }
-
-    /// Returns `true` and records `nonce` if unseen; returns `false` if
-    /// `nonce` is already present (replay).
-    fn check_and_insert(&mut self, nonce: [u8; TOKEN_NONCE_LEN]) -> bool {
-        let mask = self.table.len() - 1;
-        let mut pos = self.slot_of(&nonce);
-        loop {
-            let entry = self.table[pos];
-            if entry == EMPTY_SLOT {
-                break;
-            }
-            if self.ring[entry as usize] == Some(nonce) {
-                return false;
-            }
-            pos = (pos + 1) & mask;
-        }
-
-        let ring_idx = self.cursor;
-        if let Some(evicted) = self.ring[ring_idx].take() {
-            self.table_remove(&evicted, ring_idx as u32);
-            self.len -= 1;
-        }
-        // Re-probe after potential backward-shift removal.
-        let mut insert_pos = self.slot_of(&nonce);
-        while self.table[insert_pos] != EMPTY_SLOT {
-            insert_pos = (insert_pos + 1) & mask;
-        }
-        self.ring[ring_idx] = Some(nonce);
-        self.table[insert_pos] = ring_idx as u32;
-        self.cursor = (ring_idx + 1) % self.ring.len();
-        self.len += 1;
-        true
-    }
-
-    /// Knuth Vol. 3 Section 6.4 Algorithm R (backward-shift deletion) to keep
-    /// the linear-probing table tombstone-free forever.
-    fn table_remove(&mut self, nonce: &[u8; TOKEN_NONCE_LEN], ring_idx: u32) {
-        let mask = self.table.len() - 1;
-        let mut pos = self.slot_of(nonce);
-        loop {
-            let entry = self.table[pos];
-            debug_assert_ne!(entry, EMPTY_SLOT, "ring entry must exist in hash table");
-            if entry == ring_idx {
-                break;
-            }
-            pos = (pos + 1) & mask;
-        }
-
-        let mut hole = pos;
-        let mut scan = (hole + 1) & mask;
-        loop {
-            let candidate = self.table[scan];
-            if candidate == EMPTY_SLOT {
-                self.table[hole] = EMPTY_SLOT;
-                break;
-            }
-            let cand_nonce = self.ring[candidate as usize].expect("occupied ring entry");
-            let home = self.slot_of(&cand_nonce);
-            // Move `candidate` back into `hole` iff `hole` lies in the cyclic
-            // interval [home, scan), preserving linear-probe reachability.
-            let dist_hole = hole.wrapping_sub(home) & mask;
-            let dist_scan = scan.wrapping_sub(home) & mask;
-            if dist_hole < dist_scan {
-                self.table[hole] = candidate;
-                hole = scan;
-            }
-            scan = (scan + 1) & mask;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-
-    use super::*;
-    use crate::{frame::Frame, packet::Parsed, varint::Reader};
-
-    fn hex(s: &str) -> Vec<u8> {
-        let s: String = s.split_whitespace().collect();
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn retry_packet_and_integrity_tag_match_rfc_9001_appendix_a4() {
-        // RFC 9001 Appendix A.4: Retry packet in response to Appendix A.2 Initial.
-        let odcid = ConnectionId::new(&hex("8394c8f03e515708")).unwrap();
-        let dcid = ConnectionId::default(); // client SCID in Appendix A.2 is empty
-        let scid = ConnectionId::new(&hex("f067a5502a4262b5")).unwrap();
-        let token = b"token";
-        let expected = hex(
-            "ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f
-             0f2496ba",
-        );
-
-        let built = build_retry_packet(&odcid, &dcid, &scid, token, 0x0f);
-        assert_eq!(
-            built, expected,
-            "must match RFC 9001 Appendix A.4 byte for byte"
-        );
-
-        let parsed = parse_retry_packet(&built, &odcid).expect("valid Retry packet");
-        assert_eq!(parsed.unused, 0x0f);
-        assert_eq!(parsed.dcid, dcid);
-        assert_eq!(parsed.scid, scid);
-        assert_eq!(parsed.token, token);
-
-        // Wrong ODCID must fail tag verification.
-        let wrong_odcid = ConnectionId::new(&hex("8394c8f03e515709")).unwrap();
-        assert!(parse_retry_packet(&built, &wrong_odcid).is_none());
-
-        // Flipping any byte in the packet must fail tag verification.
-        for i in 0..built.len() {
-            let mut tampered = built.clone();
-            tampered[i] ^= 0x01;
-            assert!(
-                parse_retry_packet(&tampered, &odcid).is_none(),
-                "byte {i} flip must fail verification"
-            );
-        }
-    }
-
-    #[test]
-    fn token_round_trip_and_canonical_ip_binding() {
-        let now = Instant::now();
-        let mut tokens = RetryTokens::new(now);
-        let odcid = ConnectionId::new(&[0xaa; 12]).unwrap();
-        let retry_scid = ConnectionId::new(&[0xbb; 8]).unwrap();
-        let v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
-        let v4_mapped = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped());
-
-        let token = tokens.seal(v4, &odcid, &retry_scid, now);
-        // Dual-stack ::ffff:192.0.2.10 canonicalizes to the same IPv4 address.
-        let recovered = tokens
-            .open(
-                &token,
-                v4_mapped,
-                &retry_scid,
-                now + Duration::from_millis(50),
-            )
-            .expect("canonical IPv4-mapped address matches");
-        assert_eq!(recovered, odcid);
-
-        // IPv6 round-trip as well.
-        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
-        let token6 = tokens.seal(v6, &odcid, &retry_scid, now);
-        assert_eq!(tokens.open(&token6, v6, &retry_scid, now), Ok(odcid));
-    }
-
-    #[test]
-    fn token_rejects_wrong_ip_wrong_dcid_and_tampering() {
-        let now = Instant::now();
-        let mut tokens = RetryTokens::new(now);
-        let odcid = ConnectionId::new(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        let retry_scid = ConnectionId::new(&[9, 8, 7, 6, 5, 4, 3, 2]).unwrap();
-        let wrong_scid = ConnectionId::new(&[9, 8, 7, 6, 5, 4, 3, 1]).unwrap();
-        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-        let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
-
-        let token = tokens.seal(ip, &odcid, &retry_scid, now);
-
-        // Wrong client IP rejected without burning the nonce.
-        assert_eq!(
-            tokens.open(&token, other_ip, &retry_scid, now),
-            Err(TokenError::Invalid)
-        );
-        // Wrong retry_scid (DCID) rejected without burning the nonce.
-        assert_eq!(
-            tokens.open(&token, ip, &wrong_scid, now),
-            Err(TokenError::Invalid)
-        );
-        // Flipping every single byte (version, nonce, ciphertext, tag) is rejected.
-        for i in 0..token.len() {
-            let mut bad = token.clone();
-            bad[i] ^= 0x80;
-            assert_eq!(
-                tokens.open(&bad, ip, &retry_scid, now),
-                Err(TokenError::Invalid),
-                "tampering byte {i} must fail"
-            );
-        }
-        // Truncated and oversized tokens fail cleanly.
-        assert_eq!(
-            tokens.open(&token[..token.len() - 1], ip, &retry_scid, now),
-            Err(TokenError::Invalid)
-        );
-        let mut extended = token.clone();
-        extended.push(0);
-        assert_eq!(
-            tokens.open(&extended, ip, &retry_scid, now),
-            Err(TokenError::Invalid)
-        );
-        assert_eq!(
-            tokens.replay_len(),
-            0,
-            "failed probes must not pollute replay filter"
-        );
-
-        // The untouched token still succeeds once.
-        assert_eq!(tokens.open(&token, ip, &retry_scid, now), Ok(odcid));
-        assert_eq!(tokens.replay_len(), 1);
-    }
-
-    #[test]
-    fn token_expiry_and_key_rotation() {
-        let t0 = Instant::now();
-        // Rotation every 10 s, token max lifetime 25 s so we can distinguish
-        // rotated-out keys from timestamp expiry cleanly.
-        let mut tokens =
-            RetryTokens::with_config(t0, Duration::from_secs(10), Duration::from_secs(25), 64);
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let odcid = ConnectionId::new(&[0x11; 8]).unwrap();
-        let scid = ConnectionId::new(&[0x22; 8]).unwrap();
-
-        let tok_k0_a = tokens.seal(ip, &odcid, &scid, t0);
-        let tok_k0_b = tokens.seal(ip, &odcid, &scid, t0);
-
-        // At t0 + 11s: key rotates to K1, keeping K0 as previous.
-        // tok_k0_a is only 11s old (< 25s) and decrypts under previous key K0.
-        let t1 = t0 + Duration::from_secs(11);
-        assert_eq!(tokens.open(&tok_k0_a, ip, &scid, t1), Ok(odcid));
-
-        // Issue a token under K1 at t1.
-        let tok_k1 = tokens.seal(ip, &odcid, &scid, t1);
-
-        // At t0 + 22s: key rotates to K2, previous becomes K1, K0 is dropped!
-        // tok_k0_b is still < 25s old, yet K0 was rotated out -> Invalid.
-        let t2 = t0 + Duration::from_secs(22);
-        assert_eq!(
-            tokens.open(&tok_k0_b, ip, &scid, t2),
-            Err(TokenError::Invalid),
-            "rotated-out key must be rejected"
-        );
-        // tok_k1 still decrypts under previous key K1 (age 11s <= 25s).
-        assert_eq!(tokens.open(&tok_k1, ip, &scid, t2), Ok(odcid));
-
-        // Expiry check with default 30s rotation / 30s lifetime:
-        let mut std_tokens = RetryTokens::new(t0);
-        let tok = std_tokens.seal(ip, &odcid, &scid, t0);
-        assert_eq!(
-            std_tokens.open(
-                &tok,
-                ip,
-                &scid,
-                t0 + Duration::from_secs(30) + Duration::from_millis(1)
-            ),
-            Err(TokenError::Expired),
-            "token past MAX_TOKEN_AGE must be rejected as Expired"
-        );
-    }
-
-    #[test]
-    fn single_use_replay_rejected_and_filter_stays_bounded() {
-        let now = Instant::now();
-        let cap = 16;
-        let mut tokens =
-            RetryTokens::with_config(now, Duration::from_secs(30), Duration::from_secs(30), cap);
-        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 55));
-        let odcid = ConnectionId::new(&[0x33; 8]).unwrap();
-        let scid = ConnectionId::new(&[0x44; 8]).unwrap();
-
-        let first = tokens.seal(ip, &odcid, &scid, now);
-        assert_eq!(tokens.open(&first, ip, &scid, now), Ok(odcid));
-        assert_eq!(
-            tokens.open(&first, ip, &scid, now),
-            Err(TokenError::Replayed),
-            "immediate replay must fail"
-        );
-
-        // Hammer well past capacity to verify fixed memory & backward-shift integrity.
-        let mut recent = Vec::new();
-        for _ in 0..500 {
-            let tok = tokens.seal(ip, &odcid, &scid, now);
-            assert_eq!(tokens.open(&tok, ip, &scid, now), Ok(odcid));
-            assert!(
-                tokens.replay_len() <= cap,
-                "replay table must never grow past capacity {cap}"
-            );
-            recent.push(tok);
-        }
-        assert_eq!(tokens.replay_len(), cap);
-        assert_eq!(tokens.replay_capacity(), cap);
-
-        // Every one of the most recent `cap` tokens must still be detected as a replay.
-        for tok in &recent[recent.len() - cap..] {
-            assert_eq!(tokens.open(tok, ip, &scid, now), Err(TokenError::Replayed));
-        }
-    }
-
-    #[test]
-    fn replay_filter_backward_shift_preserves_every_invariant() {
-        let cap = 16;
-        let mut filter = ReplayFilter::new(cap);
-        let mut window = std::collections::VecDeque::new();
-        for i in 0u64..2000 {
-            let mut nonce = [0u8; TOKEN_NONCE_LEN];
-            nonce[..8].copy_from_slice(&i.to_le_bytes());
-            assert!(filter.check_and_insert(nonce));
-            if window.len() == cap {
-                window.pop_front();
-            }
-            window.push_back(nonce);
-
-            // Check load count matches occupied slots in hash table.
-            let occupied_in_table = filter.table.iter().filter(|&&s| s != EMPTY_SLOT).count();
-            assert_eq!(occupied_in_table, filter.len());
-            assert_eq!(filter.len(), window.len());
-
-            // Every item in the active window must still be found (rejected as replay).
-            for &seen in &window {
-                assert!(!filter.check_and_insert(seen));
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_token_close_decrypts_as_initial_invalid_token_without_amplifying() {
-        let client_dcid = ConnectionId::new(&[0x55; 8]).unwrap();
-        let client_scid = ConnectionId::new(&[0x66; 8]).unwrap();
-        let mut pkt = invalid_token_close(&client_dcid, &client_scid);
-        assert!(
-            pkt.len() < 120,
-            "compact non-amplifying reply: {}",
-            pkt.len()
-        );
-
-        let Some(Parsed::Packet(header)) = packet::parse(&pkt, 8) else {
-            panic!("valid Initial header");
-        };
-        assert_eq!(header.kind, Kind::Initial);
-        assert_eq!(header.dcid, client_scid);
-        assert_eq!(header.scid, client_dcid);
-        assert!(header.token.is_empty(), "server Initial carries no token");
-        let pn_offset = header.pn_offset;
-
-        // Decrypt from the client's perspective using keys derived from client_dcid.
-        let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .and_then(|s| s.quic_suite())
-            .unwrap();
-        let client_keys = suite.keys(
-            client_dcid.as_slice(),
-            rustls::Side::Client,
-            rustls::quic::Version::V1,
-        );
-        let unmasked =
-            crypto::unmask(&mut pkt, pn_offset, None, &*client_keys.remote.header).unwrap();
-        assert!(unmasked.reserved_bits_clear());
-        let len = crypto::open(&mut pkt, &unmasked, &*client_keys.remote.packet).unwrap();
-        let mut reader = Reader::new(&pkt[unmasked.header_end..unmasked.header_end + len]);
-        let frame = frame::parse(&mut reader).unwrap();
-        assert!(matches!(
-            frame,
-            Frame::ConnectionClose {
-                application: false,
-                error: code::INVALID_TOKEN,
-                frame_type: 0,
-                ..
-            }
-        ));
-    }
 }

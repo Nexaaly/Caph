@@ -44,5 +44,13 @@ pub struct ResponseHead<'a> {
     pub response_time: SystemTime,
 }
 
+/// Whether `headers` carries a valid `Cache-Control: only-if-cached` directive
+/// (RFC 9111 section 5.2.1.7). Reuses `Control::parse` so proxy bypass paths
+/// (such as fat `GET`/`HEAD` or method-override requests) still refuse to
+/// contact the origin when the client forbade it.
+pub fn requests_only_if_cached(headers: directives::Fields<'_>) -> bool {
+    directives::Control::parse(headers).is_some_and(|c| c.only_if_cached)
+}
+
 #[cfg(test)]
 mod tests;

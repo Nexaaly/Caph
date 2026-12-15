@@ -64,7 +64,7 @@ fuzz_target!(|data: &[u8]| {
         RetryTokens::with_config(start, Duration::from_secs(10), Duration::from_secs(20), 16);
     let key = hmac::Key::new(hmac::HMAC_SHA256, &[0x5a; 32]);
     let mut router = Router::new();
-    let mut saved: Vec<(Vec<u8>, ConnectionId, ConnectionId, IpAddr)> = Vec::new();
+    let mut saved: Vec<(Vec<u8>, ConnectionId, ConnectionId, SocketAddr)> = Vec::new();
 
     for _ in 0..64 {
         let Some(op) = bytes.u8() else {
@@ -74,10 +74,11 @@ fuzz_target!(|data: &[u8]| {
             0 => {
                 // Feed raw fuzzer bytes to token decoder.
                 let ip = pick_ip(bytes.u8().unwrap_or(0));
+                let port = bytes.u16().unwrap_or(4433);
                 let scid_len = usize::from(bytes.u8().unwrap_or(8)) % (MAX_CID_LEN + 1);
                 let scid = ConnectionId::new(bytes.take(scid_len)).unwrap_or_default();
                 let token = bytes.chunk().unwrap_or(&[]);
-                let _ = tokens.open(token, ip, &scid, now);
+                let _ = tokens.open(token, SocketAddr::new(ip, port), &scid, now);
             }
             1 => {
                 // Feed raw fuzzer bytes to Router::route_with_retry.
@@ -117,14 +118,8 @@ fuzz_target!(|data: &[u8]| {
                 let odcid = ConnectionId::new(odcid_bytes).unwrap();
                 let scid = ConnectionId::new(bytes.take(scid_len)).unwrap();
                 let init = padded_initial(&odcid, &scid, &[]);
-                let route = router.route_with_retry(
-                    &init,
-                    SocketAddr::new(ip, port),
-                    &key,
-                    &mut tokens,
-                    true,
-                    now,
-                );
+                let remote = SocketAddr::new(ip, port);
+                let route = router.route_with_retry(&init, remote, &key, &mut tokens, true, now);
                 let Route::Respond(retry_pkt) = route else {
                     continue;
                 };
@@ -134,21 +129,21 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(parsed.dcid, scid);
                 assert_ne!(parsed.scid, odcid);
                 if saved.len() < 32 {
-                    saved.push((parsed.token.to_vec(), odcid, parsed.scid, ip));
+                    saved.push((parsed.token.to_vec(), odcid, parsed.scid, remote));
                 }
             }
             3 => {
-                // Redeem a saved token (optionally mutating IP, DCID, or token bytes).
+                // Redeem a saved token (optionally mutating IP, port, DCID, or token bytes).
                 if saved.is_empty() {
                     continue;
                 }
                 let idx = usize::from(bytes.u8().unwrap_or(0)) % saved.len();
-                let mode = bytes.u8().unwrap_or(0) % 4;
-                let (mut token, expected_odcid, retry_scid, orig_ip) = saved[idx].clone();
-                let ip = if mode == 1 {
-                    pick_ip(bytes.u8().unwrap_or(2))
-                } else {
-                    orig_ip
+                let mode = bytes.u8().unwrap_or(0) % 5;
+                let (mut token, expected_odcid, retry_scid, orig_remote) = saved[idx].clone();
+                let remote = match mode {
+                    1 => SocketAddr::new(pick_ip(bytes.u8().unwrap_or(2)), orig_remote.port()),
+                    4 => SocketAddr::new(orig_remote.ip(), orig_remote.port().wrapping_add(1)),
+                    _ => orig_remote,
                 };
                 let scid = if mode == 2 {
                     ConnectionId::new(&[0xee; 8]).unwrap()
@@ -159,14 +154,14 @@ fuzz_target!(|data: &[u8]| {
                     let flip_at = usize::from(bytes.u8().unwrap_or(0)) % token.len();
                     token[flip_at] ^= 0x01;
                 }
-                let res = tokens.open(&token, ip, &scid, now);
-                if mode == 3 {
+                let res = tokens.open(&token, remote, &scid, now);
+                if mode == 3 || mode == 4 {
                     assert_eq!(res, Err(TokenError::Invalid));
                 } else if let Ok(recovered) = res {
                     assert_eq!(recovered, expected_odcid);
                     // Immediate replay must always fail.
                     assert_eq!(
-                        tokens.open(&token, ip, &scid, now),
+                        tokens.open(&token, remote, &scid, now),
                         Err(TokenError::Replayed)
                     );
                 }

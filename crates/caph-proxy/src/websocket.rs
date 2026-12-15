@@ -18,7 +18,10 @@ use aws_lc_rs::{
     rand::{SecureRandom, SystemRandom},
 };
 use caph_config::ProxySpec;
-use caph_http::{buf::RecvBuf, h1::ResponseHead};
+use caph_http::{
+    buf::RecvBuf,
+    h1::{ResponseHead, Version},
+};
 
 use crate::{
     downstream::{BodyLength, Downstream, FieldSink, ResponseStart},
@@ -72,7 +75,8 @@ pub(crate) async fn tunnel<D: Downstream>(
     request: &Request<'_>,
     label: Option<Arc<str>>,
 ) -> io::Result<Outcome> {
-    // RFC 6455 section 4.1: a 101 WebSocket upgrade must name "websocket" once.
+    // RFC 9110 section 7.8 / RFC 6455 section 4.2.2: HTTP/1.0 has no 101
+    // upgrade semantics, and a 101 WebSocket upgrade must name "websocket" once.
     let single_upgrade = {
         let mut upgrades = response
             .headers()
@@ -84,6 +88,7 @@ pub(crate) async fn tunnel<D: Downstream>(
             && upgrades.next().is_none()
     };
     if !websocket
+        || response.version() != Version::Http11
         || !single_upgrade
         || !response
             .upgrade()
@@ -93,8 +98,13 @@ pub(crate) async fn tunnel<D: Downstream>(
     }
     // RFC 6455 section 4.1 / section 4.2.2: every upgraded exchange must carry
     // a single matching `Sec-WebSocket-Accept` (our generated key for HTTP/2
-    // or HTTP/3, or the client's validated key for HTTP/1.1), or what answered
-    // is not a WebSocket server and must not open a raw tunnel.
+    // or HTTP/3, or the client's validated key for HTTP/1.1) that is NOT listed
+    // as hop-by-hop in `Connection` (which `response_fields` would strip before
+    // forwarding to an HTTP/1.1 client), or what answered is not a WebSocket
+    // server and must not open a raw tunnel.
+    if response.is_hop_by_hop(b"sec-websocket-accept") {
+        return fail(d, request, 502, "http_upgrade_failed", label).await;
+    }
     let expected = match websocket_key.or_else(|| d.head().header(b"sec-websocket-key")) {
         Some(key) => accept_for(key),
         None => return fail(d, request, 502, "http_upgrade_failed", label).await,
@@ -296,11 +306,14 @@ mod tests {
                 )
                 .unwrap();
 
-            // 1. Missing, wrong, or duplicate Sec-WebSocket-Accept fails closed with 502.
+            // 1. Missing, wrong, duplicate, HTTP/1.0, or Connection-stripped
+            //    Sec-WebSocket-Accept fails closed with 502.
             for raw in [
                 &b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"[..],
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: wrong\r\n\r\n",
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Accept: evil\r\n\r\n",
+                b"HTTP/1.0 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, Sec-WebSocket-Accept\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
             ] {
                 let mut resp = ResponseHead::new();
                 resp.parse(raw, &Limits::default()).unwrap();

@@ -369,14 +369,31 @@ fn spoofed_initial_flood_triggers_auto_retry_without_exhausting_max_connections(
             "invalid tokens must not consume max_connections"
         );
 
-        // Replaying one captured valid token from a second port (so it does not
-        // match the first connection's initial route) must succeed at most once
-        // and reject every replay without consuming extra slots.
+        // Presenting a captured valid token from the same IP on a DIFFERENT
+        // UDP source port must be rejected statelessly with INVALID_TOKEN
+        // (RFC 9000 section 8.1.4) without consuming a slot or burning the token.
         let (captured_token, captured_scid) = saved_retry.expect("captured Retry token");
-        let replay_sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let replay_sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other_port_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let replay_pkt = padded_initial(captured_scid.as_slice(), &[0x77; 8], &captured_token);
-        replay_sock_a.send_to(&replay_pkt, addr).await.unwrap();
+        other_port_sock.send_to(&replay_pkt, addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            other_port_sock.recv_from(&mut reply),
+        )
+        .await
+        .expect("wrong-port token gets stateless INVALID_TOKEN close")
+        .unwrap();
+        assert!(n < 120, "wrong-port close must be compact: {n} bytes");
+        assert_eq!(
+            shared.admission.open(),
+            5,
+            "wrong-port token must not consume a slot"
+        );
+
+        // Redeeming the same captured token from the original socket (same IP
+        // and UDP source port) succeeds once; a second packet on the same
+        // socket routes to that existing connection rather than taking slot 7.
+        flood_sock.send_to(&replay_pkt, addr).await.unwrap();
         for _ in 0..50 {
             if shared.admission.open() >= 6 {
                 break;
@@ -384,18 +401,12 @@ fn spoofed_initial_flood_triggers_auto_retry_without_exhausting_max_connections(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(shared.admission.open(), 6, "first valid use admitted");
-        // Replay on a fresh socket (same IP, different port) -> rejected statelessly!
-        replay_sock_b.send_to(&replay_pkt, addr).await.unwrap();
-        let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), replay_sock_b.recv_from(&mut reply))
-                .await
-                .expect("replayed token gets stateless INVALID_TOKEN close")
-                .unwrap();
-        assert!(n < 120, "replay close must be compact: {n} bytes");
+        flood_sock.send_to(&replay_pkt, addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
         assert_eq!(
             shared.admission.open(),
             6,
-            "replayed token must not consume another slot"
+            "re-sending retried Initial must not consume another slot"
         );
 
         // Despite the active flood holding 6/10 slots and Auto Retry engaged,

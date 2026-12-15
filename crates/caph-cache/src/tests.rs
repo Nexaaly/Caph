@@ -918,4 +918,29 @@ fn encoded_reuse_gating_is_tracked_per_coding() {
     );
 }
 
+#[test]
+fn requests_only_if_cached_matches_control_parse() {
+    assert!(requests_only_if_cached(&[(
+        b"Cache-Control",
+        b"only-if-cached"
+    )]));
+    assert!(requests_only_if_cached(&[(
+        b"cache-control",
+        b"max-age=60, only-if-cached"
+    )]));
+    assert!(!requests_only_if_cached(&[(
+        b"Cache-Control",
+        b"max-age=0"
+    )]));
+    assert!(!requests_only_if_cached(&[(
+        b"Cache-Control",
+        b"only-if-cached=1"
+    )]));
+    assert!(!requests_only_if_cached(&[(
+        b"Cache-Control",
+        b"only-if-cached, only-if-cached"
+    )]));
+    assert!(!requests_only_if_cached(&[]));
+}
+
 mod storage;

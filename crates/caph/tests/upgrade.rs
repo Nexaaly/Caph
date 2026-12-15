@@ -370,6 +370,30 @@ fn failed_check_keeps_old_process_serving() {
 }
 
 #[test]
+fn hanging_check_times_out_and_keeps_old_process_serving() {
+    let upstream = Upstream::start();
+    let mut server = Server::start(upstream.port);
+    let script = server.dir.join("hanging-check");
+    fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let started = Instant::now();
+    let output = server.upgrade(Some(&script));
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("timed out"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "preflight check did not time out promptly"
+    );
+    assert!(server.old.try_wait().unwrap().is_none());
+    assert_eq!(pid(&server.status().unwrap()), server.old.id());
+    assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
+}
+
+#[test]
 fn child_bind_failure_keeps_old_process_serving() {
     let upstream = Upstream::start();
     let mut server = Server::start(upstream.port);

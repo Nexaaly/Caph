@@ -53,10 +53,11 @@ pub async fn run(admission: Arc<Admission>, beat: Heartbeat) {
     loop {
         beat.beat();
         if reclaim.due(admission.open(), Instant::now()) {
-            let released = tokio::task::spawn_blocking(caph_sys::trim_allocator)
-                .await
-                .expect("allocator reclaim task panicked");
-            caph_obs::debug!("allocator reclaim: released pages={released}");
+            match tokio::task::spawn_blocking(caph_sys::trim_allocator).await {
+                Ok(released) => caph_obs::debug!("allocator reclaim: released pages={released}"),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => panic!("allocator reclaim task panicked: {e}"),
+            }
         }
         tokio::time::sleep(POLL_EVERY).await;
     }

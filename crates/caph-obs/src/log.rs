@@ -7,6 +7,7 @@
 //! the `error!`, `warn!`, `info!` and `debug!` macros from this crate.
 
 use std::{
+    borrow::Cow,
     fmt,
     io::Write as _,
     sync::{
@@ -55,6 +56,8 @@ struct Logger {
 }
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
+#[cfg(test)]
+static BATCHES_FLUSHED: AtomicU64 = AtomicU64::new(0);
 
 /// Starts the writer thread. Calling it again only changes the level.
 pub fn init(level: Level) {
@@ -63,15 +66,34 @@ pub fn init(level: Level) {
         std::thread::Builder::new()
             .name("caph-log".into())
             .spawn(move || {
-                let stderr = std::io::stderr();
-                let mut out = std::io::BufWriter::new(stderr.lock());
+                // Acquire stderr's lock only while writing a drained batch,
+                // never across `lines.recv()`, so any post-init `eprintln!`
+                // or panic output cannot deadlock against an idle logger.
+                let mut batch = Vec::with_capacity(8 * 1024);
+                let flush_batch = |batch: &mut Vec<u8>| {
+                    if batch.is_empty() {
+                        return;
+                    }
+                    {
+                        let stderr = std::io::stderr();
+                        let mut out = stderr.lock();
+                        let _ = out.write_all(batch);
+                        let _ = out.flush();
+                    }
+                    batch.clear();
+                    #[cfg(test)]
+                    BATCHES_FLUSHED.fetch_add(1, Ordering::Release);
+                };
                 while let Ok(line) = lines.recv() {
-                    let _ = out.write_all(line.as_bytes());
+                    batch.extend_from_slice(line.as_bytes());
                     // Flush once the queue is drained, not per line.
                     while let Ok(line) = lines.try_recv() {
-                        let _ = out.write_all(line.as_bytes());
+                        batch.extend_from_slice(line.as_bytes());
+                        if batch.len() >= 64 * 1024 {
+                            flush_batch(&mut batch);
+                        }
                     }
-                    let _ = out.flush();
+                    flush_batch(&mut batch);
                 }
             })
             .expect("spawn log writer");
@@ -183,9 +205,9 @@ pub struct Access<'a> {
 /// A request target for the log with each query value replaced by `…`:
 /// queries carry tokens (password resets, magic links, API keys), which do
 /// not belong in logs; the names still show what was asked.
-pub fn redact_query(target: &str) -> String {
+pub fn redact_query(target: &str) -> Cow<'_, str> {
     let Some((path, query)) = target.split_once('?') else {
-        return target.to_owned();
+        return Cow::Borrowed(target);
     };
     let mut out = String::with_capacity(target.len());
     out.push_str(path);
@@ -202,7 +224,7 @@ pub fn redact_query(target: &str) -> String {
             None => out.push_str(pair),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// The origin (`scheme://host[:port]`) of a Referer value, if it has one.
@@ -279,7 +301,29 @@ mod access_tests {
             redact_query("/reset?token=s3cr3t&lang=da&flag"),
             "/reset?token=…&lang=…&flag"
         );
-        assert_eq!(redact_query("/plain"), "/plain");
+        assert!(matches!(redact_query("/plain"), Cow::Borrowed("/plain")));
+    }
+
+    #[test]
+    fn logger_thread_does_not_hold_stderr_lock_while_idle() {
+        init(Level::Error);
+        let before = BATCHES_FLUSHED.load(Ordering::Acquire);
+        log(Level::Error, format_args!("probe"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while BATCHES_FLUSHED.load(Ordering::Acquire) == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "logger writer thread did not flush batch"
+            );
+            std::thread::yield_now();
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _guard = std::io::stderr().lock();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stderr.lock() deadlocked against idle caph-log thread");
     }
 
     #[test]

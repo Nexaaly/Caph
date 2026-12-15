@@ -10,6 +10,9 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("caph-sys (and Caph) supports Linux only");
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("caph-sys ABI constants are verified for x86_64 and aarch64 Linux only");
+
 use std::{
     io,
     net::UdpSocket,
@@ -37,8 +40,11 @@ mod ffi {
     pub const O_NONBLOCK: c_int = 0o4000;
     pub const O_CLOEXEC: c_int = 0o2000000;
     pub const F_SETPIPE_SZ: c_int = 1031;
+    pub const F_GETPIPE_SZ: c_int = 1032;
     pub const F_GETFD: c_int = 1;
     pub const F_SETFD: c_int = 2;
+    pub const F_GETFL: c_int = 3;
+    pub const F_SETFL: c_int = 4;
     pub const FD_CLOEXEC: c_int = 1;
     pub const SPLICE_F_MOVE: u32 = 1;
     pub const SPLICE_F_NONBLOCK: u32 = 2;
@@ -64,8 +70,6 @@ mod ffi {
     }
 
     unsafe extern "C" {
-        #[cfg(feature = "idle-profile")]
-        pub fn malloc_trim(pad: usize) -> std::ffi::c_int;
         pub fn setsockopt(
             fd: c_int,
             level: c_int,
@@ -103,8 +107,7 @@ mod ffi {
 /// Experiment-only glibc retention control.
 #[cfg(feature = "idle-profile")]
 pub fn trim_heap() -> bool {
-    // SAFETY: malloc_trim(0) is thread safe and releases only unused heap pages.
-    unsafe { ffi::malloc_trim(0) != 0 }
+    trim_allocator()
 }
 
 /// One Linux epoll interest record. `EPOLL_PACKED` (uapi/linux/eventpoll.h)
@@ -216,6 +219,21 @@ pub fn inherit_fd(fd: RawFd) -> io::Result<()> {
 /// another subprocess. fcntl(2) descriptor flags are per process.
 pub fn close_on_exec(fd: RawFd) -> io::Result<()> {
     set_cloexec(fd, true)
+}
+
+/// Sets `O_NONBLOCK` on an open descriptor (such as a child's piped stderr
+/// read end) without changing the peer's open file description flags.
+pub fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl(F_GETFL) takes no pointer arguments on this live fd.
+    let flags = unsafe { ffi::fcntl(fd, ffi::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fcntl(F_SETFL) takes an integer file status flag mask.
+    if unsafe { ffi::fcntl(fd, ffi::F_SETFL, flags | ffi::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// A nonblocking, close-on-exec pipe for process handover signals.
@@ -387,8 +405,15 @@ impl Pipe {
         let wanted = std::ffi::c_int::try_from(size).unwrap_or(std::ffi::c_int::MAX);
         // SAFETY: F_SETPIPE_SZ takes one int argument; the fd is open.
         let granted = unsafe { ffi::fcntl(write.as_raw_fd(), ffi::F_SETPIPE_SZ, wanted) };
-        // A refused resize keeps the default 64 KiB pipe.
-        let capacity = usize::try_from(granted).unwrap_or(64 * 1024);
+        let capacity = if granted > 0 {
+            granted as usize
+        } else {
+            // Query the actual pipe capacity when resize is refused (Linux may
+            // create 1-page pipes once a user exceeds pipe-user-pages-soft).
+            // SAFETY: F_GETPIPE_SZ takes no pointer arguments on this live fd.
+            let actual = unsafe { ffi::fcntl(write.as_raw_fd(), ffi::F_GETPIPE_SZ) };
+            usize::try_from(actual).unwrap_or(64 * 1024)
+        };
         Ok(Pipe {
             read,
             write,
@@ -458,9 +483,11 @@ mod tests {
             (
                 super::ffi::F_GETFD,
                 super::ffi::F_SETFD,
+                super::ffi::F_GETFL,
+                super::ffi::F_SETFL,
                 super::ffi::FD_CLOEXEC
             ),
-            (1, 2, 1)
+            (1, 2, 3, 4, 1)
         );
         let (read, write) = super::handover_pipe().unwrap();
         let flags = |fd| {
@@ -473,6 +500,12 @@ mod tests {
         assert_ne!(flags(read.as_raw_fd()) & super::ffi::FD_CLOEXEC, 0);
         super::close_on_exec(write.as_raw_fd()).unwrap();
         assert_ne!(flags(write.as_raw_fd()) & super::ffi::FD_CLOEXEC, 0);
+
+        let blocking = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        super::set_nonblocking(blocking.as_raw_fd()).unwrap();
+        // SAFETY: F_GETFL reads file status flags for this live owned fd.
+        let status = unsafe { super::ffi::fcntl(blocking.as_raw_fd(), super::ffi::F_GETFL) };
+        assert_ne!(status & super::ffi::O_NONBLOCK, 0);
     }
 
     #[test]
@@ -536,8 +569,12 @@ mod tests {
     fn splices_between_sockets_through_a_pipe() {
         use std::io::{Read, Write};
         assert_eq!(
-            (super::ffi::F_SETPIPE_SZ, super::ffi::SPLICE_F_NONBLOCK),
-            (1031, 2),
+            (
+                super::ffi::F_SETPIPE_SZ,
+                super::ffi::F_GETPIPE_SZ,
+                super::ffi::SPLICE_F_NONBLOCK
+            ),
+            (1031, 1032, 2),
             "Linux values"
         );
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -549,7 +586,17 @@ mod tests {
         from.set_nonblocking(true).unwrap();
         to.set_nonblocking(true).unwrap();
         let pipe = super::Pipe::new(1 << 20).unwrap();
-        assert!(pipe.capacity >= 64 * 1024);
+        assert!(pipe.capacity >= 4 * 1024);
+        // SAFETY: F_GETPIPE_SZ reads the live pipe's capacity with no pointer args.
+        let reported =
+            unsafe { super::ffi::fcntl(pipe.write.as_raw_fd(), super::ffi::F_GETPIPE_SZ) };
+        assert_eq!(pipe.capacity, usize::try_from(reported).unwrap());
+        // Even an oversized resize request that fails F_SETPIPE_SZ must query F_GETPIPE_SZ.
+        let refused = super::Pipe::new(usize::MAX).unwrap();
+        // SAFETY: F_GETPIPE_SZ reads the live pipe's capacity with no pointer args.
+        let refused_reported =
+            unsafe { super::ffi::fcntl(refused.write.as_raw_fd(), super::ffi::F_GETPIPE_SZ) };
+        assert_eq!(refused.capacity, usize::try_from(refused_reported).unwrap());
         assert_eq!(
             super::splice(from.as_raw_fd(), pipe.write.as_raw_fd(), 1024, false)
                 .unwrap_err()

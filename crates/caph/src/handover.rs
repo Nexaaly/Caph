@@ -23,6 +23,10 @@ use caph_proxy::listeners::InheritedSockets;
 const ENV: &str = "CAPH_HANDOVER_V1";
 const READY: u8 = b'R';
 const ACTIVATE: u8 = b'A';
+/// Longest the parent waits for the replacement's `check --offline`.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Cap on stderr buffered from `check --offline`.
+const MAX_CHECK_STDERR: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketKind {
@@ -193,10 +197,22 @@ pub fn ready_and_wait(ready: &mut File, activate: &mut File) -> io::Result<()> {
                     "parent exited",
                 ));
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    && std::time::Instant::now() < deadline =>
-            {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for parent activation",
+                    ));
+                }
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for parent activation",
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => return Err(e),
@@ -215,6 +231,121 @@ pub struct Pending {
     activate: File,
 }
 
+/// Drains currently available bytes from a non-blocking stderr pipe, keeping
+/// at most [`MAX_CHECK_STDERR`] bytes in memory and stopping early on
+/// `WouldBlock`, EOF, `deadline`, or a per-pass cap so the parent loop stays
+/// bounded even if a child floods stderr or a grandchild inherits the pipe.
+fn drain_nonblocking_stderr(
+    stderr: &mut Option<std::process::ChildStderr>,
+    captured: &mut Vec<u8>,
+    overflowed: &mut bool,
+    deadline: std::time::Instant,
+) {
+    let Some(pipe) = stderr.as_mut() else {
+        return;
+    };
+    let mut buf = [0u8; 1024];
+    let mut drained = 0usize;
+    while drained < 64 * 1024 {
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                *stderr = None;
+                return;
+            }
+            Ok(n) => {
+                drained += n;
+                let room = MAX_CHECK_STDERR.saturating_sub(captured.len());
+                let take = n.min(room);
+                captured.extend_from_slice(&buf[..take]);
+                if take < n {
+                    *overflowed = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+            Err(_) => {
+                *stderr = None;
+                return;
+            }
+        }
+    }
+}
+
+fn check_binary(binary: &Path, config: &Path, timeout: Duration) -> Result<(), String> {
+    let mut child = Command::new(binary)
+        .arg("check")
+        .arg("--offline")
+        .arg("--config")
+        .arg(config)
+        .env("CAPH_COMPLETION", "off")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot check {}: {e}", binary.display()))?;
+    let mut stderr = child.stderr.take();
+    if let Some(pipe) = stderr.as_ref()
+        && let Err(e) = caph_sys::set_nonblocking(pipe.as_raw_fd())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("cannot configure check stderr: {e}"));
+    }
+    let mut captured = Vec::new();
+    let mut overflowed = false;
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        drain_nonblocking_stderr(&mut stderr, &mut captured, &mut overflowed, deadline);
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(stderr);
+                    return Err(format!(
+                        "replacement check timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stderr);
+                return Err(format!("cannot check {}: {e}", binary.display()));
+            }
+        }
+    };
+    // Drain whatever the exited child already wrote into the kernel pipe, then
+    // drop the read end immediately so stderr-inheriting grandchildren cannot hang.
+    drain_nonblocking_stderr(
+        &mut stderr,
+        &mut captured,
+        &mut overflowed,
+        std::time::Instant::now() + Duration::from_millis(50),
+    );
+    drop(stderr);
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&captured);
+        let detail = detail.trim();
+        let detail = if overflowed || detail.len() > 2048 {
+            "check stderr exceeds 2048 bytes"
+        } else {
+            detail
+        };
+        return Err(if detail.is_empty() {
+            format!("replacement check failed: {status}")
+        } else {
+            format!("replacement check failed: {status}: {detail}")
+        });
+    }
+    Ok(())
+}
+
 /// Check the replacement and start it with only the listening descriptors
 /// marked inheritable in the child. The parent keeps every socket intact.
 pub fn start(
@@ -224,29 +355,7 @@ pub fn start(
     admin: RawFd,
     sockets: Vec<SocketFd>,
 ) -> Result<Pending, String> {
-    let checked = Command::new(binary)
-        .arg("check")
-        .arg("--offline")
-        .arg("--config")
-        .arg(config)
-        .env("CAPH_COMPLETION", "off")
-        .stdout(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot check {}: {e}", binary.display()))?;
-    if !checked.status.success() {
-        let detail = String::from_utf8_lossy(&checked.stderr);
-        let detail = detail.trim();
-        let detail = if detail.len() > 2048 {
-            "check stderr exceeds 2048 bytes"
-        } else {
-            detail
-        };
-        return Err(if detail.is_empty() {
-            format!("replacement check failed: {}", checked.status)
-        } else {
-            format!("replacement check failed: {}: {detail}", checked.status)
-        });
-    }
+    check_binary(binary, config, CHECK_TIMEOUT)?;
     let (ready_read, ready_write) = caph_sys::handover_pipe().map_err(|e| e.to_string())?;
     let (activate_read, activate_write) = caph_sys::handover_pipe().map_err(|e| e.to_string())?;
     let manifest = Manifest {
@@ -304,12 +413,24 @@ impl Pending {
             match self.ready.read(&mut ready) {
                 Ok(1) => break Ok(()),
                 Ok(0) => break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "child exited")),
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
-                {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if std::time::Instant::now() >= deadline {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for replacement readiness",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if let Ok(Some(status)) = self.child.try_wait() {
                         break Err(io::Error::other(format!("child exited: {status}")));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for replacement readiness",
+                        ));
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -327,6 +448,8 @@ impl Pending {
             ));
         }
         if ready[0] != READY {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
             return Err("replacement sent an invalid ready message".into());
         }
         Ok(())
@@ -430,5 +553,82 @@ mod tests {
         let path = Path::new("/tmp/new binary");
         assert_eq!(decode_path(&encode_path(path)).unwrap(), path);
         assert!(decode_path("zz").is_err());
+    }
+
+    // Serialize tests that write executable scripts and fork children: on Linux
+    // a concurrent `fork()` can briefly inherit a writable script fd before
+    // `execve`, causing transient `ETXTBSY` (`os error 26`).
+    static EXEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn hanging_preflight_check_times_out_and_kills_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = EXEC_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("caph-handover-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hang.sh");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.join("Caphfile");
+        std::fs::write(&config, "").unwrap();
+        let started = std::time::Instant::now();
+        let err = check_binary(&script, &config, Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grandchild_inheriting_stderr_does_not_hang_preflight_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = EXEC_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("caph-handover-grandchild-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("grandchild.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n(sleep 2) &\necho bad-config >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = dir.join("Caphfile");
+        std::fs::write(&config, "").unwrap();
+        let started = std::time::Instant::now();
+        let err = check_binary(&script, &config, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("replacement check failed"), "{err}");
+        assert!(err.contains("bad-config"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "preflight check waited for stderr-inheriting grandchild ({:?})",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_ready_byte_kills_and_reaps_child() {
+        let _guard = EXEC_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let (ready_read, ready_write) = caph_sys::handover_pipe().unwrap();
+        let (_activate_read, activate_write) = caph_sys::handover_pipe().unwrap();
+        let mut ready_write = File::from(ready_write);
+        ready_write.write_all(b"X").unwrap();
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .spawn()
+            .unwrap();
+        let mut pending = Pending {
+            child,
+            ready: File::from(ready_read),
+            activate: File::from(activate_write),
+        };
+        let err = pending.wait_ready().unwrap_err();
+        assert!(err.contains("invalid ready message"), "{err}");
+        assert!(
+            pending.child.try_wait().unwrap().is_some(),
+            "child must be killed and reaped on invalid ready byte"
+        );
     }
 }

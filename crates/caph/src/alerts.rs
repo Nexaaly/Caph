@@ -342,7 +342,9 @@ pub fn host_name() -> String {
 /// Turns notices into messages and delivers them while the process runs.
 pub async fn run(shared: Arc<Shared>, beat: Heartbeat, wake: Arc<Notify>) {
     use caph_http::io::race;
-    let host = host_name();
+    let host = tokio::task::spawn_blocking(host_name)
+        .await
+        .unwrap_or_else(|_| "caph".to_owned());
     let mut policy = Policy::default();
     let mut outbox: VecDeque<Message> = VecDeque::new();
     let mut client: Option<HttpClient> = None;
@@ -370,10 +372,12 @@ pub async fn run(shared: Arc<Shared>, beat: Heartbeat, wake: Arc<Notify>) {
             // Nowhere to send: the log already has every one of these.
             outbox.clear();
         }
-        let cutoff = SystemTime::now() - MAX_AGE;
-        let before = outbox.len();
-        outbox.retain(|m| m.at >= cutoff);
-        let mut dropped = before - outbox.len();
+        let mut dropped = 0usize;
+        if let Some(cutoff) = SystemTime::now().checked_sub(MAX_AGE) {
+            let before = outbox.len();
+            outbox.retain(|m| m.at >= cutoff);
+            dropped += before - outbox.len();
+        }
         while outbox.len() > OUTBOX {
             outbox.pop_front();
             dropped += 1;
@@ -385,7 +389,11 @@ pub async fn run(shared: Arc<Shared>, beat: Heartbeat, wake: Arc<Notify>) {
         {
             while let Some(message) = outbox.front() {
                 if client.is_none() {
-                    match ca_client(None) {
+                    let built = tokio::task::spawn_blocking(|| ca_client(None))
+                        .await
+                        .map_err(|e| format!("HTTPS client task failed: {e}"))
+                        .and_then(|r| r);
+                    match built {
                         Ok(built) => client = Some(built),
                         Err(e) => {
                             stats().last_error = Some(format!("no HTTPS client: {e}"));
@@ -436,11 +444,15 @@ pub async fn run(shared: Arc<Shared>, beat: Heartbeat, wake: Arc<Notify>) {
         // Until a notice arrives, the next retry or summary is due, or the
         // heartbeat's tick. Cancel safety: `notified` loses nothing, since
         // the queue itself holds the notices.
-        let sleep = if outbox.is_empty() || Instant::now() >= next_attempt {
+        let now = Instant::now();
+        let sleep = if outbox.is_empty() {
             caph_proxy::supervise::TICK
+        } else if now >= next_attempt {
+            // `next_attempt` became due between the check above and here.
+            continue;
         } else {
             next_attempt
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(now)
                 .min(caph_proxy::supervise::TICK)
         };
         let _ = race(wake.notified(), tokio::time::sleep(sleep)).await;
@@ -457,14 +469,17 @@ pub async fn test(shared: &Shared) -> Result<(String, u16), String> {
         .alert
         .clone()
         .ok_or("no alert target: add `alert <url>` to the Caphfile's global options")?;
-    let client = ca_client(None)?;
+    let (client, host) =
+        tokio::task::spawn_blocking(|| Ok::<_, String>((ca_client(None)?, host_name())))
+            .await
+            .map_err(|e| format!("alert setup task failed: {e}"))??;
     let message = Message {
         severity: Severity::Info,
         key: "test alert".to_owned(),
         text: "Alerts from this server reach you (sent by `caph alert-test`).".to_owned(),
         at: SystemTime::now(),
     };
-    match deliver(&client, &target, &host_name(), &message).await {
+    match deliver(&client, &target, &host, &message).await {
         Ok(status) => Ok((target.redacted(), status)),
         Err(Failure::Retry(why) | Failure::Rejected(why)) => {
             Err(format!("{}: {why}", target.redacted()))

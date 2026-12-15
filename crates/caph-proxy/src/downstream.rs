@@ -25,7 +25,7 @@ use std::{
 };
 
 use caph_http::{
-    buf::RecvBuf,
+    buf::{RecvBuf, Scratch},
     h1::{
         BodyError, Decoder, RequestHead, Step,
         write::{self, CRLF, LAST_CHUNK},
@@ -316,8 +316,10 @@ pub struct H1Source<'a, R> {
     pub stream: &'a mut R,
     pub buf: &'a mut RecvBuf,
     pub decoder: Decoder,
-    /// Bytes of `buf` handed out by the last `try_next`, consumed on the next.
-    pending: usize,
+    /// Pooled buffer holding the payload slice handed out by the last
+    /// `try_next`, so `buf` is consumed immediately without leaving trailing
+    /// body bytes unconsumed.
+    chunk: Option<Scratch>,
     ended_at_eof: bool,
 }
 
@@ -327,24 +329,24 @@ impl<'a, R: AsyncRead + Unpin + Send> H1Source<'a, R> {
             stream,
             buf,
             decoder,
-            pending: 0,
+            chunk: None,
             ended_at_eof: false,
         }
     }
 }
 
 /// `try_next` over an HTTP/1 decoder, shared by upstream and client sources.
-/// Data slices stay in the buffer until the next call; everything else the
-/// decoder took is consumed at once, so the buffer is exact when a body ends
-/// (the next request on the connection starts right after it).
+/// Every decoded byte is consumed from `buf` immediately (payload slices live
+/// in a pooled [`Scratch`] buffer), so `buf` is already at the next message
+/// boundary even if the caller stops after the final `Next::Data`.
 pub(crate) fn h1_try_next<'b>(
-    buf: &'b mut RecvBuf,
+    buf: &mut RecvBuf,
     decoder: &mut Decoder,
-    pending: &mut usize,
+    chunk: &'b mut Option<Scratch>,
     ended_at_eof: bool,
 ) -> Result<Next<'b>, BodyFailure> {
-    buf.consume(std::mem::take(pending));
     if ended_at_eof {
+        *chunk = None;
         return Ok(Next::End);
     }
     let (consumed, data) = {
@@ -364,8 +366,11 @@ pub(crate) fn h1_try_next<'b>(
     };
     match data {
         Some(Ok(range)) => {
-            *pending = consumed;
-            Ok(Next::Data(&buf.as_slice()[range]))
+            let out = chunk.get_or_insert_with(Scratch::take);
+            out.clear();
+            out.extend_from_slice(&buf.as_slice()[range]);
+            buf.consume(consumed);
+            Ok(Next::Data(out.as_slice()))
         }
         Some(Err(())) => {
             buf.consume(consumed);
@@ -373,6 +378,7 @@ pub(crate) fn h1_try_next<'b>(
         }
         None => {
             buf.consume(consumed);
+            *chunk = None;
             Ok(Next::End)
         }
     }
@@ -403,7 +409,7 @@ impl<R: AsyncRead + Unpin + Send> BodySource for H1Source<'_, R> {
         h1_try_next(
             self.buf,
             &mut self.decoder,
-            &mut self.pending,
+            &mut self.chunk,
             self.ended_at_eof,
         )
     }
@@ -486,6 +492,13 @@ impl<W: AsyncWrite + Unpin + Send> BodySink for H1Sink<'_, W> {
 mod tests {
     use std::net::IpAddr;
 
+    use caph_http::{
+        buf::RecvBuf,
+        h1::{Decoder, Framing},
+    };
+
+    use super::{Next, h1_try_next};
+
     #[test]
     fn ip_text_matches_display() {
         for ip in [
@@ -505,5 +518,61 @@ mod tests {
             };
             assert_eq!(super::ip_text(ip), ip.to_string());
         }
+    }
+
+    #[test]
+    fn h1_try_next_consumes_final_length_chunk_immediately() {
+        let mut buf = RecvBuf::default();
+        buf.read_with(|data| {
+            data.extend_from_slice(b"dataGET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+            Ok(data.len())
+        })
+        .unwrap();
+        let mut decoder = Decoder::new(Framing::Length(4));
+        let mut chunk = None;
+        match h1_try_next(&mut buf, &mut decoder, &mut chunk, false).unwrap() {
+            Next::Data(bytes) => assert_eq!(bytes, b"data"),
+            _ => panic!("expected final data chunk"),
+        }
+        // Without any second `try_next`, `buf` must already be at the next request.
+        assert!(decoder.is_done());
+        assert_eq!(buf.as_slice(), b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert!(matches!(
+            h1_try_next(&mut buf, &mut decoder, &mut chunk, false).unwrap(),
+            Next::End
+        ));
+        assert!(chunk.is_none());
+        assert_eq!(buf.as_slice(), b"GET /next HTTP/1.1\r\nHost: a\r\n\r\n");
+    }
+
+    #[test]
+    fn h1_try_next_preserves_chunked_payload_trailers_and_next_message() {
+        let mut buf = RecvBuf::default();
+        let wire =
+            b"4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: abc\r\nContent-Length: 9\r\n\r\nNEXT";
+        buf.read_with(|data| {
+            data.extend_from_slice(wire);
+            Ok(wire.len())
+        })
+        .unwrap();
+        let mut decoder = Decoder::new(Framing::Chunked);
+        let mut chunk = None;
+        match h1_try_next(&mut buf, &mut decoder, &mut chunk, false).unwrap() {
+            Next::Data(bytes) => assert_eq!(bytes, b"Wiki"),
+            _ => panic!("expected first chunk"),
+        }
+        assert!(buf.as_slice().starts_with(b"\r\n5\r\npedia"));
+        match h1_try_next(&mut buf, &mut decoder, &mut chunk, false).unwrap() {
+            Next::Data(bytes) => assert_eq!(bytes, b"pedia"),
+            _ => panic!("expected second chunk"),
+        }
+        assert!(buf.as_slice().starts_with(b"\r\n0\r\n"));
+        assert!(matches!(
+            h1_try_next(&mut buf, &mut decoder, &mut chunk, false).unwrap(),
+            Next::End
+        ));
+        assert!(chunk.is_none());
+        assert_eq!(decoder.trailers(), b"X-Checksum: abc\r\n");
+        assert_eq!(buf.as_slice(), b"NEXT");
     }
 }

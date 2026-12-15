@@ -303,6 +303,16 @@ impl Connection {
         self.streams.len()
     }
 
+    /// Whether any open stream still has response data or an ending queued
+    /// behind peer flow control or output backpressure (RFC 9113 section 6.9).
+    pub fn has_pending_output(&self) -> bool {
+        self.phase != Phase::Failed
+            && self
+                .streams
+                .values()
+                .any(|stream| stream.send_open && stream.closed_by.is_none() && stream.has_output())
+    }
+
     /// Consumes as many complete frames of `input` as there are; returns the
     /// bytes used. Keep the rest and call again with more.
     pub fn recv(&mut self, input: &[u8], now: Instant) -> usize {

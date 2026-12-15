@@ -16,14 +16,16 @@
 use std::{
     any::Any,
     future::Future,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use caph_http::io::{Either, race};
 use caph_obs::{
     tasks::{self, Heartbeat, State},
     trace::{Blame, anomaly},
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
 /// Waits before successive restarts; the last one repeats.
 pub const BACKOFF: &[Duration] = &[
@@ -49,11 +51,100 @@ where
     supervise_with(name, budget, BACKOFF, factory)
 }
 
+/// Aborts the supervised inner task if the outer supervisor handle is aborted
+/// or dropped, preventing orphaned background tasks from outliving shutdown,
+/// reload mode switches, or handover.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Marks the registered task as [`State::Stopped`] however the supervisor
+/// exits (normal return, cancellation, or unwind).
+struct StopOnDrop(Arc<tasks::Task>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.set_state(State::Stopped);
+    }
+}
+
+/// A supervised task whose caller can cancel it and wait until both the
+/// supervisor loop and any running inner task have finished dropping (for
+/// instance so bound sockets are released before returning).
+pub struct Supervised {
+    handle: JoinHandle<()>,
+    cancel: watch::Sender<bool>,
+}
+
+impl Supervised {
+    /// Waits until the task exits cleanly before `deadline`; if it has not
+    /// exited by then (e.g. sleeping in crash backoff or still running),
+    /// signals cancellation so the supervisor aborts AND awaits its inner
+    /// task before returning.
+    pub async fn await_or_cancel(mut self, deadline: Instant) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(remaining, &mut self.handle)
+            .await
+            .is_err()
+        {
+            self.cancel.send_replace(true);
+            let _ = (&mut self.handle).await;
+        }
+    }
+}
+
+/// Runs `factory`'s task under supervision with an explicit cancel+join handle.
+pub fn supervise_stoppable<F, Fut>(
+    name: impl Into<String>,
+    budget: Duration,
+    factory: F,
+) -> Supervised
+where
+    F: FnMut(Heartbeat) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    supervise_stoppable_with(name, budget, BACKOFF, factory)
+}
+
+/// [`supervise_stoppable`] with an explicit backoff, for tests.
+pub fn supervise_stoppable_with<F, Fut>(
+    name: impl Into<String>,
+    budget: Duration,
+    backoff: &'static [Duration],
+    factory: F,
+) -> Supervised
+where
+    F: FnMut(Heartbeat) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (cancel, cancelled) = watch::channel(false);
+    let handle = supervise_loop(name, budget, backoff, Some(cancelled), factory);
+    Supervised { handle, cancel }
+}
+
 /// [`supervise`] with an explicit backoff, for tests.
 pub fn supervise_with<F, Fut>(
     name: impl Into<String>,
     budget: Duration,
     backoff: &'static [Duration],
+    factory: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(Heartbeat) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    supervise_loop(name, budget, backoff, None, factory)
+}
+
+fn supervise_loop<F, Fut>(
+    name: impl Into<String>,
+    budget: Duration,
+    backoff: &'static [Duration],
+    mut cancel: Option<watch::Receiver<bool>>,
     mut factory: F,
 ) -> JoinHandle<()>
 where
@@ -62,13 +153,24 @@ where
 {
     let task = tasks::register(name, budget);
     tokio::spawn(async move {
+        let _stop = StopOnDrop(Arc::clone(&task));
         let mut attempt = 0usize;
         loop {
+            if cancel
+                .as_mut()
+                .is_some_and(|flag| *flag.borrow_and_update())
+            {
+                break;
+            }
             task.set_state(State::Running);
             let started = Instant::now();
-            match tokio::spawn(factory(task.heartbeat())).await {
-                Ok(()) => break,
-                Err(error) if error.is_panic() => {
+            let mut inner = AbortOnDrop(tokio::spawn(factory(task.heartbeat())));
+            // Cancel safety: `race` borrows `&mut inner.0`, so when `cancel`
+            // wins we retain the handle and explicitly abort + await it so the
+            // inner task has dropped before this supervisor exits.
+            match race(&mut inner.0, wait_cancel(&mut cancel)).await {
+                Either::Left(Ok(())) => break,
+                Either::Left(Err(error)) if error.is_panic() => {
                     if started.elapsed() >= STABLE {
                         attempt = 0;
                     }
@@ -84,13 +186,40 @@ where
                         &format!("{message}; restarting in {}s", wait.as_secs()),
                         None,
                     );
-                    tokio::time::sleep(wait).await;
+                    if matches!(
+                        race(tokio::time::sleep(wait), wait_cancel(&mut cancel)).await,
+                        Either::Right(())
+                    ) {
+                        break;
+                    }
                 }
-                Err(_) => break, // cancelled
+                Either::Left(Err(_)) => break, // cancelled
+                Either::Right(()) => {
+                    inner.0.abort();
+                    let _ = (&mut inner.0).await;
+                    break;
+                }
             }
         }
-        task.set_state(State::Stopped);
     })
+}
+
+async fn wait_cancel(flag: &mut Option<watch::Receiver<bool>>) {
+    let Some(flag) = flag.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if *flag.borrow_and_update() {
+            return;
+        }
+        if flag.changed().await.is_err() {
+            // Dropping a `Supervised` handle without calling `await_or_cancel`
+            // (e.g. graceful shutdown letting connections drain) must not
+            // force-abort the running task.
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -170,6 +299,138 @@ mod tests {
             assert_eq!(stat.last_crash.unwrap().1, "first run fails");
             stop_tx.send_replace(true);
             handle.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn aborting_an_active_supervised_task_aborts_its_inner_task_and_sets_stopped() {
+        use std::sync::atomic::AtomicBool;
+        struct FlagOnDrop(Arc<AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        block_on(async {
+            let name = "test abort active";
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_inner = Arc::clone(&dropped);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+            let handle = supervise_with(name, Duration::from_secs(60), FAST, move |beat| {
+                let dropped = Arc::clone(&dropped_inner);
+                let started_tx = Arc::clone(&started_tx);
+                async move {
+                    let _guard = FlagOnDrop(dropped);
+                    if let Some(tx) = started_tx.lock().unwrap().take() {
+                        let _ = tx.send(beat.clone());
+                    }
+                    std::future::pending::<()>().await;
+                }
+            });
+            // Holding a cloned Heartbeat lets us observe the state transition
+            // to Stopped before releasing it and verifying registry removal.
+            let held_beat = started_rx.await.unwrap();
+            assert_eq!(row(name).state, State::Running);
+            handle.abort();
+            let err = handle.await.unwrap_err();
+            assert!(err.is_cancelled());
+            for _ in 0..16 {
+                if dropped.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "inner task must be aborted when supervisor is aborted"
+            );
+            assert_eq!(row(name).state, State::Stopped);
+            drop(held_beat);
+            assert!(
+                tasks::snapshot().iter().all(|t| t.name != name),
+                "aborted task must unregister once dropped"
+            );
+        });
+    }
+
+    #[test]
+    fn aborting_during_crash_backoff_sets_stopped_and_never_restarts() {
+        const LONG_BACKOFF: &[Duration] = &[Duration::from_secs(60)];
+        block_on(async {
+            let name = "test abort backoff";
+            let runs = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&runs);
+            let (beat_tx, beat_rx) = tokio::sync::oneshot::channel();
+            let beat_tx = Arc::new(std::sync::Mutex::new(Some(beat_tx)));
+            let handle = supervise_with(name, Duration::from_secs(60), LONG_BACKOFF, move |beat| {
+                let run = counter.fetch_add(1, Ordering::SeqCst);
+                let beat_tx = Arc::clone(&beat_tx);
+                async move {
+                    if let Some(tx) = beat_tx.lock().unwrap().take() {
+                        let _ = tx.send(beat);
+                    }
+                    if run == 0 {
+                        panic!("intentional crash for backoff abort");
+                    }
+                }
+            });
+            let held_beat = beat_rx.await.unwrap();
+            while row(name).state != State::Restarting {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let started = Instant::now();
+            handle.abort();
+            let err = handle.await.unwrap_err();
+            assert!(err.is_cancelled());
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "aborting in backoff must not wait out backoff"
+            );
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            assert_eq!(row(name).state, State::Stopped);
+            drop(held_beat);
+            assert!(tasks::snapshot().iter().all(|t| t.name != name));
+        });
+    }
+
+    #[test]
+    fn stoppable_await_or_cancel_joins_inner_task_before_returning() {
+        use std::sync::atomic::AtomicBool;
+        struct FlagOnDrop(Arc<AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        block_on(async {
+            let name = "test stoppable join";
+            let dropped = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&dropped);
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+            let supervised =
+                supervise_stoppable_with(name, Duration::from_secs(60), FAST, move |_| {
+                    let flag = Arc::clone(&flag);
+                    let started_tx = Arc::clone(&started_tx);
+                    async move {
+                        let _guard = FlagOnDrop(flag);
+                        if let Some(tx) = started_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                });
+            started_rx.await.unwrap();
+            supervised
+                .await_or_cancel(Instant::now() + Duration::from_millis(10))
+                .await;
+            // No post-return yields: inner task must already have dropped.
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "await_or_cancel must wait for inner task drop before returning"
+            );
+            assert!(tasks::snapshot().iter().all(|t| t.name != name));
         });
     }
 }

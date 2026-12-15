@@ -94,6 +94,9 @@ pub enum Action {
     },
     /// A stream error: reset our side and stop the client's (section 8).
     Abort { stream: u64, code: u64 },
+    /// Reset our sending side (RESET_STREAM) only; the client's receiving
+    /// side is already closed (RFC 9114 section 4.1.1).
+    Reset { stream: u64, code: u64 },
     /// Stop reading the client's side (STOP_SENDING) only.
     StopReading { stream: u64, code: u64 },
 }
@@ -323,12 +326,23 @@ impl Connection {
 
     /// The client reset its side of a stream (RESET_STREAM).
     pub fn on_reset(&mut self, stream: u64, code: u64, now: Instant) -> Result<(), H3Error> {
-        if let Some(request) = self.requests.get_mut(&stream) {
-            // After the request ended, a reset of its side changes nothing.
-            if request.phase == Phase::Done || request.cancelled {
+        if stream & 0x3 == 0 {
+            let was_known = self.requests.contains_key(&stream);
+            self.open_request(stream);
+            let request = self.requests.get_mut(&stream).expect("opened");
+            // After a known request ended, or was already cancelled, a reset
+            // of its side changes nothing.
+            if request.cancelled || (was_known && request.phase == Phase::Done) {
                 return Ok(());
             }
+            let already_aborted = request.phase == Phase::Done;
+            let announced = request.announced;
             request.phase = Phase::Done;
+            if !announced && !already_aborted {
+                // RFC 9114 section 4.1.1: no handler owns this stream, so
+                // reset our sending half now to let QUIC reclaim MAX_STREAMS.
+                self.actions.push_back(Action::Reset { stream, code });
+            }
             return self.cancel(stream, code, now);
         }
         match self.uni.get(&stream) {

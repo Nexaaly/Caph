@@ -16,6 +16,7 @@ use std::{
 
 use caph_config::{Coding, Encode, FilesSpec, HeaderOp, RequestVars};
 use caph_files::{Conditions, Outcome as FileOutcome, Resolution, Validators, mime};
+use caph_http::io::{Either, race, timeout};
 
 use crate::{
     downstream::{BodyLength, Downstream, FieldSink, ResponseStart},
@@ -47,6 +48,21 @@ pub struct FileRequest<'a> {
 }
 
 pub async fn serve<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io::Result<Outcome> {
+    // Poll cancellation on the left so already-reset HTTP/2 or HTTP/3 streams
+    // skip `spawn_blocking` file resolution and compression.
+    let cancellation = d.cancellation();
+    match race(cancellation.wait(), serve_inner(d, request)).await {
+        Either::Left(()) => Ok(Outcome {
+            status: 499,
+            bytes_out: 0,
+            keep_alive: false,
+            upstream: None,
+        }),
+        Either::Right(outcome) => outcome,
+    }
+}
+
+async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io::Result<Outcome> {
     let head_only = d.head().method() == b"HEAD";
     if d.head().method() != b"GET" && !head_only {
         let local = Local {
@@ -214,24 +230,27 @@ pub async fn serve<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io::R
             request.vars,
         );
     };
-    d.start(
-        &ResponseStart {
-            status,
-            reason: b"",
-            length,
-            bodiless_length: None,
-            keep_alive: request.keep_alive,
-            upgrade: None,
-            flush: false,
-        },
-        &write_fields,
+    timeout(
+        request.idle,
+        d.start(
+            &ResponseStart {
+                status,
+                reason: b"",
+                length,
+                bodiless_length: None,
+                keep_alive: request.keep_alive,
+                upgrade: None,
+                flush: false,
+            },
+            &write_fields,
+        ),
     )
-    .await?;
+    .await??;
 
     let bytes_out = match (range, compressed) {
         _ if head_only => 0,
         (_, Some(body)) => {
-            d.data(&body).await?;
+            timeout(request.idle, d.data(&body)).await??;
             body.len() as u64
         }
         (Some((start, end)), None) if end > start => match coding {
@@ -240,7 +259,7 @@ pub async fn serve<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io::R
         },
         _ => 0,
     };
-    d.end(b"").await?;
+    timeout(request.idle, d.end(b"")).await??;
     Ok(Outcome {
         status,
         bytes_out,

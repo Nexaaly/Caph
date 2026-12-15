@@ -12,9 +12,16 @@
 //! (`upstream::Upstream::checkout` uses [`current`]). Control work (ACME,
 //! the admin socket, the watchdog, QUIC) stays on the main runtime.
 
-use std::{cell::Cell, io, thread};
+use std::{cell::Cell, io, thread, time::Duration};
 
 use tokio::{runtime::Handle, sync::oneshot};
+
+/// Blocking threads allowed per worker runtime, avoiding tokio's 512 default
+/// multiplying across every core.
+const MAX_BLOCKING_THREADS: usize = 64;
+/// Bound how long worker teardown waits on stuck `spawn_blocking` tasks so
+/// shutdown cannot hang past the process grace window.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 thread_local! {
     static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
@@ -46,6 +53,7 @@ impl Workers {
                 .name(format!("caph-w{index}"))
                 .spawn(move || {
                     let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .max_blocking_threads(MAX_BLOCKING_THREADS)
                         .enable_all()
                         .build()
                     {
@@ -57,11 +65,13 @@ impl Workers {
                     };
                     INDEX.with(|i| i.set(Some(index)));
                     let _ = ready.send(Ok(runtime.handle().clone()));
-                    // Spawned tasks run while this waits; dropping the
-                    // runtime afterwards cancels whatever is left.
+                    // Spawned tasks run while this waits; bounded teardown
+                    // afterwards cancels async tasks and refuses to block
+                    // forever on stuck blocking threads.
                     runtime.block_on(async {
                         let _ = stopped.await;
                     });
+                    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
                 })?;
             let handle = handle
                 .recv()
@@ -137,5 +147,29 @@ mod tests {
             assert_eq!(name.as_deref(), Some(format!("caph-w{i}").as_str()));
         }
         drop(workers); // joins every thread
+    }
+
+    #[test]
+    fn drop_completes_even_with_a_sleeping_blocking_task() {
+        let workers = Workers::start(1).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let handle = workers.handles().next().unwrap().clone();
+        handle.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            })
+            .await;
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = std::time::Instant::now();
+        drop(workers);
+        let elapsed = started.elapsed();
+        drop(release_tx); // let the detached blocking thread exit cleanly
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "worker teardown hung for {elapsed:?} waiting on spawn_blocking"
+        );
     }
 }

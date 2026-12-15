@@ -139,3 +139,334 @@ fn a_cached_route_stores_what_an_http2_upstream_sends() {
         assert_eq!(again, body);
     });
 }
+
+/// Plain HTTP/1.1 front proxy talking `h2c://` to `upstream`.
+async fn front_h2c(upstream: SocketAddr, proxy_options: &str) -> (SocketAddr, watch::Sender<bool>) {
+    let caphfile = format!(
+        "{{\n  access_log off\n}}\nhttp://front.test:8080 {{\n  proxy h2c://{upstream} {{\n{proxy_options}\n  }}\n}}\n"
+    );
+    let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+    let shared = Shared::new(config).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(accept_loop(shared, listener, 8080, false, stopped));
+    (addr, stop)
+}
+
+async fn read_exact_h2(stream: &mut TcpStream, buf: &mut Vec<u8>, need: usize) -> bool {
+    while buf.len() < need {
+        match read_buf(stream, buf).await {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
+        }
+    }
+    true
+}
+
+async fn read_h2_frame(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+) -> Option<(caph_http::h2::frame::FrameHeader, Vec<u8>)> {
+    use caph_http::h2::frame::{FrameHeader, HEADER_LEN};
+    if !read_exact_h2(stream, buf, HEADER_LEN).await {
+        return None;
+    }
+    let header = FrameHeader::parse(buf[..HEADER_LEN].try_into().unwrap());
+    let total = HEADER_LEN + header.length as usize;
+    if !read_exact_h2(stream, buf, total).await {
+        return None;
+    }
+    let payload = buf[HEADER_LEN..total].to_vec();
+    buf.drain(..total);
+    Some((header, payload))
+}
+
+fn h2_response_headers(stream: u32, status: &[u8], end_stream: bool) -> Vec<u8> {
+    let mut enc = caph_http::hpack::Encoder::new();
+    let mut block = Vec::new();
+    enc.encode(
+        [(&b":status"[..], status), (b"content-length", b"0")].into_iter(),
+        &mut block,
+    );
+    let mut out = Vec::new();
+    caph_http::h2::frame::headers(&mut out, stream, &block, end_stream, 16_384);
+    out
+}
+
+#[test]
+fn early_h2_rejection_closes_http1_keep_alive_without_smuggling() {
+    use caph_http::h2::{ErrorCode, PREFACE, frame};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let streams_seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = Arc::clone(&streams_seen);
+
+        // Mock h2c upstream: on the first DATA frame of stream 1, reply 413 +
+        // RST_STREAM(NO_ERROR) without consuming the rest of the 256 KiB POST.
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            assert!(read_exact_h2(&mut sock, &mut buf, PREFACE.len()).await);
+            assert_eq!(&buf[..PREFACE.len()], PREFACE);
+            buf.drain(..PREFACE.len());
+
+            let mut settings = Vec::new();
+            frame::settings(&mut settings, &[]);
+            write_all(&mut sock, &settings).await.unwrap();
+
+            let mut rejected = false;
+            while let Some((h, _payload)) = read_h2_frame(&mut sock, &mut buf).await {
+                match h.kind {
+                    frame::SETTINGS if !h.has(frame::ACK) => {
+                        let mut ack = Vec::new();
+                        frame::settings_ack(&mut ack);
+                        let _ = write_all(&mut sock, &ack).await;
+                    }
+                    frame::HEADERS => {
+                        seen_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                    frame::DATA if !rejected => {
+                        rejected = true;
+                        let mut out = h2_response_headers(h.stream, b"413", true);
+                        frame::rst_stream(&mut out, h.stream, ErrorCode::NoError);
+                        let _ = write_all(&mut sock, &out).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (addr, stop) = front_h2c(up_addr, "").await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+
+        // Embed a complete HTTP/1.1 request in the unread tail of a 256 KiB
+        // keep-alive POST body. If the proxy leaves keep-alive open after the
+        // early H2 rejection, it would parse `/smuggled` as a second request.
+        let total = 256 * 1024;
+        let smuggled = b"GET /smuggled HTTP/1.1\r\nHost: front.test\r\n\r\n";
+        let mut req = format!(
+            "POST /upload HTTP/1.1\r\nHost: front.test\r\nContent-Length: {total}\r\nConnection: keep-alive\r\n\r\n"
+        )
+        .into_bytes();
+        // First 64 KiB triggers the upstream's early 413 + RST_STREAM; the
+        // remaining bytes carry the smuggled request right behind it.
+        req.extend(std::iter::repeat_n(b'A', 64 * 1024));
+        req.extend_from_slice(smuggled);
+        req.resize(req.len() + (total - 64 * 1024 - smuggled.len()), b'B');
+        let _ = write_all(&mut client, &req).await;
+
+        let mut reply = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), read_buf(&mut client, &mut reply))
+                .await
+                .expect("proxy must respond and close")
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        let text = String::from_utf8_lossy(&reply).to_ascii_lowercase();
+        assert!(text.starts_with("http/1.1 413"), "{text}");
+        assert!(
+            text.contains("connection: close"),
+            "incomplete H1 body must force Connection: close, got:\n{text}"
+        );
+        assert_eq!(
+            text.matches("http/1.1 ").count(),
+            1,
+            "unread body bytes must never be parsed as a second response:\n{text}"
+        );
+        assert_eq!(
+            streams_seen.load(Ordering::SeqCst),
+            1,
+            "smuggled request must never reach upstream"
+        );
+        let _ = stop.send(true);
+    });
+}
+
+#[test]
+fn slow_http1_upload_does_not_trip_response_header_timeout() {
+    use caph_http::h2::{PREFACE, frame};
+
+    block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            assert!(read_exact_h2(&mut sock, &mut buf, PREFACE.len()).await);
+            buf.drain(..PREFACE.len());
+            let mut settings = Vec::new();
+            frame::settings(&mut settings, &[]);
+            write_all(&mut sock, &settings).await.unwrap();
+
+            while let Some((h, _)) = read_h2_frame(&mut sock, &mut buf).await {
+                match h.kind {
+                    frame::SETTINGS if !h.has(frame::ACK) => {
+                        let mut ack = Vec::new();
+                        frame::settings_ack(&mut ack);
+                        let _ = write_all(&mut sock, &ack).await;
+                    }
+                    frame::DATA if h.has(frame::END_STREAM) => {
+                        let out = h2_response_headers(h.stream, b"200", true);
+                        let _ = write_all(&mut sock, &out).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (addr, stop) =
+            front_h2c(up_addr, "    timeout {\n      response_header 250ms\n    }").await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let head = b"POST /slow HTTP/1.1\r\nHost: front.test\r\nContent-Length: 40\r\nConnection: close\r\n\r\n";
+        write_all(&mut client, head).await.unwrap();
+        // Drip 4 chunks over 360ms (> 250ms response_header timeout).
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            write_all(&mut client, b"0123456789").await.unwrap();
+        }
+        let mut reply = Vec::new();
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), read_buf(&mut client, &mut reply))
+                .await
+                .expect("reply")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&reply).to_ascii_lowercase();
+        assert!(
+            text.starts_with("http/1.1 200"),
+            "slow upload must not expire response_header before upload finishes:\n{text}"
+        );
+        let _ = stop.send(true);
+    });
+}
+
+#[test]
+fn shared_dial_failure_does_not_storm_and_small_max_streams_serves_all() {
+    use caph_http::h2::{PREFACE, frame, setting};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Use a multi-thread runtime so concurrent requests share slot 0 across
+    // threads (matching QUIC/HTTP/3 on the main runtime).
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Part A: 5 concurrent callers share one failing dial instead of
+            // causing 5 sequential connect attempts.
+            let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let fail_addr = fail_listener.local_addr().unwrap();
+            let dial_attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_clone = Arc::clone(&dial_attempts);
+            let fail_server = tokio::spawn(async move {
+                while let Ok((sock, _)) = fail_listener.accept().await {
+                    attempts_clone.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        drop(sock);
+                    });
+                }
+            });
+            let (proxy_fail, stop_fail) = front_h2c(fail_addr, "    retry 0").await;
+            let mut clients = Vec::with_capacity(5);
+            for _ in 0..5 {
+                clients.push(TcpStream::connect(proxy_fail).await.unwrap());
+            }
+            let tasks: Vec<_> = clients
+                .into_iter()
+                .map(|mut stream| {
+                    tokio::spawn(async move {
+                        write_all(&mut stream, &get("/", "GET")).await.unwrap();
+                        let mut reply = Vec::new();
+                        loop {
+                            let n = tokio::time::timeout(
+                                Duration::from_secs(10),
+                                read_buf(&mut stream, &mut reply),
+                            )
+                            .await
+                            .expect("a reply")
+                            .unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                        String::from_utf8_lossy(&reply).to_ascii_lowercase()
+                    })
+                })
+                .collect();
+            for t in tasks {
+                let head = t.await.unwrap();
+                assert!(head.starts_with("http/1.1 502"), "{head}");
+            }
+            fail_server.abort();
+            let _ = stop_fail.send(true);
+            assert_eq!(
+                dial_attempts.load(Ordering::SeqCst),
+                1,
+                "waiters on a failed shared dial must fail fast instead of redialing"
+            );
+
+            // Part B: MAX_CONCURRENT_STREAMS = 1 with 4 concurrent callers on
+            // the multi-thread runtime must serve all 4 with 200 (no 502 race).
+            let cap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cap_addr = cap_listener.local_addr().unwrap();
+            let cap_server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = cap_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        if !read_exact_h2(&mut sock, &mut buf, PREFACE.len()).await {
+                            return;
+                        }
+                        buf.drain(..PREFACE.len());
+                        let mut settings = Vec::new();
+                        frame::settings(&mut settings, &[(setting::MAX_CONCURRENT_STREAMS, 1)]);
+                        if write_all(&mut sock, &settings).await.is_err() {
+                            return;
+                        }
+                        while let Some((h, _)) = read_h2_frame(&mut sock, &mut buf).await {
+                            match h.kind {
+                                frame::SETTINGS if !h.has(frame::ACK) => {
+                                    let mut ack = Vec::new();
+                                    frame::settings_ack(&mut ack);
+                                    let _ = write_all(&mut sock, &ack).await;
+                                }
+                                frame::HEADERS => {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    let out = h2_response_headers(h.stream, b"200", true);
+                                    if write_all(&mut sock, &out).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            });
+            let (proxy_cap, stop_cap) = front_h2c(cap_addr, "").await;
+            let tasks: Vec<_> = (0..4)
+                .map(|_| tokio::spawn(async move { exchange(proxy_cap, &get("/", "GET")).await }))
+                .collect();
+            for t in tasks {
+                let (head, _) = t.await.unwrap();
+                assert!(
+                    head.starts_with("http/1.1 200"),
+                    "dialer must reserve its stream before waking waiters: {head}"
+                );
+            }
+            cap_server.abort();
+            let _ = stop_cap.send(true);
+        });
+}

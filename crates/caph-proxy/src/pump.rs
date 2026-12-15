@@ -63,10 +63,11 @@ pub(crate) async fn splice_body<D: Downstream>(
         write(d, up_buf.as_slice(), idle).await?;
         up_buf.consume(buffered);
     }
-    let client = match d.splice_target().await {
-        Ok(Some(client)) => client,
-        Ok(None) => return Err(PumpError::sink("client cannot take a spliced body")),
-        Err(e) => return Err(PumpError::sink(e)),
+    let client = match tokio::time::timeout(idle, d.splice_target()).await {
+        Ok(Ok(Some(client))) => client,
+        Ok(Ok(None)) => return Err(PumpError::sink("client cannot take a spliced body")),
+        Ok(Err(e)) => return Err(PumpError::sink(e)),
+        Err(_) => return Err(PumpError::sink("write timed out")),
     };
     match splice::relay(upstream, client, len - buffered as u64, idle).await {
         Ok(()) => {}

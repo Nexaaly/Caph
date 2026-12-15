@@ -140,3 +140,54 @@ fn curl_speaks_http3_to_every_handler() {
         let _ = run;
     });
 }
+
+#[test]
+fn curl_http3_get_does_not_send_chunked_transfer_encoding_upstream() {
+    if !curl_has_http3() {
+        common::skip("no curl with HTTP/3");
+        return;
+    }
+    block_on(async {
+        let site = site("h3-get-no-te");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let received_head = Arc::new(std::sync::Mutex::new(String::new()));
+        let head_srv = Arc::clone(&received_head);
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    if caph_http::io::read_buf(&mut stream, &mut buf)
+                        .await
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        break;
+                    }
+                }
+                *head_srv.lock().unwrap() = String::from_utf8_lossy(&buf).into_owned();
+                let _ = caph_http::io::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                )
+                .await;
+            }
+        });
+
+        let shared = shared(&site, upstream);
+        let (addr, _tcp) = start(&shared).await;
+        let cert = site.0.join("cert.pem");
+
+        let out = curl(addr, &cert, &[&url(addr, "/upload/get-check")]).await;
+        assert_eq!(out, b"ok");
+        let head = received_head.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /upload/get-check http/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            !head.contains("transfer-encoding"),
+            "H3 GET must not inject Transfer-Encoding: chunked: {head}"
+        );
+    });
+}

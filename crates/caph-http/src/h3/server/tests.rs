@@ -522,3 +522,105 @@ fn stopping_server_control_stream_is_critical_error() {
         .unwrap_err();
     assert_eq!(err.code, code::CLOSED_CRITICAL_STREAM);
 }
+
+#[test]
+fn get_with_fin_has_end_stream_and_no_chunked_transfer_encoding() {
+    let mut conn = connection();
+    conn.recv(0, &headers(GET), true).unwrap();
+    let events = events(&mut conn);
+    let [
+        Event::Request {
+            stream: 0,
+            request,
+            end_stream: true,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(request.head.header(b"transfer-encoding"), None);
+    assert_eq!(request.head.framing(), crate::h1::Framing::None);
+}
+
+#[test]
+fn critical_uni_streams_closing_with_data_and_fin_or_bare_fin_fail() {
+    // Control stream closed in the same chunk as its type + SETTINGS.
+    let mut conn = Connection::new(Config::default());
+    let mut control = vec![stream_type::CONTROL as u8];
+    frame::write_settings(&mut control, &[]);
+    assert_eq!(
+        conn.recv(2, &control, true).unwrap_err().code,
+        code::CLOSED_CRITICAL_STREAM
+    );
+
+    // QPACK encoder and decoder streams closing with data+FIN or 0-byte FIN
+    // (RFC 9204 section 4.2).
+    let mut conn = connection();
+    assert_eq!(
+        conn.recv(6, &[stream_type::QPACK_ENCODER as u8], true)
+            .unwrap_err()
+            .code,
+        code::CLOSED_CRITICAL_STREAM
+    );
+    let mut conn = connection();
+    conn.recv(6, &[stream_type::QPACK_DECODER as u8], false)
+        .unwrap();
+    assert_eq!(
+        conn.recv(6, &[], true).unwrap_err().code,
+        code::CLOSED_CRITICAL_STREAM
+    );
+}
+
+#[test]
+fn reset_before_complete_headers_emits_reset_and_spends_cancel_budget() {
+    let now = Instant::now();
+    // Case 1: 0-byte RESET_STREAM on an unseen client bidi stream.
+    let mut conn = connection();
+    conn.on_reset(0, code::REQUEST_CANCELLED, now).unwrap();
+    assert_eq!(
+        actions(&mut conn),
+        [Action::Reset {
+            stream: 0,
+            code: code::REQUEST_CANCELLED,
+        }]
+    );
+    assert!(events(&mut conn).is_empty());
+
+    // Case 2: partial HEADERS (not yet announced), then RESET_STREAM.
+    let partial = headers(GET);
+    conn.recv(4, &partial[..partial.len() - 1], false).unwrap();
+    assert!(events(&mut conn).is_empty());
+    conn.on_reset(4, code::REQUEST_CANCELLED, now).unwrap();
+    assert_eq!(
+        actions(&mut conn),
+        [Action::Reset {
+            stream: 4,
+            code: code::REQUEST_CANCELLED,
+        }]
+    );
+    assert!(events(&mut conn).is_empty());
+
+    // Case 3: announced stream emits Event::Reset (handler owns Action::Reset via Command::Done).
+    conn.recv(8, &post(None), false).unwrap();
+    let _ = events(&mut conn);
+    conn.on_reset(8, code::REQUEST_CANCELLED, now).unwrap();
+    assert!(actions(&mut conn).is_empty());
+    assert!(matches!(
+        events(&mut conn).as_slice(),
+        [Event::Reset {
+            stream: 8,
+            code: code::REQUEST_CANCELLED,
+        }]
+    ));
+
+    // Case 4: flooding unseen bidi resets exhausts the cancel budget.
+    let mut conn = connection();
+    let mut err_at = None;
+    for i in 0..(CANCEL_BURST as u64 + 1) {
+        if let Err(e) = conn.on_reset(i * 4, code::REQUEST_CANCELLED, now) {
+            err_at = Some((i, e.code));
+            break;
+        }
+    }
+    assert_eq!(err_at, Some((CANCEL_BURST as u64, code::EXCESSIVE_LOAD)));
+}

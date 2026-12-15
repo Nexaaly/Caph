@@ -17,7 +17,9 @@ mod warm;
 
 use crate::{
     admission::Admitted,
+    conn::deadline_after,
     runtime::Shared,
+    server::ConnGuard,
     supervise::{LOOP_BUDGET, TICK, supervise},
 };
 use caph_http::buf::RecvBuf;
@@ -27,7 +29,7 @@ use std::{
     io,
     net::SocketAddr,
     os::fd::AsRawFd,
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 use store::Store;
@@ -44,11 +46,54 @@ struct Idle {
     port: u16,
 }
 
+/// Cold parked entries paired with their RAII connection guards, so dropping
+/// the registry or unwinding during wake always decrements `Shared::connections`.
+#[derive(Default)]
+struct ColdPool {
+    store: Store,
+    guards: Vec<Option<ConnGuard>>,
+}
+
+impl ColdPool {
+    fn insert(&mut self, entry: Idle) -> u32 {
+        self.store.insert(entry)
+    }
+
+    fn put_guard(&mut self, index: u32, conn: ConnGuard) {
+        let slot = index as usize;
+        if slot >= self.guards.len() {
+            self.guards.resize_with(slot + 1, || None);
+        }
+        debug_assert!(self.guards[slot].is_none());
+        self.guards[slot] = Some(conn);
+    }
+
+    fn remove_unarmed(&mut self, index: u32) -> Option<Idle> {
+        self.store.remove(index)
+    }
+
+    fn remove(&mut self, index: u32) -> Option<(Idle, ConnGuard)> {
+        let entry = self.store.remove(index)?;
+        let conn = self.guards[index as usize]
+            .take()
+            .expect("occupied cold slot has a connection guard");
+        Some((entry, conn))
+    }
+
+    fn first(&self) -> Option<(u32, u64)> {
+        self.store.first()
+    }
+
+    fn len(&self) -> usize {
+        self.store.slots.iter().flatten().count()
+    }
+}
+
 struct Registry {
     epoll: AsyncFd<Epoll>,
     shared: Arc<Shared>,
     epoch: Instant,
-    idle: Mutex<Store>,
+    idle: Mutex<ColdPool>,
     warm: Mutex<WarmSet>,
     // Warm sockets reported readable by their wakers: (index, generation).
     woken: Mutex<Vec<(u32, u32)>>,
@@ -58,6 +103,13 @@ struct Registry {
     earlier: tokio::sync::Notify,
     #[cfg(feature = "idle-profile")]
     profile: Arc<profile::Profile>,
+}
+
+fn task_name(worker: Option<usize>) -> String {
+    match worker {
+        Some(i) => format!("plain idle sockets w{i}"),
+        None => "plain idle sockets".to_owned(),
+    }
 }
 
 thread_local! {
@@ -83,11 +135,11 @@ pub(crate) fn park(
     peer: SocketAddr,
     port: u16,
     admitted: Admitted,
+    conn: ConnGuard,
     park: Park,
 ) {
     // A shutdown may start during the quiet window or before this poller exists.
     if shared.is_shutting_down() {
-        shared.connections.fetch_sub(1, Ordering::Relaxed);
         return;
     }
     REGISTRY.with(|slot| {
@@ -100,7 +152,6 @@ pub(crate) fn park(
                     Ok(epoll) => epoll,
                     Err(e) => {
                         caph_obs::warn!("idle epoll creation failed: {e}");
-                        shared.connections.fetch_sub(1, Ordering::Relaxed);
                         return;
                     }
                 };
@@ -108,7 +159,7 @@ pub(crate) fn park(
                     epoll,
                     shared: Arc::clone(&shared),
                     epoch: Instant::now(),
-                    idle: Mutex::new(Store::default()),
+                    idle: Mutex::new(ColdPool::default()),
                     warm: Mutex::new(WarmSet::default()),
                     woken: Mutex::new(Vec::new()),
                     warm_ready: tokio::sync::Notify::new(),
@@ -117,10 +168,14 @@ pub(crate) fn park(
                     profile: Arc::new(profile::Profile::new()),
                 });
                 let for_task = Arc::clone(&registry);
-                supervise("plain idle sockets", LOOP_BUDGET, move |beat| {
-                    let registry = Arc::clone(&for_task);
-                    async move { registry.run(beat).await }
-                });
+                supervise(
+                    task_name(crate::workers::current()),
+                    LOOP_BUDGET,
+                    move |beat| {
+                        let registry = Arc::clone(&for_task);
+                        async move { registry.run(beat).await }
+                    },
+                );
                 *slot = Arc::downgrade(&registry);
                 let mut all = REGISTRIES.lock().unwrap();
                 all.retain(|r| r.strong_count() > 0);
@@ -136,14 +191,11 @@ pub(crate) fn park(
                 .checked_duration_since(Instant::now())
                 .is_some_and(|left| left >= WARM_FOR);
         if warm {
-            registry.park_warm(stream, admitted, peer, port, park);
+            registry.park_warm(stream, admitted, conn, peer, port, park);
             return;
         }
-        match stream.into_std() {
-            Ok(stream) => registry.park_cold(stream, admitted, peer, port, park),
-            Err(_) => {
-                shared.connections.fetch_sub(1, Ordering::Relaxed);
-            }
+        if let Ok(stream) = stream.into_std() {
+            registry.park_cold(stream, admitted, conn, peer, port, park);
         }
     });
 }
@@ -156,7 +208,7 @@ pub fn parked(shared: &Arc<Shared>) -> (usize, usize) {
     for registry in all.iter().filter_map(Weak::upgrade) {
         if Arc::ptr_eq(&registry.shared, shared) {
             counts.0 += registry.warm.lock().unwrap().len();
-            counts.1 += registry.idle.lock().unwrap().slots.iter().flatten().count();
+            counts.1 += registry.idle.lock().unwrap().len();
         }
     }
     counts
@@ -176,16 +228,11 @@ impl Registry {
         self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
 
-    fn close(&self, entry: Idle) {
-        // Closing the socket removes its registration.
-        drop(entry);
-        self.shared.connections.fetch_sub(1, Ordering::Relaxed);
-    }
-
     fn park_cold(
         &self,
         stream: std::net::TcpStream,
         admitted: Admitted,
+        conn: ConnGuard,
         _peer: SocketAddr,
         port: u16,
         park: Park,
@@ -203,6 +250,11 @@ impl Registry {
         };
         let fd = entry.stream.as_raw_fd();
         let mut idle = self.idle.lock().unwrap();
+        // Re-check under the lock so a concurrent shutdown drain on a
+        // multi-threaded runtime cannot exit before this entry is inserted.
+        if self.shared.is_shutting_down() {
+            return;
+        }
         let index = idle.insert(entry);
         #[cfg(feature = "idle-profile")]
         self.profile.park(index, _peer);
@@ -220,9 +272,11 @@ impl Registry {
             caph_obs::warn!("idle epoll registration failed: {e}");
             #[cfg(feature = "idle-profile")]
             self.profile.discard(index);
-            drop(idle.remove(index));
-            self.shared.connections.fetch_sub(1, Ordering::Relaxed);
-        } else if idle.first().is_some_and(|(first, _)| first == index) {
+            drop(idle.remove_unarmed(index));
+            return;
+        }
+        idle.put_guard(index, conn);
+        if idle.first().is_some_and(|(first, _)| first == index) {
             // Usually the first park into an empty registry: with one idle
             // timeout, later parks have later deadlines.
             self.earlier.notify_one();
@@ -235,8 +289,8 @@ impl Registry {
         let (slots, capacity) = {
             let idle = self.idle.lock().unwrap();
             (
-                idle.slots.iter().filter(|s| s.is_some()).count(),
-                idle.slots.capacity(),
+                idle.store.slots.iter().filter(|s| s.is_some()).count(),
+                idle.store.slots.capacity(),
             )
         };
         println!(
@@ -253,6 +307,7 @@ impl Registry {
         peer: SocketAddr,
         port: u16,
         admitted: Admitted,
+        conn: ConnGuard,
         resumed: crate::server::Resumed,
     ) {
         let shared = Arc::clone(&self.shared);
@@ -260,8 +315,15 @@ impl Registry {
         // task and finishing overwrites it again, per wake. Spawn only its
         // arguments and box it once there.
         tokio::spawn(async move {
-            let serve =
-                crate::server::serve_plain(shared, stream, peer, port, admitted, Some(resumed));
+            let serve = crate::server::serve_plain(
+                shared,
+                stream,
+                peer,
+                port,
+                admitted,
+                conn,
+                Some(resumed),
+            );
             Box::pin(serve).await
         });
     }
@@ -298,7 +360,7 @@ impl Registry {
                 while let Some((index, _)) = idle.first() {
                     #[cfg(feature = "idle-profile")]
                     self.profile.discard(index);
-                    self.close(idle.remove(index).unwrap());
+                    drop(idle.remove(index));
                 }
                 drop(idle);
                 #[cfg(feature = "idle-profile")]
@@ -312,7 +374,7 @@ impl Registry {
                 .lock()
                 .unwrap()
                 .first()
-                .map(|(_, at)| self.epoch + Duration::from_millis(at));
+                .map(|(_, at)| deadline_after(self.epoch, Duration::from_millis(at)));
             let cooling = self.warm.lock().unwrap().next_cooling();
             let now = tokio::time::Instant::now();
             if now >= beat_at {
@@ -385,6 +447,7 @@ impl Registry {
                 }
             };
             self.tend_warm();
+            let mut epoll_error = false;
             {
                 let mut idle = self.idle.lock().unwrap();
                 // Drain only after the epoll fd reported readiness: a timer
@@ -395,6 +458,7 @@ impl Registry {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
                             caph_obs::warn!("idle epoll wait failed: {e}");
+                            epoll_error = true;
                             break;
                         }
                     };
@@ -403,7 +467,7 @@ impl Registry {
                     }
                     let drained = count < events.len();
                     for event in &events[..count] {
-                        if let Some(entry) = idle.remove(event.token() as u32) {
+                        if let Some((entry, conn)) = idle.remove(event.token() as u32) {
                             #[cfg(feature = "idle-profile")]
                             let trace = self.profile.wake(event.token() as u32, {
                                 let mut byte = [0];
@@ -416,9 +480,9 @@ impl Registry {
                             // The one-shot event disarmed the registration; it
                             // stays for the next park (re-armed, not re-added).
                             #[cfg(feature = "idle-profile")]
-                            ready.push((entry, trace));
+                            ready.push((entry, conn, trace));
                             #[cfg(not(feature = "idle-profile"))]
-                            ready.push(entry);
+                            ready.push((entry, conn));
                         }
                     }
                     // A short batch emptied the ready list; a later event
@@ -435,32 +499,41 @@ impl Registry {
                     }
                     #[cfg(feature = "idle-profile")]
                     self.profile.discard(index);
-                    self.close(idle.remove(index).unwrap());
+                    drop(idle.remove(index));
                 }
             }
-            if let Some(interest) = interest.as_mut() {
+            if !epoll_error && let Some(interest) = interest.as_mut() {
                 interest.clear_ready();
             }
-            for entry in ready.drain(..) {
+            for item in ready.drain(..) {
                 #[cfg(feature = "idle-profile")]
-                let (entry, trace) = entry;
+                let (entry, conn, trace) = item;
+                #[cfg(not(feature = "idle-profile"))]
+                let (entry, conn) = item;
                 if self.shared.is_shutting_down() || entry.deadline <= self.now() {
-                    self.close(entry);
+                    drop((entry, conn));
                     continue;
                 }
                 // Epoll reported the socket readable: read the request now, so
                 // its task parses at once instead of waiting a runtime turn for
                 // readiness of the new registration. A closed peer ends here.
                 let mut buf = RecvBuf::default();
-                match buf.read_with(|data| caph_sys::recv_spare(entry.stream.as_raw_fd(), data)) {
+                match buf.read_with(|data| {
+                    loop {
+                        match caph_sys::recv_spare(entry.stream.as_raw_fd(), data) {
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            other => return other,
+                        }
+                    }
+                }) {
                     Ok(0) => {
-                        self.close(entry);
+                        drop((entry, conn));
                         continue;
                     }
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(_) => {
-                        self.close(entry);
+                        drop((entry, conn));
                         continue;
                     }
                 }
@@ -468,14 +541,17 @@ impl Registry {
                 let peer = match entry.stream.peer_addr() {
                     Ok(peer) => peer,
                     Err(_) => {
-                        self.close(entry);
+                        drop((entry, conn));
                         continue;
                     }
                 };
                 match TcpStream::from_std(entry.stream) {
                     Ok(stream) => {
                         let resumed = crate::server::Resumed {
-                            parked_until: self.epoch + Duration::from_millis(entry.deadline),
+                            parked_until: deadline_after(
+                                self.epoch,
+                                Duration::from_millis(entry.deadline),
+                            ),
                             cold: true,
                             buf,
                         };
@@ -490,20 +566,197 @@ impl Registry {
                                     peer,
                                     port,
                                     admitted,
+                                    conn,
                                     Some(resumed),
                                 );
                                 Box::pin(serve).await
                             }));
                         }
                         #[cfg(not(feature = "idle-profile"))]
-                        self.spawn(stream, peer, entry.port, entry.admitted, resumed);
+                        self.spawn(stream, peer, entry.port, entry.admitted, conn, resumed);
                     }
                     Err(e) => {
                         caph_obs::warn!("idle socket re-registration failed: {e}");
-                        self.shared.connections.fetch_sub(1, Ordering::Relaxed);
+                        drop(conn);
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, Mutex, atomic::Ordering},
+        time::{Duration, Instant},
+    };
+
+    use caph_sys::Epoll;
+    use tokio::{
+        io::unix::AsyncFd,
+        net::{TcpListener, TcpStream},
+    };
+
+    use super::{ColdPool, Park, Registry, WARM_FOR, task_name};
+    use crate::{admission::Caps, runtime::Shared, server::ConnGuard};
+
+    fn test_shared() -> Arc<Shared> {
+        let config = caph_config::load_str(
+            "Caphfile",
+            "{\n  access_log off\n}\nhttp://localhost:8080 {\n  respond \"ok\"\n}\n",
+            &|_| None,
+        )
+        .unwrap();
+        Shared::new(config).unwrap()
+    }
+
+    fn new_registry(shared: &Arc<Shared>) -> Arc<Registry> {
+        Arc::new(Registry {
+            epoll: AsyncFd::new(Epoll::new().unwrap()).unwrap(),
+            shared: Arc::clone(shared),
+            epoch: Instant::now(),
+            idle: Mutex::new(ColdPool::default()),
+            warm: Mutex::new(super::WarmSet::default()),
+            woken: Mutex::new(Vec::new()),
+            warm_ready: tokio::sync::Notify::new(),
+            earlier: tokio::sync::Notify::new(),
+            #[cfg(feature = "idle-profile")]
+            profile: Arc::new(super::profile::Profile::new()),
+        })
+    }
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn task_name_includes_worker_index_when_present() {
+        assert_eq!(task_name(Some(0)), "plain idle sockets w0");
+        assert_eq!(task_name(Some(3)), "plain idle sockets w3");
+        assert_eq!(task_name(None), "plain idle sockets");
+    }
+
+    #[test]
+    fn dropping_registry_with_warm_and_cold_entries_releases_counts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let registry = new_registry(&shared);
+            let caps = Caps {
+                total: 16,
+                per_client: None,
+            };
+
+            let (_c1, s1) = pair().await;
+            let peer1 = s1.peer_addr().unwrap();
+            let adm1 = shared.admission.admit(peer1.ip(), caps, false).unwrap();
+            let conn1 = ConnGuard::new(Arc::clone(&shared));
+            registry.park_warm(
+                s1,
+                adm1,
+                conn1,
+                peer1,
+                8080,
+                Park {
+                    deadline: Instant::now() + WARM_FOR + Duration::from_secs(10),
+                    cold: false,
+                    warm: true,
+                },
+            );
+
+            let (_c2, s2) = pair().await;
+            let peer2 = s2.peer_addr().unwrap();
+            let adm2 = shared.admission.admit(peer2.ip(), caps, false).unwrap();
+            let conn2 = ConnGuard::new(Arc::clone(&shared));
+            registry.park_cold(
+                s2.into_std().unwrap(),
+                adm2,
+                conn2,
+                peer2,
+                8080,
+                Park {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    cold: false,
+                    warm: false,
+                },
+            );
+
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 2);
+            assert_eq!(shared.admission.open(), 2);
+            assert_eq!(registry.warm.lock().unwrap().len(), 1);
+            assert_eq!(registry.idle.lock().unwrap().len(), 1);
+
+            drop(registry);
+            assert_eq!(
+                shared.connections.load(Ordering::Relaxed),
+                0,
+                "dropping Registry must release every parked ConnGuard"
+            );
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn parking_after_shutdown_drops_guards_without_storing_entries() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let registry = new_registry(&shared);
+            let caps = Caps {
+                total: 16,
+                per_client: None,
+            };
+            shared.begin_shutdown();
+
+            let (_c1, s1) = pair().await;
+            let peer1 = s1.peer_addr().unwrap();
+            let adm1 = shared.admission.admit(peer1.ip(), caps, false).unwrap();
+            let conn1 = ConnGuard::new(Arc::clone(&shared));
+            registry.park_warm(
+                s1,
+                adm1,
+                conn1,
+                peer1,
+                8080,
+                Park {
+                    deadline: Instant::now() + WARM_FOR + Duration::from_secs(10),
+                    cold: false,
+                    warm: true,
+                },
+            );
+
+            let (_c2, s2) = pair().await;
+            let peer2 = s2.peer_addr().unwrap();
+            let adm2 = shared.admission.admit(peer2.ip(), caps, false).unwrap();
+            let conn2 = ConnGuard::new(Arc::clone(&shared));
+            registry.park_cold(
+                s2.into_std().unwrap(),
+                adm2,
+                conn2,
+                peer2,
+                8080,
+                Park {
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    cold: false,
+                    warm: false,
+                },
+            );
+
+            assert_eq!(registry.warm.lock().unwrap().len(), 0);
+            assert_eq!(registry.idle.lock().unwrap().len(), 0);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
     }
 }

@@ -236,6 +236,11 @@ impl SendStream {
             None => self.fin_acked && self.buf.is_empty(),
         }
     }
+
+    /// Whether a `RESET_STREAM` is still awaiting transmission or acknowledgment.
+    pub fn is_reset_unacked(&self) -> bool {
+        self.reset.as_ref().is_some_and(|reset| !reset.acked)
+    }
 }
 
 #[cfg(test)]

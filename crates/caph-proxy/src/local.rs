@@ -4,10 +4,17 @@
 //! `error=connection_refused`, so operators can tell a dead upstream from a
 //! slow one without the body leaking internals.
 
-use std::{io, time::SystemTime};
+use std::{
+    io,
+    time::{Duration, SystemTime},
+};
 
 use caph_config::{Encode, HeaderOp, RequestVars};
-use caph_http::status;
+use caph_http::{io::timeout, status};
+
+/// Upper bound on writing a small generated response so a peer that stops
+/// reading cannot pin a connection task indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 use crate::{
     downstream::{BodyLength, Downstream, FieldSink, ResponseStart},
@@ -113,24 +120,27 @@ pub async fn send<D: Downstream>(
     } else {
         (BodyLength::Known(body.len() as u64), None)
     };
-    d.start(
-        &ResponseStart {
-            status: local.status,
-            reason: b"",
-            length,
-            bodiless_length,
-            keep_alive,
-            upgrade: None,
-            flush: false,
-        },
-        &write_fields,
-    )
-    .await?;
     let send_body = !head_only && !no_content_status;
-    if send_body {
-        d.data(body).await?;
-    }
-    d.end(b"").await?;
+    timeout(WRITE_TIMEOUT, async {
+        d.start(
+            &ResponseStart {
+                status: local.status,
+                reason: b"",
+                length,
+                bodiless_length,
+                keep_alive,
+                upgrade: None,
+                flush: false,
+            },
+            &write_fields,
+        )
+        .await?;
+        if send_body {
+            d.data(body).await?;
+        }
+        d.end(b"").await
+    })
+    .await??;
     Ok(if send_body { body.len() as u64 } else { 0 })
 }
 

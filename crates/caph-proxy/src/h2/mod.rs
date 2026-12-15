@@ -24,7 +24,7 @@ use std::{
 
 use caph_http::{
     h2::{Config, Connection, ErrorCode, Event},
-    io::{poll_read_buf, shutdown},
+    io::{Either, poll_read_buf, race, shutdown},
 };
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -33,10 +33,10 @@ use tokio::{
 
 use crate::{
     conn::Stream,
-    downstream::{ConnInfo, Protocol},
+    downstream::{ConnInfo, Downstream, Protocol},
     mux::{Command, MuxStream, Shared},
     runtime::Shared as Server,
-    server::{log_access, serve_request},
+    server::{ConnGuard, log_access, serve_request},
 };
 
 /// Our stream IDs are HTTP/2's 31-bit ones, widened for the shared type.
@@ -53,8 +53,12 @@ fn code(error: ErrorCode) -> u64 {
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Serves HTTP/2 on an accepted connection (ALPN `h2`) until it closes.
-pub async fn serve<S: Stream>(server: Arc<Server>, io: S, info: ConnInfo) {
-    server.connections.fetch_add(1, Ordering::Relaxed);
+pub(crate) async fn serve<S: Stream>(
+    server: Arc<Server>,
+    io: S,
+    info: ConnInfo,
+    conn_guard: ConnGuard,
+) {
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let idle = server.current().config.global.timeouts.idle;
     let shutdown_signal = {
@@ -72,6 +76,7 @@ pub async fn serve<S: Stream>(server: Arc<Server>, io: S, info: ConnInfo) {
     };
     let mut driver = Driver {
         server: Arc::clone(&server),
+        _conn_guard: conn_guard,
         info: Arc::new(info),
         io,
         conn: Connection::new(Config::default()),
@@ -82,6 +87,7 @@ pub async fn serve<S: Stream>(server: Arc<Server>, io: S, info: ConnInfo) {
         idle,
         idle_timer: Box::pin(tokio::time::sleep(idle)),
         write_timer: None,
+        eof_timer: None,
         closing: false,
         shutdown_signal,
         grace_timer: None,
@@ -114,11 +120,12 @@ pub async fn serve<S: Stream>(server: Arc<Server>, io: S, info: ConnInfo) {
     }
     driver.streams.clear();
     let _ = tokio::time::timeout(Duration::from_secs(5), shutdown(&mut driver.io)).await;
-    // `Drop` decrements `server.connections` (and resets streams on panic).
+    // `Drop` resets streams on panic and drops `_conn_guard` to decrement `server.connections`.
 }
 
 struct Driver<S> {
     server: Arc<Server>,
+    _conn_guard: ConnGuard,
     info: Arc<ConnInfo>,
     io: S,
     conn: Connection,
@@ -130,6 +137,8 @@ struct Driver<S> {
     idle_timer: Pin<Box<Sleep>>,
     /// Bounds how long pending output may stall on an unreadable peer.
     write_timer: Option<Pin<Box<Sleep>>>,
+    /// Bounds how long active streams and queued output may drain after clean peer EOF.
+    eof_timer: Option<Pin<Box<Sleep>>>,
     /// True once `shutdown_now` was sent (idle timeout or shutdown grace).
     closing: bool,
     shutdown_signal: Pin<Box<dyn Future<Output = ()> + Send>>,
@@ -142,7 +151,6 @@ impl<S> Drop for Driver<S> {
         for shared in self.streams.values() {
             shared.reset(code(ErrorCode::Cancel));
         }
-        self.server.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -150,6 +158,7 @@ impl<S: Stream> Driver<S> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             let mut progress = false;
+            let mut drained_any = false;
 
             while let Poll::Ready(Some(command)) = self.commands.poll_recv(cx) {
                 self.apply(command);
@@ -157,6 +166,9 @@ impl<S: Stream> Driver<S> {
             }
             self.conn.flush();
             while let Some(event) = self.conn.poll_event() {
+                if matches!(event, Event::Drained { bytes, .. } if bytes > 0) {
+                    drained_any = true;
+                }
                 self.dispatch(event);
                 progress = true;
             }
@@ -175,34 +187,33 @@ impl<S: Stream> Driver<S> {
                     Poll::Pending => break,
                 }
             }
-            if wrote {
-                self.write_timer = None;
-                progress = true;
-            }
-            if out.is_empty() {
+            let out_empty = out.is_empty();
+            let mut flush_pending = false;
+            if out_empty {
                 match Pin::new(&mut self.io).poll_flush(cx) {
                     Poll::Ready(Err(_)) => return Poll::Ready(()),
                     Poll::Ready(Ok(())) => {
-                        self.write_timer = None;
-                        if self.conn.is_finished() || self.eof {
+                        if self.conn.is_finished() {
                             return Poll::Ready(());
                         }
                     }
-                    Poll::Pending => {
-                        let limit = if self.closing {
-                            self.idle.min(SHUTDOWN_GRACE)
-                        } else {
-                            self.idle
-                        };
-                        let timer = self
-                            .write_timer
-                            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
-                        if timer.as_mut().poll(cx).is_ready() {
-                            return Poll::Ready(());
-                        }
-                    }
+                    Poll::Pending => flush_pending = true,
                 }
-            } else {
+            }
+            let pending_flow = self.conn.has_pending_output();
+            if drained_any || (wrote && !pending_flow) {
+                // Reset the stall timer on real wire or flow-control progress,
+                // not when small control frames (such as PING ACKs) flush
+                // while stream output remains blocked at window 0.
+                self.write_timer = None;
+            }
+            if wrote {
+                progress = true;
+            }
+            // RFC 9113 section 6.9: bound stalls caused by peer flow control
+            // (zero window) just like socket backpressure, so a client that
+            // stops sending WINDOW_UPDATE cannot pin the connection forever.
+            if !out_empty || flush_pending || pending_flow {
                 let limit = if self.closing {
                     self.idle.min(SHUTDOWN_GRACE)
                 } else {
@@ -214,12 +225,51 @@ impl<S: Stream> Driver<S> {
                 if timer.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(());
                 }
+            } else {
+                self.write_timer = None;
+            }
+            if let Some(timer) = self.eof_timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(());
             }
 
             if self.conn.wants_read() && !self.eof {
                 match poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input) {
-                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
-                        // The client is gone: nothing we write will arrive.
+                    Poll::Ready(Ok(0)) => {
+                        // RFC 8446 section 6.1 / RFC 9113 section 6.8: clean
+                        // peer EOF (close_notify or TCP FIN) stops reading;
+                        // cancel streams with incomplete request bodies, send
+                        // GOAWAY, and keep driving completed requests and
+                        // queued output until `is_finished()` or `eof_timer`.
+                        self.eof = true;
+                        self.closing = true;
+                        self.write_timer = None;
+                        self.eof_timer =
+                            Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
+                        let incomplete: Vec<u32> = self
+                            .streams
+                            .iter()
+                            .filter_map(|(&id, shared)| {
+                                let ended = shared
+                                    .inbound
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .ended;
+                                (!ended).then_some(id)
+                            })
+                            .collect();
+                        for id in incomplete {
+                            if let Some(shared) = self.streams.get(&id) {
+                                shared.reset(code(ErrorCode::Cancel));
+                            }
+                            self.conn.reset(id, ErrorCode::Cancel);
+                        }
+                        self.conn.shutdown_now();
+                        progress = true;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        // Transport error: nothing we write will arrive.
                         self.eof = true;
                         return Poll::Ready(());
                     }
@@ -414,10 +464,386 @@ impl<S: Stream> Driver<S> {
 
 /// One request: route, handle, log. Dropping the stream tells the driver
 /// the handler is done, which also frees its slot in the stream limit.
-pub(crate) async fn run_stream(server: Arc<Server>, mut stream: MuxStream) {
-    let runtime = server.current();
-    let started = std::time::Instant::now();
-    if let Ok(outcome) = serve_request(&server, &runtime, &mut stream).await {
-        log_access(&stream, &runtime, &outcome, started);
+pub(crate) async fn run_stream(server: Arc<Server>, stream: MuxStream) {
+    run_stream_with(stream, |mut stream| async move {
+        let runtime = server.current();
+        let started = std::time::Instant::now();
+        if let Ok(outcome) = serve_request(&server, &runtime, &mut stream).await {
+            log_access(&stream, &runtime, &outcome, started);
+        }
+    })
+    .await;
+}
+
+async fn run_stream_with<F, Fut>(stream: MuxStream, handle: F)
+where
+    F: FnOnce(MuxStream) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // Skip routing and handler setup when the stream was already reset
+    // (for example, HEADERS + RST_STREAM arriving in the same packet).
+    if matches!(
+        race(stream.cancellation().wait(), std::future::ready(())).await,
+        Either::Left(())
+    ) {
+        return;
+    }
+    handle(stream).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, io, net::SocketAddr, sync::Mutex, task::Waker};
+
+    use caph_http::{
+        h2::{PREFACE, frame, setting},
+        hpack::Encoder,
+        io::ReadReady,
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::*;
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    struct MockState {
+        inbound: VecDeque<u8>,
+        inbound_eof: bool,
+        read_waker: Option<Waker>,
+        written: Vec<u8>,
+        /// How many bytes `poll_write` may accept before returning `Pending`.
+        write_budget: Option<usize>,
+        write_waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct MockHandle(Arc<Mutex<MockState>>);
+
+    impl MockHandle {
+        fn push_input(&self, bytes: &[u8]) {
+            let mut state = self.0.lock().unwrap();
+            state.inbound.extend(bytes);
+            if let Some(waker) = state.read_waker.take() {
+                waker.wake();
+            }
+        }
+
+        fn close_input(&self) {
+            let mut state = self.0.lock().unwrap();
+            state.inbound_eof = true;
+            if let Some(waker) = state.read_waker.take() {
+                waker.wake();
+            }
+        }
+
+        fn set_write_budget(&self, budget: Option<usize>) {
+            let mut state = self.0.lock().unwrap();
+            state.write_budget = budget;
+            if let Some(waker) = state.write_waker.take() {
+                waker.wake();
+            }
+        }
+
+        fn written(&self) -> Vec<u8> {
+            self.0.lock().unwrap().written.clone()
+        }
+    }
+
+    struct MockStream(Arc<Mutex<MockState>>);
+
+    fn mock_stream(write_budget: Option<usize>) -> (MockStream, MockHandle) {
+        let state = Arc::new(Mutex::new(MockState {
+            inbound: VecDeque::new(),
+            inbound_eof: false,
+            read_waker: None,
+            written: Vec::new(),
+            write_budget,
+            write_waker: None,
+        }));
+        (MockStream(Arc::clone(&state)), MockHandle(state))
+    }
+
+    impl AsyncRead for MockStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            if !state.inbound.is_empty() {
+                let n = buf.remaining().min(state.inbound.len());
+                let chunk: Vec<u8> = state.inbound.drain(..n).collect();
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            if state.inbound_eof {
+                return Poll::Ready(Ok(()));
+            }
+            state.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for MockStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            let allowed = match state.write_budget {
+                None => buf.len(),
+                Some(0) => {
+                    state.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Some(ref mut left) => {
+                    let n = (*left).min(buf.len());
+                    *left -= n;
+                    n
+                }
+            };
+            state.written.extend_from_slice(&buf[..allowed]);
+            Poll::Ready(Ok(allowed))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl ReadReady for MockStream {
+        fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            if !state.inbound.is_empty() || state.inbound_eof {
+                return Poll::Ready(Ok(()));
+            }
+            state.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl Stream for MockStream {}
+
+    fn get_request_frame(stream: u32, path: &str) -> Vec<u8> {
+        let mut encoder = Encoder::new();
+        let mut block = Vec::new();
+        encoder.encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":scheme", b"http"),
+                (b":authority", b"app.test"),
+                (b":path", path.as_bytes()),
+            ]
+            .into_iter(),
+            &mut block,
+        );
+        let mut out = Vec::new();
+        frame::headers(&mut out, stream, &block, true, 16_384);
+        out
+    }
+
+    fn test_server(idle_ms: u64, body_len: usize) -> Arc<Server> {
+        let body = "x".repeat(body_len);
+        let caphfile = format!(
+            "{{\n  access_log off\n  timeouts {{\n    idle {idle_ms}ms\n  }}\n}}\nhttp://app.test:8080 {{\n  respond \"{body}\"\n}}\n"
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        Server::new(config).unwrap()
+    }
+
+    fn parse_frames(mut bytes: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+        let mut frames = Vec::new();
+        while bytes.len() >= frame::HEADER_LEN {
+            let header = frame::FrameHeader::parse(bytes[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + header.length as usize;
+            if end > bytes.len() {
+                break;
+            }
+            frames.push((
+                header.kind,
+                header.flags,
+                header.stream,
+                bytes[frame::HEADER_LEN..end].to_vec(),
+            ));
+            bytes = &bytes[end..];
+        }
+        frames
+    }
+
+    #[test]
+    fn zero_window_client_times_out_despite_pings() {
+        block_on(async {
+            let server = test_server(200, 16 * 1024);
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            // Zero initial stream window: the 16 KiB response fits in the
+            // handler's queue (so `app_done` runs) but stays blocked in
+            // `stream.pending` with `self.conn.output()` empty.
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 0)]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+            // Keep sending PING frames indefinitely throughout the timeout
+            // window so a timer that resets on PING would never expire.
+            let ping_peer = peer.clone();
+            let pinger = tokio::spawn(async move {
+                let mut ping = Vec::new();
+                frame::ping(&mut ping, *b"keepaliv", false);
+                loop {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    ping_peer.push_input(&ping);
+                }
+            });
+
+            tokio::time::timeout(Duration::from_millis(800), driver)
+                .await
+                .expect("zero-window client must time out despite continuous PINGs")
+                .unwrap();
+            pinger.abort();
+            let frames = parse_frames(&peer.written());
+            let ping_acks = frames
+                .iter()
+                .filter(|(kind, flags, _, _)| *kind == frame::PING && (*flags & frame::ACK) != 0)
+                .count();
+            assert!(
+                ping_acks >= 2,
+                "expected PING ACKs to be served during zero-window stall, got {ping_acks}"
+            );
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn peer_eof_flushes_queued_output_before_closing() {
+        block_on(async {
+            // 40 KiB exceeds two 16 KiB H2 flush quantums while fitting inside
+            // the client's default 65,535-byte flow-control window.
+            let body_len = 40 * 1024;
+            let server = test_server(2000, body_len);
+            // Allow only 9 bytes initially so response + GOAWAY stay queued
+            // when the peer half-closes with clean EOF (Ok(0)).
+            let (io, peer) = mock_stream(Some(9));
+            let info = ConnInfo::new(
+                "127.0.0.1:12346".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            frame::settings(&mut init, &[]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+            // Half-close immediately after sending the complete GET request so
+            // clean EOF arrives before the handler finishes and before >16 KiB
+            // of DATA has drained.
+            peer.close_input();
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            peer.set_write_budget(None);
+
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly after draining full response and GOAWAY")
+                .unwrap();
+            let frames = parse_frames(&peer.written());
+            assert!(
+                frames.iter().any(|(kind, _, _, _)| *kind == frame::GOAWAY),
+                "expected queued GOAWAY to flush before close"
+            );
+            assert!(
+                frames
+                    .iter()
+                    .any(|(kind, _, stream, _)| *kind == frame::HEADERS && *stream == 1),
+                "expected response HEADERS on stream 1"
+            );
+            let mut body = Vec::new();
+            let mut saw_end_stream = false;
+            for (kind, flags, stream, payload) in &frames {
+                if *kind == frame::DATA && *stream == 1 {
+                    body.extend_from_slice(payload);
+                    if (*flags & frame::END_STREAM) != 0 {
+                        saw_end_stream = true;
+                    }
+                }
+            }
+            assert_eq!(
+                body.len(),
+                body_len,
+                "clean peer EOF must not truncate multi-quantum responses"
+            );
+            assert!(
+                body.iter().all(|&b| b == b'x'),
+                "response body bytes must arrive intact"
+            );
+            assert!(
+                saw_end_stream,
+                "expected final DATA frame with END_STREAM before close"
+            );
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn run_stream_skips_pre_reset_stream() {
+        use std::sync::atomic::AtomicBool;
+
+        block_on(async {
+            let shared = Arc::new(Shared::default());
+            shared.reset(code(ErrorCode::Cancel));
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut head = caph_http::h1::RequestHead::new();
+            head.parse(
+                b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                &caph_http::h1::Limits::default(),
+            )
+            .unwrap();
+            let info = Arc::new(ConnInfo::new(
+                "127.0.0.1:12347".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            ));
+            let stream = MuxStream::new(Protocol::Http2, 1, head, info, shared, tx);
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_flag = Arc::clone(&ran);
+            run_stream_with(stream, |_| async move {
+                ran_flag.store(true, Ordering::SeqCst);
+            })
+            .await;
+            let mut saw_done = false;
+            while let Ok(cmd) = rx.try_recv() {
+                if matches!(cmd, Command::Done { stream: 1 }) {
+                    saw_done = true;
+                }
+            }
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "pre-reset stream must skip handler execution altogether"
+            );
+            assert!(saw_done, "dropping MuxStream must still release its slot");
+        });
     }
 }

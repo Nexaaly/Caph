@@ -13,4 +13,4 @@ pub mod mime;
 pub mod resolve;
 
 pub use conditional::{Conditions, Outcome, Validators};
-pub use resolve::{OpenFile, Options, Resolution};
+pub use resolve::{FileIdentity, OpenFile, Options, Resolution, ResolvedWithSidecar};

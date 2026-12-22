@@ -4,7 +4,10 @@
 //! The day-count arithmetic is Howard Hinnant's `civil_from_days` and
 //! `days_from_civil`, valid for the full proleptic Gregorian range we need.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    cell::Cell,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const DAY_NAMES: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]; // 1970-01-01 was a Thursday
 const MONTH_NAMES: [&str; 12] = [
@@ -60,6 +63,53 @@ pub fn unix_from_civil(c: &Civil) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60 + i64::from(c.second)
+}
+
+/// Formats `seconds` (Unix epoch) as an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`)
+/// into a 29-byte ASCII buffer with no heap allocation.
+///
+/// Only valid for 4-digit years (`0000..=9999`), which covers all real HTTP timestamps.
+pub fn http_date_bytes(seconds: i64) -> [u8; 29] {
+    let c = civil_from_unix(seconds);
+    let weekday = DAY_NAMES[seconds.div_euclid(86_400).rem_euclid(7) as usize].as_bytes();
+    let month = MONTH_NAMES[c.month as usize - 1].as_bytes();
+    let year = c.year.clamp(0, 9999) as u32;
+    let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
+    out[0..3].copy_from_slice(weekday);
+    out[5] = b'0' + (c.day / 10) as u8;
+    out[6] = b'0' + (c.day % 10) as u8;
+    out[8..11].copy_from_slice(month);
+    out[12] = b'0' + (year / 1000) as u8;
+    out[13] = b'0' + ((year / 100) % 10) as u8;
+    out[14] = b'0' + ((year / 10) % 10) as u8;
+    out[15] = b'0' + (year % 10) as u8;
+    out[17] = b'0' + (c.hour / 10) as u8;
+    out[18] = b'0' + (c.hour % 10) as u8;
+    out[20] = b'0' + (c.minute / 10) as u8;
+    out[21] = b'0' + (c.minute % 10) as u8;
+    out[23] = b'0' + (c.second / 10) as u8;
+    out[24] = b'0' + (c.second % 10) as u8;
+    out
+}
+
+/// Current time as an IMF-fixdate, cached per thread for the current second so
+/// high-throughput response paths avoid calendar math and heap allocation.
+pub fn http_date_now() -> [u8; 29] {
+    thread_local! {
+        static CACHED: Cell<(i64, [u8; 29])> = const {
+            Cell::new((i64::MIN, *b"Thu, 01 Jan 1970 00:00:00 GMT"))
+        };
+    }
+    let seconds = unix_seconds(SystemTime::now());
+    CACHED.with(|cell| {
+        let (cached_sec, cached_bytes) = cell.get();
+        if cached_sec == seconds {
+            return cached_bytes;
+        }
+        let fresh = http_date_bytes(seconds);
+        cell.set((seconds, fresh));
+        fresh
+    })
 }
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format a sender may generate.
@@ -328,5 +378,26 @@ mod tests {
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn http_date_bytes_matches_http_date_and_now_is_valid() {
+        for secs in [
+            0i64,
+            784_111_777,
+            1_709_164_800,
+            1_790_000_000,
+            2_524_607_999,
+        ] {
+            let expected = http_date(at(secs as u64));
+            let got = http_date_bytes(secs);
+            assert_eq!(got.as_slice(), expected.as_bytes(), "secs={secs}");
+        }
+        let now_bytes = http_date_now();
+        let now_str = std::str::from_utf8(&now_bytes).unwrap();
+        assert!(parse_http_date(now_str).is_some(), "{now_str}");
+        // Second call in the same second hits the thread-local cache cleanly.
+        let again = http_date_now();
+        assert!(parse_http_date(std::str::from_utf8(&again).unwrap()).is_some());
     }
 }

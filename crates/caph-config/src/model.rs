@@ -386,6 +386,17 @@ impl Coding {
         }
     }
 
+    /// Precompressed sidecar file extension without the leading dot, if this
+    /// coding uses standard on-disk sidecars (`serveFiles`).
+    pub fn sidecar_ext(self) -> Option<&'static str> {
+        match self {
+            Coding::Zstd => Some("zst"),
+            Coding::Br => Some("br"),
+            Coding::Gzip => Some("gz"),
+            Coding::Deflate => None,
+        }
+    }
+
     /// A coding token from a Caphfile or `Accept-Encoding` (case-insensitive;
     /// `x-gzip` is gzip, RFC 9110 section 8.4.1.3).
     pub fn parse(token: &[u8]) -> Option<Coding> {

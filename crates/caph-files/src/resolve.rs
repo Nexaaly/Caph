@@ -12,7 +12,7 @@
 //! All I/O here is blocking; callers run it on a blocking thread.
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{File, Metadata, OpenOptions},
     io,
     os::unix::{
@@ -47,21 +47,86 @@ pub enum Resolution {
     NotFound,
 }
 
+/// Filesystem identity of an opened regular file, for cache revalidation.
+/// Comparing `(dev, ino, len, modified)` detects in-place edits and same-length
+/// atomic replacements (`rename(2)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
 #[derive(Debug)]
 pub struct OpenFile {
     pub file: File,
+    pub dev: u64,
+    pub ino: u64,
     pub len: u64,
     pub modified: SystemTime,
     /// The file actually served, for the content type.
     pub path: PathBuf,
 }
 
+impl OpenFile {
+    pub fn identity(&self) -> FileIdentity {
+        FileIdentity {
+            dev: self.dev,
+            ino: self.ino,
+            len: self.len,
+            modified: self.modified,
+        }
+    }
+}
+
+/// Resolution result when precompressed sidecars were also probed.
+#[derive(Debug)]
+pub enum ResolvedWithSidecar {
+    File {
+        base: OpenFile,
+        /// Index into the requested `sidecar_exts` slice of the first existing
+        /// contained sidecar, along with its open handle.
+        sidecar: Option<(usize, OpenFile)>,
+    },
+    AddSlash,
+    RemoveSlash,
+    NotFound,
+}
+
+/// Returns `true` when `path` already has a precompressed sidecar extension
+/// (`.zst`, `.br`, `.gz`), so serving an archive never stacks a second
+/// `Content-Encoding` from an accidental `.gz.br` or `.gz.gz` neighbor.
+pub fn is_precompressed_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("zst")
+            || e.eq_ignore_ascii_case("br")
+            || e.eq_ignore_ascii_case("gz")
+    })
+}
+
 /// Maps a canonical, decoded request path (`/docs/a b.html`) to a file.
 pub fn resolve(options: &Options<'_>, request_path: &[u8]) -> io::Result<Resolution> {
+    match resolve_with_sidecar(options, request_path, &[])? {
+        ResolvedWithSidecar::File { base, .. } => Ok(Resolution::File(base)),
+        ResolvedWithSidecar::AddSlash => Ok(Resolution::AddSlash),
+        ResolvedWithSidecar::RemoveSlash => Ok(Resolution::RemoveSlash),
+        ResolvedWithSidecar::NotFound => Ok(Resolution::NotFound),
+    }
+}
+
+/// Like [`resolve`], also probing `sidecar_exts` (e.g. `&["br", "gz"]`) in
+/// order under the same canonical root and containment rules without
+/// canonicalizing `options.root` twice.
+pub fn resolve_with_sidecar(
+    options: &Options<'_>,
+    request_path: &[u8],
+    sidecar_exts: &[&str],
+) -> io::Result<ResolvedWithSidecar> {
     // Reject dotfiles and dot-directories by default (`.git`, `.env`,
     // `.htpasswd`), allowing only top-level `/.well-known/...` (RFC 8615).
     if has_hidden_segment(request_path) {
-        return Ok(Resolution::NotFound);
+        return Ok(ResolvedWithSidecar::NotFound);
     }
     let root = options.root.canonicalize()?;
     let mut effective = request_path.to_vec();
@@ -97,32 +162,80 @@ pub fn resolve(options: &Options<'_>, request_path: &[u8]) -> io::Result<Resolut
     let meta = match std::fs::metadata(&path) {
         Ok(meta) => meta,
         Err(e) if is_missing(&e) || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(Resolution::NotFound);
+            return Ok(ResolvedWithSidecar::NotFound);
         }
         Err(e) => return Err(e),
     };
-    if meta.is_dir() {
+    let base = if meta.is_dir() {
+        let mut found = None;
         for name in options.index {
             let index = path.join(name);
             if let Some(file) = open_contained(&root, options.root, &index)? {
                 if !rewritten && !slash {
-                    return Ok(Resolution::AddSlash);
+                    return Ok(ResolvedWithSidecar::AddSlash);
                 }
-                return Ok(Resolution::File(file));
+                found = Some(file);
+                break;
             }
         }
-        return Ok(Resolution::NotFound); // no directory listings
-    }
-    if !meta.is_file() {
-        return Ok(Resolution::NotFound);
-    }
-    let Some(file) = open_contained(&root, options.root, &path)? else {
-        return Ok(Resolution::NotFound);
+        match found {
+            Some(file) => file,
+            None => return Ok(ResolvedWithSidecar::NotFound), // no directory listings
+        }
+    } else {
+        if !meta.is_file() {
+            return Ok(ResolvedWithSidecar::NotFound);
+        }
+        let Some(file) = open_contained(&root, options.root, &path)? else {
+            return Ok(ResolvedWithSidecar::NotFound);
+        };
+        if !rewritten && slash {
+            return Ok(ResolvedWithSidecar::RemoveSlash);
+        }
+        file
     };
-    if !rewritten && slash {
-        return Ok(Resolution::RemoveSlash);
+
+    let mut sidecar = None;
+    if !sidecar_exts.is_empty() && !is_precompressed_extension(&base.path) {
+        for (idx, ext) in sidecar_exts.iter().enumerate() {
+            if let Some(open) = open_sidecar_under(&root, options.root, &base.path, ext)? {
+                sidecar = Some((idx, open));
+                break;
+            }
+        }
     }
-    Ok(Resolution::File(file))
+    Ok(ResolvedWithSidecar::File { base, sidecar })
+}
+
+/// Opens a precompressed sidecar `<file_path>.<extension>` under `root`,
+/// enforcing the same symlink containment, regular-file, and dotfile checks
+/// as [`resolve`].
+pub fn open_sidecar(
+    root: &Path,
+    file_path: &Path,
+    extension: &str,
+) -> io::Result<Option<OpenFile>> {
+    let canonical_root = root.canonicalize()?;
+    open_sidecar_under(&canonical_root, root, file_path, extension)
+}
+
+fn open_sidecar_under(
+    canonical_root: &Path,
+    root: &Path,
+    file_path: &Path,
+    extension: &str,
+) -> io::Result<Option<OpenFile>> {
+    if extension.is_empty()
+        || extension.contains(['/', '\0'])
+        || is_precompressed_extension(file_path)
+    {
+        return Ok(None);
+    }
+    let mut candidate = OsString::with_capacity(file_path.as_os_str().len() + 1 + extension.len());
+    candidate.push(file_path.as_os_str());
+    candidate.push(".");
+    candidate.push(extension);
+    open_contained(canonical_root, root, Path::new(&candidate))
 }
 
 /// Opens `path` if it is a regular file whose real location is under the root.
@@ -148,6 +261,8 @@ fn open_contained(canonical_root: &Path, root: &Path, path: &Path) -> io::Result
         return Ok(None);
     }
     Ok(Some(OpenFile {
+        dev: meta.dev(),
+        ino: meta.ino(),
         len: meta.len(),
         modified: meta.modified()?,
         path: real,
@@ -505,5 +620,80 @@ mod tests {
             resolve_with(&site, TRY, &long),
             Resolution::NotFound
         ));
+    }
+
+    #[test]
+    fn sidecars_follow_order_block_escapes_and_skip_already_compressed_files() {
+        let site = Site::new("sidecars");
+        fs::write(site.0.join("app.js"), "console.log('orig');").unwrap();
+        fs::write(site.0.join("app.js.br"), "BROTLI_BYTES").unwrap();
+        fs::write(site.0.join("app.js.gz"), "GZIP_BYTES").unwrap();
+        fs::write(site.0.join("archive.tar.gz"), "RAW_TAR_GZ").unwrap();
+        fs::write(site.0.join("archive.tar.gz.br"), "SHOULD_NOT_SERVE").unwrap();
+
+        let outside = std::env::temp_dir().join(format!("caph-sidecar-out-{}", std::process::id()));
+        fs::write(&outside, "SECRET_OUTSIDE").unwrap();
+        fs::write(site.0.join("leak.js"), "safe").unwrap();
+        symlink(&outside, site.0.join("leak.js.zst")).unwrap();
+        fs::write(site.0.join("leak.js.gz"), "SAFE_GZ").unwrap();
+
+        let index = vec!["index.html".to_owned()];
+        let opts = Options {
+            root: &site.0,
+            try_files: &[],
+            index: &index,
+        };
+
+        // Prefers first existing sidecar in caller order (.zst missing -> .br wins).
+        let ResolvedWithSidecar::File { base, sidecar } =
+            resolve_with_sidecar(&opts, b"/app.js", &["zst", "br", "gz"]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert_eq!(base.len, 20);
+        let (idx, mut sc) = sidecar.expect("br sidecar");
+        assert_eq!(idx, 1);
+        let mut buf = String::new();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "BROTLI_BYTES");
+
+        // Symlink escape on .zst is refused and falls through safely to .gz.
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/leak.js", &["zst", "gz"]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        let (idx, mut sc) = sidecar.expect("gz fallback");
+        assert_eq!(idx, 1);
+        let mut buf = String::new();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "SAFE_GZ");
+
+        // Already-compressed files (.gz/.br/.zst) never pick up a sidecar.
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/archive.tar.gz", &["br", "gz"]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert!(sidecar.is_none());
+
+        // Same-length atomic replacement changes FileIdentity (inode).
+        let ResolvedWithSidecar::File { base: before, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &[]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        let replacement = site.0.join("app.js.tmp");
+        fs::write(&replacement, "console.log('new!');").unwrap();
+        fs::rename(&replacement, site.0.join("app.js")).unwrap();
+        let ResolvedWithSidecar::File { base: after, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &[]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert_eq!(before.len, after.len);
+        assert_ne!(before.identity(), after.identity());
+
+        let _ = fs::remove_file(&outside);
     }
 }

@@ -244,3 +244,69 @@ fn directories_redirect_to_their_canonical_url_without_try() {
         );
     });
 }
+
+#[test]
+fn serves_ready_packed_sidecars_over_real_listener() {
+    block_on(async {
+        let site = site("sidecars", "  files ROOT").await;
+        std::fs::write(site.root.join("app.js.br"), b"BR_PACKED").unwrap();
+        std::fs::write(site.root.join("app.js.gz"), b"GZ_PACKED_DATA").unwrap();
+
+        // Preferred sidecar by client q-value (br > gzip).
+        let (head, body) = get(
+            &site,
+            &request("GET", "/app.js", "Accept-Encoding: br;q=1, gzip;q=0.8\r\n"),
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_eq!(body, b"BR_PACKED");
+        assert_eq!(header(&head, "content-encoding").as_deref(), Some("br"));
+        assert_eq!(
+            header(&head, "content-type").as_deref(),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(header(&head, "content-length").as_deref(), Some("9"));
+        assert_eq!(header(&head, "vary").as_deref(), Some("Accept-Encoding"));
+        assert!(header(&head, "accept-ranges").is_none());
+
+        // Second request hits the per-worker cache cleanly.
+        let (head2, body2) = get(
+            &site,
+            &request("GET", "/app.js", "Accept-Encoding: br;q=1, gzip;q=0.8\r\n"),
+        )
+        .await;
+        assert!(head2.starts_with("HTTP/1.1 200"), "{head2}");
+        assert_eq!(body2, b"BR_PACKED");
+
+        // Fallback to gzip when client rejects br.
+        let (head_gz, body_gz) = get(
+            &site,
+            &request("GET", "/app.js", "Accept-Encoding: br;q=0, gzip\r\n"),
+        )
+        .await;
+        assert_eq!(body_gz, b"GZ_PACKED_DATA");
+        assert_eq!(
+            header(&head_gz, "content-encoding").as_deref(),
+            Some("gzip")
+        );
+
+        // No Accept-Encoding returns the uncompressed file.
+        let (head_raw, body_raw) = get(&site, &request("GET", "/app.js", "")).await;
+        assert_eq!(body_raw, b"console.log(1)");
+        assert!(header(&head_raw, "content-encoding").is_none());
+
+        // Range request serves uncompressed bytes even when Accept-Encoding is sent.
+        let (head_range, body_range) = get(
+            &site,
+            &request(
+                "GET",
+                "/app.js",
+                "Accept-Encoding: br\r\nRange: bytes=0-6\r\n",
+            ),
+        )
+        .await;
+        assert!(head_range.starts_with("HTTP/1.1 206"), "{head_range}");
+        assert_eq!(body_range, b"console");
+        assert!(header(&head_range, "content-encoding").is_none());
+    });
+}

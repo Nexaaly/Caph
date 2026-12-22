@@ -4,10 +4,7 @@
 //! `error=connection_refused`, so operators can tell a dead upstream from a
 //! slow one without the body leaking internals.
 
-use std::{
-    io,
-    time::{Duration, SystemTime},
-};
+use std::{io, time::Duration};
 
 use caph_config::{Encode, HeaderOp, RequestVars};
 use caph_http::{io::timeout, status};
@@ -80,14 +77,14 @@ pub async fn send<D: Downstream>(
         compressed = encode::compress(coding, body);
         body = &compressed;
     }
-    let date = caph_codec::time::http_date(SystemTime::now());
+    let date = caph_codec::time::http_date_now();
     let proxy_status = local.proxy_status.map(|e| format!("caph; error={e}"));
     let rules = Rules::new(&[], site_rules);
     let write_fields = |sink: &mut dyn FieldSink| {
         // Borrow the field values directly: ordinary generated responses
         // need no allocated field vector, and the order stays the same.
         let fields: [Option<(&[u8], &[u8])>; 4] = [
-            Some((b"Date", date.as_bytes())),
+            Some((b"Date", &date[..])),
             (!body.is_empty()).then_some((b"Content-Type", b"text/plain; charset=utf-8")),
             local
                 .location

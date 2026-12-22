@@ -298,6 +298,17 @@ the root; any before it are path patterns.
   gets the whole file. Only GET and HEAD are allowed (405 otherwise).
 - Content types come from the file extension; unknown ones are served as
   `application/octet-stream`, never sniffed.
+- Ready packed sidecar files (`.zst`, `.br`, and `.gz` next to the original
+  file, such as `app.js.br` beside `app.js`) are served automatically when the
+  client accepts that encoding in `Accept-Encoding`. Responses keep the
+  original file's `Content-Type`, add `Content-Encoding` and `Vary: Accept-Encoding`,
+  and follow the same root containment checks as regular files. Byte range
+  requests (`206`) always serve the uncompressed original file, and files that
+  already end in `.zst`, `.br`, or `.gz` never look for a second sidecar.
+- Small files and sidecars (up to 512 KiB) are cached lazily per worker thread
+  under a bounded memory budget and revalidated against disk every second on
+  device, inode, size, and modification time, so deploys and file edits appear
+  within a second without a restart. Larger files stream straight from disk.
 
 ### reply
 

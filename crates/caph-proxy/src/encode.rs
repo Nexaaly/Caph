@@ -123,11 +123,9 @@ fn compressible(content_type: &[u8]) -> bool {
         )
 }
 
-/// The coding to use for `field` among `offered` (most preferred first), or
-/// `None` if the client accepts none of them (RFC 9110 section 12.5.3).
-pub fn negotiate(offered: &[Coding], field: Option<&[u8]>) -> Option<Coding> {
-    let field = field?;
-    // Weight per offered coding in thousandths, and the `*` weight.
+/// Parses `Accept-Encoding` (RFC 9110 section 12.5.3) into per-coding weights
+/// in thousandths plus the wildcard `*` weight.
+fn parse_weights(field: &[u8]) -> ([Option<u16>; Coding::ALL.len()], Option<u16>) {
     let mut named: [Option<u16>; Coding::ALL.len()] = [None; Coding::ALL.len()];
     let mut any = None;
     for item in field.split(|&b| b == b',') {
@@ -155,6 +153,13 @@ pub fn negotiate(offered: &[Coding], field: Option<&[u8]>) -> Option<Coding> {
             *slot = Some(slot.map_or(weight, |w| w.max(weight)));
         }
     }
+    (named, any)
+}
+
+/// The coding to use for `field` among `offered` (most preferred first), or
+/// `None` if the client accepts none of them (RFC 9110 section 12.5.3).
+pub fn negotiate(offered: &[Coding], field: Option<&[u8]>) -> Option<Coding> {
+    let (named, any) = parse_weights(field?);
     let mut best: Option<(Coding, u16)> = None;
     for &coding in offered {
         let weight = named[index(coding)].or(any).unwrap_or(0);
@@ -163,6 +168,42 @@ pub fn negotiate(offered: &[Coding], field: Option<&[u8]>) -> Option<Coding> {
         }
     }
     best.map(|(coding, _)| coding)
+}
+
+/// All codings from `offered` accepted by `field` (`q > 0`), sorted by
+/// descending client q-value with `offered` order breaking ties. Returned on
+/// the stack with no heap allocation, for ordered precompressed sidecar lookup.
+pub fn negotiate_order(
+    offered: &[Coding],
+    field: Option<&[u8]>,
+) -> ([Coding; Coding::ALL.len()], usize) {
+    let mut out = [Coding::Gzip; Coding::ALL.len()];
+    let Some(field) = field else {
+        return (out, 0);
+    };
+    let (named, any) = parse_weights(field);
+    let mut weighted: [(Coding, u16); Coding::ALL.len()] = [(Coding::Gzip, 0); Coding::ALL.len()];
+    let mut count = 0usize;
+    for &coding in offered {
+        if count == Coding::ALL.len() || weighted[..count].iter().any(|(c, _)| *c == coding) {
+            continue;
+        }
+        let weight = named[index(coding)].or(any).unwrap_or(0);
+        if weight > 0 {
+            // Stable insertion sort preserves `offered` order on equal weights.
+            let mut pos = count;
+            while pos > 0 && weighted[pos - 1].1 < weight {
+                weighted[pos] = weighted[pos - 1];
+                pos -= 1;
+            }
+            weighted[pos] = (coding, weight);
+            count += 1;
+        }
+    }
+    for i in 0..count {
+        out[i] = weighted[i].0;
+    }
+    (out, count)
 }
 
 fn index(coding: Coding) -> usize {
@@ -761,5 +802,27 @@ mod tests {
         assert_eq!(ptr2, ptr1, "restore_output must reuse the same allocation");
         actual.extend_from_slice(stream.output());
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn negotiate_order_sorts_by_weight_and_breaks_ties_by_offer_order() {
+        let offered = [Coding::Zstd, Coding::Br, Coding::Gzip];
+        let (ord, n) = negotiate_order(&offered, Some(b"br;q=1, gzip;q=0.8"));
+        assert_eq!(&ord[..n], &[Coding::Br, Coding::Gzip]);
+
+        let (ord, n) = negotiate_order(&offered, Some(b"gzip, br, zstd"));
+        assert_eq!(&ord[..n], &[Coding::Zstd, Coding::Br, Coding::Gzip]);
+
+        let (ord, n) = negotiate_order(&offered, Some(b"br;q=0, *"));
+        assert_eq!(&ord[..n], &[Coding::Zstd, Coding::Gzip]);
+
+        let (ord, n) = negotiate_order(&offered, Some(b"gzip;q=0.5, br;q=0.9, zstd;q=0.9"));
+        assert_eq!(&ord[..n], &[Coding::Zstd, Coding::Br, Coding::Gzip]);
+
+        let (_, n) = negotiate_order(&offered, Some(b"identity"));
+        assert_eq!(n, 0);
+
+        let (_, n) = negotiate_order(&offered, None);
+        assert_eq!(n, 0);
     }
 }

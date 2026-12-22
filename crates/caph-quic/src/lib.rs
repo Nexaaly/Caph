@@ -24,6 +24,7 @@
 // one-element list of ranges is exactly what is meant.
 #![allow(clippy::single_range_in_vec_init)]
 
+pub(crate) mod buf;
 pub mod cc;
 pub mod cid;
 pub mod conn;

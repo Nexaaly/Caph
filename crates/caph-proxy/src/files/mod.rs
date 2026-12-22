@@ -117,7 +117,8 @@ pub struct FileCacheKey {
     pub route: usize,
 }
 
-/// Query for [`try_fast_static_hit`], shared by HTTP/1.1 and inline HTTP/2.
+/// Query for [`try_fast_static_hit`], shared by HTTP/1.1, inline HTTP/2, and
+/// inline HTTP/3.
 pub struct FastStaticQuery<'a> {
     pub key: FileCacheKey,
     /// Canonical decoded request path.
@@ -151,6 +152,20 @@ impl FastStaticHit {
     #[inline]
     pub fn h2_head(&self) -> &[u8] {
         self.heads.h2()
+    }
+
+    /// Pre-encoded stateless QPACK field lines (`:status: 200`, static fields,
+    /// and `content-length`, excluding `STATELESS_PREFIX` and `date`).
+    #[inline]
+    pub fn h3_head(&self) -> &[u8] {
+        self.heads.h3()
+    }
+
+    /// RFC 9114 section 4.2.2 uncompressed field-section size of [`Self::h3_head`]
+    /// (excluding `date`, which adds 65 bytes).
+    #[inline]
+    pub fn h3_field_section_size(&self) -> usize {
+        self.heads.h3_field_section_size()
     }
 }
 

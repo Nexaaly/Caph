@@ -1,0 +1,600 @@
+//! Inline HTTP/3 static fast-path parity, sidecars, bailout gates, and
+//! `RateWatch` slow-read metering tests.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    task::Context,
+    time::{Duration, Instant},
+};
+
+use caph_http::h3::code;
+use tokio::sync::watch;
+
+use super::{
+    Harness, MockBatchSocket, TestClient, counting_waker, decode_h3_response, h3_control_settings,
+    h3_control_settings_with_max, h3_headers, run_rt,
+};
+use crate::{
+    h3::{PortGroup, RetryPolicy, reactor::Reactor},
+    runtime::Shared as Server,
+};
+
+fn normalize_headers(mut h: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    // `date` can tick across a 1-second boundary between slow and fast requests.
+    if let Some(dates) = h.get_mut("date") {
+        assert_eq!(dates.len(), 1);
+        assert_eq!(dates[0].len(), 29);
+        assert!(dates[0].ends_with(" GMT"));
+        dates[0] = "<DATE>".into();
+    }
+    h
+}
+
+async fn request_stream(
+    h: &mut Harness,
+    stream_id: u64,
+    fields: &[(&str, &str)],
+) -> (BTreeMap<String, Vec<String>>, Vec<u8>) {
+    let req = h3_headers(fields);
+    h.client.send_stream(stream_id, &req, true);
+    for _ in 0..80 {
+        h.pump().await;
+        if h.client
+            .streams
+            .get(&stream_id)
+            .is_some_and(|(_, fin)| *fin)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let (wire, fin) = h
+        .client
+        .streams
+        .get(&stream_id)
+        .unwrap_or_else(|| panic!("response missing for stream {stream_id}"));
+    assert!(*fin, "stream {stream_id} must end with FIN");
+    decode_h3_response(wire)
+}
+
+#[test]
+fn h3_fast_path_exact_parity_sidecars_head_empty_and_bailout_gates() {
+    run_rt(async {
+        let dir = super::TempDir(
+            std::env::temp_dir().join(format!("caph-h3-fast-parity-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let www = dir.0.join("www");
+        std::fs::create_dir_all(&www).unwrap();
+
+        let js_plain = b"console.log('hello h3 fast path');\n".repeat(40);
+        let js_br = b"PRECOMPRESSED_BR_BYTES_1234567890".repeat(20);
+        let js_gz = b"PRECOMPRESSED_GZ_BYTES_0987654321".repeat(20);
+        let js_zst = b"PRECOMPRESSED_ZST_BYTES_ABCDEFGH".repeat(20);
+        let dyn_txt = b"dynamic compression candidate body text ".repeat(30);
+
+        std::fs::write(www.join("app.js"), &js_plain).unwrap();
+        std::fs::write(www.join("app.js.br"), &js_br).unwrap();
+        std::fs::write(www.join("app.js.gz"), &js_gz).unwrap();
+        std::fs::write(www.join("app.js.zst"), &js_zst).unwrap();
+        std::fs::write(www.join("empty.txt"), b"").unwrap();
+        std::fs::write(www.join("dyn.txt"), &dyn_txt).unwrap();
+
+        let issued =
+            caph_tls::selfsigned::generate(&["h3.test"], Duration::from_secs(3600), &[]).unwrap();
+        std::fs::write(
+            dir.0.join("cert.pem"),
+            caph_codec::base64::pem("CERTIFICATE", &issued.cert_der),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("key.pem"),
+            caph_codec::base64::pem("PRIVATE KEY", &issued.key_pkcs8),
+        )
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(issued.cert_der))
+            .unwrap();
+        let client_tls = caph_tls::config::client_config(roots, &[b"h3"]).unwrap();
+
+        let d = dir.0.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  accessLog off\n}}\n\
+             h3.test {{\n\
+               tls {d}/cert.pem {d}/key.pem\n\
+               responseHeader X-Static \"ok\"\n\
+               compress zstd br gzip\n\
+               serveFiles {d}/www\n\
+             }}\n"
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let server = Server::new(config).unwrap();
+
+        let socket = MockBatchSocket::new(false);
+        let mut client = Box::new(TestClient::with_window(client_tls, 8 << 20, 4 << 20));
+        let remote = "127.0.0.1:51000".parse().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (port_shared, mut rxs) = PortGroup::create(1);
+        let rx_slot = Arc::new(Mutex::new(rxs.pop()));
+        let gso_flag = Arc::new(AtomicBool::new(true));
+        let mut reactor = Box::new(Reactor::new(
+            Arc::clone(&server),
+            socket.clone(),
+            8443,
+            0,
+            port_shared,
+            Some(rx_slot),
+            stop_rx,
+            None,
+            caph_obs::tasks::Heartbeat::detached(),
+            RetryPolicy::Never,
+            Some(Arc::clone(&gso_flag)),
+        ));
+        while let Some(d) = client.datagram() {
+            socket.push_rx(remote, d);
+        }
+        let (_, waker) = counting_waker();
+        let _ = reactor.poll(&mut Context::from_waker(&waker));
+
+        let mut h = Box::new(Harness {
+            dir,
+            server,
+            socket,
+            client,
+            reactor,
+            _stop_tx: stop_tx,
+            remote,
+            gso_flag,
+        });
+        h.establish_h3().await;
+
+        let mut next_stream = 0u64;
+        let mut alloc_stream = || {
+            let id = next_stream;
+            next_stream += 4;
+            id
+        };
+
+        // 1. Parity across plain identity, .br, .gz, .zst sidecars, HEAD, and empty.txt.
+        // First request per variant warms FILE_CACHE (slow path -> traces "h3 request stream=").
+        // Second request MUST answer inline on the fast path (NO "h3 request stream=" trace!)
+        // with 100% identical headers and body bytes!
+        let cases: &[(&str, &str, Option<&str>, &[u8])] = &[
+            ("GET", "/app.js", None, &js_plain),
+            ("GET", "/app.js", Some("br"), &js_br),
+            ("GET", "/app.js", Some("gzip"), &js_gz),
+            ("GET", "/app.js", Some("zstd"), &js_zst),
+            ("HEAD", "/app.js", Some("br"), b""),
+            ("HEAD", "/app.js", None, b""),
+            ("GET", "/empty.txt", None, b""),
+        ];
+
+        let mut saved_etag = String::new();
+        for &(method, path, ae, expected_body) in cases {
+            let mut fields = vec![
+                (":method", method),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", path),
+            ];
+            if let Some(ae) = ae {
+                fields.push(("accept-encoding", ae));
+            }
+            let s1 = alloc_stream();
+            let (h1, b1) = request_stream(&mut h, s1, &fields).await;
+            assert_eq!(b1, expected_body, "warm {method} {path} ae={ae:?}");
+            assert_eq!(
+                h1.get(":status").map(Vec::as_slice),
+                Some(&["200".into()][..])
+            );
+            assert_eq!(
+                h1.get("x-static").map(Vec::as_slice),
+                Some(&["ok".into()][..])
+            );
+            assert!(!h1.contains_key("alt-svc"), "H3 never sends Alt-Svc");
+            if method == "GET" && path == "/app.js" && ae.is_none() {
+                saved_etag = h1["etag"][0].clone();
+            }
+
+            let s2 = alloc_stream();
+            let (h2, b2) = request_stream(&mut h, s2, &fields).await;
+            assert_eq!(
+                normalize_headers(h1),
+                normalize_headers(h2),
+                "fast vs slow header parity for {method} {path} ae={ae:?}"
+            );
+            assert_eq!(
+                b2, expected_body,
+                "fast vs slow body parity for {method} {path} ae={ae:?}"
+            );
+            let trace = h.conn().quic.trace().render();
+            assert!(
+                !trace.contains(&format!("h3 request stream={s2} ")),
+                "second request on stream {s2} ({method} {path} ae={ae:?}) must take inline fast path, not spawn slow task!\n{trace}"
+            );
+        }
+
+        // 2. Conditional If-None-Match -> bails out to slow path -> 304 Not Modified.
+        let s_304 = alloc_stream();
+        let (h_304, b_304) = request_stream(
+            &mut h,
+            s_304,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/app.js"),
+                ("if-none-match", &saved_etag),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h_304.get(":status").map(Vec::as_slice),
+            Some(&["304".into()][..])
+        );
+        assert!(b_304.is_empty());
+
+        // 3. Range -> bails out to slow path -> 206 Partial Content.
+        let s_206 = alloc_stream();
+        let (h_206, b_206) = request_stream(
+            &mut h,
+            s_206,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/app.js"),
+                ("range", "bytes=0-15"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h_206.get(":status").map(Vec::as_slice),
+            Some(&["206".into()][..])
+        );
+        assert_eq!(b_206, &js_plain[..16]);
+
+        // 4. Dynamic compression candidate (no sidecar on disk + compress enabled) ->
+        //    bails out to slow path and dynamically compresses.
+        let s_dyn_warm = alloc_stream();
+        let (h_dw, _) = request_stream(
+            &mut h,
+            s_dyn_warm,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/dyn.txt"),
+                ("accept-encoding", "gzip"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h_dw.get("content-encoding").map(Vec::as_slice),
+            Some(&["gzip".into()][..])
+        );
+        let s_dyn_2 = alloc_stream();
+        let (h_d2, b_d2) = request_stream(
+            &mut h,
+            s_dyn_2,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/dyn.txt"),
+                ("accept-encoding", "gzip"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h_d2.get("content-encoding").map(Vec::as_slice),
+            Some(&["gzip".into()][..])
+        );
+        assert!(!b_d2.is_empty());
+        assert!(
+            h.conn()
+                .quic
+                .trace()
+                .render()
+                .contains(&format!("h3 request stream={s_dyn_2} ")),
+            "dynamic compression must bail to slow path"
+        );
+    });
+}
+
+#[test]
+fn h3_fast_path_bails_on_access_log_rate_limit_and_peer_max_field_section() {
+    // (a) accessLog on alone forces slow path even on a warm cached file.
+    run_rt(async {
+        let mut h = Harness::with_config(
+            "  accessLog on",
+            "",
+            MockBatchSocket::new(false),
+            4 << 20,
+            4 << 20,
+        );
+        let www = h.dir.0.join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(www.join("a.txt"), b"hello").unwrap();
+        let d = h.dir.0.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  accessLog on\n}}\n\
+             h3.test {{\n\
+               tls {d}/cert.pem {d}/key.pem\n\
+               serveFiles {d}/www\n\
+             }}\n"
+        );
+        h.server
+            .reload(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+            .unwrap();
+        h.establish_h3().await;
+
+        let _ = request_stream(
+            &mut h,
+            0,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/a.txt"),
+            ],
+        )
+        .await;
+        let (h2, b2) = request_stream(
+            &mut h,
+            4,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/a.txt"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h2.get(":status").map(Vec::as_slice),
+            Some(&["200".into()][..])
+        );
+        assert_eq!(b2, b"hello");
+        assert!(
+            h.conn()
+                .quic
+                .trace()
+                .render()
+                .contains("h3 request stream=4 "),
+            "accessLog on must bail to slow path on warm hit"
+        );
+    });
+
+    // (b) rateLimit alone (with accessLog off) forces slow path and enforces 429.
+    run_rt(async {
+        let mut h = Harness::with_config(
+            "  accessLog off",
+            "",
+            MockBatchSocket::new(false),
+            4 << 20,
+            4 << 20,
+        );
+        let www = h.dir.0.join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(www.join("a.txt"), b"hello").unwrap();
+        let d = h.dir.0.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  accessLog off\n}}\n\
+             h3.test {{\n\
+               tls {d}/cert.pem {d}/key.pem\n\
+               rateLimit 1/1m {{\n\
+                 burst 1\n\
+               }}\n\
+               serveFiles {d}/www\n\
+             }}\n"
+        );
+        h.server
+            .reload(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+            .unwrap();
+        h.establish_h3().await;
+
+        let (h1, b1) = request_stream(
+            &mut h,
+            0,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/a.txt"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h1.get(":status").map(Vec::as_slice),
+            Some(&["200".into()][..])
+        );
+        assert_eq!(b1, b"hello");
+
+        // Second request must hit rateLimit -> 429 (cannot bypass via fast path!).
+        let (h2, _) = request_stream(
+            &mut h,
+            4,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/a.txt"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            h2.get(":status").map(Vec::as_slice),
+            Some(&["429".into()][..])
+        );
+    });
+
+    // (c) Tiny peer SETTINGS_MAX_FIELD_SECTION_SIZE forces fast-path bailout.
+    run_rt(async {
+        let mut h = Harness::with_config(
+            "  accessLog off",
+            "",
+            MockBatchSocket::new(false),
+            4 << 20,
+            4 << 20,
+        );
+        let www = h.dir.0.join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(www.join("a.txt"), b"hello").unwrap();
+        let d = h.dir.0.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  accessLog off\n}}\n\
+             h3.test {{\n\
+               tls {d}/cert.pem {d}/key.pem\n\
+               serveFiles {d}/www\n\
+             }}\n"
+        );
+        h.server
+            .reload(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+            .unwrap();
+        h.pump().await;
+        assert!(h.conn().quic.is_established());
+        // Advertise tiny MAX_FIELD_SECTION_SIZE = 100 B (smaller than static response headers).
+        h.client
+            .send_stream(2, &h3_control_settings_with_max(100), false);
+        h.pump().await;
+
+        let _ = request_stream(
+            &mut h,
+            0,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/a.txt"),
+            ],
+        )
+        .await;
+        let _ = request_stream(
+            &mut h,
+            4,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/a.txt"),
+            ],
+        )
+        .await;
+        assert!(
+            h.conn()
+                .quic
+                .trace()
+                .render()
+                .contains("h3 request stream=4 "),
+            "tiny peer_max_field_section must bail out of inline fast path"
+        );
+    });
+}
+
+#[test]
+fn inline_fast_path_response_enforces_rate_watch_slow_read() {
+    run_rt(async {
+        let mut h = Harness::with_config(
+            "  accessLog off\n  timeouts {\n    idle 10s\n    bodyIdle 400ms\n    minBodyRate 4KiB/s\n  }",
+            "",
+            MockBatchSocket::new(false),
+            4 << 20,
+            4 << 20,
+        );
+        let www = h.dir.0.join("www");
+        let payload = vec![b'X'; 32 * 1024];
+        std::fs::write(www.join("static.bin"), &payload).unwrap();
+        let d = h.dir.0.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  accessLog off\n  timeouts {{\n    idle 10s\n    bodyIdle 400ms\n    minBodyRate 4KiB/s\n  }}\n}}\n\
+             h3.test {{\n\
+               tls {d}/cert.pem {d}/key.pem\n\
+               serveFiles {d}/www\n\
+             }}\n"
+        );
+        h.server
+            .reload(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+            .unwrap();
+        h.establish_h3().await;
+
+        // Warm FILE_CACHE on stream 0.
+        let (_, body) = request_stream(
+            &mut h,
+            0,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "h3.test"),
+                (":path", "/static.bin"),
+            ],
+        )
+        .await;
+        assert_eq!(body, payload);
+
+        // Now connect a second zero-window slow-read client on the SAME reactor
+        // (sharing thread-local FILE_CACHE!), so stream 0 hits the inline fast path!
+        let mut roots = rustls::RootCertStore::empty();
+        let cert_pem = std::fs::read_to_string(h.dir.0.join("cert.pem")).unwrap();
+        let b64: String = cert_pem
+            .lines()
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        let der = caph_codec::base64::decode(&b64).unwrap();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der))
+            .unwrap();
+        let client_tls = caph_tls::config::client_config(roots, &[b"h3"]).unwrap();
+
+        let mut slow = Box::new(TestClient::with_window(client_tls, 256 * 1024, 0));
+        let slow_remote = "127.0.0.1:52000".parse().unwrap();
+        let (_, waker) = counting_waker();
+
+        for _ in 0..80 {
+            while let Some(d) = slow.datagram() {
+                h.socket.push_rx(slow_remote, d);
+            }
+            let _ = h.reactor.poll(&mut Context::from_waker(&waker));
+            for (to, d) in h.socket.take_sent() {
+                if to == slow_remote {
+                    slow.receive(d);
+                }
+            }
+            if !slow.tls.is_handshaking() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(!slow.tls.is_handshaking());
+        slow.send_stream(2, &h3_control_settings(), false);
+        let req = h3_headers(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "h3.test"),
+            (":path", "/static.bin"),
+        ]);
+        slow.send_stream(0, &req, true);
+
+        let started = Instant::now();
+        while slow.closed.is_none() && started.elapsed() < Duration::from_secs(2) {
+            slow.send_ping();
+            while let Some(d) = slow.datagram() {
+                h.socket.push_rx(slow_remote, d);
+            }
+            let _ = h.reactor.poll(&mut Context::from_waker(&waker));
+            for (to, d) in h.socket.take_sent() {
+                if to == slow_remote {
+                    slow.receive(d);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            slow.closed,
+            Some(code::EXCESSIVE_LOAD),
+            "inline fast-path response must still enforce RateWatch slow-read defense"
+        );
+    });
+}

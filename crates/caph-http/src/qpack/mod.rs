@@ -16,14 +16,18 @@
 //! 4.1), and checking that the instructions a client sends on its own
 //! encoder and decoder streams fit a zero-capacity table.
 
+mod stateless;
 #[rustfmt::skip]
 mod tables;
 
-use std::{collections::HashMap, sync::OnceLock};
+use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
 
+pub use stateless::{
+    STATELESS_PREFIX, encode_stateless_field, encode_stateless_status, http_date_qpack_field,
+};
 pub use tables::STATIC;
 
-use crate::hpack::{FieldList, HpackError, decode_int, decode_str, encode_int, encode_str};
+use crate::hpack::{FieldList, HpackError, decode_int, encode_int, encode_str, huffman};
 
 /// RFC 9204 section 6 error codes.
 pub mod code {
@@ -57,9 +61,75 @@ fn failed(reason: &'static str) -> QpackError {
     QpackError::Connection(code::DECOMPRESSION_FAILED, reason)
 }
 
-/// Decodes one encoded field section (section 4.5) into `out`, cleared
-/// first. `max_list` bounds the decoded size.
-pub fn decode(block: &[u8], max_list: usize, out: &mut FieldList) -> Result<(), QpackError> {
+/// Maximum scratch buffer capacity retained across calls in thread-local
+/// QPACK decode storage so a single large header never permanently bloats a
+/// worker thread.
+const MAX_RETAINED_SCRATCH: usize = 8 * 1024;
+
+/// Reusable Huffman decoding scratch buffers for [`decode_with_scratch`].
+///
+/// Reusing one `DecodeScratch` per connection (or via [`decode_into`]'s
+/// thread-local scratch) avoids per-request `Vec` allocations during QPACK
+/// field decoding.
+#[derive(Debug, Default)]
+pub struct DecodeScratch {
+    name: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl DecodeScratch {
+    /// Creates an empty scratch buffer pair.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.name.capacity() > MAX_RETAINED_SCRATCH {
+            self.name = Vec::new();
+        }
+        if self.value.capacity() > MAX_RETAINED_SCRATCH {
+            self.value = Vec::new();
+        }
+    }
+}
+
+/// Decodes a QPACK string literal whose H flag sits at bit `prefix_bits`.
+///
+/// Uncompressed literals borrow directly from `input` with zero copying;
+/// Huffman-coded literals decode into the reusable `scratch` buffer.
+fn decode_str_borrowed<'a>(
+    input: &'a [u8],
+    prefix_bits: u8,
+    scratch: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], usize), HpackError> {
+    let first = *input
+        .first()
+        .ok_or(HpackError::Malformed("truncated string"))?;
+    let huffman_coded = first & (1 << prefix_bits) != 0;
+    let (len, used) = decode_int(input, prefix_bits)?;
+    let end = used
+        .checked_add(len as usize)
+        .filter(|&end| end <= input.len())
+        .ok_or(HpackError::Malformed("string runs past the block"))?;
+    let raw = &input[used..end];
+    if huffman_coded {
+        scratch.clear();
+        huffman::decode(raw, scratch)?;
+        Ok((scratch.as_slice(), end))
+    } else {
+        Ok((raw, end))
+    }
+}
+
+/// Decodes one encoded field section (RFC 9204 section 4.5) into `out`,
+/// cleared first, reusing caller-supplied `scratch` for Huffman literals.
+/// `max_list` bounds the decoded size.
+pub fn decode_with_scratch(
+    block: &[u8],
+    max_list: usize,
+    out: &mut FieldList,
+    scratch: &mut DecodeScratch,
+) -> Result<(), QpackError> {
     out.clear();
     // Section 4.5.1: with no dynamic table, the Required Insert Count must
     // be 0 (MaxEntries is 0, so any other encoding is invalid), and a Base
@@ -80,47 +150,76 @@ pub fn decode(block: &[u8], max_list: usize, out: &mut FieldList) -> Result<(), 
     let (_delta_base, used) = decode_int(rest, 7)?;
     let mut pos = used + (block.len() - rest.len());
     let mut size = 0usize;
-    let mut name = Vec::new();
-    let mut value = Vec::new();
     while pos < block.len() {
         let input = &block[pos..];
         let first = input[0];
-        name.clear();
-        value.clear();
-        if first & 0x80 != 0 {
+        let (name, value): (&[u8], &[u8]) = if first & 0x80 != 0 {
             // Section 4.5.2: indexed field line; T (0x40) marks the static table.
             if first & 0x40 == 0 {
                 return Err(failed("dynamic table reference with zero capacity"));
             }
             let (index, used) = decode_int(input, 6)?;
-            let (n, v) = static_entry(index)?;
-            name.extend_from_slice(n);
-            value.extend_from_slice(v);
             pos += used;
+            static_entry(index)?
         } else if first & 0x40 != 0 {
             // Section 4.5.4: literal with name reference (N is 0x20, T 0x10).
             if first & 0x10 == 0 {
                 return Err(failed("dynamic table reference with zero capacity"));
             }
             let (index, used) = decode_int(input, 4)?;
-            name.extend_from_slice(static_entry(index)?.0);
+            let name = static_entry(index)?.0;
             pos += used;
-            pos += decode_str(&block[pos..], 7, &mut value)?;
+            let (value, str_used) = decode_str_borrowed(&block[pos..], 7, &mut scratch.value)?;
+            pos += str_used;
+            (name, value)
         } else if first & 0x20 != 0 {
             // Section 4.5.6: literal with literal name (N 0x10, H 0x08).
-            pos += decode_str(input, 3, &mut name)?;
-            pos += decode_str(&block[pos..], 7, &mut value)?;
+            let (name, name_used) = decode_str_borrowed(input, 3, &mut scratch.name)?;
+            pos += name_used;
+            let (value, val_used) = decode_str_borrowed(&block[pos..], 7, &mut scratch.value)?;
+            pos += val_used;
+            (name, value)
         } else {
             // Sections 4.5.3 and 4.5.5: post-Base references are dynamic.
             return Err(failed("dynamic table reference with zero capacity"));
-        }
+        };
         size = size.saturating_add(name.len() + value.len() + FIELD_OVERHEAD);
         if size > max_list {
             return Err(QpackError::TooLarge);
         }
-        out.push(&name, &value);
+        out.push(name, value);
     }
     Ok(())
+}
+
+/// Decodes one encoded field section (section 4.5) into `out`, cleared
+/// first, reusing thread-local Huffman scratch buffers to avoid per-request
+/// `Vec` allocations. `max_list` bounds the decoded size.
+pub fn decode(block: &[u8], max_list: usize, out: &mut FieldList) -> Result<(), QpackError> {
+    thread_local! {
+        static SCRATCH: RefCell<DecodeScratch> = RefCell::new(DecodeScratch::default());
+    }
+    SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            let result = decode_with_scratch(block, max_list, out, &mut scratch);
+            scratch.shrink_if_oversized();
+            result
+        } else {
+            let mut scratch = DecodeScratch::default();
+            decode_with_scratch(block, max_list, out, &mut scratch)
+        }
+    })
+}
+
+/// Decodes one encoded field section (RFC 9204 section 4.5) into reusable
+/// `out` (cleared first) without per-request scratch `Vec` reallocations.
+/// `max_list_size` bounds the decoded size (RFC 9114 section 4.2.2).
+pub fn decode_into(
+    block: &[u8],
+    max_list_size: usize,
+    out: &mut FieldList,
+) -> Result<(), QpackError> {
+    decode(block, max_list_size, out)
 }
 
 fn static_entry(index: u64) -> Result<(&'static [u8], &'static [u8]), QpackError> {
@@ -130,9 +229,9 @@ fn static_entry(index: u64) -> Result<(&'static [u8], &'static [u8]), QpackError
     Ok((name.as_bytes(), value.as_bytes()))
 }
 
-type StaticIndex = HashMap<&'static [u8], (usize, Vec<(&'static [u8], usize)>)>;
+pub(super) type StaticIndex = HashMap<&'static [u8], (usize, Vec<(&'static [u8], usize)>)>;
 
-fn static_index() -> &'static StaticIndex {
+pub(super) fn static_index() -> &'static StaticIndex {
     static INDEX: OnceLock<StaticIndex> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut map = StaticIndex::new();
@@ -148,7 +247,7 @@ fn static_index() -> &'static StaticIndex {
 /// literals only. Names must already be lowercase.
 pub fn encode<'f>(fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>, out: &mut Vec<u8>) {
     // Required Insert Count 0, Base 0.
-    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&STATELESS_PREFIX);
     for (name, value) in fields {
         match static_index().get(name) {
             Some((first, values)) => match values.iter().find(|(v, _)| *v == value) {
@@ -352,5 +451,50 @@ mod tests {
                 "{name}: {value}"
             );
         }
+    }
+
+    #[test]
+    fn decode_into_and_decode_with_scratch_reuse_buffers_cleanly() {
+        let req1: &[(&[u8], &[u8])] = &[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"app.example.test:8443"),
+            (b":path", b"/assets/vendor.js"),
+            (b"accept-encoding", b"gzip, deflate, br"),
+            (b"x-custom-huff", b"value-with-huffman-compression"),
+        ];
+        let req2: &[(&[u8], &[u8])] = &[
+            (b":method", b"HEAD"),
+            (b":scheme", b"http"),
+            (b":path", b"/"),
+            (b"host", b"example.com"),
+            (b"x-raw", &[0xff, 0xfe]), // forces uncompressed literal value
+        ];
+        let mut block1 = Vec::new();
+        let mut block2 = Vec::new();
+        encode(req1.iter().copied(), &mut block1);
+        encode(req2.iter().copied(), &mut block2);
+
+        let mut list = FieldList::default();
+        let mut scratch = DecodeScratch::new();
+        for _ in 0..4 {
+            decode_with_scratch(&block1, 64 * 1024, &mut list, &mut scratch).unwrap();
+            let got1: Vec<(&[u8], &[u8])> = list.iter().collect();
+            assert_eq!(got1, req1);
+            let cap_name = scratch.name.capacity();
+            let cap_val = scratch.value.capacity();
+            assert!(cap_name > 0 && cap_val > 0);
+
+            decode_with_scratch(&block2, 64 * 1024, &mut list, &mut scratch).unwrap();
+            let got2: Vec<(&[u8], &[u8])> = list.iter().collect();
+            assert_eq!(got2, req2);
+            assert_eq!(scratch.name.capacity(), cap_name);
+            assert_eq!(scratch.value.capacity(), cap_val);
+        }
+
+        decode_into(&block1, 64 * 1024, &mut list).unwrap();
+        assert_eq!(list.iter().collect::<Vec<_>>(), req1);
+        decode_into(&block2, 64 * 1024, &mut list).unwrap();
+        assert_eq!(list.iter().collect::<Vec<_>>(), req2);
     }
 }

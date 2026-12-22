@@ -7,7 +7,10 @@
 //! does. The first-byte bits parsed here are therefore the unprotected ones
 //! (form, fixed bit, long packet type).
 
-use crate::varint::{self, Reader};
+use crate::{
+    buf::WriteBuf,
+    varint::{self, Reader},
+};
 
 /// QUIC version 1 (RFC 9000).
 pub const VERSION_1: u32 = 0x0000_0001;
@@ -221,6 +224,17 @@ pub fn write_long_header(
     pn: u64,
     pn_len: usize,
 ) -> (usize, usize) {
+    write_long_header_to(out, kind, dcid, scid, pn, pn_len)
+}
+
+pub(crate) fn write_long_header_to(
+    out: &mut impl WriteBuf,
+    kind: Kind,
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+    pn: u64,
+    pn_len: usize,
+) -> (usize, usize) {
     out.push(0xc0 | kind.long_type() << 4 | (pn_len as u8 - 1));
     out.extend_from_slice(&VERSION_1.to_be_bytes());
     out.push(dcid.len() as u8);
@@ -229,7 +243,7 @@ pub fn write_long_header(
     out.extend_from_slice(scid.as_slice());
     if kind == Kind::Initial {
         // Section 17.2.2: servers never send a token.
-        varint::write(out, 0);
+        varint::write_to(out, 0);
     }
     let length_at = out.len();
     out.extend_from_slice(&[0, 0]);
@@ -247,6 +261,18 @@ pub fn patch_length(out: &mut [u8], length_at: usize, length: usize) {
 /// Writes a short header; returns the offset of the packet number.
 pub fn write_short_header(
     out: &mut Vec<u8>,
+    dcid: &ConnectionId,
+    spin: bool,
+    key_phase: bool,
+    pn: u64,
+    pn_len: usize,
+) -> usize {
+    write_short_header_to(out, dcid, spin, key_phase, pn, pn_len)
+}
+
+#[inline]
+pub(crate) fn write_short_header_to(
+    out: &mut impl WriteBuf,
     dcid: &ConnectionId,
     spin: bool,
     key_phase: bool,

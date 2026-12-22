@@ -10,6 +10,7 @@
 use std::ops::RangeInclusive;
 
 use crate::{
+    buf::WriteBuf,
     error::{TransportError, code},
     packet::{ConnectionId, Kind},
     ranges::RangeSet,
@@ -351,27 +352,36 @@ pub fn write_padding(out: &mut Vec<u8>, n: usize) {
 }
 
 pub fn write_ping(out: &mut Vec<u8>) {
+    write_ping_to(out);
+}
+
+#[inline]
+pub(crate) fn write_ping_to(out: &mut impl WriteBuf) {
     out.push(kind::PING as u8);
 }
 
 /// An ACK frame for `received` (highest ranges first), with `delay` already
 /// scaled by the ack_delay_exponent.
 pub fn write_ack(out: &mut Vec<u8>, received: &RangeSet, delay: u64) {
+    write_ack_to(out, received, delay);
+}
+
+pub(crate) fn write_ack_to(out: &mut impl WriteBuf, received: &RangeSet, delay: u64) {
     let mut ranges = received.iter_rev();
     let Some(first) = ranges.next() else {
         return;
     };
     out.push(kind::ACK as u8);
     let largest = first.end - 1;
-    varint::write(out, largest);
-    varint::write(out, delay);
-    varint::write(out, received.len() as u64 - 1);
-    varint::write(out, largest - first.start);
+    varint::write_to(out, largest);
+    varint::write_to(out, delay);
+    varint::write_to(out, received.len() as u64 - 1);
+    varint::write_to(out, largest - first.start);
     let mut smallest = first.start;
     for range in ranges {
         let range_largest = range.end - 1;
-        varint::write(out, smallest - range_largest - 2);
-        varint::write(out, range_largest - range.start);
+        varint::write_to(out, smallest - range_largest - 2);
+        varint::write_to(out, range_largest - range.start);
         smallest = range.start;
     }
 }
@@ -390,9 +400,13 @@ pub fn write_crypto(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
 
 /// A CRYPTO frame header for `len` bytes the caller appends.
 pub fn write_crypto_header(out: &mut Vec<u8>, offset: u64, len: usize) {
+    write_crypto_header_to(out, offset, len);
+}
+
+pub(crate) fn write_crypto_header_to(out: &mut impl WriteBuf, offset: u64, len: usize) {
     out.push(kind::CRYPTO as u8);
-    varint::write(out, offset);
-    varint::write(out, len as u64);
+    varint::write_to(out, offset);
+    varint::write_to(out, len as u64);
 }
 
 /// Bytes a STREAM frame header takes (with an explicit length).
@@ -429,6 +443,17 @@ pub fn write_stream(out: &mut Vec<u8>, id: u64, offset: u64, data: &[u8], fin: b
 /// A STREAM frame header with an explicit length, for `len` bytes the
 /// caller appends.
 pub fn write_stream_header(out: &mut Vec<u8>, id: u64, offset: u64, len: usize, fin: bool) {
+    write_stream_header_to(out, id, offset, len, fin);
+}
+
+#[inline]
+pub(crate) fn write_stream_header_to(
+    out: &mut impl WriteBuf,
+    id: u64,
+    offset: u64,
+    len: usize,
+    fin: bool,
+) {
     let mut ty = kind::STREAM as u8 | 0x02;
     if offset > 0 {
         ty |= 0x04;
@@ -437,55 +462,83 @@ pub fn write_stream_header(out: &mut Vec<u8>, id: u64, offset: u64, len: usize, 
         ty |= 0x01;
     }
     out.push(ty);
-    varint::write(out, id);
+    varint::write_to(out, id);
     if offset > 0 {
-        varint::write(out, offset);
+        varint::write_to(out, offset);
     }
-    varint::write(out, len as u64);
+    varint::write_to(out, len as u64);
 }
 
 pub fn write_reset_stream(out: &mut Vec<u8>, id: u64, error: u64, final_size: u64) {
+    write_reset_stream_to(out, id, error, final_size);
+}
+
+pub(crate) fn write_reset_stream_to(out: &mut impl WriteBuf, id: u64, error: u64, final_size: u64) {
     out.push(kind::RESET_STREAM as u8);
-    varint::write(out, id);
-    varint::write(out, error);
-    varint::write(out, final_size);
+    varint::write_to(out, id);
+    varint::write_to(out, error);
+    varint::write_to(out, final_size);
 }
 
 pub fn write_stop_sending(out: &mut Vec<u8>, id: u64, error: u64) {
+    write_stop_sending_to(out, id, error);
+}
+
+pub(crate) fn write_stop_sending_to(out: &mut impl WriteBuf, id: u64, error: u64) {
     out.push(kind::STOP_SENDING as u8);
-    varint::write(out, id);
-    varint::write(out, error);
+    varint::write_to(out, id);
+    varint::write_to(out, error);
 }
 
 pub fn write_max_data(out: &mut Vec<u8>, max: u64) {
+    write_max_data_to(out, max);
+}
+
+pub(crate) fn write_max_data_to(out: &mut impl WriteBuf, max: u64) {
     out.push(kind::MAX_DATA as u8);
-    varint::write(out, max);
+    varint::write_to(out, max);
 }
 
 pub fn write_max_stream_data(out: &mut Vec<u8>, id: u64, max: u64) {
+    write_max_stream_data_to(out, id, max);
+}
+
+pub(crate) fn write_max_stream_data_to(out: &mut impl WriteBuf, id: u64, max: u64) {
     out.push(kind::MAX_STREAM_DATA as u8);
-    varint::write(out, id);
-    varint::write(out, max);
+    varint::write_to(out, id);
+    varint::write_to(out, max);
 }
 
 pub fn write_max_streams(out: &mut Vec<u8>, bidi: bool, max: u64) {
+    write_max_streams_to(out, bidi, max);
+}
+
+pub(crate) fn write_max_streams_to(out: &mut impl WriteBuf, bidi: bool, max: u64) {
     out.push(if bidi {
         kind::MAX_STREAMS_BIDI
     } else {
         kind::MAX_STREAMS_UNI
     } as u8);
-    varint::write(out, max);
+    varint::write_to(out, max);
 }
 
 pub fn write_data_blocked(out: &mut Vec<u8>, max: u64) {
+    write_data_blocked_to(out, max);
+}
+
+pub(crate) fn write_data_blocked_to(out: &mut impl WriteBuf, max: u64) {
     out.push(kind::DATA_BLOCKED as u8);
-    varint::write(out, max);
+    varint::write_to(out, max);
 }
 
 pub fn write_stream_data_blocked(out: &mut Vec<u8>, id: u64, max: u64) {
+    write_stream_data_blocked_to(out, id, max);
+}
+
+pub(crate) fn write_stream_data_blocked_to(out: &mut impl WriteBuf, id: u64, max: u64) {
     out.push(kind::STREAM_DATA_BLOCKED as u8);
-    varint::write(out, id);
-    varint::write(out, max);
+    varint::write_to(out, id);
+    varint::write_to(out, max);
 }
 
 pub fn write_new_connection_id(
@@ -495,25 +548,47 @@ pub fn write_new_connection_id(
     id: &ConnectionId,
     reset_token: &[u8; 16],
 ) {
+    write_new_connection_id_to(out, sequence, retire_prior_to, id, reset_token);
+}
+
+pub(crate) fn write_new_connection_id_to(
+    out: &mut impl WriteBuf,
+    sequence: u64,
+    retire_prior_to: u64,
+    id: &ConnectionId,
+    reset_token: &[u8; 16],
+) {
     out.push(kind::NEW_CONNECTION_ID as u8);
-    varint::write(out, sequence);
-    varint::write(out, retire_prior_to);
+    varint::write_to(out, sequence);
+    varint::write_to(out, retire_prior_to);
     out.push(id.len() as u8);
     out.extend_from_slice(id.as_slice());
     out.extend_from_slice(reset_token);
 }
 
 pub fn write_retire_connection_id(out: &mut Vec<u8>, sequence: u64) {
+    write_retire_connection_id_to(out, sequence);
+}
+
+pub(crate) fn write_retire_connection_id_to(out: &mut impl WriteBuf, sequence: u64) {
     out.push(kind::RETIRE_CONNECTION_ID as u8);
-    varint::write(out, sequence);
+    varint::write_to(out, sequence);
 }
 
 pub fn write_path_challenge(out: &mut Vec<u8>, data: &[u8; 8]) {
+    write_path_challenge_to(out, data);
+}
+
+pub(crate) fn write_path_challenge_to(out: &mut impl WriteBuf, data: &[u8; 8]) {
     out.push(kind::PATH_CHALLENGE as u8);
     out.extend_from_slice(data);
 }
 
 pub fn write_path_response(out: &mut Vec<u8>, data: &[u8; 8]) {
+    write_path_response_to(out, data);
+}
+
+pub(crate) fn write_path_response_to(out: &mut impl WriteBuf, data: &[u8; 8]) {
     out.push(kind::PATH_RESPONSE as u8);
     out.extend_from_slice(data);
 }
@@ -525,20 +600,34 @@ pub fn write_connection_close(
     frame_type: u64,
     reason: &[u8],
 ) {
+    write_connection_close_to(out, application, error, frame_type, reason);
+}
+
+pub(crate) fn write_connection_close_to(
+    out: &mut impl WriteBuf,
+    application: bool,
+    error: u64,
+    frame_type: u64,
+    reason: &[u8],
+) {
     out.push(if application {
         kind::CONNECTION_CLOSE_APP
     } else {
         kind::CONNECTION_CLOSE
     } as u8);
-    varint::write(out, error);
+    varint::write_to(out, error);
     if !application {
-        varint::write(out, frame_type);
+        varint::write_to(out, frame_type);
     }
-    varint::write(out, reason.len() as u64);
+    varint::write_to(out, reason.len() as u64);
     out.extend_from_slice(reason);
 }
 
 pub fn write_handshake_done(out: &mut Vec<u8>) {
+    write_handshake_done_to(out);
+}
+
+pub(crate) fn write_handshake_done_to(out: &mut impl WriteBuf) {
     out.push(kind::HANDSHAKE_DONE as u8);
 }
 

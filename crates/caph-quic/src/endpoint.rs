@@ -16,7 +16,7 @@ use std::{collections::HashMap, net::SocketAddr, time::Instant};
 use aws_lc_rs::hmac;
 
 use crate::{
-    cid::{self, LOCAL_CID_LEN},
+    cid::{self, CidMint, LOCAL_CID_LEN},
     conn::MIN_DATAGRAM_SIZE,
     packet::{self, ConnectionId, Kind, Parsed, VERSION_1},
     retry::{self, RetryTokens},
@@ -52,11 +52,37 @@ pub enum Route {
 pub struct Router {
     cids: HashMap<ConnectionId, u64>,
     initial: HashMap<(ConnectionId, SocketAddr), u64>,
+    cid_mint: Option<CidMint>,
 }
 
 impl Router {
     pub fn new() -> Router {
         Router::default()
+    }
+
+    /// Creates a router whose minted local CIDs and Retry SCIDs carry
+    /// `cid_mint`'s worker tag.
+    pub fn with_cid_mint(cid_mint: CidMint) -> Router {
+        Router {
+            cid_mint: Some(cid_mint),
+            ..Router::default()
+        }
+    }
+
+    /// Sets or clears the worker CID stamper used for future local CIDs and
+    /// Retry SCIDs.
+    pub fn set_cid_mint(&mut self, cid_mint: Option<CidMint>) {
+        self.cid_mint = cid_mint;
+    }
+
+    /// The worker CID stamper configured on this router, if any.
+    pub fn cid_mint(&self) -> Option<CidMint> {
+        self.cid_mint
+    }
+
+    /// Looks up a local connection ID without invoking stateless responses.
+    pub fn lookup(&self, id: &ConnectionId) -> Option<u64> {
+        self.cids.get(id).copied()
     }
 
     /// Routes one of our connection IDs.
@@ -80,7 +106,7 @@ impl Router {
     /// A connection ID not yet routed anywhere, for a new connection.
     pub fn fresh_cid(&self) -> ConnectionId {
         loop {
-            let id = cid::generate();
+            let id = cid::generate_with(self.cid_mint);
             if !self.cids.contains_key(&id) {
                 return id;
             }
@@ -92,7 +118,7 @@ impl Router {
     /// local CID distinct from the Retry SCID).
     pub fn fresh_cid_avoiding(&self, avoid: &ConnectionId) -> ConnectionId {
         loop {
-            let id = cid::generate();
+            let id = cid::generate_with(self.cid_mint);
             if id != *avoid && !self.cids.contains_key(&id) {
                 return id;
             }
@@ -483,6 +509,47 @@ mod tests {
         assert_eq!(
             router.route_with_retry(&short_bogus, addr(1), &key, &mut tokens, true, now),
             Route::Drop
+        );
+    }
+
+    #[test]
+    fn router_with_cid_mint_stamps_local_cids_and_retry_scids() {
+        let secret = 0xc371;
+        let worker = 11;
+        let mint = CidMint::new(worker, secret);
+        let router = Router::with_cid_mint(mint);
+        assert_eq!(router.cid_mint(), Some(mint));
+
+        let cid1 = router.fresh_cid();
+        let cid2 = router.fresh_cid_avoiding(&cid1);
+        assert_ne!(cid1, cid2);
+        assert_eq!(
+            CidMint::decode_worker(cid1.as_slice(), secret),
+            Some(worker)
+        );
+        assert_eq!(
+            CidMint::decode_worker(cid2.as_slice(), secret),
+            Some(worker)
+        );
+
+        // Retry SCID emitted by route_with_retry must also carry the worker tag.
+        let key = cid::reset_key();
+        let now = Instant::now();
+        let mut tokens = RetryTokens::new(now);
+        let odcid = ConnectionId::new(&[0x44; 8]).unwrap();
+        let client_scid = ConnectionId::new(&[0x55; 6]).unwrap();
+        let first = initial_with_token(odcid.as_slice(), client_scid.as_slice(), &[], 1200);
+        let Route::Respond(retry_pkt) =
+            router.route_with_retry(&first, addr(1), &key, &mut tokens, true, now)
+        else {
+            panic!("expected stateless Retry packet");
+        };
+        let parsed = retry::parse_retry_packet(&retry_pkt, &odcid).expect("valid Retry");
+        assert_eq!(parsed.scid.len(), LOCAL_CID_LEN);
+        assert_eq!(
+            CidMint::decode_worker(parsed.scid.as_slice(), secret),
+            Some(worker),
+            "retry_scid must decode to the originating worker"
         );
     }
 }

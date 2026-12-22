@@ -31,7 +31,9 @@ const MAX_CHECK_STDERR: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketKind {
     Tcp(usize),
-    Udp,
+    Udp(usize),
+    /// Legacy Handover V1 single non-`SO_REUSEPORT` UDP descriptor.
+    UdpLegacy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,13 +55,14 @@ struct Manifest {
 impl Manifest {
     fn encode(&self) -> String {
         let mut out = format!(
-            "1|{}|{}|{}|{}",
+            "2|{}|{}|{}|{}",
             self.workers, self.admin, self.ready, self.activate
         );
         for socket in &self.sockets {
             let kind = match socket.kind {
                 SocketKind::Tcp(i) => format!("t{i}"),
-                SocketKind::Udp => "u".into(),
+                SocketKind::Udp(i) => format!("u{i}"),
+                SocketKind::UdpLegacy => "u".into(),
             };
             out.push_str(&format!("|{kind},{},{}", socket.port, socket.fd));
         }
@@ -68,9 +71,11 @@ impl Manifest {
 
     fn decode(raw: &str) -> Result<Self, &'static str> {
         let mut parts = raw.split('|');
-        if parts.next() != Some("1") {
-            return Err("unsupported handover version");
-        }
+        let allow_worker_udp = match parts.next() {
+            Some("1") => false,
+            Some("2") => true,
+            _ => return Err("unsupported handover version"),
+        };
         let workers = parts
             .next()
             .ok_or("missing worker count")?
@@ -95,7 +100,13 @@ impl Manifest {
             let port = port.parse().map_err(|_| "bad socket port")?;
             let fd = parse_fd(Some(fd))?;
             let kind = if kind == "u" {
-                SocketKind::Udp
+                SocketKind::UdpLegacy
+            } else if allow_worker_udp && let Some(index) = kind.strip_prefix('u') {
+                let index = index.parse().map_err(|_| "bad worker index")?;
+                if index >= workers {
+                    return Err("worker index out of range");
+                }
+                SocketKind::Udp(index)
             } else if let Some(index) = kind.strip_prefix('t') {
                 let index = index.parse().map_err(|_| "bad worker index")?;
                 if index >= workers {
@@ -163,7 +174,8 @@ pub fn receive() -> Result<Option<Received>, String> {
         let fd = unsafe { OwnedFd::from_raw_fd(socket.fd) };
         match socket.kind {
             SocketKind::Tcp(index) => tcp.push((socket.port, index, fd)),
-            SocketKind::Udp => udp.push((socket.port, fd)),
+            SocketKind::Udp(index) => udp.push((socket.port, Some(index), fd)),
+            SocketKind::UdpLegacy => udp.push((socket.port, None, fd)),
         }
     }
     // SAFETY: admin and pipe descriptors were validated as unique inherited fds.
@@ -532,18 +544,56 @@ mod tests {
                 },
                 SocketFd {
                     port: 443,
-                    kind: SocketKind::Udp,
+                    kind: SocketKind::Udp(0),
                     fd: 13,
+                },
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::Udp(1),
+                    fd: 15,
                 },
             ],
         };
-        assert_eq!(Manifest::decode(&manifest.encode()), Ok(manifest));
+        let encoded = manifest.encode();
+        assert!(
+            encoded.starts_with("2|"),
+            "must emit Handover V2: {encoded}"
+        );
+        assert_eq!(Manifest::decode(&encoded), Ok(manifest));
+
+        // Rolling upgrade from legacy Handover V1 (`u,{port},{fd}`) decodes cleanly.
+        let v1 = Manifest::decode("1|2|9|10|14|t0,443,11|t1,443,12|u,443,13").unwrap();
+        assert_eq!(v1.workers, 2);
+        assert_eq!(
+            v1.sockets,
+            vec![
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::Tcp(0),
+                    fd: 11,
+                },
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::Tcp(1),
+                    fd: 12,
+                },
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::UdpLegacy,
+                    fd: 13,
+                },
+            ]
+        );
     }
 
     #[test]
     fn rejects_ambiguous_descriptors() {
         assert!(Manifest::decode("1|2|9|10|14|t0,80,11|u,80,11").is_err());
         assert!(Manifest::decode("1|2|9|10|14|t2,80,11").is_err());
+        assert!(Manifest::decode("1|2|9|10|14|u0,443,11").is_err());
+        assert!(Manifest::decode("2|2|9|10|14|u2,443,11").is_err());
+        assert!(Manifest::decode("2|2|9|10|14|t0,443,11|u0,443,11").is_err());
+        assert!(Manifest::decode("3|2|9|10|14").is_err());
         assert!(Manifest::decode("1|0|9|10|14").is_err());
         assert!(Manifest::decode("1|2|9|9|14").is_err());
     }

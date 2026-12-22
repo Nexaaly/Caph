@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rustls::quic::Keys;
 
 use crate::{
+    buf::WriteBuf,
     frame,
     ranges::RangeSet,
     recovery::Space,
@@ -127,7 +128,7 @@ impl PacketSpace {
     /// Appends an ACK frame; returns the largest acknowledged.
     pub fn write_ack(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut impl WriteBuf,
         ack_delay_exponent: u32,
         now: Instant,
     ) -> Option<u64> {
@@ -137,7 +138,7 @@ impl PacketSpace {
         } else {
             0
         };
-        frame::write_ack(out, &self.received, delay);
+        frame::write_ack_to(out, &self.received, delay);
         self.unacked_eliciting = 0;
         self.ack_now = false;
         self.ack_deadline = None;

@@ -186,3 +186,65 @@ fn a_port_another_process_shares_with_so_reuseport_is_refused() {
         );
     });
 }
+
+#[test]
+fn tls_workers_bind_per_worker_reuseport_udp_and_detect_udp_port_conflicts() {
+    let site = site("listeners-quic-workers");
+    let d = site.0.display();
+    let (tls_port, redirect) = (free_port(), free_port());
+    let cfg = format!(
+        "{{\n  http_port {redirect}\n}}\nhttps://localhost:{tls_port} {{\n  tls {d}/cert.pem {d}/key.pem\n  respond \"tls\"\n}}\n"
+    );
+    let workers = std::sync::Arc::new(caph_proxy::workers::Workers::start(3).unwrap());
+    block_on(async {
+        let shared = Shared::new(config(&cfg)).unwrap();
+        let mut listeners = Listeners::with_workers(std::sync::Arc::clone(&workers));
+        listeners.reconcile(&shared).await.unwrap();
+
+        let quic_tasks = caph_obs::tasks::snapshot()
+            .into_iter()
+            .filter(|t| t.name.starts_with(&format!("http3 :{tls_port} w")))
+            .count();
+        assert_eq!(quic_tasks, 3, "one supervised QUIC reactor per worker");
+
+        let exported = listeners.socket_fds();
+        let udp_workers: Vec<usize> = exported
+            .iter()
+            .filter_map(|s| match (s.port == tls_port, s.kind) {
+                (true, caph_proxy::listeners::ExportedKind::Udp(i)) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(udp_workers, vec![0, 1, 2], "V2 exports all worker UDP fds");
+
+        // Another listener trying to start QUIC on a UDP port already held via
+        // SO_REUSEPORT by another process must fail the plain UDP probe bind
+        // cleanly (disabling HTTP/3 on that port rather than silently splitting).
+        let (conflict_port, redirect2) = (free_port(), free_port());
+        let _udp_holder = caph_sys::bind_udp_dual_stack_reuseport(
+            conflict_port,
+            caph_sys::DEFAULT_UDP_BUF_SIZE,
+            caph_sys::DEFAULT_UDP_BUF_SIZE,
+            true,
+        )
+        .unwrap();
+        let cfg2 = format!(
+            "{{\n  http_port {redirect2}\n}}\nhttps://localhost:{conflict_port} {{\n  tls {d}/cert.pem {d}/key.pem\n  respond \"tls2\"\n}}\n"
+        );
+        let shared2 = Shared::new(config(&cfg2)).unwrap();
+        let mut listeners2 = Listeners::with_workers(std::sync::Arc::clone(&workers));
+        listeners2.reconcile(&shared2).await.unwrap();
+        let conflict_udp = listeners2
+            .socket_fds()
+            .into_iter()
+            .filter(|s| {
+                s.port == conflict_port
+                    && matches!(s.kind, caph_proxy::listeners::ExportedKind::Udp(_))
+            })
+            .count();
+        assert_eq!(
+            conflict_udp, 0,
+            "plain UDP probe must refuse silently joining an external SO_REUSEPORT group"
+        );
+    });
+}

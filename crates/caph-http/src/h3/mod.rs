@@ -10,9 +10,12 @@
 //!   through `crate::qpack` and `crate::fields`, the same request rules as
 //!   HTTP/2.
 
+pub mod fast;
 pub mod frame;
 pub mod server;
 
+pub use fast::{FastH3Method, FastH3Request, validate_fast_h3_request};
+pub use frame::{encode_data_frame_prefix, encode_headers_frame_prefix};
 pub use server::{Action, Config, Connection, Event};
 
 /// Section 8.1 error codes.

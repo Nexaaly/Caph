@@ -16,9 +16,12 @@ use rustls::{
     quic::{self as tls_quic, KeyChange, Keys, Version},
 };
 
-use super::{Config, Connection, MIN_DATAGRAM_SIZE, State};
+use super::{
+    Config, Connection, MAX_GSO_BYTES, MAX_GSO_SEGMENTS, MAX_UDP_PAYLOAD_SIZE, MIN_DATAGRAM_SIZE,
+    PMTU_TARGET_V4, PMTU_TARGET_V6, State, WriteError,
+};
 use crate::{
-    cid,
+    cid::{self, CidMint},
     crypto::{self, OneRttKeys, TAG_LEN},
     frame::{self, Frame},
     packet::{self, ConnectionId, Kind, Parsed},
@@ -379,7 +382,7 @@ impl Pair {
         let mut n = 0;
         while let Some(to) = self.server.poll_transmit(self.now, &mut buf) {
             assert_eq!(to, CLIENT.parse().unwrap());
-            assert!(buf.len() <= MIN_DATAGRAM_SIZE);
+            assert!(buf.len() <= self.server.max_datagram_size().max(PMTU_TARGET_V4));
             self.to_client += buf.len() as u64;
             self.client.receive(buf.clone());
             n += 1;
@@ -936,4 +939,503 @@ fn datagram_or_transmit_past_handshake_deadline_closes_immediately() {
         ok.server.handle_timeout(ok.now);
         assert_eq!(ok.server.state(), State::Established);
     }
+}
+
+#[test]
+fn server_advertises_max_udp_payload_size_4096() {
+    let mut pair = Pair::new();
+    pair.run();
+    let raw = pair
+        .client
+        .tls
+        .quic_transport_parameters()
+        .expect("server transport params");
+    let mut r = Reader::new(raw);
+    let mut advertised = None;
+    while !r.is_empty() {
+        let id = r.varint().unwrap();
+        let val = r.prefixed().unwrap();
+        if id == 0x03 {
+            let (v, used) = crate::varint::read(val).unwrap();
+            assert_eq!(used, val.len());
+            advertised = Some(v);
+        }
+    }
+    assert_eq!(advertised, Some(MAX_UDP_PAYLOAD_SIZE));
+    assert_eq!(advertised, Some(4096));
+}
+
+#[test]
+fn cid_mint_preserves_worker_tag_across_handshake_and_rotation() {
+    use crate::endpoint::Router;
+
+    let secret = 0x7b39;
+    let worker = 9;
+    let mint = CidMint::new(worker, secret);
+    let router = Router::with_cid_mint(mint);
+
+    let (server_config, client_config) = configs();
+    let client = Client::new(client_config);
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let local = router.fresh_cid();
+    assert_eq!(
+        CidMint::decode_worker(local.as_slice(), secret),
+        Some(worker)
+    );
+    let server = Connection::new(server_config, remote, client.dcid, client.scid, local, now)
+        .unwrap()
+        .with_cid_mint(Some(mint));
+    assert_eq!(server.cid_mint(), Some(mint));
+
+    let mut pair = Pair {
+        client,
+        server,
+        now,
+        to_server: 0,
+        to_client: 0,
+    };
+    while let Some(mut dgram) = pair.client.datagram() {
+        pair.server.handle_datagram(remote, &mut dgram, now);
+    }
+    pair.run();
+    assert_eq!(pair.server.state(), State::Established);
+
+    // Both initial CID (seq 0) and handshake-issued CID (seq 1) carry worker tag.
+    let cids: Vec<ConnectionId> = pair.server.local_cids().collect();
+    assert_eq!(cids.len(), 2);
+    for id in &cids {
+        assert_eq!(
+            CidMint::decode_worker(id.as_slice(), secret),
+            Some(worker),
+            "handshake-issued CID {id:?} lost worker tag"
+        );
+    }
+    let seq1_cid = cids[1];
+    let _ = pair.server.take_cid_events();
+
+    // Client switches DCID to seq 1 and retires seq 0 -> server rotates via issue_cid().
+    let mut pkt = Vec::new();
+    let pn = pair.client.next_pn[2];
+    pair.client.next_pn[2] += 1;
+    let pn_at = packet::write_short_header(&mut pkt, &seq1_cid, false, false, pn, 2);
+    let header_end = pkt.len();
+    frame::write_retire_connection_id(&mut pkt, 0);
+    pkt.resize(header_end + 32, 0);
+    pair.client
+        .one_rtt
+        .as_mut()
+        .unwrap()
+        .seal(&mut pkt, 0, pn_at, header_end, pn);
+    pair.server.handle_datagram(remote, &mut pkt, pair.now);
+
+    let events = pair.server.take_cid_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], super::CidEvent::Retired(local));
+    let super::CidEvent::Issued(rotated) = events[1] else {
+        panic!("expected CidEvent::Issued, got {events:?}");
+    };
+    assert_ne!(rotated, local);
+    assert_ne!(rotated, seq1_cid);
+    assert_eq!(
+        CidMint::decode_worker(rotated.as_slice(), secret),
+        Some(worker),
+        "rotated NEW_CONNECTION_ID must carry the worker tag"
+    );
+}
+
+#[test]
+fn connection_write_shared_delivers_zero_copy_response_and_releases_arc() {
+    let mut pair = Pair::new();
+    pair.run();
+    pair.client.outgoing.push((0, b"GET /asset".to_vec(), true));
+    pair.client_to_server();
+    assert_eq!(pair.server.streams().accept_bidi(), Some(0));
+    let mut req = [0u8; 32];
+    assert_eq!(
+        pair.server.streams().read(0, &mut req),
+        Some(Read::Data(10))
+    );
+    assert_eq!(
+        pair.server.streams().read(0, &mut req),
+        Some(Read::Finished)
+    );
+
+    let prefix = b"HTTP3-HEADERS-AND-DATA-PREFIX:";
+    let body_bytes: Vec<u8> = (0..25_000usize)
+        .map(|i| ((i * 17 + 3) & 0xff) as u8)
+        .collect();
+    let body: Arc<[u8]> = Arc::from(body_bytes.as_slice());
+    assert_eq!(
+        pair.server.write_shared(0, prefix, Arc::clone(&body), true),
+        Ok(prefix.len() + body.len())
+    );
+    assert_eq!(Arc::strong_count(&body), 2);
+    pair.run();
+
+    let mut expected = Vec::with_capacity(prefix.len() + body.len());
+    expected.extend_from_slice(prefix);
+    expected.extend_from_slice(&body);
+    assert_eq!(pair.client.streams.get(&0), Some(&(expected, true)));
+    assert_eq!(
+        Arc::strong_count(&body),
+        1,
+        "shared Arc must be dropped after peer ACKs stream"
+    );
+
+    pair.server.close(0, b"done", pair.now);
+    assert_eq!(
+        pair.server.write_shared(0, b"x", Arc::clone(&body), true),
+        Err(WriteError::ConnectionClosed)
+    );
+}
+
+#[test]
+fn poll_transmit_gso_enforces_segment_size_and_isolation_invariants() {
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+
+    // 1. Handshake packets are NEVER coalesced via GSO.
+    let mut hs_pair = Pair::new();
+    let mut gso_buf = vec![0u8; 128 * 1024];
+    let hs_tx = hs_pair
+        .server
+        .poll_transmit_gso(hs_pair.now, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("handshake datagram");
+    assert_eq!(hs_tx.segments, 1);
+    assert_eq!(hs_tx.segment_size, 0);
+    assert_eq!(hs_tx.to, remote);
+
+    // Complete handshake and establish path.
+    let mut pair = Pair::new();
+    pair.run();
+    let mss = pair.server.max_datagram_size();
+    assert_eq!(mss, PMTU_TARGET_V4);
+
+    // 2. Short packet 1 (< mss) stops immediately at 1 segment with segment_size == 0.
+    pair.client.outgoing.push((0, b"GET /1".to_vec(), true));
+    pair.client_to_server();
+    pair.server.streams().accept_bidi();
+    pair.server.streams().write(0, b"short-body");
+    pair.server.streams().finish(0);
+    let short_tx = pair
+        .server
+        .poll_transmit_gso(pair.now, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("short response");
+    assert_eq!(short_tx.segments, 1);
+    assert_eq!(short_tx.segment_size, 0);
+    assert!(short_tx.len < mss);
+    pair.client.receive(gso_buf[..short_tx.len].to_vec());
+    pair.run();
+
+    // 3. [mss, mss, tail] batching: queue ~2.4 * mss bytes so 3 segments go in one GSO call.
+    pair.client.outgoing.push((4, b"GET /2".to_vec(), true));
+    pair.client_to_server();
+    pair.server.streams().accept_bidi();
+    let payload: Vec<u8> = (0..(mss * 2 + 400)).map(|i| (i & 0xff) as u8).collect();
+    let body: Arc<[u8]> = Arc::from(payload.as_slice());
+    pair.server
+        .write_shared(4, b"", Arc::clone(&body), true)
+        .unwrap();
+    pair.now += Duration::from_millis(5);
+    let batch = pair
+        .server
+        .poll_transmit_gso(pair.now, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("GSO batch");
+    assert_eq!(batch.to, remote);
+    assert_eq!(batch.segments, 3);
+    assert_eq!(batch.segment_size as usize, mss);
+    assert!(batch.len > 2 * mss && batch.len < 3 * mss);
+    // Split like Linux UDP_SEGMENT and feed every chunk to the client!
+    let chunks: Vec<&[u8]> = gso_buf[..batch.len]
+        .chunks(batch.segment_size as usize)
+        .collect();
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0].len(), mss);
+    assert_eq!(chunks[1].len(), mss);
+    assert!(chunks[2].len() < mss);
+    for chunk in chunks {
+        pair.client.receive(chunk.to_vec());
+    }
+    assert_eq!(pair.client.streams.get(&4), Some(&(payload, true)));
+    pair.run();
+
+    // 4. Cap at max_segments.min(64) and <= 65_487.min(buf.len()).
+    // Open cwnd well past 128 KiB and advance 1 ms so pacer refills to 64 KiB.
+    for _ in 0..200 {
+        pair.server.recovery.cc.on_sent(mss as u64);
+        pair.server.recovery.cc.on_acked(mss as u64, pair.now);
+    }
+    pair.client.outgoing.push((8, b"GET /big".to_vec(), true));
+    pair.client_to_server();
+    pair.server.streams().accept_bidi();
+    let big: Arc<[u8]> = Arc::from(vec![0xab; 120_000]);
+    pair.server
+        .write_shared(8, b"", Arc::clone(&big), true)
+        .unwrap();
+
+    // Explicit max_segments cap (4).
+    pair.now += Duration::from_millis(2);
+    let capped = pair
+        .server
+        .poll_transmit_gso(pair.now, 4, &mut gso_buf)
+        .expect("4-segment batch");
+    assert_eq!(capped.segments, 4);
+    assert_eq!(capped.segment_size as usize, mss);
+    assert_eq!(capped.len, 4 * mss);
+
+    // Huge max_segments (100) and huge buffer (128 KiB): MUST respect <= 64 and <= 65_487.
+    pair.now += Duration::from_millis(2);
+    let full = pair
+        .server
+        .poll_transmit_gso(pair.now, 100, &mut gso_buf)
+        .expect("max GSO batch");
+    assert!(full.segments as usize <= MAX_GSO_SEGMENTS);
+    assert!(full.len <= MAX_GSO_BYTES);
+    assert!(
+        full.segments > 10,
+        "expected large GSO burst, got {}",
+        full.segments
+    );
+    assert_eq!(full.segment_size as usize, mss);
+
+    // 5. Off-path PATH_RESPONSE is NEVER coalesced with active-path stream data.
+    let other: SocketAddr = "127.0.0.1:59999".parse().unwrap();
+    let mut challenge_pkt = Vec::new();
+    let pn = pair.client.next_pn[2];
+    pair.client.next_pn[2] += 1;
+    let pn_at =
+        packet::write_short_header(&mut challenge_pkt, &pair.client.dcid, false, false, pn, 2);
+    let header_end = challenge_pkt.len();
+    frame::write_path_challenge(&mut challenge_pkt, &[0x42; 8]);
+    challenge_pkt.resize(header_end + 40, 0);
+    pair.client
+        .one_rtt
+        .as_mut()
+        .unwrap()
+        .seal(&mut challenge_pkt, 0, pn_at, header_end, pn);
+    pair.server
+        .handle_datagram(other, &mut challenge_pkt, pair.now);
+    let off_path = pair
+        .server
+        .poll_transmit_gso(pair.now, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("off-path PATH_RESPONSE");
+    assert_eq!(off_path.to, other);
+    assert_eq!(off_path.segments, 1);
+    assert_eq!(off_path.segment_size, 0);
+
+    // 6. Unvalidated path (amplification.is_some()) is NEVER coalesced.
+    pair.server.amplification = Some((5000, 0));
+    pair.now += Duration::from_millis(2);
+    let unval = pair
+        .server
+        .poll_transmit_gso(pair.now, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("single packet under amplification");
+    assert_eq!(unval.segments, 1);
+    assert_eq!(unval.segment_size, 0);
+    pair.server.amplification = None;
+
+    // 7. State::Closing is NEVER coalesced.
+    pair.server.close(0x100, b"closing", pair.now);
+    let closing = pair
+        .server
+        .poll_transmit_gso(pair.now, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("CONNECTION_CLOSE");
+    assert_eq!(closing.segments, 1);
+    assert_eq!(closing.segment_size, 0);
+}
+
+fn establish_with_remote(remote: SocketAddr) -> (Client, Connection, Instant) {
+    let (server_config, client_config) = configs();
+    let mut client = Client::new(client_config);
+    let now = Instant::now();
+    let local = cid::generate();
+    let mut server =
+        Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+    // Drive handshake up to State::Established WITHOUT letting the client ACK 1-RTT yet.
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    let mut buf = Vec::new();
+    while server.poll_transmit(now, &mut buf).is_some() {
+        client.receive(buf.clone());
+    }
+    // Client sends Handshake Finished -> server completes handshake and enters Established.
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    assert_eq!(server.state(), State::Established);
+    assert_eq!(server.max_datagram_size(), MIN_DATAGRAM_SIZE);
+    (client, server, now)
+}
+
+#[test]
+fn dplpmtud_promotes_v4_and_v6_and_on_emsgsize_clamps_to_1200() {
+    // 1. IPv4 promotion: 1200 -> 1452.
+    let v4_remote: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+    let (mut client, mut server, mut now) = establish_with_remote(v4_remote);
+    let mut buf = Vec::new();
+    // Server sends HANDSHAKE_DONE + NEW_CONNECTION_ID (still <= 1200, no probe before 1-RTT ACK).
+    while server.poll_transmit(now, &mut buf).is_some() {
+        assert!(buf.len() <= MIN_DATAGRAM_SIZE);
+        client.receive(buf.clone());
+    }
+    assert_eq!(server.max_datagram_size(), MIN_DATAGRAM_SIZE);
+
+    // Client ACKs first 1-RTT packet -> path confirmed -> server arms PMTU probe at 1452.
+    now += Duration::from_millis(1);
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(v4_remote, &mut d, now);
+    }
+    let to = server
+        .poll_transmit(now, &mut buf)
+        .expect("1452 B PMTU probe");
+    assert_eq!(to, v4_remote);
+    assert_eq!(buf.len(), PMTU_TARGET_V4);
+    assert_eq!(
+        server.max_datagram_size(),
+        MIN_DATAGRAM_SIZE,
+        "must not promote until probe is acknowledged"
+    );
+
+    // Client receives and ACKs the probe -> server promotes max_datagram_size to 1452!
+    client.receive(buf.clone());
+    now += Duration::from_millis(1);
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(v4_remote, &mut d, now);
+    }
+    assert_eq!(server.max_datagram_size(), PMTU_TARGET_V4);
+
+    // 2. on_emsgsize() immediately clamps back to 1200 and disables further probes.
+    server.on_emsgsize();
+    assert_eq!(server.max_datagram_size(), MIN_DATAGRAM_SIZE);
+    client.outgoing.push((0, b"GET /after".to_vec(), true));
+    now += Duration::from_millis(1);
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(v4_remote, &mut d, now);
+    }
+    server.streams().accept_bidi();
+    server.streams().write(0, &[0x55; 4000]);
+    server.streams().finish(0);
+    while server.poll_transmit(now, &mut buf).is_some() {
+        assert!(
+            buf.len() <= MIN_DATAGRAM_SIZE,
+            "after on_emsgsize, packets must stay <= 1200, got {}",
+            buf.len()
+        );
+        client.receive(buf.clone());
+    }
+    now += Duration::from_millis(1);
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(v4_remote, &mut d, now);
+    }
+    assert_eq!(
+        server.max_datagram_size(),
+        MIN_DATAGRAM_SIZE,
+        "no further PMTU probes after on_emsgsize"
+    );
+
+    // 3. IPv6 promotion: 1200 -> 1432.
+    let v6_remote: SocketAddr = "[::1]:50002".parse().unwrap();
+    let (mut client6, mut server6, mut now6) = establish_with_remote(v6_remote);
+    while server6.poll_transmit(now6, &mut buf).is_some() {
+        client6.receive(buf.clone());
+    }
+    now6 += Duration::from_millis(1);
+    while let Some(mut d) = client6.datagram() {
+        server6.handle_datagram(v6_remote, &mut d, now6);
+    }
+    let to6 = server6
+        .poll_transmit(now6, &mut buf)
+        .expect("1432 B IPv6 PMTU probe");
+    assert_eq!(to6, v6_remote);
+    assert_eq!(buf.len(), PMTU_TARGET_V6);
+    client6.receive(buf.clone());
+    now6 += Duration::from_millis(1);
+    while let Some(mut d) = client6.datagram() {
+        server6.handle_datagram(v6_remote, &mut d, now6);
+    }
+    assert_eq!(server6.max_datagram_size(), PMTU_TARGET_V6);
+
+    // 3b. IPv4-mapped IPv6 remote (dual-stack socket) promotes to IPv4 target (1452)
+    // and poll_transmit_gso never coalesces a PMTU probe with later packets.
+    let mapped_remote: SocketAddr = "[::ffff:127.0.0.1]:50004".parse().unwrap();
+    let (mut client_m, mut server_m, mut now_m) = establish_with_remote(mapped_remote);
+    while server_m.poll_transmit(now_m, &mut buf).is_some() {
+        client_m.receive(buf.clone());
+    }
+    now_m += Duration::from_millis(1);
+    client_m.outgoing.push((0, b"GET /m".to_vec(), true));
+    while let Some(mut d) = client_m.datagram() {
+        server_m.handle_datagram(mapped_remote, &mut d, now_m);
+    }
+    server_m.streams().accept_bidi();
+    server_m.streams().write(0, &[0x33; 4000]);
+    server_m.streams().finish(0);
+    let mut gso_buf = vec![0u8; 64 * 1024];
+    let probe_tx = server_m
+        .poll_transmit_gso(now_m, MAX_GSO_SEGMENTS, &mut gso_buf)
+        .expect("standalone PMTU probe via poll_transmit_gso");
+    assert_eq!(probe_tx.to, mapped_remote);
+    assert_eq!(probe_tx.segments, 1);
+    assert_eq!(probe_tx.segment_size, 0);
+    assert_eq!(probe_tx.len, PMTU_TARGET_V4);
+    client_m.receive(gso_buf[..probe_tx.len].to_vec());
+    now_m += Duration::from_millis(1);
+    while let Some(mut d) = client_m.datagram() {
+        server_m.handle_datagram(mapped_remote, &mut d, now_m);
+    }
+    assert_eq!(server_m.max_datagram_size(), PMTU_TARGET_V4);
+
+    // 4. Dropped probes retry at most once (total 2 probes) without reducing cwnd.
+    let v4_drop: SocketAddr = "127.0.0.1:50003".parse().unwrap();
+    let (mut client_d, mut server_d, mut now_d) = establish_with_remote(v4_drop);
+    while server_d.poll_transmit(now_d, &mut buf).is_some() {
+        client_d.receive(buf.clone());
+    }
+    now_d += Duration::from_millis(1);
+    while let Some(mut d) = client_d.datagram() {
+        server_d.handle_datagram(v4_drop, &mut d, now_d);
+    }
+    // Drop probe #1.
+    server_d.poll_transmit(now_d, &mut buf).expect("probe #1");
+    assert_eq!(buf.len(), PMTU_TARGET_V4);
+    let cwnd_before = server_d.recovery.cc.window();
+
+    // Send 4 small packets so packet threshold (3) declares probe #1 lost.
+    client_d.outgoing.push((0, b"a".to_vec(), false));
+    while let Some(mut d) = client_d.datagram() {
+        server_d.handle_datagram(v4_drop, &mut d, now_d);
+    }
+    server_d.streams().accept_bidi();
+    for _ in 0..4 {
+        server_d.streams().write(0, b"x");
+        now_d += Duration::from_millis(1);
+        server_d.poll_transmit(now_d, &mut buf).expect("data pkt");
+        assert!(buf.len() <= MIN_DATAGRAM_SIZE);
+        client_d.receive(buf.clone());
+    }
+    now_d += Duration::from_millis(1);
+    while let Some(mut d) = client_d.datagram() {
+        server_d.handle_datagram(v4_drop, &mut d, now_d);
+    }
+    assert!(
+        server_d.recovery.cc.window() >= cwnd_before,
+        "RFC 9000 §14.4: lost PMTU probe must not reduce cwnd"
+    );
+    // Probe #2 is now sent; drop it too.
+    server_d.poll_transmit(now_d, &mut buf).expect("probe #2");
+    assert_eq!(buf.len(), PMTU_TARGET_V4);
+    for _ in 0..4 {
+        server_d.streams().write(0, b"y");
+        now_d += Duration::from_millis(1);
+        server_d.poll_transmit(now_d, &mut buf).expect("data pkt");
+        client_d.receive(buf.clone());
+    }
+    now_d += Duration::from_millis(1);
+    while let Some(mut d) = client_d.datagram() {
+        server_d.handle_datagram(v4_drop, &mut d, now_d);
+    }
+    // After 2 failed probes, no 3rd probe is emitted and MTU stays 1200.
+    assert_eq!(server_d.poll_transmit(now_d, &mut buf), None);
+    assert_eq!(server_d.max_datagram_size(), MIN_DATAGRAM_SIZE);
 }

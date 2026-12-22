@@ -15,29 +15,27 @@ compile_error!("caph-sys ABI constants are verified for x86_64 and aarch64 Linux
 
 use std::{
     io,
-    net::UdpSocket,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
 };
 
 mod identity;
 mod memory;
 mod socket;
+mod udp;
 pub use identity::{effective_user_id, peer_user_id};
 pub use memory::{disable_transparent_huge_pages, trim_allocator};
 pub use socket::{DEFAULT_TCP_USER_TIMEOUT, set_linger_abort, set_tcp_user_timeout};
+pub use udp::{
+    DEFAULT_UDP_BUF_SIZE, MAX_UDP_BATCH, UdpBindOptions, UdpRxSlot, UdpTxSlot, bind_udp_dual_stack,
+    bind_udp_dual_stack_reuseport, bind_udp_dual_stack_with, is_emsgsize, is_gso_unsupported_err,
+    recvmmsg_batch, sendmmsg_batch,
+};
 
 mod ffi {
     use std::ffi::{c_int, c_ulong, c_void};
 
     pub const IPPROTO_IPV6: c_int = 41;
     pub const IPV6_V6ONLY: c_int = 26;
-    pub const SOL_SOCKET: c_int = 1;
-    pub const SO_REUSEADDR: c_int = 2;
-    pub const SO_RCVBUF: c_int = 8;
-    pub const AF_INET6: c_int = 10;
-    pub const SOCK_DGRAM: c_int = 2;
-    pub const SOCK_NONBLOCK: c_int = 0o4000;
-    pub const SOCK_CLOEXEC: c_int = 0o2000000;
     pub const RLIMIT_NOFILE: c_int = 7;
     pub const O_NONBLOCK: c_int = 0o4000;
     pub const O_CLOEXEC: c_int = 0o2000000;
@@ -60,17 +58,6 @@ mod ffi {
         pub max: c_ulong,
     }
 
-    /// `struct sockaddr_in6` (28 bytes on Linux).
-    #[repr(C)]
-    pub struct SockaddrIn6 {
-        pub family: u16,
-        /// Network byte order.
-        pub port: u16,
-        pub flowinfo: u32,
-        pub addr: [u8; 16],
-        pub scope_id: u32,
-    }
-
     unsafe extern "C" {
         pub fn setsockopt(
             fd: c_int,
@@ -79,9 +66,6 @@ mod ffi {
             value: *const c_void,
             len: u32,
         ) -> c_int;
-        pub fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
-        pub fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
-        pub fn close(fd: c_int) -> c_int;
         pub fn getrlimit(resource: c_int, limit: *mut Rlimit) -> c_int;
         pub fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
         pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -289,60 +273,6 @@ fn set_int(fd: RawFd, level: std::ffi::c_int, name: std::ffi::c_int, value: i32)
     }
 }
 
-/// Binds a non-blocking UDP socket to `[::]:port` accepting IPv4 too (the
-/// QUIC listener). std binds in one step, before `IPV6_V6ONLY` could be set,
-/// hence our own socket(2) and bind(2). The receive buffer is raised toward
-/// `rcvbuf` bytes, best effort: the kernel caps it at `net.core.rmem_max`.
-pub fn bind_udp_dual_stack(port: u16, rcvbuf: i32) -> io::Result<UdpSocket> {
-    // SAFETY: plain socket(2) call; ownership of the fd moves into the
-    // UdpSocket below, or it is closed on every error path.
-    let fd = unsafe {
-        ffi::socket(
-            ffi::AF_INET6,
-            ffi::SOCK_DGRAM | ffi::SOCK_NONBLOCK | ffi::SOCK_CLOEXEC,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let setup = || -> io::Result<()> {
-        set_ipv6_only(fd, false)?;
-        set_int(fd, ffi::SOL_SOCKET, ffi::SO_REUSEADDR, 1)?;
-        let _ = set_int(fd, ffi::SOL_SOCKET, ffi::SO_RCVBUF, rcvbuf);
-        let addr = ffi::SockaddrIn6 {
-            family: ffi::AF_INET6 as u16,
-            port: port.to_be(),
-            flowinfo: 0,
-            addr: [0; 16],
-            scope_id: 0,
-        };
-        // SAFETY: `addr` is a valid sockaddr_in6 that outlives the call, and
-        // the length is its exact size.
-        let rc = unsafe {
-            ffi::bind(
-                fd,
-                (&addr as *const ffi::SockaddrIn6).cast(),
-                std::mem::size_of::<ffi::SockaddrIn6>() as u32,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
-    };
-    match setup() {
-        // SAFETY: `fd` is an open, owned datagram socket used nowhere else.
-        Ok(()) => Ok(unsafe { UdpSocket::from_raw_fd(fd) }),
-        Err(e) => {
-            // SAFETY: `fd` came from socket(2) above and is closed once.
-            unsafe { ffi::close(fd) };
-            Err(e)
-        }
-    }
-}
-
 /// Sets `IPV6_V6ONLY` on an IPv6 socket before `bind`. Caph binds `[::]`
 /// with `only = false` so one listener serves IPv4 and IPv6 regardless of the
 /// host's `net.ipv6.bindv6only` default.
@@ -530,7 +460,7 @@ mod tests {
     #[test]
     fn udp_sockets_bind_dual_stack() {
         assert_eq!(
-            std::mem::size_of::<super::ffi::SockaddrIn6>(),
+            std::mem::size_of::<super::udp::SockaddrIn6>(),
             28,
             "Linux sockaddr_in6"
         );

@@ -112,6 +112,12 @@ impl NewReno {
     pub fn on_discarded(&mut self, bytes: u64) {
         self.in_flight = self.in_flight.saturating_sub(bytes);
     }
+
+    /// Updates `max_datagram_size` after DPLPMTUD promotion or `EMSGSIZE`
+    /// fallback without resetting congestion state.
+    pub fn set_max_datagram_size(&mut self, max_datagram_size: u64) {
+        self.max_datagram_size = max_datagram_size;
+    }
 }
 
 /// Section 7.2: ten datagrams, capped at max(14720, 2 datagrams).
@@ -119,12 +125,17 @@ pub fn initial_window(max_datagram_size: u64) -> u64 {
     (10 * max_datagram_size).min((2 * max_datagram_size).max(14_720))
 }
 
-/// A leaky bucket filled at 1.25 * window / RTT (section 7.7), holding at
-/// most an initial window, so bursts never exceed what slow start begins
-/// with.
+/// Upper ceiling for a single paced GSO burst (64 KiB, matching Linux UDP GSO).
+pub const MAX_PACER_BURST: u64 = 65_536;
+const ONE_MS_NANOS: u128 = 1_000_000;
+
+/// A leaky bucket filled at 1.25 * window / RTT (section 7.7), with a dynamic
+/// burst ceiling `initial_window(mss).max(rate_bytes_per_ms).min(65_536)`
+/// capped by `cwnd`, so high-throughput flows emit full GSO bursts per 1 ms
+/// quantum without stalling every 10 packets.
 pub struct Pacer {
     tokens: u64,
-    capacity: u64,
+    min_capacity: u64,
     last: Option<Instant>,
 }
 
@@ -152,12 +163,31 @@ fn div_u128_slow(num: u128, den: u128) -> u128 {
 
 impl Pacer {
     pub fn new(max_datagram_size: u64) -> Pacer {
-        let capacity = initial_window(max_datagram_size);
+        let min_capacity = initial_window(max_datagram_size);
         Pacer {
-            tokens: capacity,
-            capacity,
+            tokens: min_capacity,
+            min_capacity,
             last: None,
         }
+    }
+
+    /// Updates the baseline initial-window burst floor when the path MTU changes.
+    pub fn set_max_datagram_size(&mut self, max_datagram_size: u64) {
+        self.min_capacity = initial_window(max_datagram_size);
+    }
+
+    /// Dynamic burst ceiling for `window` and `srtt`:
+    /// `initial_window(mss).max(rate_bytes_per_ms).min(65_536)`, capped by `cwnd`.
+    pub fn burst_capacity(&self, window: u64, srtt: Duration) -> u64 {
+        let window = window.max(1);
+        let rate_num = u128::from(window) * 5;
+        let rate_den = 4 * srtt.as_nanos().max(1);
+        let rate_bytes_per_ms = div_u128_fast(rate_num.saturating_mul(ONE_MS_NANOS), rate_den)
+            .min(u128::from(MAX_PACER_BURST)) as u64;
+        self.min_capacity
+            .max(rate_bytes_per_ms)
+            .min(MAX_PACER_BURST)
+            .min(window)
     }
 
     /// When `bytes` may go out, or `None` for now. Refills first.
@@ -171,15 +201,26 @@ impl Pacer {
         let window = window.max(1);
         let rate_num = u128::from(window) * 5;
         let rate_den = 4 * srtt.as_nanos().max(1);
+        let rate_bytes_per_ms = div_u128_fast(rate_num.saturating_mul(ONE_MS_NANOS), rate_den)
+            .min(u128::from(MAX_PACER_BURST)) as u64;
+        let capacity = self
+            .min_capacity
+            .max(rate_bytes_per_ms)
+            .min(MAX_PACER_BURST)
+            .min(window)
+            .max(bytes);
+        if self.tokens > capacity {
+            self.tokens = capacity;
+        }
         if let Some(last) = self.last {
             let elapsed = now.saturating_duration_since(last);
             // tokens += 1.25 * window * elapsed / srtt, clamped before cast.
             let refill_u128 = div_u128_fast(rate_num.saturating_mul(elapsed.as_nanos()), rate_den)
-                .min(u128::from(self.capacity));
+                .min(u128::from(capacity));
             let refill = refill_u128 as u64;
             if refill > 0 {
-                self.tokens = self.tokens.saturating_add(refill).min(self.capacity);
-                if self.tokens == self.capacity {
+                self.tokens = self.tokens.saturating_add(refill).min(capacity);
+                if self.tokens == capacity {
                     self.last = Some(now);
                 } else {
                     // Advance `last` only by the time spent on whole tokens so
@@ -189,7 +230,7 @@ impl Pacer {
                     let step = Duration::from_nanos(used_nanos.min(u128::from(u64::MAX)) as u64);
                     self.last = Some(last.checked_add(step).unwrap_or(now).min(now));
                 }
-            } else if self.tokens >= self.capacity {
+            } else if self.tokens >= capacity {
                 self.last = Some(now);
             }
         } else {
@@ -352,5 +393,47 @@ mod tests {
         let rate_den = 4 * huge_srtt.as_nanos();
         let expected_wait = ((750u128 * rate_den) / rate_num) as u64;
         assert_eq!(at.duration_since(t1), Duration::from_nanos(expected_wait));
+    }
+
+    #[test]
+    fn pacer_burst_scales_above_12k_at_high_cwnd_and_low_rtt() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(1200);
+        let srtt = Duration::from_millis(1);
+        let cwnd = 256_000;
+        // rate_bytes_per_ms = 1.25 * 256_000 / 1ms = 320_000 -> capped at 65_536.
+        assert_eq!(pacer.burst_capacity(cwnd, srtt), MAX_PACER_BURST);
+        // Capped by cwnd when cwnd < 65_536.
+        assert_eq!(
+            pacer.burst_capacity(32_000, Duration::from_micros(500)),
+            32_000
+        );
+        // Low-rate WAN path stays at initial_window(1200) = 12_000.
+        assert_eq!(
+            pacer.burst_capacity(200_000, Duration::from_secs(1)),
+            12_000
+        );
+
+        // Drain initial 12 KiB burst at t0, then advance 1 ms: bucket refills
+        // to the full 64 KiB ceiling, allowing 54 x 1200 B packets (64,800 B)
+        // in one GSO burst with zero pacing stall!
+        assert_eq!(pacer.delay(1200, cwnd, srtt, now), None);
+        pacer.on_sent(12_000);
+        let t1 = now + Duration::from_millis(1);
+        let mut sent = 0;
+        for _ in 0..54 {
+            assert_eq!(
+                pacer.delay(1200, cwnd, srtt, t1),
+                None,
+                "stalled early after {sent} packets"
+            );
+            pacer.on_sent(1200);
+            sent += 1;
+        }
+        assert_eq!(sent, 54);
+        assert!(
+            pacer.delay(1200, cwnd, srtt, t1).is_some(),
+            "55th packet exceeds 64 KiB burst ceiling"
+        );
     }
 }

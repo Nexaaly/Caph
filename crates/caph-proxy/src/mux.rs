@@ -334,6 +334,42 @@ impl PayloadChunk {
             ChunkBacking::Shared { bytes, start, .. } => H2Payload::Shared(bytes, start),
         }
     }
+
+    /// If this chunk holds a shared immutable body at offset 0, returns its
+    /// unread inline HTTP/3 DATA prefix bytes and shared `Arc<[u8]>` so HTTP/3
+    /// can hand it directly to `Connection::write_shared` without copying.
+    pub fn h3_shared(&self) -> Option<(&[u8], &Arc<[u8]>)> {
+        match &self.backing {
+            ChunkBacking::Shared {
+                prefix,
+                prefix_start,
+                prefix_len,
+                bytes,
+                start: 0,
+            } => Some((&prefix[*prefix_start..*prefix_len], bytes)),
+            _ => None,
+        }
+    }
+}
+
+/// Command sink targeting either a per-connection channel (HTTP/2) or a shared
+/// per-worker reactor channel tagged with its connection handle (HTTP/3).
+#[derive(Clone)]
+pub(crate) enum CommandTx {
+    Direct(UnboundedSender<Command>),
+    Tagged {
+        conn: u64,
+        tx: UnboundedSender<(u64, Command)>,
+    },
+}
+
+impl CommandTx {
+    pub(crate) fn send(&self, command: Command) -> Result<(), ()> {
+        match self {
+            CommandTx::Direct(tx) => tx.send(command).map_err(|_| ()),
+            CommandTx::Tagged { conn, tx } => tx.send((*conn, command)).map_err(|_| ()),
+        }
+    }
 }
 
 /// What a stream's task asks the connection to do.
@@ -430,7 +466,7 @@ pub struct MuxStream {
     extended_connect: bool,
     info: Arc<ConnInfo>,
     shared: Arc<Shared>,
-    commands: UnboundedSender<Command>,
+    commands: CommandTx,
     /// The request body, until a handler detaches it.
     body: Option<MuxBody>,
     sent_100: bool,
@@ -444,7 +480,7 @@ pub struct MuxStream {
 pub struct MuxBody {
     pub(crate) id: u64,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) commands: UnboundedSender<Command>,
+    pub(crate) commands: CommandTx,
     /// The chunk `try_next` last handed out, released on the next call.
     current: Vec<u8>,
     trailers: Vec<u8>,
@@ -459,6 +495,48 @@ impl MuxStream {
         info: Arc<ConnInfo>,
         shared: Arc<Shared>,
         commands: UnboundedSender<Command>,
+    ) -> MuxStream {
+        MuxStream::with_tx(
+            protocol,
+            id,
+            head,
+            extended_connect,
+            info,
+            shared,
+            CommandTx::Direct(commands),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_tagged(
+        protocol: Protocol,
+        id: u64,
+        head: RequestHead,
+        extended_connect: bool,
+        info: Arc<ConnInfo>,
+        shared: Arc<Shared>,
+        conn: u64,
+        commands: UnboundedSender<(u64, Command)>,
+    ) -> MuxStream {
+        MuxStream::with_tx(
+            protocol,
+            id,
+            head,
+            extended_connect,
+            info,
+            shared,
+            CommandTx::Tagged { conn, tx: commands },
+        )
+    }
+
+    fn with_tx(
+        protocol: Protocol,
+        id: u64,
+        head: RequestHead,
+        extended_connect: bool,
+        info: Arc<ConnInfo>,
+        shared: Arc<Shared>,
+        commands: CommandTx,
     ) -> MuxStream {
         MuxStream {
             body: Some(MuxBody {

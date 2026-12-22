@@ -229,35 +229,12 @@ length checks, and resets and GOAWAY retryability reported as events. `caph-prox
 
 ## Life of a request (HTTP/3)
 
-Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP responses then carry
-`Alt-Svc: h3=":port"` (RFC 7838), which is how browsers find it. Failing to bind UDP only disables HTTP/3.
+Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`listeners.rs::bind_quic_workers`) after a plain non `SO_REUSEPORT` conflict probe catches another process already holding the port; TCP responses then carry `Alt-Svc: h3=":port"` (RFC 7838), which is how browsers find it. Failing to bind UDP only disables HTTP/3.
 
-1. `caph-proxy/src/h3/mod.rs::endpoint` reads datagrams and routes them with `caph-quic/src/endpoint.rs`:
-   our connection IDs map to a connection from any address; an Initial Destination Connection ID (client
-   chosen, or our Retry SCID after Retry) maps only together with the client's address; unknown versions get
-   Version Negotiation, unknown short headers a stateless reset. When unvalidated in flight handshakes or
-   overall admission pressure reach the automatic threshold (`RetryPolicy::Auto`), unvalidated Initials
-   receive a stateless QUIC Retry packet (RFC 9000 sections 8.1.2 and 17.2.5; RFC 9001 section 5.8) carrying
-   an ephemeral AES-256-GCM token (`caph-quic/src/retry/mod.rs`) bound to the canonical client IP and UDP
-   source port, original DCID, Retry SCID, and monotonic timestamp with rotating keys and a fixed size O(1)
-   anti replay filter (`caph-quic/src/retry/replay.rs`).
-   Invalid, expired, or replayed tokens receive a compact stateless Initial `CONNECTION_CLOSE`
-   (`INVALID_TOKEN`, `0x0b`) without allocating connection state or taking an admission slot.
-2. A padded Initial (direct when quiet, or carrying a validated Retry token) creates a
-   `caph_quic::conn::Connection` and a driver task (`h3/driver.rs`). A connection accepted after Retry
-   derives Initial keys from the Retry SCID (RFC 9001 section 5.2), emits both
-   `original_destination_connection_id` and `retry_source_connection_id` (RFC 9000 sections 7.3 and 18.2),
-   and lifts the 3x anti amplification cap at once. The driver
-   owns the QUIC state and the HTTP/3 state (`caph-http/src/h3/`), receives its datagrams over a bounded
-   channel and sends on the shared socket. New connection IDs are reported to the endpoint before the
-   packet announcing them leaves, and the endpoint applies route changes right before routing each
-   datagram, so a client switching IDs is never answered with a stateless reset.
-3. QUIC (`caph-quic/src/conn/`) does the handshake through `rustls::quic`, packet protection, ACKs, loss
-   recovery and congestion control (NewReno with pacing), and flow control; HTTP/3 reads the request
-   stream's frames, QPACK-decodes the field section (`caph-http/src/qpack/`) and validates it with the same
-   `fields.rs` rules as HTTP/2.
-4. The request runs as a task over the same `MuxStream`; the driver turns its commands into HEADERS and
-   DATA frames and moves them into QUIC stream buffers as they have room.
+1. Each worker runs one supervised single task QUIC reactor (`http3 :{port} w{i}`, `caph-proxy/src/h3/reactor.rs`) on its `current_thread` Tokio runtime. The reactor drains datagrams in batches via `recvmmsg_batch` (`caph-sys/src/udp.rs`) and transmits paced UDP GSO bursts (`Connection::poll_transmit_gso` + `sendmmsg_batch` with `UDP_SEGMENT`, `h3/tx.rs`). When the kernel rejects `UDP_SEGMENT` (`EIO`, `EINVAL`, `ENOPROTOOPT`, or `EPERM`), the reactor latches GSO off globally once and splits the pending GSO buffer into plain datagrams with zero packet loss; `EMSGSIZE` only drops PMTU back to 1200 bytes on that connection (`Connection::on_emsgsize`).
+2. `caph-quic/src/endpoint.rs::Router` routes packets using worker encoded local connection IDs (`CidMint::new(worker_idx, port_secret)`): our connection IDs map to a connection from any address, while an Initial DCID maps together with the client's address. If a migrated 1 RTT packet or a retried Initial carrying a token lands on a different worker, that worker decodes the target worker index from the DCID and forwards the datagram once over a bounded peer channel without emitting a stateless reset. Unknown versions get Version Negotiation, and genuinely unknown short headers get a stateless reset derived from a port shared HMAC key. Port shared `unvalidated` and `active_quic_conns` counters keep `RetryPolicy::Auto` thresholds and connection caps exact across all workers. Retry token engines (`caph-quic/src/retry/mod.rs`, AES 256 GCM tokens with rotating keys and a fixed size O(1) anti replay filter) allocate lazily on first Retry with per worker scaled replay capacity. Invalid, expired, or replayed tokens receive a compact stateless Initial `CONNECTION_CLOSE` (`INVALID_TOKEN`, `0x0b`) without allocating connection state or taking an admission slot.
+3. A padded Initial (direct when quiet, or carrying a validated Retry token) creates a `caph_quic::conn::Connection` and an `H3Conn` entry (`h3/conn.rs`) inside the worker reactor, eliminating per connection tasks and channel hops. A connection accepted after Retry derives Initial keys from the Retry SCID (RFC 9001 section 5.2), emits both `original_destination_connection_id` and `retry_source_connection_id` (RFC 9000 sections 7.3 and 18.2), and lifts the 3x anti amplification cap at once. New connection IDs are minted with the owning worker tag and registered in the local router before announcing packets leave, and a single reusable `Pin<Box<Sleep>>` min heap drives all connection timeouts and pacer wakes.
+4. QUIC (`caph-quic/src/conn/`) handles the handshake through `rustls::quic`, packet protection, ACKs, loss recovery, NewReno congestion control with pacing, and flow control. HTTP/3 (`caph-http/src/h3/`) reads request stream frames, QPACK decodes field sections (`caph-http/src/qpack/`), and validates them with `fields.rs`. Before allocating a `MuxStream` or spawning a handler task, `H3Conn` drives `recv_at_with_fast_path`: eligible cached static `GET` or `HEAD` hits write prebuilt stateless QPACK `HEADERS` (`PrebuiltHeads::h3()` plus `http_date_qpack_field()`) and zero copy `DATA` directly via `Connection::write_shared` straight from `Arc<[u8]>` inside the reactor while tracking `RateWatch` progress via `Streams::send_buffered`. Every miss or gated request falls through to `Event::Request`, runs over `MuxStream` on the worker runtime, and streams cached `Arc<[u8]>` bodies through `Connection::write_shared` as stream send space opens.
 
 ## Invariants (read before touching parsing, routing or forwarding)
 
@@ -353,23 +330,26 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   keeps its socket (the old loop is stopped and awaited first); removed ports stop accepting while their
   open connections finish (`caph-proxy/src/server.rs`, `tests/listeners.rs`).
 - **An upgrade never stops the old accept loops before the child serves.** The old process first runs
-  the replacement's `check`, then forks/execs it with a manifest of its worker TCP sockets, QUIC UDP
-  sockets and admin Unix listener. `pre_exec` clears FD_CLOEXEC only in the child. The child validates
-  the manifest and socket ports, binds any new Caphfile ports, drops removed ports, registers the
-  inherited sockets on the matching worker runtimes and starts TCP/admin serving. Only then does it
-  send the ready byte. A check, bind, adoption or startup failure before that byte leaves the old
-  process serving. The old process sends systemd `MAINPID=<child>`, stops and awaits its TCP and QUIC
-  accept tasks, then sends the activation byte. The child starts UDP reads, sends `READY=1`, and runs
-  the watchdog; the old process finishes its in-flight TCP requests during its normal grace period.
-  A response that promised keep-alive before shutdown began is honored: the connection's next
-  request is answered with `Connection: close` instead of the socket closing under the client (the
-  same holds for a plain stop), so a handover under keep-alive load fails no request.
-  After handover each listening descriptor has one accepting/receiving process: the child. Both
-  processes briefly hold descriptor references, which keeps queued TCP connections on the same
-  kernel sockets while the old accept loops stop. QUIC connection state cannot cross processes; the
-  old endpoint stops reading at activation and its QUIC connections end when the old process exits.
-  Clients must reconnect or use TCP. A timeout or child exit before the ready byte keeps the old
-  process in charge (`caph/src/handover.rs`, `caph-proxy/src/listeners.rs`).
+  the replacement's `check`, then forks/execs it with a version 2 manifest (`CAPH_HANDOVER_V1`) carrying
+  its worker TCP sockets (`t{index}`), per worker `SO_REUSEPORT` QUIC UDP sockets (`u{index}`), and admin
+  Unix listener; version 1 single UDP socket manifests (`u,{port},{fd}`) remain decodable for rolling
+  upgrades from older binaries and run in worker 0 compatibility mode. `pre_exec` clears FD_CLOEXEC only
+  in the child. The child validates the manifest and socket ports, binds any new Caphfile ports, drops
+  removed ports, registers the inherited sockets on the matching worker runtimes, and starts TCP/admin
+  serving while gating all worker QUIC reactors behind `quic_gate`. Only then does it send the ready byte.
+  A check, bind, adoption, or startup failure before that byte leaves the old process serving. The old
+  process sends systemd `MAINPID=<child>`, stops and awaits its TCP accept tasks and all worker QUIC
+  reactors, then sends the activation byte. The child opens `quic_gate` so all worker UDP reactors begin
+  reading, sends `READY=1`, and runs the watchdog; the old process finishes its in flight TCP requests
+  during its normal grace period. A response that promised keep alive before shutdown began is honored:
+  the connection's next request is answered with `Connection: close` instead of the socket closing under
+  the client (the same holds for a plain stop), so a handover under keep alive load fails no request.
+  After handover each listening descriptor has one accepting/receiving process: the child. Both processes
+  briefly hold descriptor references, which keeps queued TCP connections on the same kernel sockets while
+  the old accept loops stop. QUIC connection state cannot cross processes; the old reactors stop reading at
+  activation and their QUIC connections end when the old process exits. Clients must reconnect or use TCP.
+  A timeout or child exit before the ready byte keeps the old process in charge (`caph/src/handover.rs`,
+  `caph-proxy/src/listeners.rs`).
 - **Certificates load before a config is accepted.** `Shared::reload` reads every `tls` file first and
   swaps the `CertStore` only if all of them load and match their keys; the one `rustls::ServerConfig`
   lives for the whole process, so session tickets survive reloads.
@@ -412,17 +392,18 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   `HEAD` and `GET` agreeing on dynamic compression headers and validators; redeploys, metadata changes, or
   separate hosts therefore produce distinct tags for identical bytes, and rapid equal length in place
   overwrites within one coarse timestamp tick on older kernels can share timestamps. Each cached identity and
-  sidecar variant also stores optional `PrebuiltHeads` (one shared `Arc<[u8]>` holding both the preformatted
-  HTTP/1.1 response head and a stateless HPACK header block when the site uses static `response_headers`),
-  accounted inside `bytes_used` and `total_bytes`. `Date` and per connection `Alt-Svc` are never baked into
-  shared `PrebuiltHeads`, preventing cross port leaks when one site binds multiple listeners. Both HTTP/1.1
-  (`server.rs`) and inline HTTP/2 (`h2/mod.rs`) share `server.rs::try_fast_static` and
-  `files::try_fast_static_hit`, gating on canonical queryless paths, host/port/SNI agreement, empty
-  `rate_limits`, direct `Handler::Files`, static `response_headers`, disabled `access_log`, no conditional or
-  range headers, no dynamic compression, bounded staleness, a connection cached `Runtime` refreshed only on
-  generation changes, and an atomic `shutdown_rx` check. Pre encoded HTTP/2 static headers use stateless
-  HPACK without dynamic table indexing to avoid per request encoding CPU (roughly 60 bytes larger on
-  typical responses), and the static fast paths run when `accessLog off` is set.
+  sidecar variant also stores optional `PrebuiltHeads` (one shared `Arc<[u8]>` holding the preformatted
+  HTTP/1.1 response head, a stateless HPACK header block for HTTP/2, and a stateless QPACK header block for
+  HTTP/3 when the site uses static `response_headers`), accounted inside `bytes_used` and `total_bytes`.
+  `Date` and per connection `Alt-Svc` are never baked into shared `PrebuiltHeads`, preventing cross port
+  leaks when one site binds multiple listeners. HTTP/1.1 (`server.rs`), inline HTTP/2 (`h2/mod.rs`), and
+  inline HTTP/3 (`h3/conn.rs`) all share `server.rs::try_fast_static` and `files::try_fast_static_hit`,
+  gating on canonical queryless paths, host/port/SNI agreement, empty `rate_limits`, direct `Handler::Files`,
+  static `response_headers`, disabled `access_log`, no conditional or range headers, no dynamic compression,
+  bounded staleness, a connection cached `Runtime` refreshed only on generation changes, and an atomic
+  `shutdown_rx` check. Pre encoded HTTP/2 and HTTP/3 static headers use stateless HPACK and QPACK without
+  dynamic table indexing to avoid per request encoding CPU, and the static fast paths run when
+  `accessLog off` is set.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the

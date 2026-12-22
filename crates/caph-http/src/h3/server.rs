@@ -28,6 +28,7 @@ use std::{
 
 use super::{
     H3Error, code,
+    fast::{self, FastH3Request},
     frame::{self, FrameReader, Item, kind},
     setting, stream_type,
 };
@@ -170,6 +171,7 @@ pub struct Connection {
     events: VecDeque<Event>,
     actions: VecDeque<Action>,
     fields: FieldList,
+    qpack_scratch: qpack::DecodeScratch,
     scratch: Vec<u8>,
 }
 
@@ -193,6 +195,7 @@ impl Connection {
             events: VecDeque::new(),
             actions: VecDeque::new(),
             fields: FieldList::default(),
+            qpack_scratch: qpack::DecodeScratch::new(),
             scratch: Vec::new(),
         }
     }
@@ -339,8 +342,42 @@ impl Connection {
         fin: bool,
         now: Instant,
     ) -> Result<(), H3Error> {
+        self.recv_inner(stream, data, fin, now, &mut fast::NoFastPath)
+    }
+
+    /// Like [`Connection::recv_at`], invoking `on_fast` inline for each new
+    /// client `GET`/`HEAD` request ending with its `HEADERS` frame (`fin` at a
+    /// frame boundary) that passes full RFC 9114 sections 4.2 and 4.3
+    /// validation ([`validate_fast_h3_request`](fast::validate_fast_h3_request)).
+    ///
+    /// When `on_fast` returns `true`, the caller has answered `stream` inline:
+    /// the request transitions to `Done` with no [`Event::Request`] and no
+    /// HTTP/1.1 head rebuild. Returning `false` falls through seamlessly to
+    /// `fields::to_http1` and [`Event::Request`].
+    pub fn recv_at_with_fast_path<F>(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+        on_fast: F,
+    ) -> Result<(), H3Error>
+    where
+        F: FnMut(u64, &FastH3Request<'_>) -> bool,
+    {
+        self.recv_inner(stream, data, fin, now, &mut fast::WithFastPath(on_fast))
+    }
+
+    fn recv_inner<H: fast::FastHook>(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+        fast_path: &mut H,
+    ) -> Result<(), H3Error> {
         match stream & 0x3 {
-            0x0 => self.recv_request(stream, data, fin, now),
+            0x0 => self.recv_request(stream, data, fin, now, fast_path),
             0x2 => self.recv_uni(stream, data, fin, now),
             // Server-initiated IDs never carry client data (QUIC enforces).
             _ => Ok(()),
@@ -457,12 +494,13 @@ impl Connection {
         }
     }
 
-    fn recv_request(
+    fn recv_request<H: fast::FastHook>(
         &mut self,
         stream: u64,
         data: &[u8],
         fin: bool,
         now: Instant,
+        fast_path: &mut H,
     ) -> Result<(), H3Error> {
         self.open_request(stream);
         let Connection {
@@ -472,6 +510,7 @@ impl Connection {
             events,
             actions,
             fields,
+            qpack_scratch,
             scratch,
             ..
         } = self;
@@ -479,12 +518,32 @@ impl Connection {
         if request.phase == Phase::Done {
             return Ok(());
         }
+        let max_headers = 2 * config.max_field_section_size as u64;
         if request.phase == Phase::Headers {
+            // Fast zero-copy path for the common case: a single complete
+            // `HEADERS` frame arriving with `fin` on an empty `FrameReader`.
+            if fin
+                && request.frames.at_boundary()
+                && let Some(payload) = try_parse_single_headers_frame(data, max_headers)
+            {
+                return handle_initial_headers(
+                    stream,
+                    payload,
+                    true,
+                    config.max_field_section_size,
+                    request,
+                    events,
+                    actions,
+                    fields,
+                    qpack_scratch,
+                    scratch,
+                    fast_path,
+                );
+            }
             // Start the read_header clock once on first arrival; never reset on drips.
             request.header_started.get_or_insert(now);
         }
         request.frames.push(data);
-        let max_headers = 2 * config.max_field_section_size as u64;
         let too_long = H3Error::new(code::EXCESSIVE_LOAD, "HEADERS frame too large");
         while let Some(item) = request.frames.next(max_headers, too_long)? {
             let failure = match item {
@@ -498,56 +557,20 @@ impl Connection {
                 } => match request.phase {
                     Phase::Headers => {
                         let end_stream = fin && request.frames.at_boundary();
-                        match qpack::decode(&payload, config.max_field_section_size, fields) {
-                            Err(QpackError::Connection(code, reason)) => {
-                                return Err(H3Error::new(code, reason));
-                            }
-                            Err(QpackError::TooLarge) => {
-                                // RFC 9110 section 15.5.20, then stop reading
-                                // (section 4.1 allows a complete early response).
-                                let mut data = Vec::with_capacity(16);
-                                encode_response_lower(
-                                    431,
-                                    [(&b"content-length"[..], &b"0"[..])],
-                                    &mut data,
-                                );
-                                actions.push_back(Action::Write {
-                                    stream,
-                                    data,
-                                    fin: true,
-                                });
-                                actions.push_back(Action::StopReading {
-                                    stream,
-                                    code: code::NO_ERROR,
-                                });
-                                request.phase = Phase::Done;
-                                request.header_started = None;
-                                return Ok(());
-                            }
-                            Ok(()) => {}
-                        }
-                        match fields::to_http1(fields, end_stream, true, scratch) {
-                            Ok(parsed) => {
-                                request.phase = if end_stream {
-                                    Phase::Done
-                                } else {
-                                    Phase::Body {
-                                        content_length: parsed.content_length,
-                                        received: 0,
-                                    }
-                                };
-                                request.header_started = None;
-                                request.announced = true;
-                                events.push_back(Event::Request {
-                                    stream,
-                                    request: parsed,
-                                    end_stream,
-                                });
-                                None
-                            }
-                            // Section 4.1.2: malformed is a stream error.
-                            Err(_) => Some(code::MESSAGE_ERROR),
-                        }
+                        handle_initial_headers(
+                            stream,
+                            &payload,
+                            end_stream,
+                            config.max_field_section_size,
+                            request,
+                            events,
+                            actions,
+                            fields,
+                            qpack_scratch,
+                            scratch,
+                            fast_path,
+                        )?;
+                        None
                     }
                     Phase::Body {
                         content_length,
@@ -558,7 +581,12 @@ impl Connection {
                         if content_length.is_some_and(|n| received != n) {
                             Some(code::MESSAGE_ERROR)
                         } else {
-                            match qpack::decode(&payload, config.max_field_section_size, fields) {
+                            match qpack::decode_with_scratch(
+                                &payload,
+                                config.max_field_section_size,
+                                fields,
+                                qpack_scratch,
+                            ) {
                                 Err(QpackError::Connection(code, reason)) => {
                                     return Err(H3Error::new(code, reason));
                                 }
@@ -848,6 +876,94 @@ fn spend_junk(junk: &mut Bucket, now: Instant) -> Result<(), H3Error> {
     } else {
         Err(H3Error::new(code::EXCESSIVE_LOAD, "excessive junk frames"))
     }
+}
+
+/// If `data` is exactly one complete `HEADERS` frame within `max_headers`,
+/// returns its payload slice without copying into `FrameReader`.
+fn try_parse_single_headers_frame(data: &[u8], max_headers: u64) -> Option<&[u8]> {
+    let (ty, a) = frame::read_varint(data)?;
+    if ty != kind::HEADERS {
+        return None;
+    }
+    let (len, b) = frame::read_varint(&data[a..])?;
+    if len > max_headers {
+        return None;
+    }
+    let header = a + b;
+    let payload_len = usize::try_from(len).ok()?;
+    let end = header.checked_add(payload_len)?;
+    (end == data.len()).then(|| &data[header..end])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_initial_headers<H: fast::FastHook>(
+    stream: u64,
+    payload: &[u8],
+    end_stream: bool,
+    max_field_section_size: usize,
+    request: &mut RequestStream,
+    events: &mut VecDeque<Event>,
+    actions: &mut VecDeque<Action>,
+    fields: &mut FieldList,
+    qpack_scratch: &mut qpack::DecodeScratch,
+    scratch: &mut Vec<u8>,
+    fast_path: &mut H,
+) -> Result<(), H3Error> {
+    match qpack::decode_with_scratch(payload, max_field_section_size, fields, qpack_scratch) {
+        Err(QpackError::Connection(code, reason)) => {
+            return Err(H3Error::new(code, reason));
+        }
+        Err(QpackError::TooLarge) => {
+            // RFC 9110 section 15.5.20, then stop reading
+            // (section 4.1 allows a complete early response).
+            let mut data = Vec::with_capacity(16);
+            encode_response_lower(431, [(&b"content-length"[..], &b"0"[..])], &mut data);
+            actions.push_back(Action::Write {
+                stream,
+                data,
+                fin: true,
+            });
+            actions.push_back(Action::StopReading {
+                stream,
+                code: code::NO_ERROR,
+            });
+            request.phase = Phase::Done;
+            request.header_started = None;
+            return Ok(());
+        }
+        Ok(()) => {}
+    }
+    if H::ENABLED
+        && end_stream
+        && let Some(fast_req) = fast::validate_fast_h3_request(fields)
+        && fast_path.call(stream, &fast_req)
+    {
+        request.phase = Phase::Done;
+        request.header_started = None;
+        return Ok(());
+    }
+    match fields::to_http1(fields, end_stream, true, scratch) {
+        Ok(parsed) => {
+            request.phase = if end_stream {
+                Phase::Done
+            } else {
+                Phase::Body {
+                    content_length: parsed.content_length,
+                    received: 0,
+                }
+            };
+            request.header_started = None;
+            request.announced = true;
+            events.push_back(Event::Request {
+                stream,
+                request: parsed,
+                end_stream,
+            });
+        }
+        // RFC 9114 section 4.1.2: malformed is a stream error.
+        Err(_) => fail(request, stream, code::MESSAGE_ERROR, events, actions),
+    }
+    Ok(())
 }
 
 fn fail(

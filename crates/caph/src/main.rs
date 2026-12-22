@@ -270,8 +270,8 @@ async fn run(
         });
     }
 
-    // One worker per core owns its connections (caph_proxy::workers); this
-    // runtime keeps the control tasks and QUIC.
+    // One worker per core owns its TCP connections and QUIC UDP reactor
+    // (`caph_proxy::workers`); this runtime keeps the control tasks.
     let worker_count = inherited
         .as_ref()
         .map_or_else(Workers::default_count, |i| i.sockets.workers);
@@ -501,10 +501,14 @@ async fn upgrade_prepare(
     let sockets = listeners
         .socket_fds()
         .into_iter()
-        .map(|(port, worker, fd)| handover::SocketFd {
-            port,
-            fd,
-            kind: worker.map_or(handover::SocketKind::Udp, handover::SocketKind::Tcp),
+        .map(|exported| handover::SocketFd {
+            port: exported.port,
+            fd: exported.fd,
+            kind: match exported.kind {
+                caph_proxy::listeners::ExportedKind::Tcp(i) => handover::SocketKind::Tcp(i),
+                caph_proxy::listeners::ExportedKind::Udp(i) => handover::SocketKind::Udp(i),
+                caph_proxy::listeners::ExportedKind::UdpLegacy => handover::SocketKind::UdpLegacy,
+            },
         })
         .collect();
     tokio::task::spawn_blocking(move || {

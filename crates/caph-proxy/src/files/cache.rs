@@ -182,16 +182,22 @@ impl Hash for dyn SlotKeyRef + '_ {
     }
 }
 
-/// Preformatted HTTP/1.1 head bytes and pre-encoded stateless HPACK bytes
-/// for one cached `200 OK` static file variant, packed into a single `Arc<[u8]>`.
+/// Preformatted HTTP/1.1 head bytes, pre-encoded stateless HPACK bytes, and
+/// pre-encoded stateless QPACK bytes for one cached `200 OK` static file
+/// variant, packed into a single `Arc<[u8]>`.
 ///
 /// Excludes `Date` (supplied per request from the 1-second thread-local cache),
-/// per-connection `Alt-Svc`, and HTTP/1.1 `Connection: close` / trailing `\r\n`,
-/// so one cached entry stays safe across listeners and ports sharing the site.
+/// per-connection `Alt-Svc`, QPACK's 2-byte `STATELESS_PREFIX`, and HTTP/1.1
+/// `Connection: close` / trailing `\r\n`, so one cached entry stays safe across
+/// listeners and ports sharing the site.
 #[derive(Clone)]
 pub struct PrebuiltHeads {
     buf: Arc<[u8]>,
     h1_len: u32,
+    h2_end: u32,
+    /// RFC 9114 section 4.2.2 uncompressed field-section size across `:status`,
+    /// static fields, and `content-length` (excluding `date`, which adds 65 B).
+    h3_field_section_size: u32,
 }
 
 impl PrebuiltHeads {
@@ -206,7 +212,22 @@ impl PrebuiltHeads {
     /// fields and `content-length`, without `date` or `alt-svc`).
     #[inline]
     pub fn h2(&self) -> &[u8] {
-        &self.buf[self.h1_len as usize..]
+        &self.buf[self.h1_len as usize..self.h2_end as usize]
+    }
+
+    /// Pre-encoded stateless QPACK field lines (`:status: 200` plus static
+    /// fields and `content-length`, without `STATELESS_PREFIX` `[0x00, 0x00]`
+    /// and without `date`).
+    #[inline]
+    pub fn h3(&self) -> &[u8] {
+        &self.buf[self.h2_end as usize..]
+    }
+
+    /// RFC 9114 section 4.2.2 uncompressed field-section size of [`Self::h3`]
+    /// (excluding `date`, which adds `4 + 29 + 32 = 65` bytes).
+    #[inline]
+    pub fn h3_field_section_size(&self) -> usize {
+        self.h3_field_section_size as usize
     }
 
     #[inline]
@@ -228,9 +249,9 @@ fn format_u64(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
     }
 }
 
-/// Builds preformatted HTTP/1.1 and stateless HPACK response heads matching
-/// `files::send::send_file_head`, `headers::response_fields`, `Client::start`,
-/// and `MuxStream::start` for a `200 OK` variant.
+/// Builds preformatted HTTP/1.1, stateless HPACK, and stateless QPACK response
+/// heads matching `files::send::send_file_head`, `headers::response_fields`,
+/// `Client::start`, and `MuxStream::start` for a `200 OK` variant.
 ///
 /// Returns `None` when `site_rules` contains dynamic `{var}` templates or
 /// overrides/deletes `Date`.
@@ -246,13 +267,15 @@ pub(super) fn build_prebuilt_heads(
         return None;
     }
 
-    struct DualStaticSink<'a> {
+    struct TriStaticSink<'a> {
         h1: &'a mut Vec<u8>,
         h2: &'a mut Vec<u8>,
+        h3: &'a mut Vec<u8>,
+        h3_uncompressed: usize,
         skip_synthetic_date: bool,
     }
 
-    impl FieldSink for DualStaticSink<'_> {
+    impl FieldSink for TriStaticSink<'_> {
         fn field(&mut self, name: &[u8], value: &[u8]) {
             if self.skip_synthetic_date && name == b"Date" && value.is_empty() {
                 self.skip_synthetic_date = false;
@@ -260,20 +283,27 @@ pub(super) fn build_prebuilt_heads(
             }
             caph_http::h1::write::header(self.h1, name, value);
             if !headers::is_h2_connection_specific(name) {
-                caph_http::hpack::encode_stateless_field(
-                    name,
-                    headers::trim_ows(value),
-                    false,
-                    self.h2,
-                );
+                let trimmed = headers::trim_ows(value);
+                caph_http::hpack::encode_stateless_field(name, trimmed, false, self.h2);
+                caph_http::qpack::encode_stateless_field(name, trimmed, false, self.h3);
+                // RFC 9114 section 4.2.2: uncompressed name + value + 32 bytes.
+                self.h3_uncompressed = self
+                    .h3_uncompressed
+                    .saturating_add(name.len())
+                    .saturating_add(trimmed.len())
+                    .saturating_add(32);
             }
         }
     }
 
     let mut h1 = Vec::with_capacity(384);
     let mut h2 = Vec::with_capacity(192);
+    let mut h3 = Vec::with_capacity(192);
     h1.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
     caph_http::hpack::encode_stateless_status(200, &mut h2);
+    caph_http::qpack::encode_stateless_status(200, &mut h3);
+    // `:status` (7) + `200` (3) + 32 = 42 bytes.
+    let mut h3_uncompressed = 7usize + 3 + 32;
 
     // Leading synthetic `(b"Date", b"")` lets `Rules::mark_present` suppress
     // any `?Date` default rule identically to `send_file_head` without baking
@@ -291,25 +321,38 @@ pub(super) fn build_prebuilt_heads(
     ];
 
     {
-        let mut sink = DualStaticSink {
+        let mut sink = TriStaticSink {
             h1: &mut h1,
             h2: &mut h2,
+            h3: &mut h3,
+            h3_uncompressed,
             skip_synthetic_date: true,
         };
         headers::write_static_response_fields(&mut sink, &base_fields, site_rules);
+        h3_uncompressed = sink.h3_uncompressed;
     }
 
     caph_http::h1::write::content_length(&mut h1, body_len);
     let mut len_buf = [0u8; 20];
     let len_bytes = format_u64(body_len, &mut len_buf);
     caph_http::hpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h2);
+    caph_http::qpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h3);
+    h3_uncompressed = h3_uncompressed
+        .saturating_add(b"content-length".len())
+        .saturating_add(len_bytes.len())
+        .saturating_add(32);
 
     let h1_len = u32::try_from(h1.len()).ok()?;
-    h1.reserve_exact(h2.len());
+    let h2_end = u32::try_from(h1.len().checked_add(h2.len())?).ok()?;
+    let h3_field_section_size = u32::try_from(h3_uncompressed).ok()?;
+    h1.reserve_exact(h2.len() + h3.len());
     h1.extend_from_slice(&h2);
+    h1.extend_from_slice(&h3);
     Some(PrebuiltHeads {
         buf: Arc::<[u8]>::from(h1),
         h1_len,
+        h2_end,
+        h3_field_section_size,
     })
 }
 

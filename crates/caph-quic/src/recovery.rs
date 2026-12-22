@@ -9,6 +9,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::Deref,
     time::{Duration, Instant},
 };
 
@@ -42,7 +43,7 @@ impl Space {
 }
 
 /// What a sent packet carried that matters once it is acked or lost.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SentFrame {
     /// An ACK frame; once acknowledged we can stop reporting up to here
     /// (RFC 9000 section 13.2.4).
@@ -84,6 +85,148 @@ pub enum SentFrame {
     Ping,
 }
 
+/// Number of [`SentFrame`] entries stored inline inside [`SentFrames`]
+/// before spilling to a heap `Vec`.
+pub const INLINE_SENT_FRAMES: usize = 4;
+
+#[derive(Clone, Debug)]
+enum SentFramesInner {
+    Inline {
+        frames: [SentFrame; INLINE_SENT_FRAMES],
+        len: u8,
+    },
+    Spilled(Vec<SentFrame>),
+}
+
+/// Compact per-packet list of [`SentFrame`]s: stores up to
+/// [`INLINE_SENT_FRAMES`] frames inline without heap allocation and spills to
+/// a `Vec` only for rare control-heavy packets.
+#[derive(Clone, Debug)]
+pub struct SentFrames(SentFramesInner);
+
+impl SentFrames {
+    #[inline]
+    pub const fn new() -> SentFrames {
+        SentFrames(SentFramesInner::Inline {
+            frames: [SentFrame::Ping; INLINE_SENT_FRAMES],
+            len: 0,
+        })
+    }
+
+    #[inline]
+    pub const fn from_frame(frame: SentFrame) -> SentFrames {
+        SentFrames(SentFramesInner::Inline {
+            frames: [frame, SentFrame::Ping, SentFrame::Ping, SentFrame::Ping],
+            len: 1,
+        })
+    }
+
+    #[inline]
+    pub fn push(&mut self, frame: SentFrame) {
+        match &mut self.0 {
+            SentFramesInner::Inline { frames, len } => {
+                let idx = usize::from(*len);
+                if idx < INLINE_SENT_FRAMES {
+                    frames[idx] = frame;
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(INLINE_SENT_FRAMES * 2);
+                    vec.extend_from_slice(frames);
+                    vec.push(frame);
+                    self.0 = SentFramesInner::Spilled(vec);
+                }
+            }
+            SentFramesInner::Spilled(vec) => vec.push(frame),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[SentFrame] {
+        match &self.0 {
+            SentFramesInner::Inline { frames, len } => &frames[..usize::from(*len)],
+            SentFramesInner::Spilled(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, SentFrame> {
+        self.as_slice().iter()
+    }
+
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self.0, SentFramesInner::Inline { .. })
+    }
+}
+
+impl Default for SentFrames {
+    #[inline]
+    fn default() -> SentFrames {
+        SentFrames::new()
+    }
+}
+
+impl Deref for SentFrames {
+    type Target = [SentFrame];
+
+    #[inline]
+    fn deref(&self) -> &[SentFrame] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for SentFrames {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SentFrames {}
+
+impl<'a> IntoIterator for &'a SentFrames {
+    type Item = &'a SentFrame;
+    type IntoIter = std::slice::Iter<'a, SentFrame>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl From<Vec<SentFrame>> for SentFrames {
+    fn from(vec: Vec<SentFrame>) -> SentFrames {
+        if vec.len() <= INLINE_SENT_FRAMES {
+            let mut frames = SentFrames::new();
+            for frame in vec {
+                frames.push(frame);
+            }
+            frames
+        } else {
+            SentFrames(SentFramesInner::Spilled(vec))
+        }
+    }
+}
+
+impl FromIterator<SentFrame> for SentFrames {
+    fn from_iter<T: IntoIterator<Item = SentFrame>>(iter: T) -> SentFrames {
+        let mut frames = SentFrames::new();
+        for frame in iter {
+            frames.push(frame);
+        }
+        frames
+    }
+}
+
 #[derive(Debug)]
 pub struct SentPacket {
     pub pn: u64,
@@ -93,7 +236,7 @@ pub struct SentPacket {
     pub ack_eliciting: bool,
     /// Counts toward bytes in flight: ack-eliciting or padded.
     pub in_flight: bool,
-    pub frames: Vec<SentFrame>,
+    pub frames: SentFrames,
 }
 
 /// Section 5: the RTT estimator.
@@ -450,6 +593,13 @@ impl Recovery {
         self.rtt = Rtt::default();
     }
 
+    /// Updates congestion controller and pacer `max_datagram_size` after PMTU
+    /// discovery or `EMSGSIZE` fallback.
+    pub fn set_max_datagram_size(&mut self, max_datagram_size: u64) {
+        self.cc.set_max_datagram_size(max_datagram_size);
+        self.pacer.set_max_datagram_size(max_datagram_size);
+    }
+
     /// A.11: Initial or Handshake keys were discarded.
     pub fn discard_space(&mut self, space: Space) {
         let state = std::mem::take(&mut self.spaces[space.index()]);
@@ -475,7 +625,7 @@ mod tests {
             size: 1200,
             ack_eliciting: true,
             in_flight: true,
-            frames: vec![SentFrame::Ping],
+            frames: SentFrames::from_frame(SentFrame::Ping),
         }
     }
 
@@ -578,10 +728,10 @@ mod tests {
         let t0 = Instant::now();
         let mut r = Recovery::new(1200);
         let mut first = packet(0, t0);
-        first.frames = vec![SentFrame::Crypto {
+        first.frames = SentFrames::from_frame(SentFrame::Crypto {
             offset: 0,
             len: 900,
-        }];
+        });
         r.on_packet_sent(Space::Handshake, first);
         let pto = r.timer(false, false).unwrap();
         assert_eq!(
@@ -637,5 +787,37 @@ mod tests {
         // Collapsed to the 2400-byte minimum, then (as in B.5, which runs
         // after B.8) grown by the one packet this ACK acknowledged.
         assert_eq!(r.cc.window(), 2_400 + 1_200);
+    }
+
+    #[test]
+    fn sent_frames_stays_inline_up_to_four_and_spills_cleanly() {
+        let mut frames = SentFrames::new();
+        assert!(frames.is_empty());
+        assert!(frames.is_inline());
+        let sample = [
+            SentFrame::Ack { largest: 10 },
+            SentFrame::MaxData,
+            SentFrame::MaxStreamData { id: 0 },
+            SentFrame::Stream {
+                id: 0,
+                offset: 0,
+                len: 1000,
+                fin: false,
+            },
+        ];
+        for (i, f) in sample.into_iter().enumerate() {
+            frames.push(f);
+            assert!(frames.is_inline());
+            assert_eq!(frames.len(), i + 1);
+        }
+        assert_eq!(frames.as_slice(), &sample);
+
+        // Fifth frame spills to Vec preserving exact order and values.
+        frames.push(SentFrame::HandshakeDone);
+        assert!(!frames.is_inline());
+        assert_eq!(frames.len(), 5);
+        assert_eq!(&frames[..4], &sample);
+        assert_eq!(frames[4], SentFrame::HandshakeDone);
+        assert_eq!(frames, SentFrames::from(frames.to_vec()));
     }
 }

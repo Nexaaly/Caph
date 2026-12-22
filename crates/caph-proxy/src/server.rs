@@ -1211,6 +1211,12 @@ pub async fn serve_request<D: Downstream>(
                     keep_alive,
                     idle: config.global.timeouts.body_idle,
                     encode: site.encode.as_ref(),
+                    cache_key: Some(files::FileCacheKey {
+                        instance: runtime.instance,
+                        generation: runtime.generation,
+                        site: site_index,
+                        route: route_index,
+                    }),
                 };
                 return files::serve(client, &request).await;
             }

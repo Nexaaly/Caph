@@ -298,6 +298,40 @@ the root; any before it are path patterns.
   gets the whole file. Only GET and HEAD are allowed (405 otherwise).
 - Content types come from the file extension; unknown ones are served as
   `application/octet-stream`, never sniffed.
+- Ready packed sidecar files (`.zst`, `.br`, and `.gz` next to the original
+  file, such as `app.js.br` beside `app.js`) are served automatically when the
+  client accepts that encoding in `Accept-Encoding`, the sidecar is a non empty
+  regular file, and the sidecar is not older than the original file. Symlink
+  loops (`ELOOP`), special files (`ENXIO`), non regular files, and empty
+  sidecars fall back to the original file instead of failing the request.
+  Responses keep the original file's `Content-Type`, add `Content-Encoding` and
+  `Vary: Accept-Encoding`, derive a 128 bit variant specific `ETag` and
+  `Last-Modified` from the full `FileIdentity` (`dev`, `ino`, `len`, `mtime`,
+  `ctime`) of both the original file and the sidecar, and enforce the same
+  `caph-files` root containment and dotfile checks as regular files. When
+  `compress` is enabled without a matching sidecar, `HEAD` and `GET` negotiate
+  the same dynamic encoding and strong `ETag` while omitting `Content-Length`.
+  Sidecars are skipped when serving a `206` byte range or when the original file
+  already ends in `.zst`, `.br`, or `.gz`.
+- Direct small files and sidecars up to 512 KiB (excluding `tryFiles` fallback
+  rewrites) are cached lazily per thread under a bounded payload and metadata
+  residency target that clears lazily on each thread's next lookup after a
+  config reload. Cached entries revalidate `(dev, ino, len, mtime, ctime)`
+  against disk after 1 second under a bounded 250 ms revalidation lease, serving
+  stale hits for at most 2 seconds while a revalidation is in progress and
+  invalidating fail closed on deletions, redirects, concurrent edits, or disk
+  errors. Because strong `ETag` values incorporate local file identity (`dev`,
+  `ino`, `len`, `mtime`, `ctime`), redeploys, metadata changes, or separate
+  hosts produce distinct tags even for identical bytes; on older kernels with
+  coarse timestamp ticks, rapid equal length in place overwrites inside one
+  tick can share timestamps. Concurrent edits detected by a post read `fstat`
+  mismatch during buffered reads (up to 512 KiB for direct files and sidecars,
+  and up to 1 MiB for buffered dynamic compression) retry up to 3 times before
+  failing closed without caching stale metadata. Larger streamed files and cold
+  `206` range slices stream straight from disk after metadata selection, and
+  cached HTTP/1.1 bodies over 256 KiB enforce the idle timeout per 256 KiB
+  chunk. In flight responses and streaming reads hold memory outside the cached
+  residency target until they finish.
 
 ### reply
 

@@ -1,6 +1,6 @@
 //! The client side of one exchange, independent of the wire protocol.
 //!
-//! Handlers (`forward.rs`, `files.rs`, `local.rs`) and routing (`server.rs`)
+//! Handlers (`forward.rs`, `files/`, `local.rs`) and routing (`server.rs`)
 //! talk to a [`Downstream`]: they read the request head and body from it and
 //! write the response through it. HTTP/1.x (`conn.rs::Client`) implements it
 //! over a byte stream; HTTP/2 and HTTP/3 streams implement it over frames.
@@ -201,6 +201,11 @@ pub trait BodySource: Send {
 /// Where a body goes; the sink adds its own framing.
 pub trait BodySink: Send {
     fn data(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    /// Sends a shared immutable payload, allowing multiplexed sinks (HTTP/2
+    /// and HTTP/3) to queue it without allocating or copying.
+    fn data_shared(&mut self, bytes: Arc<[u8]>) -> impl Future<Output = io::Result<()>> + Send {
+        async move { self.data(&bytes).await }
+    }
     /// Ends the body with optional trailer lines (`name: value\r\n`).
     fn end(&mut self, trailers: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
 }

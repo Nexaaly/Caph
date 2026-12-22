@@ -4,7 +4,10 @@
 //! The day-count arithmetic is Howard Hinnant's `civil_from_days` and
 //! `days_from_civil`, valid for the full proleptic Gregorian range we need.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    cell::Cell,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 const DAY_NAMES: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]; // 1970-01-01 was a Thursday
 const MONTH_NAMES: [&str; 12] = [
@@ -60,6 +63,53 @@ pub fn unix_from_civil(c: &Civil) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60 + i64::from(c.second)
+}
+
+/// Formats `seconds` (Unix epoch) as an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`)
+/// into a 29-byte ASCII buffer with no heap allocation.
+///
+/// Only valid for 4-digit years (`0000..=9999`), which covers all real HTTP timestamps.
+pub fn http_date_bytes(seconds: i64) -> [u8; 29] {
+    let c = civil_from_unix(seconds);
+    let weekday = DAY_NAMES[seconds.div_euclid(86_400).rem_euclid(7) as usize].as_bytes();
+    let month = MONTH_NAMES[c.month as usize - 1].as_bytes();
+    let year = c.year.clamp(0, 9999) as u32;
+    let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
+    out[0..3].copy_from_slice(weekday);
+    out[5] = b'0' + (c.day / 10) as u8;
+    out[6] = b'0' + (c.day % 10) as u8;
+    out[8..11].copy_from_slice(month);
+    out[12] = b'0' + (year / 1000) as u8;
+    out[13] = b'0' + ((year / 100) % 10) as u8;
+    out[14] = b'0' + ((year / 10) % 10) as u8;
+    out[15] = b'0' + (year % 10) as u8;
+    out[17] = b'0' + (c.hour / 10) as u8;
+    out[18] = b'0' + (c.hour % 10) as u8;
+    out[20] = b'0' + (c.minute / 10) as u8;
+    out[21] = b'0' + (c.minute % 10) as u8;
+    out[23] = b'0' + (c.second / 10) as u8;
+    out[24] = b'0' + (c.second % 10) as u8;
+    out
+}
+
+/// Current time as an IMF-fixdate, cached per thread for the current second so
+/// high-throughput response paths avoid calendar math and heap allocation.
+pub fn http_date_now() -> [u8; 29] {
+    thread_local! {
+        static CACHED: Cell<(i64, [u8; 29])> = const {
+            Cell::new((i64::MIN, *b"Thu, 01 Jan 1970 00:00:00 GMT"))
+        };
+    }
+    let seconds = unix_seconds(SystemTime::now());
+    CACHED.with(|cell| {
+        let (cached_sec, cached_bytes) = cell.get();
+        if cached_sec == seconds {
+            return cached_bytes;
+        }
+        let fresh = http_date_bytes(seconds);
+        cell.set((seconds, fresh));
+        fresh
+    })
 }
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format a sender may generate.
@@ -327,6 +377,64 @@ mod tests {
             "+026-10-02T17:32:49Z",
         ] {
             assert_eq!(parse_rfc3339(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn http_date_bytes_known_vectors_and_now_is_valid() {
+        // Independent IMF-fixdate vectors (RFC 9110 section 5.6.7), verified
+        // against Gregorian calendar rules: Unix epoch, leap day 2024-02-29,
+        // leap century 2000-02-29, non-leap century 2100-03-01, and midnight
+        // 23:59:59 -> 00:00:00 rollovers.
+        let vectors: &[(i64, &[u8; 29])] = &[
+            (0, b"Thu, 01 Jan 1970 00:00:00 GMT"),
+            (784_111_777, b"Sun, 06 Nov 1994 08:49:37 GMT"),
+            // Leap century 2000 (divisible by 400): Feb 28 -> Feb 29 -> Mar 01.
+            (951_782_399, b"Mon, 28 Feb 2000 23:59:59 GMT"),
+            (951_782_400, b"Tue, 29 Feb 2000 00:00:00 GMT"),
+            (951_868_799, b"Tue, 29 Feb 2000 23:59:59 GMT"),
+            (951_868_800, b"Wed, 01 Mar 2000 00:00:00 GMT"),
+            // Leap day 2024-02-29 and midnight rollovers.
+            (1_709_164_799, b"Wed, 28 Feb 2024 23:59:59 GMT"),
+            (1_709_164_800, b"Thu, 29 Feb 2024 00:00:00 GMT"),
+            (1_709_210_096, b"Thu, 29 Feb 2024 12:34:56 GMT"),
+            (1_709_251_199, b"Thu, 29 Feb 2024 23:59:59 GMT"),
+            (1_709_251_200, b"Fri, 01 Mar 2024 00:00:00 GMT"),
+            // Non-leap century 2100 (divisible by 100, not 400): Feb 28 -> Mar 01.
+            (4_107_542_399, b"Sun, 28 Feb 2100 23:59:59 GMT"),
+            (4_107_542_400, b"Mon, 01 Mar 2100 00:00:00 GMT"),
+            (253_402_300_799, b"Fri, 31 Dec 9999 23:59:59 GMT"),
+        ];
+        for &(secs, expected) in vectors {
+            let got = http_date_bytes(secs);
+            assert_eq!(
+                &got,
+                expected,
+                "secs={secs}: got {:?}",
+                std::str::from_utf8(&got)
+            );
+            assert_eq!(got.as_slice(), http_date(at(secs as u64)).as_bytes());
+            assert_eq!(
+                parse_http_date(std::str::from_utf8(&got).unwrap()),
+                Some(at(secs as u64)),
+                "round-trip secs={secs}"
+            );
+        }
+
+        let before = unix_seconds(SystemTime::now());
+        let now_bytes = http_date_now();
+        let again = http_date_now();
+        let after = unix_seconds(SystemTime::now());
+
+        for sample in [now_bytes, again] {
+            let text = std::str::from_utf8(&sample).unwrap();
+            let parsed = parse_http_date(text).expect("valid IMF-fixdate");
+            let parsed_secs = unix_seconds(parsed);
+            assert!(
+                (before..=after).contains(&parsed_secs),
+                "http_date_now() {text} outside [{before}, {after}]"
+            );
+            assert_eq!(sample, http_date_bytes(parsed_secs));
         }
     }
 }

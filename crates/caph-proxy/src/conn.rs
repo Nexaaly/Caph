@@ -508,6 +508,32 @@ impl<S: Stream> BodySink for Client<S> {
             }
             return Ok(());
         }
+        if self.head_pending
+            && !bytes.is_empty()
+            && matches!(self.framing_out, H1Framing::Length | H1Framing::Close)
+        {
+            self.head_pending = false;
+            let res = write_all_vectored_watched_with_sleep(
+                &mut self.stream,
+                &[&self.out, bytes],
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            self.check_slow(res)?;
+            if S::NEEDS_FLUSH {
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                return self.check_slow(res);
+            }
+            return Ok(());
+        }
         self.write_pending_head().await?;
         if bytes.is_empty() {
             return Ok(());
@@ -1364,6 +1390,222 @@ mod tests {
                 client.read_head(&huge, &Limits::default()).await,
                 HeadRead::Ready
             ));
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum VectoredStep {
+        /// Consume up to `n` bytes across the provided `IoSlice`s.
+        Take(usize),
+        /// Yield `Poll::Pending` once and wake immediately.
+        PendingOnce,
+        /// Yield `Poll::Pending` forever (to trigger slow-write timeout).
+        StallForever,
+        /// Return `Poll::Ready(Ok(0))` (triggers `WriteZero`).
+        Zero,
+    }
+
+    struct ScriptedVectoredStream<const FLUSH: bool> {
+        steps: std::collections::VecDeque<VectoredStep>,
+        written: Vec<u8>,
+        vectored_calls: usize,
+        saw_multi_slice: bool,
+        flush_calls: usize,
+    }
+
+    impl<const FLUSH: bool> ScriptedVectoredStream<FLUSH> {
+        fn new(steps: impl IntoIterator<Item = VectoredStep>) -> Self {
+            Self {
+                steps: steps.into_iter().collect(),
+                written: Vec::new(),
+                vectored_calls: 0,
+                saw_multi_slice: false,
+                flush_calls: 0,
+            }
+        }
+    }
+
+    impl<const FLUSH: bool> ReadReady for ScriptedVectoredStream<FLUSH> {
+        fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<const FLUSH: bool> AsyncRead for ScriptedVectoredStream<FLUSH> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<const FLUSH: bool> AsyncWrite for ScriptedVectoredStream<FLUSH> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let slice = [io::IoSlice::new(buf)];
+            self.as_mut().poll_write_vectored(cx, &slice)
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_calls += 1;
+            if bufs.len() >= 2 && !bufs[0].is_empty() && !bufs[1].is_empty() {
+                self.saw_multi_slice = true;
+            }
+            let step = match self.steps.front().copied() {
+                Some(VectoredStep::StallForever) => return Poll::Pending,
+                Some(step) => {
+                    self.steps.pop_front();
+                    step
+                }
+                None => VectoredStep::Take(usize::MAX),
+            };
+            match step {
+                VectoredStep::PendingOnce => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                VectoredStep::StallForever => Poll::Pending,
+                VectoredStep::Zero => Poll::Ready(Ok(0)),
+                VectoredStep::Take(limit) => {
+                    let mut left = limit;
+                    let mut total = 0usize;
+                    for s in bufs {
+                        if left == 0 {
+                            break;
+                        }
+                        let take = s.len().min(left);
+                        self.written.extend_from_slice(&s[..take]);
+                        total += take;
+                        left -= take;
+                    }
+                    Poll::Ready(Ok(total))
+                }
+            }
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flush_calls += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<const FLUSH: bool> Stream for ScriptedVectoredStream<FLUSH> {
+        const NEEDS_FLUSH: bool = FLUSH;
+    }
+
+    #[test]
+    fn client_data_vectored_head_plus_large_body_partial_pending_flush_write_zero_and_slow_timeout()
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let payload: Vec<u8> = (0..super::COALESCE_LIMIT + 12_345)
+                .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
+                .collect();
+            let start = ResponseStart {
+                status: 200,
+                reason: b"OK",
+                length: BodyLength::Known(payload.len() as u64),
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: None,
+                flush: false,
+            };
+
+            // 1. NEEDS_FLUSH = true: partial head write (10 B), boundary split
+            // (remaining head + 17 B of body), Poll::Pending, then partial body
+            // writes to completion; must invoke poll_flush.
+            let mut client = Client::new(ScriptedVectoredStream::<true>::new([]), test_info());
+            client.start(&start, &|_| {}).await.unwrap();
+            let expected_head = client.out.clone();
+            assert!(expected_head.len() > 20);
+            let boundary_step = (expected_head.len() - 10) + 17;
+            client.stream.steps.extend([
+                VectoredStep::Take(10),
+                VectoredStep::Take(boundary_step),
+                VectoredStep::PendingOnce,
+                VectoredStep::Take(8192),
+                VectoredStep::PendingOnce,
+                VectoredStep::Take(usize::MAX),
+            ]);
+            client.data(&payload).await.unwrap();
+            assert!(client.stream.saw_multi_slice, "must use vectored head+body");
+            assert_eq!(client.stream.flush_calls, 1, "NEEDS_FLUSH=true must flush");
+            let mut expected = expected_head.clone();
+            expected.extend_from_slice(&payload);
+            assert_eq!(client.stream.written, expected);
+            assert!(!client.head_pending);
+
+            // 2. NEEDS_FLUSH = false (plain TCP): completes identically with 0 flushes.
+            let mut tcp_like = Client::new(
+                ScriptedVectoredStream::<false>::new([
+                    VectoredStep::Take(7),
+                    VectoredStep::PendingOnce,
+                    VectoredStep::Take(usize::MAX),
+                ]),
+                test_info(),
+            );
+            tcp_like.start(&start, &|_| {}).await.unwrap();
+            tcp_like.data(&payload).await.unwrap();
+            assert!(tcp_like.stream.saw_multi_slice);
+            assert_eq!(
+                tcp_like.stream.flush_calls, 0,
+                "NEEDS_FLUSH=false must skip flush"
+            );
+            assert_eq!(tcp_like.stream.written, expected);
+
+            // 3. WriteZero mid-vectored-write fails closed with ErrorKind::WriteZero.
+            let mut zero_client = Client::new(
+                ScriptedVectoredStream::<true>::new([VectoredStep::Take(12), VectoredStep::Zero]),
+                test_info(),
+            );
+            zero_client.start(&start, &|_| {}).await.unwrap();
+            let err = zero_client.data(&payload).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert!(!zero_client.was_aborted_slow());
+
+            // 4. Slow-write stall during vectored write trips RateWatch timeout
+            // and marks `aborted_slow`.
+            let mut slow_client = Client::new(
+                ScriptedVectoredStream::<true>::new([
+                    VectoredStep::Take(10),
+                    VectoredStep::StallForever,
+                ]),
+                test_info(),
+            );
+            slow_client.configure_write_watch(&ServerTimeouts {
+                read_header: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                body_idle: Duration::from_millis(80),
+                grace: Duration::from_secs(1),
+                min_body_rate: Some(4096),
+            });
+            slow_client.start(&start, &|_| {}).await.unwrap();
+            let started = Instant::now();
+            let err = slow_client.data(&payload).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(crate::slow::is_slow_write_error(&err));
+            assert!(slow_client.was_aborted_slow());
+            assert!(started.elapsed() < Duration::from_secs(1));
         });
     }
 }

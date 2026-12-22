@@ -348,12 +348,11 @@ impl<S: Stream> Driver<S> {
                     else {
                         return;
                     };
-                    if matched.module.needs_headers() {
+                    if matched.module.needs_headers() || !resp.can_try_inline() {
                         return;
                     }
                     let mut scratch_guard = PooledModuleScratch::take();
-                    let scratch = &mut *scratch_guard;
-                    scratch.resp.reset();
+                    scratch_guard.resp.reset();
                     let mod_req = ModuleRequest {
                         method: req.method_bytes(),
                         path: req.path,
@@ -364,10 +363,58 @@ impl<S: Stream> Driver<S> {
                         port: info.port,
                         remote: info.peer,
                     };
-                    matched.module.handle(&mod_req, &mut scratch.resp);
+                    let handle_result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            matched.module.handle(&mod_req, &mut scratch_guard.resp);
+                        }));
+                    if let Err(payload) = handle_result {
+                        scratch_guard.discard();
+                        let msg = module::panic_payload_message(&*payload);
+                        caph_obs::trace::anomaly(
+                            caph_obs::trace::Blame::Ours,
+                            "module: handler panicked",
+                            &format!("h2 stream {} from {}: {msg}", req.stream_id, info.remote),
+                            None,
+                        );
+                        let err_body = b"500 Internal Server Error\n";
+                        let mut err_hdr = Vec::with_capacity(64);
+                        caph_http::hpack::encode_stateless_response_block(
+                            500,
+                            Some(b"text/plain; charset=utf-8"),
+                            Some(err_body.len()),
+                            std::iter::empty(),
+                            &mut err_hdr,
+                        );
+                        let sent = if alt_svc.is_empty() {
+                            resp.send_preencoded_inline(&[&err_hdr], err_body)
+                        } else {
+                            resp.send_preencoded_inline(&[&err_hdr, alt_svc], err_body)
+                        };
+                        if !sent {
+                            let body_arc =
+                                (!req.method.is_head()).then(|| Arc::<[u8]>::from(&err_body[..]));
+                            if alt_svc.is_empty() {
+                                resp.queue_preencoded(&[&err_hdr], body_arc);
+                            } else {
+                                resp.queue_preencoded(&[&err_hdr, alt_svc], body_arc);
+                            }
+                        }
+                        fast_handled = true;
+                        fast_direct_bytes =
+                            fast_direct_bytes.saturating_add(resp.direct_data_bytes());
+                        return;
+                    }
+                    let scratch = &mut *scratch_guard;
                     let status = module::sanitize_status(scratch.resp.status);
+                    // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
                     let no_content_status = matches!(status, 204 | 304);
-                    let content_length = (!no_content_status).then_some(scratch.resp.body.len());
+                    let suppress_body = no_content_status || status == 205;
+                    let body: &[u8] = if suppress_body {
+                        &[]
+                    } else {
+                        &scratch.resp.body
+                    };
+                    let content_length = (!no_content_status).then_some(body.len());
                     scratch.wire_headers.clear();
                     module::encode_h2_module_headers(
                         status,
@@ -376,21 +423,25 @@ impl<S: Stream> Driver<S> {
                         matched.site_headers,
                         &mut scratch.wire_headers,
                     );
-                    let body: &[u8] = if no_content_status {
-                        &[]
-                    } else {
-                        &scratch.resp.body
-                    };
                     let sent = if alt_svc.is_empty() {
                         resp.send_preencoded_inline(&[&scratch.wire_headers], body)
                     } else {
                         resp.send_preencoded_inline(&[&scratch.wire_headers, alt_svc], body)
                     };
-                    if sent {
-                        fast_handled = true;
-                        fast_direct_bytes =
-                            fast_direct_bytes.saturating_add(resp.direct_data_bytes());
+                    if !sent {
+                        // Never decline back to `Event::Request` after `Module::handle`
+                        // ran: queue the already-produced response directly (allocating
+                        // `Arc` only on this fallback) so `handle` executes at most once.
+                        let shared_body = (!req.method.is_head() && !body.is_empty())
+                            .then(|| Arc::<[u8]>::from(body));
+                        if alt_svc.is_empty() {
+                            resp.queue_preencoded(&[&scratch.wire_headers], shared_body);
+                        } else {
+                            resp.queue_preencoded(&[&scratch.wire_headers, alt_svc], shared_body);
+                        }
                     }
+                    fast_handled = true;
+                    fast_direct_bytes = fast_direct_bytes.saturating_add(resp.direct_data_bytes());
                 })
         } else {
             self.conn.recv(&self.input, now)

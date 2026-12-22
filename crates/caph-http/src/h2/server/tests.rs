@@ -2374,4 +2374,34 @@ fn connection_send_preencoded_inline_covers_bodies_windows_backpressure_and_rfc_
     }
     assert!(hit_high_water, "must hit OUTPUT_HIGH_WATER within 512 KiB");
     assert_eq!(bp.conn.active_streams(), 0);
+
+    // 9. Ready-queue parity: when another stream is already queued in `ready`,
+    // `send_preencoded_inline` declines (`Ok(None)`) for non-empty bodies so
+    // it never jumps ahead of queued streams.
+    let mut queued = Client::new();
+    queued.output();
+    queued.get(1);
+    queued.get(3);
+    queued.events();
+    assert!(queued.conn.send_preencoded_response(1, &[&hdr], false));
+    assert!(queued.conn.queue_data(1, vec![b'a'; 1024]));
+    assert!(queued.conn.queue_end(1, std::iter::empty()));
+    assert_eq!(
+        queued
+            .conn
+            .send_preencoded_inline(3, &[&hdr], b"jump", false),
+        Ok(None),
+        "must not bypass non-empty ready queue"
+    );
+    queued.conn.flush();
+    queued.conn.app_done(1);
+    assert_eq!(
+        queued
+            .conn
+            .send_preencoded_inline(3, &[&hdr], b"now-ok", false),
+        Ok(Some(6))
+    );
+    queued.conn.app_done(3);
+    queued.output();
+    assert_eq!(queued.conn.active_streams(), 0);
 }

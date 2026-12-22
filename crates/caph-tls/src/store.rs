@@ -8,9 +8,9 @@
 //! table they began with. A name in both layers uses its file certificate.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use rustls::{
@@ -87,19 +87,68 @@ impl Certs {
             self.default = Some(Arc::clone(d));
         }
     }
+
+    /// Returns a filtered copy keeping only exact or `*.suffix` entries whose
+    /// lowercase pattern appears in `allowed`. Never propagates `default`.
+    pub fn retain_names(&self, allowed: &HashSet<String>) -> Certs {
+        if allowed.is_empty() {
+            return Certs::default();
+        }
+        let mut out = Certs::default();
+        for (name, key) in &self.exact {
+            if allowed.contains(name) {
+                out.exact.insert(name.clone(), Arc::clone(key));
+            }
+        }
+        for (suffix, key) in &self.wildcard {
+            let pattern = format!("*{suffix}");
+            if allowed.contains(&pattern) {
+                out.wildcard.insert(suffix.clone(), Arc::clone(key));
+            }
+        }
+        out
+    }
 }
 
-#[derive(Debug, Default)]
+type ManagedObserver = Arc<dyn Fn() + Send + Sync>;
+
 pub struct CertStore {
     /// What handshakes read: `managed` overlaid with `files`.
     certs: RwLock<Arc<Certs>>,
     /// The two layers, locked only by writers.
     layers: Mutex<(Certs, Certs)>,
+    /// Optional callback invoked (outside `layers`) whenever `replace_managed`
+    /// publishes updated ACME certificates so per-port stores can sync.
+    managed_observer: OnceLock<ManagedObserver>,
+}
+
+impl std::fmt::Debug for CertStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertStore")
+            .field("certs", &self.certs)
+            .finish()
+    }
+}
+
+impl Default for CertStore {
+    fn default() -> Self {
+        Self {
+            certs: RwLock::default(),
+            layers: Mutex::default(),
+            managed_observer: OnceLock::new(),
+        }
+    }
 }
 
 impl CertStore {
     pub fn new() -> CertStore {
         CertStore::default()
+    }
+
+    /// Registers a single observer called after each [`Self::replace_managed`]
+    /// publication (outside the internal layer lock).
+    pub fn set_managed_observer(&self, observer: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.managed_observer.set(observer);
     }
 
     /// Replaces the certificates loaded from `tls` files.
@@ -111,9 +160,23 @@ impl CertStore {
 
     /// Replaces the managed (ACME) certificates.
     pub fn replace_managed(&self, managed: Certs) {
-        let mut layers = self.layers.lock().unwrap_or_else(|p| p.into_inner());
-        layers.1 = managed;
-        self.publish(&layers);
+        {
+            let mut layers = self.layers.lock().unwrap_or_else(|p| p.into_inner());
+            layers.1 = managed;
+            self.publish(&layers);
+        }
+        if let Some(observer) = self.managed_observer.get() {
+            observer();
+        }
+    }
+
+    /// Clones the current managed (ACME) certificate layer.
+    pub fn managed_snapshot(&self) -> Certs {
+        self.layers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .1
+            .clone()
     }
 
     fn publish(&self, (files, managed): &(Certs, Certs)) {
@@ -133,6 +196,17 @@ impl CertStore {
             .unwrap_or_else(|p| p.into_inner())
             .get(name)
             .cloned()
+    }
+
+    /// Returns the end-entity (leaf) DER bytes of the certificate that serves
+    /// `sni` (`Some(name)`) or the no-SNI fallback (`None`), if any.
+    pub fn leaf_der(&self, sni: Option<&str>) -> Option<Arc<[u8]>> {
+        let served = self.served();
+        let key = match sni {
+            Some(name) => served.get(name),
+            None => served.default_cert(),
+        }?;
+        key.cert.first().map(|c| Arc::<[u8]>::from(c.as_ref()))
     }
 }
 
@@ -404,5 +478,54 @@ mod tests {
             store.served().default_cert().unwrap(),
             &file_default
         ));
+    }
+
+    #[test]
+    fn retain_names_leaf_der_and_managed_observer_work_cleanly() {
+        use std::{
+            collections::HashSet,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let a = make_cert(&["a.test"]);
+        let b = make_cert(&["b.test"]);
+        let wild = make_cert(&["*.wild.test"]);
+
+        let mut all = Certs::default();
+        all.insert("a.test", Arc::clone(&a));
+        all.insert("b.test", Arc::clone(&b));
+        all.insert("*.wild.test", Arc::clone(&wild));
+        all.set_default(Arc::clone(&a));
+
+        let allowed: HashSet<String> = ["a.test".to_owned(), "*.wild.test".to_owned()].into();
+        let filtered = all.retain_names(&allowed);
+        assert!(filtered.get("a.test").is_some());
+        assert!(filtered.get("sub.wild.test").is_some());
+        assert!(filtered.get("b.test").is_none());
+        assert!(
+            filtered.default_cert().is_none(),
+            "retain_names must never propagate default"
+        );
+
+        let store = CertStore::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        store.set_managed_observer(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+        }));
+        store.replace_managed(filtered);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.leaf_der(Some("a.test")).as_deref(),
+            Some(a.cert[0].as_ref())
+        );
+        assert_eq!(store.leaf_der(None), None);
+        assert!(store.managed_snapshot().get("a.test").is_some());
+        assert!(store.managed_snapshot().get("b.test").is_none());
+
+        let mut files = Certs::default();
+        files.set_default(Arc::clone(&b));
+        store.replace_files(files);
+        assert_eq!(store.leaf_der(None).as_deref(), Some(b.cert[0].as_ref()));
     }
 }

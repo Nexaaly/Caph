@@ -447,12 +447,15 @@ async fn handshake_then_serve(
     match race(&mut accept_fut, &mut timer).await {
         Either::Left(Ok(tls)) => {
             let sni = tls.server_name().map(str::to_owned);
+            let leaf_cert_der = shared.certs_for_port(port).leaf_der(sni.as_deref());
             // RFC 9113 section 3.2: HTTP/2 over TLS is chosen by ALPN "h2".
             // Box each post-handshake protocol driver so TLS HTTP/1.1 tasks do
             // not reserve space for the HTTP/2 driver and `accept_on` avoids
             // copying a combined ~11.7 KiB future on stack per accept.
             if tls.alpn_protocol() == Some(b"h2") {
-                let mut info = ConnInfo::new(peer, port, true, sni).with_local_port(local_port);
+                let mut info = ConnInfo::new(peer, port, true, sni)
+                    .with_local_port(local_port)
+                    .with_leaf_cert_der(leaf_cert_der);
                 info.alt_svc = shared.alt_svc(port);
                 Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
             } else {
@@ -464,6 +467,7 @@ async fn handshake_then_serve(
                     local_port,
                     true,
                     sni,
+                    leaf_cert_der,
                     conn,
                     SHUTDOWN_TIMEOUT,
                 ))
@@ -535,6 +539,9 @@ async fn serve_connection_guarded<S: Stream>(
         .as_tcp()
         .and_then(|t| t.local_addr().ok())
         .map_or(port, |a| a.port());
+    let leaf_cert_der = tls
+        .then(|| shared.certs_for_port(port).leaf_der(sni.as_deref()))
+        .flatten();
     serve_connection_with_shutdown(
         shared,
         stream,
@@ -543,6 +550,7 @@ async fn serve_connection_guarded<S: Stream>(
         local_port,
         tls,
         sni,
+        leaf_cert_der,
         conn,
         SHUTDOWN_TIMEOUT,
     )
@@ -558,10 +566,13 @@ async fn serve_connection_with_shutdown<S: Stream>(
     local_port: u16,
     tls: bool,
     sni: Option<String>,
+    leaf_cert_der: Option<Arc<[u8]>>,
     _conn: ConnGuard,
     shutdown_limit: Duration,
 ) {
-    let mut info = ConnInfo::new(peer, port, tls, sni).with_local_port(local_port);
+    let mut info = ConnInfo::new(peer, port, tls, sni)
+        .with_local_port(local_port)
+        .with_leaf_cert_der(leaf_cert_der);
     if tls {
         info.alt_svc = shared.alt_svc(port);
     }
@@ -1051,20 +1062,41 @@ fn prepare_request<D: Downstream>(
         return Err(EarlyResponse::Error(421, keep_alive));
     };
     // RFC 9110 section 7.4: a TLS connection may only carry requests its
-    // certificate covers. Answer 421 when Host would need a different one;
-    // hosts sharing the certificate may share the connection (HTTP/2 coalescing).
-    // When `sni` is `None` (no-SNI connection accepted via `fallback: true`),
-    // route cleanly by the `Host` header (or `listener.hosts.any`).
-    if let Some(sni) = client.info().sni.as_deref()
-        && !sni.eq_ignore_ascii_case(&host)
-    {
-        let certs = shared.certs_for_port(client.info().port);
-        let same_certificate = match (certs.lookup(sni), certs.lookup(&host)) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
-            _ => false,
-        };
-        if !same_certificate {
-            return Err(EarlyResponse::Error(421, false));
+    // negotiated certificate covers. Enforce this for BOTH SNI and no-SNI
+    // fallback connections by comparing leaf certificate DER bytes against the
+    // requested `Host`'s certificate on this port (which also allows coalescing
+    // across sites sharing the same PEM file without false 421s).
+    if client.info().tls {
+        let sni_matches = client
+            .info()
+            .sni
+            .as_deref()
+            .is_some_and(|sni| sni.eq_ignore_ascii_case(&host));
+        if !sni_matches {
+            let certs = shared.certs_for_port(client.info().port);
+            let host_cert = certs.lookup(&host);
+            let host_leaf = host_cert
+                .as_ref()
+                .and_then(|k| k.cert.first())
+                .map(|c| c.as_ref());
+            let fallback_conn_cert;
+            let conn_leaf: Option<&[u8]> = match client.info().leaf_cert_der.as_deref() {
+                Some(der) => Some(der),
+                None => {
+                    fallback_conn_cert = match client.info().sni.as_deref() {
+                        Some(sni) => certs.lookup(sni),
+                        None => certs.served().default_cert().cloned(),
+                    };
+                    fallback_conn_cert
+                        .as_ref()
+                        .and_then(|k| k.cert.first())
+                        .map(|c| c.as_ref())
+                }
+            };
+            let same_certificate = matches!((conn_leaf, host_leaf), (Some(a), Some(b)) if a == b);
+            if !same_certificate {
+                return Err(EarlyResponse::Error(421, false));
+            }
         }
     }
     let req = RequestBuf::from_request(raw_host, &host, &client.info().remote, &target);
@@ -1116,12 +1148,18 @@ pub(crate) fn try_fast_static(
     }
     let host = host_without_port(raw_host);
     let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
-    if let Some(sni) = info.sni.as_deref()
-        && !sni.eq_ignore_ascii_case(&host)
-    {
-        // Bail to slow path on SNI mismatch (including coalesced SAN certs)
-        // so `shared.certs` lock stays off the hot path.
-        return None;
+    if info.tls {
+        let Some(sni) = info.sni.as_deref() else {
+            // Bail to slow path on no-SNI fallback connections so
+            // `prepare_request` enforces RFC 9110 section 7.4 against the
+            // negotiated leaf certificate.
+            return None;
+        };
+        if !sni.eq_ignore_ascii_case(&host) {
+            // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+            // so `shared.certs` lock stays off the hot path.
+            return None;
+        }
     }
 
     let site = &config.sites[site_index];
@@ -1297,12 +1335,18 @@ pub(crate) fn try_fast_module<'r>(
     }
     let host = host_without_port(raw_host);
     let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
-    if let Some(sni) = info.sni.as_deref()
-        && !sni.eq_ignore_ascii_case(&host)
-    {
-        // Bail to slow path on SNI mismatch (including coalesced SAN certs)
-        // so the cert store lock stays off the hot path.
-        return None;
+    if info.tls {
+        let Some(sni) = info.sni.as_deref() else {
+            // Bail to slow path on no-SNI fallback connections so
+            // `prepare_request` enforces RFC 9110 section 7.4 against the
+            // negotiated leaf certificate.
+            return None;
+        };
+        if !sni.eq_ignore_ascii_case(&host) {
+            // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+            // so the cert store lock stays off the hot path.
+            return None;
+        }
     }
     let site = &config.sites[site_index];
     if !site.rate_limits.is_empty()
@@ -1449,18 +1493,21 @@ async fn read_module_body<D: Downstream>(
     }
 }
 
-/// Formats a complete HTTP/1.1 module response (head + optional body) into
-/// `out` with zero heap allocation when `out` has capacity.
-fn format_h1_module_response(
+/// Formats ONLY the HTTP/1.1 module response head into `out` with zero heap
+/// allocation when `out` has capacity so the body can be sent vectored without
+/// copying it into `out`.
+#[allow(clippy::too_many_arguments)]
+fn format_h1_module_head(
     out: &mut Vec<u8>,
+    status: u16,
     resp: &ModuleResponse,
+    body_len: usize,
+    no_content_status: bool,
     site_headers: &[caph_config::HeaderOp],
     alt_svc_h1: &[u8],
-    head_only: bool,
     keep_alive: bool,
 ) {
     out.clear();
-    let status = module::sanitize_status(resp.status);
     if status == 200 {
         out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
     } else {
@@ -1469,8 +1516,8 @@ fn format_h1_module_response(
     let date_line = caph_codec::time::http_date_header_line();
     out.extend_from_slice(&date_line);
 
-    let content_type = module::valid_content_type(resp.content_type)
-        .map(|ct| (&b"Content-Type"[..], crate::headers::trim_ows(ct)));
+    let content_type =
+        module::valid_content_type(resp.content_type).map(|ct| (&b"Content-Type"[..], ct));
     let extra = resp
         .extra_headers
         .iter()
@@ -1488,19 +1535,17 @@ fn format_h1_module_response(
     if !keep_alive {
         out.extend_from_slice(b"Connection: close\r\n");
     }
-    // RFC 9110 section 8.6: 204 and 304 must never carry Content-Length or a body.
-    let no_content_status = matches!(status, 204 | 304);
+    // RFC 9110 section 8.6: 204 and 304 must never carry Content-Length.
+    // RFC 9110 section 15.3.6: 205 emits Content-Length: 0 (`body_len == 0`).
     if !no_content_status {
-        caph_http::h1::write::content_length(out, resp.body.len() as u64);
+        caph_http::h1::write::content_length(out, body_len as u64);
     }
     caph_http::h1::write::end_head(out);
-    if !head_only && !no_content_status && !resp.body.is_empty() {
-        out.extend_from_slice(&resp.body);
-    }
 }
 
 /// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
-/// worker-local scratch buffers and flushes the response in one write.
+/// worker-local scratch buffers and writes head + body vectored with per-chunk
+/// slow-read timeouts.
 async fn serve_h1_fast_module<S: Stream>(
     client: &mut Client<S>,
     matched: H1FastModuleMatch<'_>,
@@ -1563,16 +1608,40 @@ async fn serve_h1_fast_module<S: Stream>(
         remote: client.info.peer,
     };
     matched.module.handle(&req, &mut scratch.resp);
-    format_h1_module_response(
+    // Release request body bytes right after `Module::handle` so uploads are
+    // not held across a potentially slow response write.
+    scratch.req_body.clear();
+    if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
+        scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
+    }
+
+    let status = module::sanitize_status(scratch.resp.status);
+    let no_content_status = matches!(status, 204 | 304);
+    let suppress_body = no_content_status || status == 205;
+    let body: &[u8] = if suppress_body {
+        &[]
+    } else {
+        &scratch.resp.body
+    };
+    format_h1_module_head(
         &mut scratch.wire,
+        status,
         &scratch.resp,
+        body.len(),
+        no_content_status,
         matched.site_headers,
         alt_svc_h1,
-        matched.head_only,
         matched.keep_alive,
     );
     client
-        .send_fast_wire(&scratch.wire, matched.keep_alive, timeouts.body_idle)
+        .send_static_head_and_body(
+            &[&scratch.wire],
+            body,
+            matched.head_only || suppress_body,
+            matched.keep_alive,
+            timeouts.body_idle,
+            files::h1_static_chunk_size(body.len()),
+        )
         .await?;
     Ok(matched.keep_alive)
 }
@@ -1639,10 +1708,13 @@ async fn serve_module_slow<D: Downstream>(
         remote: client.info().peer,
     };
     module.handle(&mod_req, &mut scratch.resp);
+    scratch.req_body.clear();
+    if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
+        scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
+    }
 
     let status = module::sanitize_status(scratch.resp.status);
-    let content_type =
-        module::valid_content_type(scratch.resp.content_type).map(crate::headers::trim_ows);
+    let content_type = module::valid_content_type(scratch.resp.content_type);
     let extra_headers: Vec<(&[u8], &[u8])> = scratch
         .resp
         .extra_headers
@@ -2314,6 +2386,7 @@ mod tests {
                 8080,
                 true,
                 None,
+                None,
                 ConnGuard::new(Arc::clone(&shared)),
                 bound,
             )
@@ -2336,6 +2409,7 @@ mod tests {
                 8080,
                 8080,
                 true,
+                None,
                 None,
                 ConnGuard::new(Arc::clone(&shared)),
                 bound,

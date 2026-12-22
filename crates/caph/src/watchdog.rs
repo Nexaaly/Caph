@@ -9,6 +9,7 @@
 //! replaced.
 
 use std::{
+    collections::HashSet,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
@@ -46,7 +47,7 @@ pub async fn run(shared: Arc<Shared>, beat: Heartbeat) {
         }
         if last_cert_check.is_none_or(|t| t.elapsed() >= CERT_CHECK_EVERY) {
             last_cert_check = Some(Instant::now());
-            for risk in at_risk(&shared.certs, SystemTime::now()) {
+            for risk in at_risk_all(&shared, SystemTime::now()) {
                 anomaly(
                     Blame::Ours,
                     &format!("certificate at risk: {}", risk.name),
@@ -74,24 +75,58 @@ pub struct AtRisk {
     pub expires: SystemTime,
 }
 
-/// Served certificates with less than a sixth of their lifetime (or a day)
-/// left, sorted by name.
+/// Served certificates across one [`CertStore`] with less than a sixth of
+/// their lifetime (or a day) left, sorted by name.
+#[cfg(test)]
 pub fn at_risk(certs: &CertStore, now: SystemTime) -> Vec<AtRisk> {
+    let mut risks = Vec::new();
+    let mut seen = HashSet::new();
+    collect_at_risk(certs, now, &mut seen, &mut risks);
+    risks.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.expires.cmp(&b.expires)));
+    risks
+}
+
+/// Served certificates across every per-port [`CertStore`] and `shared.certs`
+/// (deduplicated by `(name, leaf DER)`) with less than a sixth of their
+/// lifetime or a day left, sorted by name and expiry.
+pub fn at_risk_all(shared: &Shared, now: SystemTime) -> Vec<AtRisk> {
+    let mut risks = Vec::new();
+    let mut seen = HashSet::new();
+    for (_port, store) in shared.all_cert_stores() {
+        collect_at_risk(&store, now, &mut seen, &mut risks);
+    }
+    risks.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.expires.cmp(&b.expires)));
+    risks
+}
+
+fn collect_at_risk(
+    certs: &CertStore,
+    now: SystemTime,
+    seen: &mut HashSet<(String, Vec<u8>)>,
+    out: &mut Vec<AtRisk>,
+) {
     let served = certs.served();
-    let mut risks: Vec<AtRisk> = served
-        .entries()
-        .filter_map(|(name, key)| {
-            let info = x509::parse(key.cert.first()?).ok()?;
-            let lifetime = info.not_after.duration_since(info.not_before).ok()?;
-            let left = info.not_after.duration_since(now).unwrap_or_default();
-            (left < lifetime.mul_f64(AT_RISK_FRACTION) || left < AT_RISK_ALWAYS).then_some(AtRisk {
+    for (name, key) in served.entries() {
+        let Some(leaf) = key.cert.first() else {
+            continue;
+        };
+        if !seen.insert((name.clone(), leaf.as_ref().to_vec())) {
+            continue;
+        }
+        let Ok(info) = x509::parse(leaf) else {
+            continue;
+        };
+        let Ok(lifetime) = info.not_after.duration_since(info.not_before) else {
+            continue;
+        };
+        let left = info.not_after.duration_since(now).unwrap_or_default();
+        if left < lifetime.mul_f64(AT_RISK_FRACTION) || left < AT_RISK_ALWAYS {
+            out.push(AtRisk {
                 name,
                 expires: info.not_after,
-            })
-        })
-        .collect();
-    risks.sort_by(|a, b| a.name.cmp(&b.name));
-    risks
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -142,6 +177,56 @@ mod tests {
         assert!(
             !names(now + Duration::from_secs(60 * 86_400)).contains(&"*.fresh.test".to_owned())
         );
+    }
+
+    #[test]
+    fn at_risk_all_checks_distinct_per_port_certs_for_same_hostname_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("caph-watchdog-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_pair = |prefix: &str, valid: Duration| {
+            let issued = selfsigned::generate(&["same.test"], valid, &[]).unwrap();
+            let cert = dir.join(format!("{prefix}.pem"));
+            let key = dir.join(format!("{prefix}.key"));
+            std::fs::write(
+                &cert,
+                caph_codec::base64::pem("CERTIFICATE", &issued.cert_der),
+            )
+            .unwrap();
+            std::fs::write(
+                &key,
+                caph_codec::base64::pem("PRIVATE KEY", &issued.key_pkcs8),
+            )
+            .unwrap();
+            (cert, key)
+        };
+        let (expiring_cert, expiring_key) = write_pair("expiring", Duration::from_secs(3600));
+        let (fresh_cert, fresh_key) = write_pair("fresh", Duration::from_secs(90 * 86_400));
+
+        // Port 8443 has the expiring cert and Port 8444 has the fresh cert for the SAME hostname.
+        // Even if `shared.certs` overwrote `same.test` with the fresh cert, `at_risk_all` MUST
+        // still find and report the expiring cert on Port 8443 without duplicating identical entries.
+        let src = format!(
+            "https://same.test:8443 {{\n  tls {} {}\n  respond \"a\"\n}}\n\
+             https://same.test:8444 {{\n  tls {} {}\n  respond \"b\"\n}}\n",
+            expiring_cert.display(),
+            expiring_key.display(),
+            fresh_cert.display(),
+            fresh_key.display(),
+        );
+        let config = caph_config::load_str("Caphfile", &src, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+
+        let risks = at_risk_all(&shared, SystemTime::now());
+        assert_eq!(
+            risks.len(),
+            1,
+            "expiring cert on port 8443 must be detected once even when port 8444 shares the hostname with a fresh cert"
+        );
+        assert_eq!(risks[0].name, "same.test");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn global_registry_lock() -> std::sync::MutexGuard<'static, ()> {

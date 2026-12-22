@@ -117,10 +117,15 @@ fn client_tls_config(certs_der: &[&[u8]], alpn: &[&[u8]], enable_sni: bool) -> A
 // Test Modules
 // ---------------------------------------------------------------------------
 
-/// `GET/HEAD /baseline2?a=13&b=42` -> JSON `{"sum":55}` (no headers needed, no body).
+/// `GET/HEAD /baseline2?a=13&b=42` -> JSON `{"sum":55}` (explicitly opts out of
+/// request headers to hit inline H2/H3 fast paths).
 struct SumModule;
 
 impl Module for SumModule {
+    fn needs_headers(&self) -> bool {
+        false
+    }
+
     fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
         let mut a: i64 = 0;
         let mut b: i64 = 0;
@@ -172,14 +177,11 @@ impl Module for SpecBodyModule {
     }
 }
 
-/// `GET /spec/headers`: inspects request headers (`needs_headers() == true`).
+/// `GET /spec/headers`: inspects request headers using the default
+/// `Module::needs_headers() == true` (no explicit override needed!).
 struct HeaderEchoModule;
 
 impl Module for HeaderEchoModule {
-    fn needs_headers(&self) -> bool {
-        true
-    }
-
     fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
         resp.set_status(200);
         resp.set_content_type(b"text/plain");
@@ -193,10 +195,15 @@ impl Module for HeaderEchoModule {
     }
 }
 
-/// Attempts unsafe/framing headers so tests verify Caph strips them on every wire protocol.
+/// Attempts unsafe/framing/duplicate single-value headers so tests verify Caph
+/// strips them on every wire protocol (explicitly opts into inline fast paths).
 struct UntrustedHeaderModule;
 
 impl Module for UntrustedHeaderModule {
+    fn needs_headers(&self) -> bool {
+        false
+    }
+
     fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
         resp.set_status(200);
         resp.set_content_type(b"text/plain");
@@ -208,6 +215,8 @@ impl Module for UntrustedHeaderModule {
         resp.push_header(b"Content-Length", b"99999");
         resp.push_header(b"Transfer-Encoding", b"chunked");
         resp.push_header(b"Connection", b"keep-alive");
+        resp.push_header(b"Date", b"Wed, 01 Jan 2020 00:00:00 GMT");
+        resp.push_header(b"Content-Type", b"text/evil");
         resp.set_body(b"clean");
     }
 }
@@ -289,6 +298,16 @@ struct H2Client {
 
 impl H2Client {
     async fn connect(addr: SocketAddr, cfg: Arc<ClientConfig>, sni: &str) -> Self {
+        Self::connect_with_window(addr, cfg, sni, 1 << 20, Some(8 << 20)).await
+    }
+
+    async fn connect_with_window(
+        addr: SocketAddr,
+        cfg: Arc<ClientConfig>,
+        sni: &str,
+        initial_window: u32,
+        conn_window_inc: Option<u32>,
+    ) -> Self {
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut tls =
             caph_tls::stream::connect(tcp, cfg, ServerName::try_from(sni.to_owned()).unwrap())
@@ -300,10 +319,12 @@ impl H2Client {
             &mut init,
             &[
                 (setting::MAX_CONCURRENT_STREAMS, 256),
-                (setting::INITIAL_WINDOW_SIZE, 1 << 20),
+                (setting::INITIAL_WINDOW_SIZE, initial_window),
             ],
         );
-        frame::window_update(&mut init, 0, 8 << 20);
+        if let Some(inc) = conn_window_inc {
+            frame::window_update(&mut init, 0, inc);
+        }
         write_all(&mut tls, &init).await.unwrap();
         flush(&mut tls).await.unwrap();
         Self {
@@ -314,6 +335,13 @@ impl H2Client {
             next_stream: 1,
             responses: BTreeMap::new(),
         }
+    }
+
+    async fn send_window_update(&mut self, stream: u32, inc: u32) {
+        let mut wire = Vec::new();
+        frame::window_update(&mut wire, stream, inc);
+        write_all(&mut self.tls, &wire).await.unwrap();
+        flush(&mut self.tls).await.unwrap();
     }
 
     fn next_id(&mut self) -> u32 {
@@ -462,12 +490,22 @@ struct UdpH3Client {
     stream_offsets: HashMap<u64, u64>,
     queued: VecDeque<(u64, u64, Vec<u8>, bool)>,
     recv_streams: HashMap<u64, (Reassembly, Option<u64>, Vec<u8>, bool)>,
+    resets: HashMap<u64, u64>,
     next_bidi: u64,
     closed: Option<u64>,
 }
 
 impl UdpH3Client {
     async fn connect(server: SocketAddr, cfg: Arc<ClientConfig>, sni: &str) -> Self {
+        Self::connect_with_settings(server, cfg, sni, &[]).await
+    }
+
+    async fn connect_with_settings(
+        server: SocketAddr,
+        cfg: Arc<ClientConfig>,
+        sni: &str,
+        settings: &[(u64, u64)],
+    ) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let scid = cid::generate();
         let dcid = ConnectionId::new(&cid::random::<12>()).unwrap();
@@ -511,6 +549,7 @@ impl UdpH3Client {
             stream_offsets: HashMap::new(),
             queued: VecDeque::new(),
             recv_streams: HashMap::new(),
+            resets: HashMap::new(),
             next_bidi: 0,
             closed: None,
         };
@@ -524,9 +563,9 @@ impl UdpH3Client {
             "QUIC handshake failed (closed={:?})",
             client.closed
         );
-        // Open client H3 control stream (uni stream 2) with empty SETTINGS.
+        // Open client H3 control stream (uni stream 2) with SETTINGS.
         let mut ctrl = vec![0x00]; // control stream type
-        caph_http::h3::frame::write_settings(&mut ctrl, &[]);
+        caph_http::h3::frame::write_settings(&mut ctrl, settings);
         client.queue_stream(2, &ctrl, false);
         client.flush_tx().await;
         client
@@ -757,6 +796,9 @@ impl UdpH3Client {
                             entry.3 = true;
                         }
                     }
+                    QFrame::ResetStream { id, error, .. } => {
+                        self.resets.insert(id, error);
+                    }
                     QFrame::ConnectionClose { error, .. } if self.closed.is_none() => {
                         self.closed = Some(error);
                     }
@@ -770,10 +812,39 @@ impl UdpH3Client {
         self.flush_tx().await;
         let mut buf = vec![0u8; 4096];
         if let Ok(Ok((n, _))) = tokio::time::timeout(wait, self.socket.recv_from(&mut buf)).await {
-            buf.truncate(n);
-            self.receive(buf);
+            self.receive(buf[..n].to_vec());
+            for _ in 0..16 {
+                match self.socket.try_recv_from(&mut buf) {
+                    Ok((n, _)) => self.receive(buf[..n].to_vec()),
+                    Err(_) => break,
+                }
+            }
             self.flush_tx().await;
         }
+    }
+
+    async fn request_expect_reset(&mut self, method: &str, authority: &str, path: &str) -> u64 {
+        let sid = self.next_bidi;
+        self.next_bidi += 4;
+        let fields: Vec<(&[u8], &[u8])> = vec![
+            (b":method", method.as_bytes()),
+            (b":scheme", b"https"),
+            (b":authority", authority.as_bytes()),
+            (b":path", path.as_bytes()),
+        ];
+        let mut encoded_headers = Vec::new();
+        qpack::encode(fields, &mut encoded_headers);
+        let mut wire = Vec::new();
+        caph_http::h3::frame::write_headers(&mut wire, &encoded_headers);
+        self.queue_stream(sid, &wire, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.pump_once(Duration::from_millis(10)).await;
+            if let Some(code) = self.resets.remove(&sid) {
+                return code;
+            }
+        }
+        panic!("expected RESET_STREAM on H3 stream {sid}, none received");
     }
 
     async fn request(
@@ -987,6 +1058,23 @@ fn h1_module_fast_path_query_bodies_head_options_headers_413_close_and_security(
         assert_eq!(head.header(b"x-injected"), None);
         assert_eq!(head.header(b"x-lf"), None);
         assert_eq!(head.header(b"x-nul"), None);
+        assert_eq!(head.header(b"content-type"), Some(&b"text/plain"[..]));
+        assert_eq!(
+            raw.windows(14)
+                .filter(|w| w.eq_ignore_ascii_case(b"\r\ncontent-type"))
+                .count(),
+            1,
+            "duplicate Content-Type leaked: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        assert_eq!(
+            raw.windows(7)
+                .filter(|w| w.eq_ignore_ascii_case(b"\r\ndate:"))
+                .count(),
+            1,
+            "duplicate Date leaked: {}",
+            String::from_utf8_lossy(&raw)
+        );
         assert_eq!(head.content_length(), Some(5));
         assert!(
             !String::from_utf8_lossy(&raw).contains("X-Injected"),
@@ -1244,6 +1332,20 @@ fn h2_module_inline_fast_path_100_streams_bodyful_post_and_headers() {
         assert!(!map.contains_key("x-injected"));
         assert!(!map.contains_key("connection"));
         assert_eq!(map.get("content-length").map(String::as_str), Some("5"));
+        assert_eq!(
+            hdrs.iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(b"date"))
+                .count(),
+            1,
+            "Date header must not be duplicated on H2"
+        );
+        assert_eq!(
+            hdrs.iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(b"content-type"))
+                .count(),
+            1,
+            "Content-Type header must not be duplicated on H2"
+        );
         assert_eq!(body, b"clean");
 
         // 7. Oversize POST /spec over H2 returns 413 while keeping the H2 connection alive.
@@ -1797,4 +1899,730 @@ fn unregistered_module_name_fails_load_and_reload_without_disrupting_live_config
     );
     assert_eq!(shared.generation(), 1);
     assert!(shared.current().module(0, 0).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// 8. H2 inline panic isolation + tight flow-control window executes handle ONCE
+// ---------------------------------------------------------------------------
+
+struct PanicInlineModule;
+
+impl Module for PanicInlineModule {
+    fn needs_headers(&self) -> bool {
+        false
+    }
+
+    fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+        resp.set_status(200);
+        resp.set_content_type(b"text/plain");
+        resp.push_header(b"X-Tainted", b"must-never-leak");
+        resp.set_body(b"TAINTED_SCRATCH_BYTES");
+        panic!("boom-inline-module");
+    }
+}
+
+struct CountedBodyModule {
+    calls: Arc<AtomicUsize>,
+    payload: Vec<u8>,
+}
+
+impl Module for CountedBodyModule {
+    fn needs_headers(&self) -> bool {
+        false
+    }
+
+    fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        resp.set_status(200);
+        resp.set_content_type(b"application/octet-stream");
+        resp.push_header(b"X-Counted", b"yes");
+        resp.set_body(&self.payload);
+    }
+}
+
+#[test]
+fn h2_inline_panic_isolation_and_tight_window_executes_module_once() {
+    block_on(async {
+        let dir = TempDir::new("h2-review-fixes");
+        let (cert_path, key_path, cert_der) = write_cert_pair(&dir, "h2", &["localhost"]);
+        let port = free_port();
+        let cfg_str = format!(
+            "{{\n  accessLog off\n}}\n\
+             https://localhost:{port} {{\n\
+               tls {} {}\n\
+               module /panic panic_mod\n\
+               module /counted counted_4k\n\
+               module /baseline2 sum\n\
+             }}\n",
+            cert_path.display(),
+            key_path.display()
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let payload: Vec<u8> = (0..4096usize).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut reg = ModuleRegistry::new();
+        reg.register("panic_mod", Arc::new(PanicInlineModule));
+        reg.register(
+            "counted_4k",
+            Arc::new(CountedBodyModule {
+                calls: Arc::clone(&calls),
+                payload: payload.clone(),
+            }),
+        );
+        reg.register("sum", Arc::new(SumModule));
+
+        let config = caph_config::load_str("Caphfile", &cfg_str, &|_| None).unwrap();
+        let shared = Shared::new_with_modules(config, reg).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            listener,
+            port,
+            true,
+            stop_rx,
+        ));
+
+        let client_cfg = client_tls_config(&[&cert_der], &[b"h2"], true);
+        let auth = format!("localhost:{port}");
+
+        // Part A: Inline panicking module isolates to stream 1 (returns 500),
+        // drops tainted scratch, records Blame::Ours anomaly, and leaves the H2
+        // connection healthy for subsequent streams.
+        let mut client = H2Client::connect(addr, Arc::clone(&client_cfg), "localhost").await;
+        let sid_panic = client.send_request("GET", &auth, "/panic", &[], None).await;
+        let (hdrs_panic, _) = client.recv_stream(sid_panic).await;
+        let map_panic = h2_header_map(&hdrs_panic);
+        assert_eq!(map_panic.get(":status").map(String::as_str), Some("500"));
+        assert!(!map_panic.contains_key("x-tainted"));
+
+        assert!(
+            caph_obs::trace::anomalies()
+                .iter()
+                .any(|a| a.signature == "module: handler panicked"),
+            "panicking inline H2 module must record Blame::Ours anomaly"
+        );
+
+        let sid_ok = client
+            .send_request("GET", &auth, "/baseline2?a=10&b=25", &[], None)
+            .await;
+        let (hdrs_ok, body_ok) = client.recv_stream(sid_ok).await;
+        let map_ok = h2_header_map(&hdrs_ok);
+        assert_eq!(map_ok.get(":status").map(String::as_str), Some("200"));
+        assert!(!map_ok.contains_key("x-tainted"));
+        assert_eq!(body_ok, br#"{"sum":35}"#);
+
+        // Part B: Tight peer INITIAL_WINDOW_SIZE (16 bytes vs 4096-byte response)
+        // forces `send_preencoded_inline` to decline into `queue_preencoded`,
+        // delivering the complete body while executing `Module::handle` EXACTLY ONCE!
+        let mut tight =
+            H2Client::connect_with_window(addr, Arc::clone(&client_cfg), "localhost", 16, None)
+                .await;
+        let sid_counted = tight
+            .send_request("GET", &auth, "/counted", &[], None)
+            .await;
+
+        // Pump frames while feeding small WINDOW_UPDATE increments until END_STREAM.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut received_headers = None;
+        let mut received_body = Vec::new();
+        let mut done = false;
+        while !done {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!left.is_zero(), "timed out draining tight-window H2 stream");
+            let n = tokio::time::timeout(left, read_buf(&mut tight.tls, &mut tight.rx))
+                .await
+                .expect("tight H2 read timeout")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF on tight-window H2 stream");
+            while tight.rx.len() >= frame::HEADER_LEN {
+                let hdr =
+                    frame::FrameHeader::parse(tight.rx[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                if end > tight.rx.len() {
+                    break;
+                }
+                let frame_payload = tight.rx[frame::HEADER_LEN..end].to_vec();
+                tight.rx.drain(..end);
+                match hdr.kind {
+                    frame::SETTINGS if !hdr.has(frame::ACK) => {
+                        let mut ack = Vec::new();
+                        frame::settings_ack(&mut ack);
+                        write_all(&mut tight.tls, &ack).await.unwrap();
+                        flush(&mut tight.tls).await.unwrap();
+                    }
+                    frame::HEADERS if hdr.stream == sid_counted => {
+                        let mut list = FieldList::default();
+                        tight
+                            .dec
+                            .decode(&frame_payload, 64 * 1024, &mut list)
+                            .unwrap();
+                        received_headers = Some(
+                            list.iter()
+                                .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                                .collect::<Vec<_>>(),
+                        );
+                        if hdr.has(frame::END_STREAM) {
+                            done = true;
+                        }
+                    }
+                    frame::DATA if hdr.stream == sid_counted => {
+                        let chunk_len = frame_payload.len() as u32;
+                        received_body.extend_from_slice(&frame_payload);
+                        if hdr.has(frame::END_STREAM) {
+                            done = true;
+                        } else if chunk_len > 0 {
+                            tight.send_window_update(0, 512).await;
+                            tight.send_window_update(sid_counted, 512).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let hdr_map = h2_header_map(&received_headers.expect("headers"));
+        assert_eq!(hdr_map.get(":status").map(String::as_str), Some("200"));
+        assert_eq!(hdr_map.get("x-counted").map(String::as_str), Some("yes"));
+        assert_eq!(received_body, payload);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "Module::handle must execute EXACTLY ONCE under tight H2 flow-control window"
+        );
+
+        let _ = stop_tx.send(true);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 9. H3 inline panic isolation + large response (> SEND_BUFFER) once + field limit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn h3_inline_panic_isolation_large_body_once_and_field_section_limit() {
+    block_on(async {
+        let dir = TempDir::new("h3-review-fixes");
+        let (cert_path, key_path, cert_der) = write_cert_pair(&dir, "h3", &["localhost"]);
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp.local_addr().unwrap();
+        let port = udp_addr.port();
+
+        let cfg_str = format!(
+            "{{\n  accessLog off\n}}\n\
+             https://localhost:{port} {{\n\
+               tls {} {}\n\
+               module /panic panic_mod\n\
+               module /large counted_large\n\
+               module /hdr counted_hdr\n\
+               module /baseline2 sum\n\
+             }}\n",
+            cert_path.display(),
+            key_path.display()
+        );
+        let large_calls = Arc::new(AtomicUsize::new(0));
+        let large_payload: Vec<u8> = (0..(320 * 1024)).map(|i| (i % 251) as u8).collect();
+        let hdr_calls = Arc::new(AtomicUsize::new(0));
+        let mut reg = ModuleRegistry::new();
+        reg.register("panic_mod", Arc::new(PanicInlineModule));
+        reg.register(
+            "counted_large",
+            Arc::new(CountedBodyModule {
+                calls: Arc::clone(&large_calls),
+                payload: large_payload.clone(),
+            }),
+        );
+        reg.register(
+            "counted_hdr",
+            Arc::new(CountedBodyModule {
+                calls: Arc::clone(&hdr_calls),
+                payload: b"small".to_vec(),
+            }),
+        );
+        reg.register("sum", Arc::new(SumModule));
+
+        let config = caph_config::load_str("Caphfile", &cfg_str, &|_| None).unwrap();
+        let shared = Shared::new_with_modules(config, reg).unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        tokio::spawn(caph_proxy::h3::endpoint_with_retry(
+            Arc::clone(&shared),
+            udp,
+            port,
+            stop_rx,
+            caph_proxy::h3::RetryPolicy::Never,
+        ));
+
+        let client_cfg = client_tls_config(&[&cert_der], &[b"h3"], true);
+        let auth = format!("localhost:{port}");
+
+        // Part A: Inline panicking module isolates to stream 0 (500), leaves QUIC
+        // connection + reactor intact, and drops tainted scratch buffer.
+        let mut client = UdpH3Client::connect(udp_addr, Arc::clone(&client_cfg), "localhost").await;
+        let (hdrs_panic, _) = client.request("GET", &auth, "/panic", &[], None).await;
+        assert_eq!(hdrs_panic.get(":status").map(String::as_str), Some("500"));
+        assert!(!hdrs_panic.contains_key("x-tainted"));
+
+        let (hdrs_ok, body_ok) = client
+            .request("GET", &auth, "/baseline2?a=4&b=5", &[], None)
+            .await;
+        assert_eq!(hdrs_ok.get(":status").map(String::as_str), Some("200"));
+        assert!(!hdrs_ok.contains_key("x-tainted"));
+        assert_eq!(body_ok, br#"{"sum":9}"#);
+
+        // Part B: Large 320 KiB body (> 256 KiB SEND_BUFFER) queues directly onto
+        // `outgoing` and executes `Module::handle` EXACTLY ONCE.
+        let (hdrs_large, body_large) = client.request("GET", &auth, "/large", &[], None).await;
+        assert_eq!(hdrs_large.get(":status").map(String::as_str), Some("200"));
+        assert_eq!(hdrs_large.get("x-counted").map(String::as_str), Some("yes"));
+        assert_eq!(body_large.len(), large_payload.len());
+        assert_eq!(body_large, large_payload);
+        assert_eq!(
+            large_calls.load(Ordering::SeqCst),
+            1,
+            "H3 large module response (> SEND_BUFFER) must execute handle EXACTLY ONCE"
+        );
+
+        // Part C: Tiny peer SETTINGS_MAX_FIELD_SECTION_SIZE resets the stream cleanly
+        // without re-running `Module::handle` via `Event::Request`.
+        let mut tiny_hdr_client = UdpH3Client::connect_with_settings(
+            udp_addr,
+            Arc::clone(&client_cfg),
+            "localhost",
+            &[(caph_http::h3::setting::MAX_FIELD_SECTION_SIZE, 32)],
+        )
+        .await;
+        // Let server process client's SETTINGS before sending the request.
+        for _ in 0..3 {
+            tiny_hdr_client.pump_once(Duration::from_millis(15)).await;
+        }
+        let reset_code = tiny_hdr_client
+            .request_expect_reset("GET", &auth, "/hdr")
+            .await;
+        assert_eq!(reset_code, caph_http::h3::code::INTERNAL_ERROR);
+        assert_eq!(
+            hdr_calls.load(Ordering::SeqCst),
+            1,
+            "H3 oversized field section must reset stream without executing handle twice"
+        );
+
+        let _ = stop_tx.send(true);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 10. No-SNI fallback 421 enforcement & shared-PEM coalescing (H1, H2, H3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_sni_fallback_enforces_421_and_allows_shared_pem_coalescing_across_h1_h2_h3() {
+    block_on(async {
+        let dir = TempDir::new("no-sni-421");
+        // Cert A covers BOTH `site-a.test` and `site-c.test` (shared PEM file).
+        let (cert_a, key_a, der_a) =
+            write_cert_pair(&dir, "shared-ac", &["site-a.test", "site-c.test"]);
+        // Cert B covers `site-b.test` (distinct certificate on the SAME port).
+        let (cert_b, key_b, der_b) = write_cert_pair(&dir, "only-b", &["site-b.test"]);
+        assert_ne!(der_a, der_b);
+
+        let tls_port = free_port();
+        let http_port = free_port();
+        let cfg_str = format!(
+            "{{\n  httpPort {http_port}\n  accessLog off\n}}\n\
+             https://site-a.test:{tls_port} {{\n\
+               tls {} {} fallback\n\
+               reply \"from-a\"\n\
+             }}\n\
+             https://site-c.test:{tls_port} {{\n\
+               tls {} {}\n\
+               reply \"from-c\"\n\
+             }}\n\
+             https://site-b.test:{tls_port} {{\n\
+               tls {} {}\n\
+               reply \"from-b\"\n\
+             }}\n",
+            cert_a.display(),
+            key_a.display(),
+            cert_a.display(),
+            key_a.display(),
+            cert_b.display(),
+            key_b.display(),
+        );
+        let config = caph_config::load_str("Caphfile", &cfg_str, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let mut listeners = Listeners::default();
+        listeners.reconcile(&shared).await.unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], tls_port).into();
+
+        // 1. No-SNI HTTP/1.1 connection gets fallback Cert A:
+        //    site-a.test -> 200, site-c.test (same cert DER!) -> 200, site-b.test (Cert B!) -> 421.
+        let no_sni_h1 = client_tls_config(&[&der_a], &[b"http/1.1"], false);
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls =
+            caph_tls::stream::connect(tcp, no_sni_h1, ServerName::try_from("site-a.test").unwrap())
+                .await
+                .expect("no-SNI H1 handshake must succeed with fallback");
+        let mut buf = Vec::new();
+        for (host, want_status, want_body) in [
+            ("site-a.test", 200u16, Some(b"from-a".as_slice())),
+            ("site-c.test", 200u16, Some(b"from-c".as_slice())),
+            ("site-b.test", 421u16, None),
+        ] {
+            write_all(
+                &mut tls,
+                format!("GET / HTTP/1.1\r\nHost: {host}:{tls_port}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            flush(&mut tls).await.unwrap();
+            let (_, head, body) = read_h1_response(&mut tls, &mut buf, false).await;
+            assert_eq!(head.status(), want_status, "H1 no-SNI Host={host}");
+            if let Some(expected) = want_body {
+                assert_eq!(body, expected);
+            }
+        }
+
+        // 2. No-SNI HTTP/2 connection gets fallback Cert A:
+        //    site-a.test -> 200, site-c.test -> 200, site-b.test -> 421.
+        let no_sni_h2 = client_tls_config(&[&der_a], &[b"h2"], false);
+        let mut h2_no_sni = H2Client::connect(addr, no_sni_h2, "site-a.test").await;
+        for (host, want_status, want_body) in [
+            ("site-a.test", "200", Some(b"from-a".as_slice())),
+            ("site-c.test", "200", Some(b"from-c".as_slice())),
+            ("site-b.test", "421", None),
+        ] {
+            let sid = h2_no_sni
+                .send_request("GET", &format!("{host}:{tls_port}"), "/", &[], None)
+                .await;
+            let (hdrs, body) = h2_no_sni.recv_stream(sid).await;
+            assert_eq!(
+                h2_header_map(&hdrs).get(":status").map(String::as_str),
+                Some(want_status),
+                "H2 no-SNI authority={host}"
+            );
+            if let Some(expected) = want_body {
+                assert_eq!(body, expected);
+            }
+        }
+
+        // 3. SNI HTTP/2 coalescing across two sites sharing one PEM file succeeds
+        //    (SNI = site-a.test, authority = site-c.test -> 200; site-b.test -> 421).
+        let sni_h2 = client_tls_config(&[&der_a], &[b"h2"], true);
+        let mut h2_sni = H2Client::connect(addr, sni_h2, "site-a.test").await;
+        let sid_c = h2_sni
+            .send_request("GET", &format!("site-c.test:{tls_port}"), "/", &[], None)
+            .await;
+        let (hdrs_c, body_c) = h2_sni.recv_stream(sid_c).await;
+        assert_eq!(
+            h2_header_map(&hdrs_c).get(":status").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(body_c, b"from-c");
+
+        let sid_b = h2_sni
+            .send_request("GET", &format!("site-b.test:{tls_port}"), "/", &[], None)
+            .await;
+        let (hdrs_b, _) = h2_sni.recv_stream(sid_b).await;
+        assert_eq!(
+            h2_header_map(&hdrs_b).get(":status").map(String::as_str),
+            Some("421")
+        );
+
+        // 4. No-SNI HTTP/3 (QUIC) connection gets fallback Cert A:
+        //    site-a.test -> 200, site-c.test -> 200, site-b.test -> 421.
+        let no_sni_h3 = client_tls_config(&[&der_a], &[b"h3"], false);
+        let mut h3_no_sni = UdpH3Client::connect(addr, no_sni_h3, "site-a.test").await;
+        assert_eq!(h3_no_sni.peer_leaf_cert(), der_a);
+        for (host, want_status, want_body) in [
+            ("site-a.test", "200", Some(b"from-a".as_slice())),
+            ("site-c.test", "200", Some(b"from-c".as_slice())),
+            ("site-b.test", "421", None),
+        ] {
+            let (hdrs, body) = h3_no_sni
+                .request("GET", &format!("{host}:{tls_port}"), "/", &[], None)
+                .await;
+            assert_eq!(
+                hdrs.get(":status").map(String::as_str),
+                Some(want_status),
+                "H3 no-SNI authority={host}"
+            );
+            if let Some(expected) = want_body {
+                assert_eq!(body, expected);
+            }
+        }
+
+        listeners.stop_all();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 11. 205 Reset Content, whitespace Content-Type, vectored large H1, & encode
+// ---------------------------------------------------------------------------
+
+struct EdgeSemanticsModule;
+
+impl Module for EdgeSemanticsModule {
+    fn needs_headers(&self) -> bool {
+        false
+    }
+
+    fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+        match req.path {
+            b"/reset" => {
+                resp.set_status(205);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"205-body-must-never-appear-on-wire");
+            }
+            b"/blank-ct" => {
+                resp.set_status(200);
+                resp.set_content_type(b"   \t  ");
+                resp.push_header(b"Date", b"Thu, 01 Jan 1970 00:00:00 GMT");
+                resp.push_header(b"Content-Type", b"text/spoofed");
+                resp.set_body(b"ok");
+            }
+            b"/big-h1" => {
+                resp.set_status(200);
+                resp.set_content_type(b"application/octet-stream");
+                resp.body_mut().resize(96 * 1024, b'Z');
+            }
+            b"/pre-gzip" => {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.push_header(b"Content-Encoding", b"gzip");
+                resp.push_header(b"ETag", b"\"pre-gz\"");
+                resp.set_body(b"already-encoded-payload-repeated-repeated-repeated-repeated");
+            }
+            b"/no-transform" => {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.push_header(b"Cache-Control", b"public, no-transform");
+                resp.push_header(b"ETag", b"\"no-tx\"");
+                resp.set_body(b"untransformed-payload-repeated-repeated-repeated-repeated");
+            }
+            b"/compress-me" => {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.push_header(b"ETag", b"\"strong-etag\"");
+                let text = "compressible-module-body-".repeat(16);
+                resp.set_body(text.as_bytes());
+            }
+            _ => {
+                resp.set_status(404);
+            }
+        }
+    }
+}
+
+#[test]
+fn reset_content_205_whitespace_ct_large_h1_and_local_compression_end_to_end() {
+    block_on(async {
+        let dir = TempDir::new("edge-semantics");
+        let (cert_path, key_path, cert_der) = write_cert_pair(&dir, "edge", &["localhost"]);
+        let plain_port = free_port();
+        let enc_port = free_port();
+        let tls_port = free_port();
+        let http_port = free_port();
+
+        let cfg_str = format!(
+            "{{\n  httpPort {http_port}\n  accessLog off\n}}\n\
+             http://localhost:{plain_port} {{\n\
+               module /* edge\n\
+             }}\n\
+             http://localhost:{enc_port} {{\n\
+               encode gzip {{\n\
+                 minimumSize 16\n\
+               }}\n\
+               module /* edge\n\
+             }}\n\
+             https://localhost:{tls_port} {{\n\
+               tls {} {}\n\
+               module /* edge\n\
+             }}\n",
+            cert_path.display(),
+            key_path.display(),
+        );
+        let mut reg = ModuleRegistry::new();
+        reg.register("edge", Arc::new(EdgeSemanticsModule));
+        let config = caph_config::load_str("Caphfile", &cfg_str, &|_| None).unwrap();
+        let shared = Shared::new_with_modules(config, reg).unwrap();
+        let mut listeners = Listeners::default();
+        listeners.reconcile(&shared).await.unwrap();
+
+        // 1. H1 fast path: 205 suppresses body + emits CL: 0; blank CT emits no CT;
+        //    96 KiB vectored body arrives intact on persistent keep-alive connection.
+        let mut s_plain = TcpStream::connect(("127.0.0.1", plain_port)).await.unwrap();
+        let mut buf = Vec::new();
+        write_all(
+            &mut s_plain,
+            format!("GET /reset HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (raw_205, head_205, body_205) = read_h1_response(&mut s_plain, &mut buf, false).await;
+        assert!(raw_205.windows(6).any(|w| w == b"date: "));
+        assert_eq!(head_205.status(), 205);
+        assert_eq!(head_205.content_length(), Some(0));
+        assert!(body_205.is_empty());
+
+        write_all(
+            &mut s_plain,
+            format!("GET /blank-ct HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (raw_ct, head_ct, body_ct) = read_h1_response(&mut s_plain, &mut buf, false).await;
+        assert_eq!(head_ct.status(), 200);
+        assert_eq!(head_ct.header(b"content-type"), None);
+        assert_eq!(
+            raw_ct
+                .windows(7)
+                .filter(|w| w.eq_ignore_ascii_case(b"\r\ndate:"))
+                .count(),
+            1
+        );
+        assert_eq!(body_ct, b"ok");
+
+        write_all(
+            &mut s_plain,
+            format!("GET /big-h1 HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (raw_big, head_big, body_big) = read_h1_response(&mut s_plain, &mut buf, false).await;
+        assert!(raw_big.windows(6).any(|w| w == b"date: "));
+        assert_eq!(head_big.status(), 200);
+        assert_eq!(body_big.len(), 96 * 1024);
+        assert!(body_big.iter().all(|&b| b == b'Z'));
+
+        // Follow-up request proves keep-alive remained synchronized after 96 KiB vectored write.
+        write_all(
+            &mut s_plain,
+            format!(
+                "GET /blank-ct HTTP/1.1\r\nHost: localhost:{plain_port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_after, body_after) = read_h1_response(&mut s_plain, &mut buf, false).await;
+        assert_eq!(head_after.status(), 200);
+        assert_eq!(body_after, b"ok");
+
+        // 2. H1 slow path (`encode gzip` enabled): 205 suppressed, pre-gzip NOT
+        //    double-compressed, no-transform NOT compressed, plain response compressed
+        //    with weakened ETag.
+        let mut s_enc = TcpStream::connect(("127.0.0.1", enc_port)).await.unwrap();
+        let mut buf_enc = Vec::new();
+        write_all(
+            &mut s_enc,
+            format!(
+                "GET /reset HTTP/1.1\r\nHost: localhost:{enc_port}\r\nAccept-Encoding: gzip\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_e205, body_e205) = read_h1_response(&mut s_enc, &mut buf_enc, false).await;
+        assert_eq!(head_e205.status(), 205);
+        assert_eq!(head_e205.content_length(), Some(0));
+        assert_eq!(head_e205.header(b"content-encoding"), None);
+        assert!(body_e205.is_empty());
+
+        write_all(
+            &mut s_enc,
+            format!(
+                "GET /pre-gzip HTTP/1.1\r\nHost: localhost:{enc_port}\r\nAccept-Encoding: gzip\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_pre, body_pre) = read_h1_response(&mut s_enc, &mut buf_enc, false).await;
+        assert_eq!(head_pre.status(), 200);
+        assert_eq!(head_pre.header(b"content-encoding"), Some(&b"gzip"[..]));
+        assert_eq!(head_pre.header(b"etag"), Some(&b"\"pre-gz\""[..]));
+        assert_eq!(
+            body_pre,
+            b"already-encoded-payload-repeated-repeated-repeated-repeated"
+        );
+
+        write_all(
+            &mut s_enc,
+            format!(
+                "GET /no-transform HTTP/1.1\r\nHost: localhost:{enc_port}\r\nAccept-Encoding: gzip\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_nt, body_nt) = read_h1_response(&mut s_enc, &mut buf_enc, false).await;
+        assert_eq!(head_nt.status(), 200);
+        assert_eq!(head_nt.header(b"content-encoding"), None);
+        assert_eq!(head_nt.header(b"etag"), Some(&b"\"no-tx\""[..]));
+        assert_eq!(
+            body_nt,
+            b"untransformed-payload-repeated-repeated-repeated-repeated"
+        );
+
+        write_all(
+            &mut s_enc,
+            format!(
+                "GET /compress-me HTTP/1.1\r\nHost: localhost:{enc_port}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_cmp, body_cmp) = read_h1_response(&mut s_enc, &mut buf_enc, false).await;
+        assert_eq!(head_cmp.status(), 200);
+        assert_eq!(head_cmp.header(b"content-encoding"), Some(&b"gzip"[..]));
+        assert_eq!(head_cmp.header(b"etag"), Some(&b"W/\"strong-etag\""[..]));
+        assert!(body_cmp.starts_with(&[0x1f, 0x8b]), "expected gzip stream");
+
+        // 3. H2 inline fast path: 205 suppresses body + CL: 0; blank CT omitted.
+        let tls_addr: SocketAddr = ([127, 0, 0, 1], tls_port).into();
+        let auth = format!("localhost:{tls_port}");
+        let mut h2 = H2Client::connect(
+            tls_addr,
+            client_tls_config(&[&cert_der], &[b"h2"], true),
+            "localhost",
+        )
+        .await;
+        let sid_205 = h2.send_request("GET", &auth, "/reset", &[], None).await;
+        let (hdrs_h2_205, body_h2_205) = h2.recv_stream(sid_205).await;
+        let map_h2_205 = h2_header_map(&hdrs_h2_205);
+        assert_eq!(map_h2_205.get(":status").map(String::as_str), Some("205"));
+        assert_eq!(
+            map_h2_205.get("content-length").map(String::as_str),
+            Some("0")
+        );
+        assert!(body_h2_205.is_empty());
+
+        let sid_ct = h2.send_request("GET", &auth, "/blank-ct", &[], None).await;
+        let (hdrs_h2_ct, body_h2_ct) = h2.recv_stream(sid_ct).await;
+        let map_h2_ct = h2_header_map(&hdrs_h2_ct);
+        assert_eq!(map_h2_ct.get(":status").map(String::as_str), Some("200"));
+        assert!(!map_h2_ct.contains_key("content-type"));
+        assert_eq!(body_h2_ct, b"ok");
+
+        // 4. H3 inline fast path: 205 suppresses body + CL: 0; blank CT omitted.
+        let mut h3 = UdpH3Client::connect(
+            tls_addr,
+            client_tls_config(&[&cert_der], &[b"h3"], true),
+            "localhost",
+        )
+        .await;
+        let (hdrs_h3_205, body_h3_205) = h3.request("GET", &auth, "/reset", &[], None).await;
+        assert_eq!(hdrs_h3_205.get(":status").map(String::as_str), Some("205"));
+        assert_eq!(
+            hdrs_h3_205.get("content-length").map(String::as_str),
+            Some("0")
+        );
+        assert!(body_h3_205.is_empty());
+
+        let (hdrs_h3_ct, body_h3_ct) = h3.request("GET", &auth, "/blank-ct", &[], None).await;
+        assert_eq!(hdrs_h3_ct.get(":status").map(String::as_str), Some("200"));
+        assert!(!hdrs_h3_ct.contains_key("content-type"));
+        assert_eq!(body_h3_ct, b"ok");
+
+        listeners.stop_all();
+    });
 }

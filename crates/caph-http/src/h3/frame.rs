@@ -111,7 +111,11 @@ pub fn write_headers(out: &mut Vec<u8>, field_section: &[u8]) {
 /// headers with connection-specific fields stripped, and the thread-local
 /// 1-second cached `date`) directly into `out`, followed by a `DATA` frame
 /// carrying `body` when `!head_only && !body.is_empty()` and `status` permits
-/// a message body (not `1xx`, `204`, or `304`).
+/// a message body (not `1xx`, `204`, `205`, or `304`).
+///
+/// Follows RFC 9110 section 8.6 (omitting `content-length` on `1xx`, `204`, and
+/// `304`) and section 15.3.6 (emitting `content-length: 0` with no body on
+/// `205 Reset Content`).
 ///
 /// Allocates nothing when `out` has sufficient capacity. Returns the RFC 9114
 /// section 4.2.2 decoded field-section size of the written `HEADERS` frame so
@@ -131,7 +135,15 @@ pub fn write_stateless_response<'f>(
     let base = out.len();
     out.extend_from_slice(&[0; PLACEHOLDER]);
     let payload_start = base + PLACEHOLDER;
-    let content_length = (status >= 200 && status != 204).then_some(body.len());
+    // RFC 9110 section 8.6: 1xx, 204, and 304 omit Content-Length and body.
+    // RFC 9110 section 15.3.6: 205 suppresses any body and reports length 0.
+    let no_content = status < 200 || matches!(status, 204 | 304);
+    let effective_body: &[u8] = if no_content || status == 205 {
+        &[]
+    } else {
+        body
+    };
+    let content_length = (!no_content).then_some(effective_body.len());
     let decoded_size = crate::qpack::encode_stateless_response_section(
         status,
         content_type,
@@ -151,10 +163,10 @@ pub fn write_stateless_response<'f>(
         out.copy_within(payload_start..end, base + hdr_len);
         out[base..base + hdr_len].copy_from_slice(hdr);
     }
-    if !head_only && status >= 200 && status != 204 && status != 304 && !body.is_empty() {
-        let (data_buf, data_len) = encode_data_frame_prefix(body.len());
+    if !head_only && !effective_body.is_empty() {
+        let (data_buf, data_len) = encode_data_frame_prefix(effective_body.len());
         out.extend_from_slice(&data_buf[..data_len]);
-        out.extend_from_slice(body);
+        out.extend_from_slice(effective_body);
     }
     decoded_size
 }
@@ -545,5 +557,50 @@ mod tests {
         };
         qpack::decode(payload, 64 * 1024, &mut list).unwrap();
         assert!(!list.iter().any(|(n, _)| n == b"content-length"));
+
+        // 304 suppresses both Content-Length and DATA (RFC 9110 section 8.6).
+        out.clear();
+        write_stateless_response(&mut out, 304, None, b"ignored", false, std::iter::empty());
+        let mut r304 = FrameReader::default();
+        r304.push(&out);
+        let i304 = items(&mut r304);
+        assert_eq!(i304.len(), 1, "304 must emit zero DATA frames");
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &i304[0]
+        else {
+            panic!("expected HEADERS");
+        };
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        assert!(!list.iter().any(|(n, _)| n == b"content-length"));
+
+        // 205 emits Content-Length: 0 and suppresses DATA even if body is passed (RFC 9110 section 15.3.6).
+        out.clear();
+        write_stateless_response(
+            &mut out,
+            205,
+            None,
+            b"must-be-suppressed",
+            false,
+            std::iter::empty(),
+        );
+        let mut r205 = FrameReader::default();
+        r205.push(&out);
+        let i205 = items(&mut r205);
+        assert_eq!(i205.len(), 1, "205 must emit zero DATA frames");
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &i205[0]
+        else {
+            panic!("expected HEADERS");
+        };
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"content-length" && v == b"0"),
+            "205 must report content-length: 0"
+        );
     }
 }

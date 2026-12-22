@@ -27,7 +27,11 @@ pub const MAX_RETAINED_CAPACITY: usize = 256 * 1024;
 const MAX_RETAINED_HEADERS: usize = 64;
 
 /// Maximum idle scratch buffers cached per worker thread.
-const SCRATCH_POOL_PER_THREAD: usize = 64;
+const SCRATCH_POOL_PER_THREAD: usize = 8;
+
+/// Maximum total retained heap bytes across all pooled scratch buffers on one
+/// worker thread (2 MiB).
+const MAX_POOL_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
 
 /// Initial capacity of recycled body/wire scratch buffers.
 const SCRATCH_INIT_CAP: usize = 512;
@@ -160,8 +164,11 @@ impl ModuleResponse {
 
     #[inline]
     pub fn push_header(&mut self, name: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
-        self.extra_headers
-            .push((name.as_ref().to_vec(), value.as_ref().to_vec()));
+        let name = name.as_ref();
+        let value = value.as_ref();
+        if is_valid_module_header(name, value) {
+            self.extra_headers.push((name.to_vec(), value.to_vec()));
+        }
     }
 
     #[inline]
@@ -190,12 +197,13 @@ pub trait Module: Send + Sync + 'static {
         64 * 1024
     }
 
-    /// Whether this module inspects `req.headers`. When `false`, HTTP/2 and
-    /// HTTP/3 inline fast paths skip collecting request headers; when `true`,
-    /// HTTP/2 and HTTP/3 fall through cleanly to `serve_request` with the full
-    /// parsed header list.
+    /// Whether this module inspects `req.headers`. Defaults to `true` so
+    /// handlers always receive incoming request headers on HTTP/1.1, HTTP/2,
+    /// and HTTP/3 unless they explicitly opt out by returning `false` (which
+    /// unlocks the zero-allocation HTTP/2 and HTTP/3 inline fast paths with
+    /// [`ModuleHeaders::Empty`]).
     fn needs_headers(&self) -> bool {
-        false
+        true
     }
 
     /// Handles one request, writing status, optional headers, and body into `resp`.
@@ -266,10 +274,39 @@ impl ModuleScratch {
             self.wire_headers.shrink_to(MAX_RETAINED_CAPACITY);
         }
     }
+
+    fn retained_bytes(&self) -> usize {
+        self.resp
+            .body
+            .capacity()
+            .saturating_add(
+                self.resp
+                    .extra_headers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>()),
+            )
+            .saturating_add(self.req_body.capacity())
+            .saturating_add(self.wire.capacity())
+            .saturating_add(self.wire_headers.capacity())
+    }
+}
+
+struct ScratchPool {
+    entries: Vec<ModuleScratch>,
+    bytes: usize,
+}
+
+impl ScratchPool {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
 }
 
 thread_local! {
-    static MODULE_SCRATCH_POOL: RefCell<Vec<ModuleScratch>> = const { RefCell::new(Vec::new()) };
+    static MODULE_SCRATCH_POOL: RefCell<ScratchPool> = const { RefCell::new(ScratchPool::new()) };
 }
 
 /// RAII handle to a [`ModuleScratch`] borrowed from the current worker thread's
@@ -284,11 +321,24 @@ impl PooledModuleScratch {
     #[inline]
     pub(crate) fn take() -> Self {
         let scratch = MODULE_SCRATCH_POOL
-            .with(|pool| pool.borrow_mut().pop())
+            .with(|pool| {
+                let mut pool = pool.borrow_mut();
+                let entry = pool.entries.pop()?;
+                pool.bytes = pool.bytes.saturating_sub(entry.retained_bytes());
+                Some(entry)
+            })
             .unwrap_or_else(ModuleScratch::new);
         Self {
             inner: Some(scratch),
         }
+    }
+
+    /// Drops this scratch buffer immediately without returning it to
+    /// [`MODULE_SCRATCH_POOL`], used after catching a handler panic so tainted
+    /// buffers are never recycled.
+    #[inline]
+    pub(crate) fn discard(mut self) {
+        let _ = self.inner.take();
     }
 }
 
@@ -313,15 +363,22 @@ impl Drop for PooledModuleScratch {
         let Some(mut scratch) = self.inner.take() else {
             return;
         };
+        if std::thread::panicking() {
+            return;
+        }
         #[cfg(feature = "idle-profile")]
         if std::env::var_os("CAPH_PROFILE_NO_POOL").is_some() {
             return;
         }
         scratch.reset();
+        let bytes = scratch.retained_bytes();
         let _ = MODULE_SCRATCH_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
-            if pool.len() < SCRATCH_POOL_PER_THREAD {
-                pool.push(scratch);
+            if pool.entries.len() < SCRATCH_POOL_PER_THREAD
+                && pool.bytes.saturating_add(bytes) <= MAX_POOL_BYTES_PER_THREAD
+            {
+                pool.bytes = pool.bytes.saturating_add(bytes);
+                pool.entries.push(scratch);
             }
         });
     }
@@ -337,17 +394,18 @@ pub(crate) fn sanitize_status(status: u16) -> u16 {
     }
 }
 
-/// Validates a module `content_type` value (non-empty RFC 9110 field-vchar, no
-/// CR/LF/NUL/controls).
+/// Validates and trims a module `content_type` value (non-empty after OWS
+/// trimming, valid RFC 9110 field-vchar, no CR/LF/NUL/controls).
 #[inline]
 pub(crate) fn valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [u8]> {
-    ct.filter(|v| !v.is_empty() && v.iter().all(|&b| caph_http::h1::head::is_field_vchar(b)))
+    ct.map(crate::headers::trim_ows)
+        .filter(|v| !v.is_empty() && v.iter().all(|&b| caph_http::h1::head::is_field_vchar(b)))
 }
 
 /// Returns `true` when `(name, value)` is a valid RFC 9110 response header
 /// field that a module is permitted to emit (token name, valid field-vchar
-/// value without CR/LF/NUL/controls, and never a framing or hop-by-hop field
-/// owned by the HTTP transport layer).
+/// value without CR/LF/NUL/controls, and never a framing, hop-by-hop, or
+/// single-value transport/media field owned by Caph or [`ModuleResponse::set_content_type`]).
 #[inline]
 pub(crate) fn is_valid_module_header(name: &[u8], value: &[u8]) -> bool {
     if name.is_empty()
@@ -360,6 +418,8 @@ pub(crate) fn is_valid_module_header(name: &[u8], value: &[u8]) -> bool {
     }
     !crate::headers::is_h2_connection_specific(name)
         && !name.eq_ignore_ascii_case(b"content-length")
+        && !name.eq_ignore_ascii_case(b"date")
+        && !name.eq_ignore_ascii_case(b"content-type")
 }
 
 /// Computes effective `content_type` and `Default` (`?Name`) presence bitmask
@@ -453,6 +513,17 @@ pub(crate) fn encode_h3_module_response(
     )
 }
 
+/// Extracts a readable message from a caught panic payload for anomaly reports.
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use caph_http::h1::{Limits, RequestHead};
@@ -525,22 +596,106 @@ mod tests {
         assert!(!is_valid_module_header(b"X-Inject", b"a\nb"));
         assert!(!is_valid_module_header(b"X-Inject", b"a\0b"));
         assert!(!is_valid_module_header(b"Content-Length", b"0"));
+        assert!(!is_valid_module_header(
+            b"Date",
+            b"Tue, 22 Dec 2026 00:00:00 GMT"
+        ));
+        assert!(!is_valid_module_header(b"Content-Type", b"text/html"));
         assert!(!is_valid_module_header(b"Transfer-Encoding", b"chunked"));
         assert!(!is_valid_module_header(b"Connection", b"close"));
         assert!(!is_valid_module_header(b"Keep-Alive", b"timeout=5"));
         assert!(!is_valid_module_header(b"Upgrade", b"h2c"));
         assert!(!is_valid_module_header(b"TE", b"trailers"));
 
+        // push_header must also drop Date and Content-Type (and unsafe headers).
+        let mut resp = ModuleResponse::new();
+        resp.push_header(b"Date", b"Tue, 22 Dec 2026 00:00:00 GMT");
+        resp.push_header(b"Content-Type", b"text/html");
+        resp.push_header(b"X-Ok", b"yes");
+        assert_eq!(
+            resp.extra_headers,
+            vec![(b"X-Ok".to_vec(), b"yes".to_vec())]
+        );
+
         assert_eq!(
             valid_content_type(Some(b"application/json")),
             Some(&b"application/json"[..])
         );
+        assert_eq!(
+            valid_content_type(Some(b"  text/plain \t")),
+            Some(&b"text/plain"[..])
+        );
+        assert_eq!(valid_content_type(Some(b"   \t  ")), None);
         assert_eq!(valid_content_type(Some(b"text/plain\r\nX: 1")), None);
         assert_eq!(valid_content_type(Some(b"")), None);
         assert_eq!(sanitize_status(200), 200);
         assert_eq!(sanitize_status(404), 404);
         assert_eq!(sanitize_status(100), 500);
         assert_eq!(sanitize_status(999), 500);
+    }
+
+    #[test]
+    fn scratch_pool_enforces_entry_and_byte_caps_and_discard_skips_pool() {
+        // Clear any leftover pool entries on this thread first.
+        MODULE_SCRATCH_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            p.entries.clear();
+            p.bytes = 0;
+        });
+
+        // Default `needs_headers` is safe (`true`).
+        struct DefaultMod;
+        impl Module for DefaultMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
+        }
+        assert!(DefaultMod.needs_headers());
+
+        // `discard()` drops the scratch without returning it to the pool.
+        let mut tainted = PooledModuleScratch::take();
+        tainted.resp.body.extend_from_slice(b"poison");
+        tainted.discard();
+        MODULE_SCRATCH_POOL.with(|p| {
+            assert_eq!(p.borrow().entries.len(), 0);
+            assert_eq!(p.borrow().bytes, 0);
+        });
+
+        // Entry cap: 12 concurrent small buffers only retain SCRATCH_POOL_PER_THREAD (8).
+        let guards: Vec<PooledModuleScratch> =
+            (0..12).map(|_| PooledModuleScratch::take()).collect();
+        drop(guards);
+        MODULE_SCRATCH_POOL.with(|p| {
+            assert_eq!(p.borrow().entries.len(), SCRATCH_POOL_PER_THREAD);
+            assert!(p.borrow().bytes <= MAX_POOL_BYTES_PER_THREAD);
+        });
+
+        // Byte cap: large buffers (~1 MiB retained each after reset) cap at <= 2 MiB.
+        MODULE_SCRATCH_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            p.entries.clear();
+            p.bytes = 0;
+        });
+        let mut big_guards: Vec<PooledModuleScratch> =
+            (0..6).map(|_| PooledModuleScratch::take()).collect();
+        for g in &mut big_guards {
+            g.resp.body.resize(MAX_RETAINED_CAPACITY, b'a');
+            g.req_body.resize(MAX_RETAINED_CAPACITY, b'b');
+            g.wire.resize(MAX_RETAINED_CAPACITY, b'c');
+            g.wire_headers.resize(MAX_RETAINED_CAPACITY, b'd');
+        }
+        drop(big_guards);
+        MODULE_SCRATCH_POOL.with(|p| {
+            let pool = p.borrow();
+            assert!(
+                pool.bytes <= MAX_POOL_BYTES_PER_THREAD,
+                "pooled bytes {} exceeded cap {}",
+                pool.bytes,
+                MAX_POOL_BYTES_PER_THREAD
+            );
+            assert!(
+                pool.entries.len() < 6,
+                "byte cap must prevent caching all 6 large entries"
+            );
+        });
     }
 
     #[test]

@@ -18,8 +18,8 @@ use std::{
     process::ExitCode,
 };
 
-pub fn run(command: Command) -> ExitCode {
-    match execute(command) {
+pub fn run(command: Command, modules: &caph_proxy::ModuleRegistry) -> ExitCode {
+    match execute(command, modules) {
         Ok(code) => code,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
@@ -29,7 +29,7 @@ pub fn run(command: Command) -> ExitCode {
     }
 }
 
-fn execute(command: Command) -> io::Result<ExitCode> {
+fn execute(command: Command, modules: &caph_proxy::ModuleRegistry) -> io::Result<ExitCode> {
     match command {
         Command::Help => {
             write_stdout(format_args!("{}", cli::USAGE))?;
@@ -67,6 +67,11 @@ fn execute(command: Command) -> io::Result<ExitCode> {
             let path = cli::config_path(config);
             match caph_config::load_file(&path) {
                 Ok(config) => {
+                    // Module routes must resolve against registered modules as a start would.
+                    if let Err(e) = caph_proxy::runtime::validate_modules(&config, modules) {
+                        stderr_line(format_args!("{}: {e}", path.display()));
+                        return Ok(ExitCode::from(2));
+                    }
                     // Certificate files are read and checked as a start would.
                     let certificate_warnings = match caph_proxy::runtime::load_certificates(&config)
                     {
@@ -259,4 +264,64 @@ fn stdout_line(args: fmt::Arguments<'_>) -> io::Result<()> {
 pub(crate) fn stderr_line(args: fmt::Arguments<'_>) -> bool {
     let mut err = io::stderr().lock();
     writeln!(err, "{args}").is_ok() && err.flush().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use caph_proxy::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+    use super::*;
+
+    struct DummyMod;
+    impl Module for DummyMod {
+        fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+            resp.set_body(b"ok");
+        }
+    }
+
+    #[test]
+    fn check_command_rejects_unknown_module_and_accepts_registered_module() {
+        let dir = std::env::temp_dir().join(format!("caph-check-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Caphfile");
+        std::fs::write(
+            &path,
+            "http://check.test:8080 {\n  module /api/* custom_mod\n}\n",
+        )
+        .unwrap();
+
+        let empty = ModuleRegistry::new();
+        let fail_code = run(
+            Command::Check {
+                config: Some(path.clone()),
+                offline: true,
+            },
+            &empty,
+        );
+        assert_eq!(
+            fail_code,
+            ExitCode::from(2),
+            "caph check must reject unregistered module names"
+        );
+
+        let mut registered = ModuleRegistry::new();
+        registered.register("custom_mod", Arc::new(DummyMod));
+        let ok_code = run(
+            Command::Check {
+                config: Some(path),
+                offline: true,
+            },
+            &registered,
+        );
+        assert_eq!(
+            ok_code,
+            ExitCode::SUCCESS,
+            "caph check must accept registered module names"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

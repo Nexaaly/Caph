@@ -173,7 +173,7 @@ impl Connection {
         let Ok(body_len) = i64::try_from(payload.len()) else {
             return Ok(None);
         };
-        if body_len > stream_window || body_len > self.send_window {
+        if !self.ready.is_empty() || body_len > stream_window || body_len > self.send_window {
             return Ok(None);
         }
 

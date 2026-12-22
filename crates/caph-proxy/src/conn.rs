@@ -396,35 +396,6 @@ impl<S: Stream> Client<S> {
         Ok(payload.len() as u64)
     }
 
-    /// Writes a complete preformatted HTTP/1.x response (status line, headers,
-    /// and optional body) in one watched write (plus flush when `S::NEEDS_FLUSH`),
-    /// enforcing `RateWatch` slow-read protection and `idle` timeout without
-    /// allocating.
-    pub async fn send_fast_wire(
-        &mut self,
-        wire: &[u8],
-        keep_alive: bool,
-        idle: Duration,
-    ) -> io::Result<()> {
-        if self.closed {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "connection closed",
-            ));
-        }
-        self.head_pending = false;
-        self.framing_out = H1Framing::None;
-        self.out.clear();
-        if let Err(e) = self.write_slice_chunk(wire, idle).await {
-            self.mark_write_error(&e);
-            return Err(e);
-        }
-        if !keep_alive {
-            self.closed = true;
-        }
-        Ok(())
-    }
-
     async fn write_vectored_chunk(&mut self, parts: &[&[u8]], idle: Duration) -> io::Result<()> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;

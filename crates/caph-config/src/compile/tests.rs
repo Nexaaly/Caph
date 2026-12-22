@@ -308,3 +308,29 @@ fn https_sites_send_hsts_by_default() {
         "`hsts` only takes `off`"
     );
 }
+
+#[test]
+fn rejects_duplicate_tls_fallback_on_same_port_only() {
+    let dup = config(
+        "https://a.test:8443 {\n  tls a.pem a.key fallback\n  respond \"a\"\n}\n\
+         https://b.test:8443 {\n  tls b.pem b.key fallback\n  respond \"b\"\n}\n",
+    )
+    .unwrap_err();
+    assert!(
+        dup.message.contains("fallback TLS certificate"),
+        "expected duplicate fallback error, got: {dup}"
+    );
+
+    // One site with two addresses on the same port and `fallback` is valid.
+    config(
+        "https://a.test:8443, https://b.test:8443 {\n  tls a.pem a.key fallback\n  respond \"ok\"\n}\n",
+    )
+    .unwrap();
+
+    // Separate TLS ports may each declare their own `fallback`.
+    config(
+        "https://a.test:8443 {\n  tls a.pem a.key fallback\n  respond \"a\"\n}\n\
+         https://b.test:8444 {\n  tls b.pem b.key fallback\n  respond \"b\"\n}\n",
+    )
+    .unwrap();
+}

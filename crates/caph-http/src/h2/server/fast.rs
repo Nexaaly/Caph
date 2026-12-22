@@ -121,6 +121,17 @@ impl<'a> FastH2Responder<'a> {
         self.handled
     }
 
+    /// Returns `true` when the connection has output headroom and no other
+    /// streams queued for flushing (`ready.is_empty()`), so an inline handler
+    /// can execute without jumping ahead of backpressured streams.
+    #[inline]
+    pub fn can_try_inline(&self) -> bool {
+        !self.handled
+            && self.conn.ready.is_empty()
+            && self.conn.pending_output_len() < OUTPUT_HIGH_WATER
+            && !(self.conn.output_paused && self.conn.pending_output_len() > OUTPUT_HIGH_WATER / 2)
+    }
+
     /// Response `DATA` payload bytes written directly to the connection output
     /// buffer by [`FastH2Responder::send_preencoded`] without entering the
     /// queued `Connection::flush` path (used by the driver to credit slow-read
@@ -290,6 +301,69 @@ impl<'a> FastH2Responder<'a> {
         self.direct_bytes = payload.len();
         self.conn.remember_closed(self.stream_id, ClosedBy::Other);
         true
+    }
+
+    /// Commits an already-produced response unconditionally (never declining back
+    /// to `Event::Request`) when [`Self::send_preencoded_inline`] could not
+    /// write the body directly due to peer/connection flow-control windows or
+    /// `OUTPUT_HIGH_WATER`.
+    ///
+    /// - Marks the stream handled so `Module::handle` never runs a second time.
+    /// - Sets `output_paused` if writing `HEADERS` pushes pending output past
+    ///   `OUTPUT_HIGH_WATER`, pausing further frame intake until output drains.
+    /// - For `HEAD` or empty `body`, writes `HEADERS(END_STREAM)` and closes
+    ///   the stream immediately.
+    /// - Otherwise inserts a stream with `app_done = true`, writes `HEADERS`,
+    ///   and queues `body` zero-copy for [`Connection::flush`].
+    pub fn queue_preencoded(&mut self, blocks: &[&[u8]], body: Option<Arc<[u8]>>) {
+        if self.handled {
+            return;
+        }
+        self.handled = true;
+
+        let headers_wire = self.conn.preencoded_headers_wire_len(blocks);
+        if self.conn.pending_output_len().saturating_add(headers_wire) > OUTPUT_HIGH_WATER {
+            self.conn.output_paused = true;
+        }
+
+        let body = match self.method {
+            FastH2Method::Head => None,
+            FastH2Method::Get => body.filter(|b| !b.is_empty()),
+        };
+
+        let Some(bytes) = body else {
+            self.conn
+                .write_preencoded_headers(self.stream_id, blocks, true);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return;
+        };
+
+        self.conn.streams.insert(
+            self.stream_id,
+            Stream {
+                recv_open: false,
+                send_open: true,
+                closed_by: None,
+                app_done: true,
+                responded: false,
+                send_window: self.conn.peer_window,
+                recv_window: i64::from(self.conn.config.stream_window),
+                recv_credit: 0,
+                unreleased: 0,
+                content_length: None,
+                received: 0,
+                pending: VecDeque::new(),
+                offset: 0,
+                end: None,
+                scheduled: false,
+            },
+        );
+        let ok = self
+            .conn
+            .send_preencoded_response(self.stream_id, blocks, false)
+            && self.conn.queue_data_shared(self.stream_id, bytes, 0)
+            && self.conn.queue_end(self.stream_id, std::iter::empty());
+        debug_assert!(ok);
     }
 }
 

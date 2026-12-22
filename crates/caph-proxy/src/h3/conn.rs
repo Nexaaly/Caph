@@ -242,6 +242,9 @@ impl H3Conn {
                 self.claimed = true;
                 self.claim_share(server, runtime, now);
             }
+            if !self.quic.is_closing() && self.quic.is_established() && self.info.is_none() {
+                let _ = self.ensure_info(server);
+            }
             if !self.quic.is_closing() && self.quic.is_established() && self.control.is_none() {
                 self.open_control();
             }
@@ -506,14 +509,16 @@ impl H3Conn {
         }
     }
 
-    fn ensure_info(&mut self) -> Arc<ConnInfo> {
+    fn ensure_info(&mut self, server: &Server) -> Arc<ConnInfo> {
         if let Some(info) = &self.info {
             return Arc::clone(info);
         }
         let sni = self.quic.server_name().map(str::to_owned);
+        let leaf_cert_der = server.certs_for_port(self.port).leaf_der(sni.as_deref());
         let info = Arc::new(
             ConnInfo::new(self.quic.remote(), self.port, true, sni)
-                .with_local_port(self.local_port),
+                .with_local_port(self.local_port)
+                .with_leaf_cert_der(leaf_cert_der),
         );
         self.info = Some(Arc::clone(&info));
         info
@@ -572,7 +577,7 @@ impl H3Conn {
             && !runtime.config.global.access_log
             && !self.quic.is_closing();
         if fast_allowed {
-            let _ = self.ensure_info();
+            let _ = self.ensure_info(server);
         }
 
         for &id in ready_streams.iter() {
@@ -601,6 +606,7 @@ impl H3Conn {
                             let peer_max = self.h3.peer_max_field_section();
                             let info = self.info.as_ref().expect("ensured above");
                             let quic = &mut self.quic;
+                            let outgoing = &mut self.outgoing;
                             let pending_bidi = &mut self.pending_bidi;
                             self.h3.recv_at_with_fast_path(
                                 id,
@@ -610,6 +616,7 @@ impl H3Conn {
                                 |stream_id, req| {
                                     try_serve_h3_fast(
                                         quic,
+                                        outgoing,
                                         pending_bidi,
                                         runtime,
                                         info,
@@ -668,7 +675,7 @@ impl H3Conn {
                             finished: false,
                         },
                     );
-                    let info = self.ensure_info();
+                    let info = self.ensure_info(server);
                     let task = MuxStream::new_tagged(
                         Protocol::Http3,
                         stream,
@@ -779,6 +786,23 @@ impl H3Conn {
         any
     }
 
+    fn reject_oversized_field_section(&mut self, stream: u64, now: Instant) {
+        self.quic.trace_mut().record_at(
+            now,
+            "h3 response exceeded peer_max_field_section stream={a}",
+            stream,
+            0,
+        );
+        let streams = self.quic.streams();
+        streams.reset(stream, code::INTERNAL_ERROR);
+        streams.stop(stream, code::INTERNAL_ERROR);
+        self.outgoing.remove(&stream);
+        self.pending_bidi.remove(&stream);
+        if let Some(request) = self.requests.get_mut(&stream) {
+            request.shared.reset(code::INTERNAL_ERROR);
+        }
+    }
+
     pub(super) fn apply(&mut self, command: Command, now: Instant) {
         match command {
             Command::Response {
@@ -787,6 +811,14 @@ impl H3Conn {
                 fields,
                 end,
             } => {
+                // RFC 9114 section 4.2.2: never emit a field section exceeding
+                // the peer's advertised SETTINGS_MAX_FIELD_SECTION_SIZE.
+                if let Some(max) = self.h3.peer_max_field_section()
+                    && h3s::response_field_section_size(status, fields.iter()) as u64 > max
+                {
+                    self.reject_oversized_field_section(stream, now);
+                    return;
+                }
                 let mut data = Vec::with_capacity(256);
                 h3s::encode_response_lower(status, fields.iter(), &mut data);
                 self.queue(stream, PayloadChunk::from_raw(data), 0, end);
@@ -796,6 +828,12 @@ impl H3Conn {
                 status,
                 fields,
             } => {
+                if let Some(max) = self.h3.peer_max_field_section()
+                    && h3s::response_field_section_size(status, fields.iter()) as u64 > max
+                {
+                    self.reject_oversized_field_section(stream, now);
+                    return;
+                }
                 let mut data = Vec::with_capacity(128);
                 h3s::encode_response_lower(status, fields.iter(), &mut data);
                 self.queue(stream, PayloadChunk::from_raw(data), 0, false);
@@ -812,6 +850,12 @@ impl H3Conn {
                 let data = if trailers.is_empty() {
                     PayloadChunk::default()
                 } else {
+                    if let Some(max) = self.h3.peer_max_field_section()
+                        && h3s::trailers_field_section_size(trailers.iter()) as u64 > max
+                    {
+                        self.reject_oversized_field_section(stream, now);
+                        return;
+                    }
                     let mut buf = Vec::with_capacity(128);
                     h3s::encode_trailers_lower(trailers.iter(), &mut buf);
                     PayloadChunk::from_raw(buf)
@@ -984,6 +1028,43 @@ impl H3Conn {
     }
 }
 
+/// Delivers already-produced HTTP/3 wire bytes on `stream_id`: writes inline
+/// when they fit inside `SEND_BUFFER`, otherwise queues them onto `outgoing`
+/// and marks `pending_bidi` so `flush_outgoing` drains them without ever
+/// re-dispatching the request.
+fn deliver_h3_inline_bytes(
+    quic: &mut Connection,
+    outgoing: &mut HashMap<u64, Outgoing>,
+    pending_bidi: &mut HashMap<u64, PendingBidi>,
+    stream_id: u64,
+    wire: Vec<u8>,
+) {
+    let streams = quic.streams();
+    if wire.len() <= SEND_BUFFER && streams.write(stream_id, &wire) {
+        streams.finish(stream_id);
+        let buffered = streams.send_buffered(stream_id).unwrap_or(wire.len());
+        pending_bidi.insert(
+            stream_id,
+            PendingBidi {
+                buffered,
+                fin_sent: true,
+            },
+        );
+        return;
+    }
+    if streams.send_room(stream_id, SEND_BUFFER).is_none() {
+        return;
+    }
+    let out = outgoing.entry(stream_id).or_default();
+    if !wire.is_empty() {
+        out.chunks.push_back((PayloadChunk::from_raw(wire), 0));
+    }
+    out.fin = true;
+    let buffered = streams.send_buffered(stream_id).unwrap_or(0);
+    let entry = pending_bidi.entry(stream_id).or_default();
+    entry.buffered = buffered;
+}
+
 /// Attempts to answer an RFC 9114 validated `GET`/`HEAD` request inline inside
 /// the worker reactor using `server::try_fast_static` (static files) or
 /// `server::try_fast_module` (`Handler::Module`), stateless QPACK, and direct
@@ -994,6 +1075,7 @@ impl H3Conn {
 #[allow(clippy::too_many_arguments)]
 fn try_serve_h3_fast(
     quic: &mut Connection,
+    outgoing: &mut HashMap<u64, Outgoing>,
     pending_bidi: &mut HashMap<u64, PendingBidi>,
     runtime: &Runtime,
     info: &ConnInfo,
@@ -1104,8 +1186,7 @@ fn try_serve_h3_fast(
         return false;
     }
     let mut scratch_guard = crate::module::PooledModuleScratch::take();
-    let scratch = &mut *scratch_guard;
-    scratch.resp.reset();
+    scratch_guard.resp.reset();
     let mod_req = crate::module::ModuleRequest {
         method: req.method_bytes(),
         path: req.path,
@@ -1116,11 +1197,39 @@ fn try_serve_h3_fast(
         port: info.port,
         remote: info.peer,
     };
-    matched.module.handle(&mod_req, &mut scratch.resp);
-    let status = crate::module::sanitize_status(scratch.resp.status);
-    if status == 304 {
-        return false;
+    let handle_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        matched.module.handle(&mod_req, &mut scratch_guard.resp);
+    }));
+    if let Err(payload) = handle_result {
+        scratch_guard.discard();
+        let msg = crate::module::panic_payload_message(&*payload);
+        caph_obs::trace::anomaly(
+            caph_obs::trace::Blame::Ours,
+            "module: handler panicked",
+            &format!("h3 stream {stream_id} from {}: {msg}", info.remote),
+            Some(quic.trace()),
+        );
+        let mut err_wire = Vec::with_capacity(128);
+        let err_body = b"500 Internal Server Error\n";
+        let err_size = caph_http::h3::write_stateless_response(
+            &mut err_wire,
+            500,
+            Some(b"text/plain; charset=utf-8"),
+            err_body,
+            req.method.is_head(),
+            std::iter::empty(),
+        );
+        if peer_max_field_section.is_some_and(|max| err_size as u64 > max) {
+            let streams = quic.streams();
+            streams.reset(stream_id, code::INTERNAL_ERROR);
+            streams.stop(stream_id, code::INTERNAL_ERROR);
+        } else {
+            deliver_h3_inline_bytes(quic, outgoing, pending_bidi, stream_id, err_wire);
+        }
+        return true;
     }
+    let scratch = &mut *scratch_guard;
+    let status = crate::module::sanitize_status(scratch.resp.status);
     scratch.wire.clear();
     let field_section_size = crate::module::encode_h3_module_response(
         &mut scratch.wire,
@@ -1130,26 +1239,36 @@ fn try_serve_h3_fast(
         matched.site_headers,
     );
     if peer_max_field_section.is_some_and(|max| field_section_size as u64 > max) {
-        return false;
+        let streams = quic.streams();
+        streams.reset(stream_id, code::INTERNAL_ERROR);
+        streams.stop(stream_id, code::INTERNAL_ERROR);
+        return true;
     }
-    if scratch.wire.len() > SEND_BUFFER {
-        return false;
+    if scratch.wire.len() <= SEND_BUFFER && quic.streams().write(stream_id, &scratch.wire) {
+        let streams = quic.streams();
+        streams.finish(stream_id);
+        let buffered = streams
+            .send_buffered(stream_id)
+            .unwrap_or(scratch.wire.len());
+        pending_bidi.insert(
+            stream_id,
+            PendingBidi {
+                buffered,
+                fin_sent: true,
+            },
+        );
+    } else {
+        // Never return `false` after `Module::handle` ran: queue the already-
+        // produced bytes directly onto `outgoing` (zero-copy via `mem::take`)
+        // so `flush_outgoing` drains them and `handle` executes at most once.
+        deliver_h3_inline_bytes(
+            quic,
+            outgoing,
+            pending_bidi,
+            stream_id,
+            std::mem::take(&mut scratch.wire),
+        );
     }
-    let streams = quic.streams();
-    if !streams.write(stream_id, &scratch.wire) {
-        return false;
-    }
-    streams.finish(stream_id);
-    let buffered = streams
-        .send_buffered(stream_id)
-        .unwrap_or(scratch.wire.len());
-    pending_bidi.insert(
-        stream_id,
-        PendingBidi {
-            buffered,
-            fin_sent: true,
-        },
-    );
     true
 }
 

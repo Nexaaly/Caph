@@ -220,7 +220,7 @@ pub fn report(shared: &Shared) -> Value {
         (
             "certificates_at_risk".into(),
             Value::Array(
-                crate::watchdog::at_risk(&shared.certs, std::time::SystemTime::now())
+                crate::watchdog::at_risk_all(shared, std::time::SystemTime::now())
                     .into_iter()
                     .map(|risk| {
                         Value::Object(vec![

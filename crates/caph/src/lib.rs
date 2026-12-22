@@ -86,7 +86,7 @@ pub fn main_with_modules(modules: ModuleRegistry) -> ExitCode {
                 }
             }
         }
-        other => commands::run(other),
+        other => commands::run(other, &modules),
     }
 }
 

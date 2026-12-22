@@ -68,6 +68,32 @@ pub fn encode(input: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// Huffman-encodes `input` into a fixed buffer `out` with zero heap
+/// allocation and returns the number of bytes written.
+///
+/// Panics if `out.len() < encoded_len(input)`.
+pub fn encode_into(input: &[u8], out: &mut [u8]) -> usize {
+    let mut acc: u64 = 0;
+    let mut bits = 0u32;
+    let mut pos = 0usize;
+    for &b in input {
+        let (code, len) = HUFFMAN[usize::from(b)];
+        acc = (acc << len) | u64::from(code);
+        bits += u32::from(len);
+        while bits >= 8 {
+            bits -= 8;
+            out[pos] = (acc >> bits) as u8;
+            pos += 1;
+        }
+    }
+    if bits > 0 {
+        // Pad with the most significant bits of EOS: ones.
+        out[pos] = ((acc << (8 - bits)) | (0xff >> bits)) as u8;
+        pos += 1;
+    }
+    pos
+}
+
 /// Appends the decoded bytes of `input` to `out`.
 pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
     let (count, order) = &CANONICAL;

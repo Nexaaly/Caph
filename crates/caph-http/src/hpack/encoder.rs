@@ -39,6 +39,10 @@ const SENSITIVE: &[&[u8]] = &[
     b"cookie",
 ];
 
+pub(super) fn is_sensitive(lower_name: &[u8]) -> bool {
+    SENSITIVE.contains(&lower_name)
+}
+
 #[derive(Debug)]
 pub struct Encoder {
     table: DynamicTable,
@@ -76,18 +80,32 @@ impl Encoder {
         });
     }
 
-    /// Encodes one complete header block.
-    pub fn encode<'f>(
-        &mut self,
-        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
-        out: &mut Vec<u8>,
-    ) {
+    /// The encoder's current dynamic table.
+    pub fn table(&self) -> &DynamicTable {
+        &self.table
+    }
+
+    /// Writes any pending dynamic table size updates (RFC 7541 sections 4.2
+    /// and 6.3) to `out` and clears them. Must be called at offset 0 of any
+    /// header block composed from pre-encoded stateless HPACK bytes so the
+    /// peer decoder applies `SETTINGS_HEADER_TABLE_SIZE` changes before the
+    /// first field.
+    pub fn flush_table_size_updates(&mut self, out: &mut Vec<u8>) {
         if let Some((smallest, last)) = self.update.take() {
             if smallest < last {
                 encode_int(out, 0x20, 5, smallest as u64);
             }
             encode_int(out, 0x20, 5, last as u64);
         }
+    }
+
+    /// Encodes one complete header block.
+    pub fn encode<'f>(
+        &mut self,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        out: &mut Vec<u8>,
+    ) {
+        self.flush_table_size_updates(out);
         for (name, value) in fields {
             self.field(name, value, out);
         }

@@ -50,18 +50,21 @@ use caph_http::io::{Either, race};
 
 use self::{
     cache::{
-        CacheLookup, CacheQuery, ExistingHint, FileCache, RevalidateGuard, current_cache,
-        invalidate_cache, lookup_cache, update_cache,
+        CacheLookup, CacheQuery, ExistingHint, FileCache, PrebuiltHeads, RevalidateGuard,
+        current_cache, invalidate_cache, lookup_cache, lookup_fast_at, update_cache,
+        with_current_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
     },
     send::{redirect, send_cache_hit, send_loaded, send_local},
 };
-use crate::{downstream::Downstream, encode, forward::Outcome, local::Local};
+use crate::{downstream::Downstream, encode, forward::Outcome, headers, local::Local};
 
 /// Read size for streaming and per-chunk HTTP/1.1 idle timeout slices.
 const CHUNK: usize = 256 * 1024;
+/// Chunk size for per-chunk HTTP/1.1 idle timeouts on cached static fast-path bodies.
+pub(crate) const STATIC_CHUNK: usize = CHUNK;
 /// Files up to this size are compressed in one piece, keeping Content-Length.
 const BUFFER_COMPRESS_LIMIT: u64 = 1024 * 1024;
 /// Largest file body (uncompressed or precompressed sidecar) kept in the
@@ -112,6 +115,63 @@ pub struct FileCacheKey {
     pub generation: u64,
     pub site: usize,
     pub route: usize,
+}
+
+/// Query for [`try_fast_static_hit`], shared by HTTP/1.1 and inline HTTP/2.
+pub struct FastStaticQuery<'a> {
+    pub key: FileCacheKey,
+    /// Canonical decoded request path.
+    pub path: &'a [u8],
+    pub head_only: bool,
+    pub can_stream: bool,
+    pub accept_encoding: Option<&'a [u8]>,
+    pub encode: Option<&'a Encode>,
+    pub rules: &'a [HeaderOp],
+}
+
+/// Ready-to-emit cached `200 OK` static file variant from [`try_fast_static_hit`].
+pub struct FastStaticHit {
+    pub(super) heads: PrebuiltHeads,
+    /// Cached body bytes for non-empty `GET` responses (`None` for `HEAD` or
+    /// 0-byte files).
+    pub body: Option<Arc<[u8]>>,
+    pub body_len: u64,
+}
+
+impl FastStaticHit {
+    /// Preformatted HTTP/1.1 status line and static header lines (excluding
+    /// `date`, `Alt-Svc`, `Connection: close`, and trailing `\r\n`).
+    #[inline]
+    pub fn h1_head(&self) -> &[u8] {
+        self.heads.h1()
+    }
+
+    /// Pre-encoded stateless HPACK header block (`:status: 200`, static fields,
+    /// and `content-length`, excluding `date` and `alt-svc`).
+    #[inline]
+    pub fn h2_head(&self) -> &[u8] {
+        self.heads.h2()
+    }
+}
+
+/// Attempts a zero-disk, zero-spawn static file hit from the current worker's
+/// `FILE_CACHE`, enforcing the exact same generation, staleness
+/// ([`REVALIDATE_INTERVAL`], [`REVALIDATE_INFLIGHT_WINDOW`], [`MAX_STALE_AGE`]),
+/// sidecar negotiation, dynamic compression, and body residency invariants as
+/// [`serve`].
+///
+/// Returns `None` on any miss, stale entry needing revalidation, unchecked
+/// sidecar, dynamic compression candidate, uncached body (`> MAX_CACHED_FILE`),
+/// or non-static header rule so callers fall seamlessly through to [`serve`].
+pub fn try_fast_static_hit(q: &FastStaticQuery<'_>) -> Option<FastStaticHit> {
+    if !headers::is_static_response_rules(q.rules) {
+        return None;
+    }
+    let (sidecar_buf, sidecar_n) = negotiate_sidecars(q.encode, q.accept_encoding);
+    let sidecar_cands = &sidecar_buf[..sidecar_n];
+    with_current_cache(|cache_arc| {
+        lookup_fast_at(cache_arc, q, sidecar_cands, std::time::Instant::now())
+    })
 }
 
 pub struct FileRequest<'a> {
@@ -357,6 +417,7 @@ async fn serve_miss<D: Downstream>(
                 request.path,
                 &loaded,
                 &sidecar_buf[..sidecar_n],
+                request.rules,
                 guard_token,
             );
         }

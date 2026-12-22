@@ -418,5 +418,69 @@ pub fn response_fields<'h>(
     rules.write(out, vars, &mut String::new(), present);
 }
 
+/// Whether every site response header rule is static (literal value, no
+/// `{var}` request placeholders) and does not replace or remove `Date`
+/// (which static fast paths emit from the 1-second thread-local cache).
+pub(crate) fn is_static_response_rules(site_rules: &[HeaderOp]) -> bool {
+    site_rules.iter().all(|op| {
+        op.value.as_literal().is_some()
+            && !(matches!(op.action, HeaderAction::Set | HeaderAction::Remove)
+                && op.name.eq_ignore_ascii_case("date"))
+    })
+}
+
+/// Trims leading and trailing SP/HTAB (RFC 9110 section 5.5, RFC 9113
+/// section 8.2.1), matching `mux.rs::trim_ows` and `h2::Connection`.
+pub(crate) fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    value
+}
+
+/// Connection-specific fields forbidden in HTTP/2 and HTTP/3 responses
+/// (RFC 9113 section 8.2.2, RFC 9114 section 4.2), matching `mux.rs`.
+pub(crate) fn is_h2_connection_specific(name: &[u8]) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
+        7 => name.eq_ignore_ascii_case(b"upgrade"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"http2-settings"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+/// Runs [`response_fields`] with static-only `site_rules` (no `Via`, no
+/// hop-by-hop filtering) using empty request variables. Callers must verify
+/// [`is_static_response_rules`] first.
+pub(crate) fn write_static_response_fields(
+    out: &mut dyn FieldSink,
+    base_fields: &[(&[u8], &[u8])],
+    site_rules: &[HeaderOp],
+) {
+    debug_assert!(is_static_response_rules(site_rules));
+    const EMPTY_VARS: RequestVars<'static> = RequestVars {
+        path: "/",
+        query: None,
+        host: "",
+        scheme: "",
+        remote_host: "",
+    };
+    let rules = Rules::new(&[], site_rules);
+    response_fields(
+        out,
+        false,
+        base_fields.iter().copied(),
+        |_| false,
+        &rules,
+        &EMPTY_VARS,
+    );
+}
+
 #[cfg(test)]
 mod tests;

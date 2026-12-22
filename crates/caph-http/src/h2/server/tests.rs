@@ -932,3 +932,946 @@ fn preface_and_continuation_header_deadlines_fail_closed() {
     );
     assert!(aborted.conn.is_finished());
 }
+
+#[test]
+fn send_preencoded_response_flushes_table_updates_interleaves_and_splits_continuation() {
+    use crate::hpack::{encode_stateless_field, encode_stateless_status, http_date_hpack_field};
+
+    let mut client = Client::new();
+    client.output();
+
+    // Build a reusable stateless pre-encoded 200 header block.
+    let mut static_block = Vec::new();
+    encode_stateless_status(200, &mut static_block);
+    encode_stateless_field(b"content-type", b"text/plain", false, &mut static_block);
+    encode_stateless_field(b"etag", b"\"v1\"", false, &mut static_block);
+    encode_stateless_field(b"vary", b"Accept-Encoding", false, &mut static_block);
+
+    let body: Arc<[u8]> = Arc::from(b"preencoded-shared-payload".to_vec());
+
+    // Stream 1: stateful response that populates the dynamic table.
+    client.get(1);
+    assert!(matches!(
+        client.events()[..],
+        [Event::Request { stream: 1, .. }]
+    ));
+    assert!(
+        client.conn.send_response(
+            1,
+            200,
+            [
+                (&b"content-type"[..], &b"application/json"[..]),
+                (b"x-stateful", b"entry-one"),
+            ]
+            .into_iter(),
+            true,
+        )
+    );
+    client.conn.app_done(1);
+    let frames = client.output();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        client.fields(&frames[0].payload),
+        [
+            (":status".into(), "200".into()),
+            ("content-type".into(), "application/json".into()),
+            ("x-stateful".into(), "entry-one".into()),
+        ]
+    );
+    assert!(!client.decoder.table().is_empty());
+
+    // Client changes SETTINGS_HEADER_TABLE_SIZE twice (0 then 512) before our
+    // next response, which will be a pre-encoded stateless response!
+    let mut settings_payload = Vec::new();
+    settings_payload.extend_from_slice(&setting::HEADER_TABLE_SIZE.to_be_bytes());
+    settings_payload.extend_from_slice(&0u32.to_be_bytes());
+    settings_payload.extend_from_slice(&setting::HEADER_TABLE_SIZE.to_be_bytes());
+    settings_payload.extend_from_slice(&512u32.to_be_bytes());
+    client.frame(frame::SETTINGS, 0, 0, &settings_payload);
+    client.output(); // discard SETTINGS ACK
+
+    // Stream 3: pre-encoded response + shared body; must flush table size
+    // updates (0 then 512) at byte 0 BEFORE `static_block`.
+    client.get(3);
+    assert!(matches!(
+        client.events()[..],
+        [Event::Request { stream: 3, .. }]
+    ));
+    let (date_buf, date_len) = http_date_hpack_field();
+    assert!(client.conn.send_preencoded_response(
+        3,
+        &[&static_block, &date_buf[..date_len]],
+        false,
+    ));
+    // Duplicate final response on same stream must be rejected.
+    assert!(
+        !client
+            .conn
+            .send_preencoded_response(3, &[&static_block], true)
+    );
+    assert!(client.conn.queue_data_shared(3, Arc::clone(&body), 0));
+    assert!(client.conn.queue_end(3, std::iter::empty()));
+    client.conn.flush();
+
+    let frames = client.output();
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(!frames[0].header.has(frame::END_STREAM));
+    assert!(frames[0].header.has(frame::END_HEADERS));
+    assert_eq!(
+        frames[0].payload[0], 0x20,
+        "pending table size update (0) must appear at byte 0"
+    );
+    let decoded = client.fields(&frames[0].payload);
+    assert_eq!(decoded.len(), 5);
+    assert_eq!(decoded[0], (":status".into(), "200".into()));
+    assert_eq!(decoded[1], ("content-type".into(), "text/plain".into()));
+    assert_eq!(decoded[2], ("etag".into(), "\"v1\"".into()));
+    assert_eq!(decoded[3], ("vary".into(), "Accept-Encoding".into()));
+    assert_eq!(decoded[4].0, "date");
+    assert_eq!(decoded[4].1.len(), 29);
+    assert_eq!(client.decoder.table().max(), 512);
+    assert!(
+        client.decoder.table().is_empty(),
+        "evicted by 0 then untouched by stateless"
+    );
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert!(frames[1].header.has(frame::END_STREAM));
+    assert_eq!(frames[1].payload, body.as_ref());
+    client.conn.app_done(3);
+    assert_eq!(client.conn.active_streams(), 0);
+    // Closed stream must reject send_preencoded_response.
+    assert!(
+        !client
+            .conn
+            .send_preencoded_response(3, &[&static_block], true)
+    );
+
+    // Stream 5: stateful response again after pre-encoded + size update,
+    // verifying encoder/decoder dynamic tables remain bit-exact.
+    client.get(5);
+    client.events();
+    assert!(client.conn.send_response(
+        5,
+        200,
+        [(&b"x-stateful"[..], &b"entry-two"[..])].into_iter(),
+        true,
+    ));
+    client.conn.app_done(5);
+    let frames = client.output();
+    assert_eq!(
+        client.fields(&frames[0].payload),
+        [
+            (":status".into(), "200".into()),
+            ("x-stateful".into(), "entry-two".into()),
+        ]
+    );
+    assert_eq!(client.decoder.table().len(), 1);
+    assert_eq!(client.conn.active_streams(), 0);
+
+    // Stream 7: pre-encoded header block larger than peer_max_frame (16,384)
+    // WITH a pending table size update must emit HEADERS + CONTINUATION.
+    let mut size_256 = Vec::new();
+    size_256.extend_from_slice(&setting::HEADER_TABLE_SIZE.to_be_bytes());
+    size_256.extend_from_slice(&256u32.to_be_bytes());
+    client.frame(frame::SETTINGS, 0, 0, &size_256);
+    client.output();
+
+    client.get(7);
+    client.events();
+    let mut big_block = Vec::new();
+    encode_stateless_status(200, &mut big_block);
+    let pad_val = vec![b'a'; 4000];
+    for i in 0..8 {
+        let name = format!("x-big-{i}");
+        encode_stateless_field(name.as_bytes(), &pad_val, false, &mut big_block);
+    }
+    assert!(big_block.len() > MIN_FRAME_SIZE as usize);
+    assert!(client.conn.send_preencoded_response(7, &[&big_block], true));
+    client.conn.app_done(7);
+
+    let frames = client.output();
+    assert!(frames.len() >= 2, "must split across CONTINUATION");
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(frames[0].header.has(frame::END_STREAM));
+    assert!(!frames[0].header.has(frame::END_HEADERS));
+    assert_eq!(frames.last().unwrap().header.kind, frame::CONTINUATION);
+    assert!(frames.last().unwrap().header.has(frame::END_HEADERS));
+    assert!(!frames.last().unwrap().header.has(frame::END_STREAM));
+    let mut reassembled = Vec::new();
+    for f in &frames {
+        reassembled.extend_from_slice(&f.payload);
+    }
+    let decoded = client.fields(&reassembled);
+    assert_eq!(decoded.len(), 9);
+    assert_eq!(decoded[0], (":status".into(), "200".into()));
+    assert_eq!(client.decoder.table().max(), 256);
+    assert_eq!(client.conn.active_streams(), 0);
+}
+
+#[test]
+fn inline_fast_path_get_head_flow_control_and_stream_accounting() {
+    use crate::hpack::{encode_stateless_field, encode_stateless_status, http_date_hpack_field};
+
+    let mut client = Client::with(Config {
+        max_concurrent_streams: 2,
+        ..Config::default()
+    });
+    client.output();
+
+    let mut ok_headers = Vec::new();
+    encode_stateless_status(200, &mut ok_headers);
+    encode_stateless_field(b"content-type", b"text/html", false, &mut ok_headers);
+    let body: Arc<[u8]> = Arc::from(b"hello fast h2".to_vec());
+
+    // Helper to send a request frame via `recv_with_fast_path`.
+    let send_fast =
+        |client: &mut Client,
+         stream: u32,
+         fields: &[(&str, &str)],
+         end_stream: bool,
+         on_fast: &mut dyn FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>)| {
+            let block = client.block(fields);
+            let flags = frame::END_HEADERS | if end_stream { frame::END_STREAM } else { 0 };
+            let mut bytes = Vec::new();
+            frame::write_header(&mut bytes, block.len(), frame::HEADERS, flags, stream);
+            bytes.extend_from_slice(&block);
+            let used = client.conn.recv_with_fast_path(&bytes, client.now, on_fast);
+            assert_eq!(used, bytes.len());
+        };
+
+    // 1. Fast-path GET (direct zero-alloc emission: active_streams stays 0).
+    let mut saw_req = None;
+    send_fast(
+        &mut client,
+        1,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/app.js"),
+            ("host", "EXAMPLE.COM:443"),
+            ("accept-encoding", "br, gzip"),
+            ("te", "Trailers"),
+            ("content-length", "0"),
+        ],
+        true,
+        &mut |req, resp| {
+            saw_req = Some((
+                req.stream_id,
+                req.method,
+                req.path.to_vec(),
+                req.authority.to_vec(),
+                req.scheme.to_vec(),
+                req.accept_encoding.map(|v| v.to_vec()),
+            ));
+            let (date_buf, date_len) = http_date_hpack_field();
+            assert!(resp.send_preencoded(
+                &[&ok_headers, &date_buf[..date_len]],
+                Some(Arc::clone(&body)),
+            ));
+            // Second call on the same responder is ignored.
+            assert!(!resp.send_preencoded(&[&ok_headers], None));
+        },
+    );
+    assert_eq!(
+        saw_req,
+        Some((
+            1,
+            FastH2Method::Get,
+            b"/app.js".to_vec(),
+            b"example.com".to_vec(),
+            b"https".to_vec(),
+            Some(b"br, gzip".to_vec()),
+        ))
+    );
+    assert!(
+        client.events().is_empty(),
+        "fast hit emits no Event::Request"
+    );
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(!frames[0].header.has(frame::END_STREAM));
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert!(frames[1].header.has(frame::END_STREAM));
+    assert_eq!(frames[1].payload, body.as_ref());
+    let decoded = client.fields(&frames[0].payload);
+    assert_eq!(decoded[0], (":status".into(), "200".into()));
+    assert_eq!(decoded[1], ("content-type".into(), "text/html".into()));
+    assert_eq!(decoded[2].0, "date");
+
+    // 2. Fast-path HEAD (even if body is passed, HEAD sends END_STREAM on HEADERS and zero DATA).
+    send_fast(
+        &mut client,
+        3,
+        &[
+            (":method", "HEAD"),
+            (":scheme", "http"),
+            (":path", "/index.html"),
+            ("host", "only-host.test"),
+        ],
+        true,
+        &mut |req, resp| {
+            assert_eq!(req.method, FastH2Method::Head);
+            assert_eq!(req.authority, b"only-host.test");
+            assert_eq!(req.scheme, b"http");
+            assert_eq!(req.accept_encoding, None);
+            assert!(resp.send_preencoded(&[&ok_headers], Some(Arc::clone(&body))));
+        },
+    );
+    assert!(client.events().is_empty());
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(frames.len(), 1, "HEAD must emit zero DATA frames");
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(frames[0].header.has(frame::END_STREAM));
+    assert!(frames[0].header.has(frame::END_HEADERS));
+
+    // 3. Fast-path GET across HEADERS + CONTINUATION frames.
+    let split_block = client.block(&get_fields("/via-continuation"));
+    let mid = split_block.len() / 2;
+    let mut cont_wire = Vec::new();
+    frame::write_header(&mut cont_wire, mid, frame::HEADERS, frame::END_STREAM, 5);
+    cont_wire.extend_from_slice(&split_block[..mid]);
+    frame::write_header(
+        &mut cont_wire,
+        split_block.len() - mid,
+        frame::CONTINUATION,
+        frame::END_HEADERS,
+        5,
+    );
+    cont_wire.extend_from_slice(&split_block[mid..]);
+    let mut cont_hit = false;
+    assert_eq!(
+        client
+            .conn
+            .recv_with_fast_path(&cont_wire, client.now, |req, resp| {
+                assert_eq!(req.path, b"/via-continuation");
+                cont_hit = resp.send_preencoded(&[&ok_headers], None);
+            }),
+        cont_wire.len()
+    );
+    assert!(cont_hit);
+    assert!(client.events().is_empty());
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].header.has(frame::END_STREAM));
+
+    // 4. Repeated fast-path requests far exceeding max_concurrent_streams=2 never
+    // leak stream slots or trigger REFUSED_STREAM.
+    for i in 0..20u32 {
+        let stream_id = 7 + i * 2;
+        send_fast(
+            &mut client,
+            stream_id,
+            &get_fields("/burst"),
+            true,
+            &mut |_req, resp| {
+                resp.send_preencoded(&[&ok_headers], Some(Arc::clone(&body)));
+            },
+        );
+        assert_eq!(client.conn.active_streams(), 0);
+        client.output();
+    }
+
+    // 5. Flow-controlled fast-path GET: body > peer initial window queues with
+    // app_done=true, resumes on WINDOW_UPDATE, and auto-reclaims to 0 streams.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 10]); // initial window = 10
+    client.output();
+    let big_body: Arc<[u8]> = Arc::from(vec![b'x'; 25]);
+    send_fast(
+        &mut client,
+        47,
+        &get_fields("/flow"),
+        true,
+        &mut |_req, resp| {
+            resp.send_preencoded(&[&ok_headers], Some(Arc::clone(&big_body)));
+        },
+    );
+    assert!(client.events().is_empty());
+    assert_eq!(client.conn.active_streams(), 1);
+    assert!(client.conn.has_pending_output());
+    client.conn.flush();
+    let frames = client.output();
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert_eq!(frames[1].payload.len(), 10);
+    assert!(!frames[1].header.has(frame::END_STREAM));
+    assert_eq!(client.conn.active_streams(), 1);
+    // Grant remaining window; stream completes and removes itself automatically!
+    client.frame(frame::WINDOW_UPDATE, 0, 47, &15u32.to_be_bytes());
+    client.conn.flush();
+    let frames = client.output();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].header.kind, frame::DATA);
+    assert_eq!(frames[0].payload.len(), 15);
+    assert!(frames[0].header.has(frame::END_STREAM));
+    assert_eq!(client.conn.active_streams(), 0);
+    assert!(!client.conn.has_pending_output());
+
+    // 6. Mid-body RST_STREAM on a flow-controlled fast-path stream reclaims slot
+    // immediately without emitting a spurious Event::Reset.
+    send_fast(
+        &mut client,
+        49,
+        &get_fields("/reset-mid"),
+        true,
+        &mut |_req, resp| {
+            resp.send_preencoded(&[&ok_headers], Some(Arc::clone(&big_body)));
+        },
+    );
+    assert_eq!(client.conn.active_streams(), 1);
+    client.events();
+    client.output();
+    client.frame(frame::RST_STREAM, 0, 49, &8u32.to_be_bytes());
+    assert_eq!(client.conn.active_streams(), 0);
+    assert!(
+        client.events().is_empty(),
+        "app_done=true fast stream must not emit Event::Reset"
+    );
+
+    // 7. Callback miss falls through seamlessly to Event::Request.
+    let mut called = false;
+    send_fast(
+        &mut client,
+        51,
+        &get_fields("/miss"),
+        true,
+        &mut |req, _resp| {
+            called = true;
+            assert_eq!(req.path, b"/miss");
+        },
+    );
+    assert!(called);
+    assert_eq!(client.conn.active_streams(), 1);
+    let events = client.events();
+    assert!(matches!(
+        &events[..],
+        [Event::Request {
+            stream: 51,
+            end_stream: true,
+            request,
+        }] if request.head.target() == b"/miss"
+    ));
+    assert!(client.conn.send_response(51, 404, std::iter::empty(), true));
+    client.conn.app_done(51);
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames51 = client.output();
+    assert_eq!(
+        client.fields(&frames51[0].payload),
+        [(":status".into(), "404".into())]
+    );
+
+    // 8. SETTINGS_HEADER_TABLE_SIZE update immediately preceding an inline
+    // fast-path request (in the same `recv_with_fast_path` call) must flush
+    // the dynamic table size update at byte 0 of the fast-path HEADERS block.
+    // First populate the dynamic table with a stateful response on stream 53.
+    client.get(53);
+    client.events();
+    assert!(client.conn.send_response(
+        53,
+        200,
+        [(&b"x-dyn-before"[..], &b"cached-val"[..])].into_iter(),
+        true,
+    ));
+    client.conn.app_done(53);
+    let frames = client.output();
+    let _ = client.fields(&frames[0].payload);
+    assert!(!client.decoder.table().is_empty());
+
+    let mut combined = Vec::new();
+    frame::settings(&mut combined, &[(setting::HEADER_TABLE_SIZE, 128)]);
+    let req55 = client.block(&get_fields("/after-table-resize"));
+    frame::write_header(
+        &mut combined,
+        req55.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        55,
+    );
+    combined.extend_from_slice(&req55);
+    let mut hit55 = false;
+    assert_eq!(
+        client
+            .conn
+            .recv_with_fast_path(&combined, client.now, |req, resp| {
+                assert_eq!(req.stream_id, 55);
+                hit55 = resp.send_preencoded(&[&ok_headers], None);
+            }),
+        combined.len()
+    );
+    assert!(hit55);
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    // frames[0] = SETTINGS ACK, frames[1] = fast-path HEADERS with size update at byte 0
+    assert_eq!(frames[0].header.kind, frame::SETTINGS);
+    assert!(frames[0].header.has(frame::ACK));
+    assert_eq!(frames[1].header.kind, frame::HEADERS);
+    assert_eq!(frames[1].payload[0] & 0xe0, 0x20, "size update at byte 0");
+    let decoded55 = client.fields(&frames[1].payload);
+    assert_eq!(
+        decoded55,
+        [
+            (":status".into(), "200".into()),
+            ("content-type".into(), "text/html".into()),
+        ]
+    );
+    assert_eq!(client.decoder.table().max(), 128);
+
+    // 9. When MAX_CONCURRENT_STREAMS (2) is full with active streams, a new
+    // fast-path request must be refused with REFUSED_STREAM and NEVER invoke
+    // the fast-path callback.
+    client.get(57);
+    client.get(59);
+    client.events();
+    client.output();
+    assert_eq!(client.conn.active_streams(), 2);
+    let mut refused_invoked = false;
+    send_fast(
+        &mut client,
+        61,
+        &get_fields("/over-limit"),
+        true,
+        &mut |_, _| refused_invoked = true,
+    );
+    assert!(!refused_invoked);
+    assert_eq!(
+        rst_code(&client.output(), 61),
+        Some(ErrorCode::RefusedStream)
+    );
+    for id in [57, 59] {
+        assert!(client.conn.send_response(id, 204, std::iter::empty(), true));
+        client.conn.app_done(id);
+    }
+    assert_eq!(client.conn.active_streams(), 0);
+
+    // 10. Closed fast-path stream enforces RFC 9113 closed-stream rules.
+    client.output();
+    client.frame(frame::DATA, 0, 1, b"late");
+    assert_eq!(rst_code(&client.output(), 1), Some(ErrorCode::StreamClosed));
+}
+
+#[test]
+fn inline_fast_path_rejects_all_malformed_and_bypasses_ineligible_requests() {
+    let mut client = Client::new();
+    client.output();
+
+    // Every RFC 9113 §8.2/§8.3 malformed case must NEVER invoke the fast-path
+    // callback and must fall through to `to_http1` -> RST_STREAM(Protocol).
+    let mut many_headers = vec![
+        (":method".to_string(), "GET".to_string()),
+        (":scheme".to_string(), "https".to_string()),
+        (":authority".to_string(), "example.com".to_string()),
+        (":path".to_string(), "/many".to_string()),
+    ];
+    for i in 0..130 {
+        many_headers.push((format!("x-h-{i}"), "1".to_string()));
+    }
+    let long_path = format!("/{}", "p".repeat(8 * 1024 + 1));
+
+    let malformed_cases: Vec<(&str, Vec<(String, String)>)> = vec![
+        (
+            "uppercase name",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("Accept", "*/*"),
+            ],
+        ),
+        (
+            "connection header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("connection", "keep-alive"),
+            ],
+        ),
+        (
+            "keep-alive header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("keep-alive", "timeout=5"),
+            ],
+        ),
+        (
+            "proxy-connection header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("proxy-connection", "keep-alive"),
+            ],
+        ),
+        (
+            "transfer-encoding header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("transfer-encoding", "chunked"),
+            ],
+        ),
+        (
+            "upgrade header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("upgrade", "h2c"),
+            ],
+        ),
+        (
+            "te other than trailers",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("te", "gzip"),
+            ],
+        ),
+        (
+            ":protocol on GET",
+            vec![
+                (":method", "GET"),
+                (":protocol", "websocket"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+            ],
+        ),
+        (
+            "unknown pseudo-header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                (":status", "200"),
+            ],
+        ),
+        (
+            "pseudo-header after regular header",
+            vec![
+                (":method", "GET"),
+                ("accept", "*/*"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+            ],
+        ),
+        (
+            "duplicate :method",
+            vec![
+                (":method", "GET"),
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+            ],
+        ),
+        (
+            "duplicate :path",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/a"),
+                (":path", "/b"),
+            ],
+        ),
+        (
+            "host != :authority",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("host", "evil.com"),
+            ],
+        ),
+        (
+            "host port mismatch",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com:8443"),
+                (":path", "/"),
+                ("host", "example.com"),
+            ],
+        ),
+        (
+            "missing :authority and host",
+            vec![(":method", "GET"), (":scheme", "https"), (":path", "/")],
+        ),
+        (
+            "invalid host without :authority",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/"),
+                ("host", "bad host"),
+            ],
+        ),
+        (
+            "end_stream + content-length: 5",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("content-length", "5"),
+            ],
+        ),
+        (
+            "leading space in value",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("x-test", " leading"),
+            ],
+        ),
+        (
+            "control byte in value",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("x-test", "a\x0bb"),
+            ],
+        ),
+        (
+            "empty :path",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", ""),
+            ],
+        ),
+        (
+            "absolute-form :path",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "https://evil.com/"),
+            ],
+        ),
+        (
+            "unsupported expect header",
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("expect", "something-unknown"),
+            ],
+        ),
+    ]
+    .into_iter()
+    .map(|(label, list)| {
+        (
+            label,
+            list.into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    })
+    .chain([
+        ("too many headers (> 128)", many_headers),
+        (
+            "oversized :path (> 8 KiB)",
+            vec![
+                (":method".into(), "GET".into()),
+                (":scheme".into(), "https".into()),
+                (":authority".into(), "example.com".into()),
+                (":path".into(), long_path),
+            ],
+        ),
+    ])
+    .collect();
+
+    let mut next_stream = 1u32;
+    for (label, fields) in malformed_cases {
+        let mut block = Vec::new();
+        // Encode directly without lowercasing so uppercase names reach the server!
+        for (name, value) in &fields {
+            crate::hpack::encode_int(&mut block, 0x00, 4, 0);
+            crate::hpack::encode_str(&mut block, 0, 7, name.as_bytes());
+            crate::hpack::encode_str(&mut block, 0, 7, value.as_bytes());
+        }
+        let mut wire = Vec::new();
+        frame::write_header(
+            &mut wire,
+            block.len(),
+            frame::HEADERS,
+            frame::END_HEADERS | frame::END_STREAM,
+            next_stream,
+        );
+        wire.extend_from_slice(&block);
+        let mut invoked = false;
+        let used = client
+            .conn
+            .recv_with_fast_path(&wire, client.now, |_, _| invoked = true);
+        assert_eq!(used, wire.len(), "case {label}");
+        assert!(
+            !invoked,
+            "malformed case '{label}' must NEVER invoke fast callback"
+        );
+        assert_eq!(
+            rst_code(&client.output(), next_stream),
+            Some(ErrorCode::Protocol),
+            "malformed case '{label}' must emit RST_STREAM(Protocol)"
+        );
+        assert!(client.events().is_empty(), "case {label}");
+        next_stream += 2;
+    }
+
+    // Valid requests that MUST bypass the fast path (callback NOT invoked) and
+    // arrive cleanly as Event::Request on the slow path:
+    type BypassCase = (&'static str, bool, Vec<(&'static str, &'static str)>);
+    let bypass_cases: Vec<BypassCase> = vec![
+        ("GET without END_STREAM", false, get_fields("/open")),
+        ("POST request", true, post_fields()),
+        (
+            "if-match",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("if-match", "\"a\""),
+            ],
+        ),
+        (
+            "if-none-match",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("if-none-match", "\"a\""),
+            ],
+        ),
+        (
+            "if-modified-since",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("if-modified-since", "Mon, 21 Oct 2013 20:13:21 GMT"),
+            ],
+        ),
+        (
+            "if-unmodified-since",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("if-unmodified-since", "Mon, 21 Oct 2013 20:13:21 GMT"),
+            ],
+        ),
+        (
+            "range",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("range", "bytes=0-99"),
+            ],
+        ),
+        (
+            "if-range",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("if-range", "\"a\""),
+            ],
+        ),
+        (
+            "repeated accept-encoding",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("accept-encoding", "br"),
+                ("accept-encoding", "gzip"),
+            ],
+        ),
+        (
+            "expect 100-continue",
+            true,
+            vec![
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "example.com"),
+                (":path", "/"),
+                ("expect", "100-continue"),
+            ],
+        ),
+    ];
+
+    for (label, end_stream, fields) in bypass_cases {
+        let block = client.block(&fields);
+        let flags = frame::END_HEADERS | if end_stream { frame::END_STREAM } else { 0 };
+        let mut wire = Vec::new();
+        frame::write_header(&mut wire, block.len(), frame::HEADERS, flags, next_stream);
+        wire.extend_from_slice(&block);
+        let mut invoked = false;
+        let used = client
+            .conn
+            .recv_with_fast_path(&wire, client.now, |_, _| invoked = true);
+        assert_eq!(used, wire.len(), "bypass {label}");
+        assert!(
+            !invoked,
+            "bypass case '{label}' must skip fast callback and fall back to slow path"
+        );
+        let events = client.events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::Request { stream, end_stream: es, .. }]
+                    if *stream == next_stream && *es == end_stream
+            ),
+            "bypass case '{label}' must emit Event::Request: {events:?}"
+        );
+        assert!(
+            client
+                .conn
+                .send_response(next_stream, 200, std::iter::empty(), true)
+        );
+        client.conn.app_done(next_stream);
+        client.output();
+        next_stream += 2;
+    }
+    assert_eq!(client.conn.active_streams(), 0);
+}

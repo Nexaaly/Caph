@@ -152,7 +152,9 @@ at one shard.
    `RequestHead` (`conn.rs::read_head`). Brand new silent sockets wait at most `read_header.min(idle)`
    before their first request; the header read timeout applies from the first byte. Parse errors
    map straight to 400/408/414/431/501 responses built by `caph-proxy/src/local.rs`, and the connection
-   closes.
+   closes. Eligible cached static `GET` or `HEAD` requests answer directly from `server.rs::try_h1_fast_static`
+   using `files::try_fast_static_hit`, prebuilt `PrebuiltHeads`, the cached `http_date_header_line`, per
+   connection `Alt-Svc`, and `Client::send_static_head_and_body` before falling through to `serve_request`.
 3. `caph-http/src/uri.rs` canonicalizes the path once: decode, remove dot segments, reject anything that
    escapes the root, smuggles a separator or encoded `?`/`#`, or hides a dot segment behind parameters (`..;`). Routing uses
    it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding re-encodes it keeping every octet the
@@ -190,7 +192,12 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    All wire rules live in `caph-http/src/h2/server/` (sans-IO: bytes in, events and bytes out).
 2. A complete request field section is HPACK-decoded, validated (RFC 9113 sections 8.2 and 8.3,
    `caph-http/src/fields.rs`) and rebuilt as an HTTP/1.1 head that the strict HTTP/1.1 parser checks
-   again, so routing and header handling have one code path.
+   again, so routing and header handling have one code path. Before allocating a `MuxStream` or spawning a
+   task, `Driver::poll` drives `Connection::recv_with_fast_path`: eligible cached static `GET` or `HEAD`
+   hits write straight to the connection via `FastH2Responder::send_preencoded` from `PrebuiltHeads`,
+   `http_date_hpack_field`, and per connection stateless HPACK `Alt-Svc`, recording `last_fast_activity` so
+   active connections do not idle out. Every miss or gated request falls through to `Event::Request` and the
+   full slow path below.
 3. Each request runs as its own task over `caph-proxy/src/mux.rs::MuxStream`, which implements
    `Downstream`; `serve_request` and every handler are the HTTP/1.1 ones. Request body chunks reach the task
    through a shared queue, and their flow-control window returns as the handler consumes them. Response data
@@ -401,7 +408,16 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   `Validators::for_identity_encoded`, `Validators::for_sidecar_identity`, `evaluate_representation`), with
   `HEAD` and `GET` agreeing on dynamic compression headers and validators; redeploys, metadata changes, or
   separate hosts therefore produce distinct tags for identical bytes, and rapid equal length in place
-  overwrites within one coarse timestamp tick on older kernels can share timestamps.
+  overwrites within one coarse timestamp tick on older kernels can share timestamps. Each cached identity and
+  sidecar variant also stores optional `PrebuiltHeads` (one shared `Arc<[u8]>` holding both the preformatted
+  HTTP/1.1 response head and a stateless HPACK header block when the site uses static `response_headers`),
+  accounted inside `bytes_used` and `total_bytes`. `Date` and per connection `Alt-Svc` are never baked into
+  shared `PrebuiltHeads`, preventing cross port leaks when one site binds multiple listeners. Both HTTP/1.1
+  (`server.rs`) and inline HTTP/2 (`h2/mod.rs`) share `server.rs::try_fast_static` and
+  `files::try_fast_static_hit`, gating on canonical queryless paths, host/port/SNI agreement, empty
+  `rate_limits`, direct `Handler::Files`, static `response_headers`, disabled `access_log`, no conditional or
+  range headers, no dynamic compression, bounded staleness, a connection cached `Runtime` refreshed only on
+  generation changes, and an atomic `shutdown_rx` check.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the

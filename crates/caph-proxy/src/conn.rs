@@ -3,6 +3,7 @@
 //! [`Downstream`] implementation handlers use to answer it.
 
 use std::{
+    io,
     os::fd::{AsRawFd, RawFd},
     pin::Pin,
     time::{Duration, Instant},
@@ -71,11 +72,14 @@ impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnect
 const DRAIN_LIMIT: u64 = 64 * 1024;
 /// Cumulative time limit for draining an unread request body (RFC 9112 section 9.6).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Body bytes that go out in the same write as a still-buffered head.
-const COALESCE_LIMIT: usize = 64 * 1024;
-/// Initial and retained capacity for `Client::out` so idle TLS connections do
-/// not keep 64–128 KiB after coalescing a large response.
+/// Initial and retained capacity for `Client::out`. Small bodies whose
+/// total serialized head plus body fits within this already-allocated buffer
+/// coalesce into `out` with zero reallocations; larger bodies (including 2 KiB
+/// to 64 KiB static files) go out directly via vectored writes without growing
+/// `out` or triggering `trim_out` shrink churn on the next keep-alive request.
 const OUT_INIT_CAP: usize = 1024;
+/// Upper bound retained in `Client::out` across idle boundaries when a large
+/// response head temporarily grows it.
 const OUT_MAX_CAP: usize = 4096;
 
 /// Adds `timeout` to `now` without panicking on extreme durations.
@@ -113,6 +117,10 @@ pub struct Client<S> {
     /// Set ONLY on confirmed slow-attack aborts so connection teardown applies
     /// `SO_LINGER(1, 0)` RST and skips graceful `SHUTDOWN_TIMEOUT`.
     aborted_slow: bool,
+    /// Set once a response finishes with `!keep_alive` or a write fails
+    /// mid-response so subsequent reads or writes fail closed and never
+    /// desynchronize keep-alive framing.
+    closed: bool,
 }
 
 pub enum HeadRead {
@@ -173,6 +181,37 @@ async fn poll_once<F: std::future::Future>(future: F) -> Option<F::Output> {
     .await
 }
 
+/// Awaits `future`, arming a `tokio::time::Sleep` only if the first poll
+/// returns `Poll::Pending`. Fast `Poll::Ready` writes incur zero clock reads
+/// and zero timer allocations while stalled writes stay bounded by `limit`.
+async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io::Result<F::Output> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    const MAX_SPAN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let mut future = std::pin::pin!(future);
+    let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        if limit.is_zero() {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+        }
+        let timer = sleep.get_or_insert_with(|| {
+            let now = tokio::time::Instant::now();
+            let deadline = now.checked_add(limit).unwrap_or_else(|| now + MAX_SPAN);
+            Box::pin(tokio::time::sleep_until(deadline))
+        });
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// How a plain connection waits for its next request before it parks.
 pub enum Quiet<'t> {
     /// Up to an absolute boundary, with the connection's own timer: moving a
@@ -203,6 +242,7 @@ impl<S: Stream> Client<S> {
             write_idle: Duration::from_secs(60),
             stall_sleep: None,
             aborted_slow: false,
+            closed: false,
         }
     }
 
@@ -220,20 +260,34 @@ impl<S: Stream> Client<S> {
         self.aborted_slow = true;
     }
 
+    /// True once a response finished with `!keep_alive` or a write failed
+    /// mid-response, so the connection must not be reused for another request.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     #[inline]
-    fn check_slow(&mut self, res: std::io::Result<()>) -> std::io::Result<()> {
+    fn check_slow(&mut self, res: io::Result<()>) -> io::Result<()> {
         if let Err(ref e) = res {
-            self.mark_slow_if(e);
+            self.mark_write_error(e);
         }
         res
     }
 
     #[cold]
     #[inline(never)]
-    fn mark_slow_if(&mut self, e: &std::io::Error) {
+    fn mark_write_error(&mut self, e: &io::Error) {
+        self.closed = true;
         if is_slow_write_error(e) {
             self.aborted_slow = true;
         }
+    }
+
+    /// Maximum length `self.out` may reach while coalescing body bytes with a
+    /// pending head without reallocating `self.out` or crossing `OUT_INIT_CAP`.
+    #[inline]
+    fn coalesce_cap(&self) -> usize {
+        self.out.capacity().min(OUT_INIT_CAP)
     }
 
     fn trim_out(&mut self) {
@@ -243,10 +297,163 @@ impl<S: Stream> Client<S> {
         }
     }
 
+    /// Writes a preformatted HTTP/1.x static response head and optional body
+    /// directly via vectored I/O without touching `self.out` capacity or heap
+    /// allocating.
+    ///
+    /// `head_slices` must form a complete HTTP/1.x response head ending in
+    /// `\r\n\r\n` (including `Connection: close\r\n` when `!keep_alive`).
+    ///
+    /// - Up to 8 non-empty `head_slices` plus the first body chunk (up to
+    ///   `chunk_size` bytes when `!head_only && !body.is_empty()`) are sent in
+    ///   one vectored write loop under `idle` (plus `poll_flush` when
+    ///   `S::NEEDS_FLUSH`).
+    /// - Remaining `chunk_size` body slices each receive their own fresh
+    ///   `idle` timeout (plus flush when needed), preserving per-chunk slow
+    ///   client protection for large cached files.
+    /// - Updates `RateWatch` when enabled, clears response framing state,
+    ///   marks the connection closed on `!keep_alive` or any write error, and
+    ///   returns total response body bytes sent (`0` for `HEAD`,
+    ///   `body.len() as u64` for `GET`).
+    pub async fn send_static_head_and_body(
+        &mut self,
+        head_slices: &[&[u8]],
+        body: &[u8],
+        head_only: bool,
+        keep_alive: bool,
+        idle: Duration,
+        chunk_size: usize,
+    ) -> io::Result<u64> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        self.head_pending = false;
+        self.framing_out = H1Framing::None;
+        self.out.clear();
+
+        let payload = if head_only { &[][..] } else { body };
+        let step = if chunk_size == 0 {
+            payload.len().max(1)
+        } else {
+            chunk_size
+        };
+        let (first_body, rest_body) = if payload.len() > step {
+            payload.split_at(step)
+        } else {
+            (payload, &[][..])
+        };
+
+        let mut parts: [&[u8]; 9] = [&[]; 9];
+        let mut count = 0usize;
+        let mut overflow = false;
+        for &slice in head_slices {
+            if slice.is_empty() {
+                continue;
+            }
+            if count < 8 {
+                parts[count] = slice;
+                count += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if !overflow && !first_body.is_empty() {
+            parts[count] = first_body;
+            count += 1;
+        }
+
+        let first_res = if !overflow {
+            if count > 0 {
+                self.write_vectored_chunk(&parts[..count], idle).await
+            } else {
+                Ok(())
+            }
+        } else {
+            self.write_overflow_head_and_first(head_slices, first_body, idle)
+                .await
+        };
+        if let Err(e) = first_res {
+            self.mark_write_error(&e);
+            return Err(e);
+        }
+
+        if !rest_body.is_empty() {
+            for chunk in rest_body.chunks(step) {
+                if let Err(e) = self.write_slice_chunk(chunk, idle).await {
+                    self.mark_write_error(&e);
+                    return Err(e);
+                }
+            }
+        }
+
+        if !keep_alive {
+            self.closed = true;
+        }
+        Ok(payload.len() as u64)
+    }
+
+    async fn write_vectored_chunk(&mut self, parts: &[&[u8]], idle: Duration) -> io::Result<()> {
+        let stream = &mut self.stream;
+        let watch = &mut self.write_watch;
+        let sleep = &mut self.stall_sleep;
+        lazy_timeout(idle, async {
+            write_all_vectored_watched_with_sleep(stream, parts, watch, idle, sleep).await?;
+            if S::NEEDS_FLUSH {
+                flush_watched_with_sleep(stream, watch, idle, sleep).await?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn write_slice_chunk(&mut self, chunk: &[u8], idle: Duration) -> io::Result<()> {
+        let stream = &mut self.stream;
+        let watch = &mut self.write_watch;
+        let sleep = &mut self.stall_sleep;
+        lazy_timeout(idle, async {
+            write_all_watched_with_sleep(stream, chunk, watch, idle, sleep).await?;
+            if S::NEEDS_FLUSH {
+                flush_watched_with_sleep(stream, watch, idle, sleep).await?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
+    #[cold]
+    async fn write_overflow_head_and_first(
+        &mut self,
+        head_slices: &[&[u8]],
+        first_body: &[u8],
+        idle: Duration,
+    ) -> io::Result<()> {
+        let stream = &mut self.stream;
+        let watch = &mut self.write_watch;
+        let sleep = &mut self.stall_sleep;
+        lazy_timeout(idle, async {
+            write_all_vectored_watched_with_sleep(stream, head_slices, watch, idle, sleep).await?;
+            if !first_body.is_empty() {
+                write_all_watched_with_sleep(stream, first_body, watch, idle, sleep).await?;
+            }
+            if S::NEEDS_FLUSH {
+                flush_watched_with_sleep(stream, watch, idle, sleep).await?;
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     /// Plain pipelining can finish an already buffered head without building
     /// a timed read future. Incomplete bytes still enter the normal header
     /// deadline path; parsing errors are never treated as a quiet boundary.
     pub(crate) fn try_buffered_head(&mut self, limits: &Limits) -> Option<HeadRead> {
+        if self.closed {
+            return Some(HeadRead::Closed);
+        }
         match self.head.parse(self.buf.as_slice(), limits) {
             Ok(Some(consumed)) => {
                 self.buf.consume(consumed);
@@ -300,6 +507,9 @@ impl<S: Stream> Client<S> {
         mut park_after: Option<Quiet<'_>>,
         idle_until: Option<Instant>,
     ) -> HeadRead {
+        if self.closed {
+            return HeadRead::Closed;
+        }
         let mut deadline: Option<Instant> =
             (!self.buf.is_empty()).then(|| deadline_after(Instant::now(), timeouts.read_header));
         loop {
@@ -473,97 +683,117 @@ impl<S: Stream> BodySource for Client<S> {
 }
 
 impl<S: Stream> BodySink for Client<S> {
-    async fn data(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        if self.head_pending && bytes.len() <= COALESCE_LIMIT {
+    async fn data(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.head_pending {
             self.head_pending = false;
-            match self.framing_out {
-                H1Framing::Chunked if !bytes.is_empty() => {
-                    let mut size = [0u8; 18];
-                    self.out
-                        .extend_from_slice(write::chunk_size_line(bytes.len(), &mut size));
-                    self.out.extend_from_slice(bytes);
-                    self.out.extend_from_slice(write::CRLF);
+            let res = match self.framing_out {
+                H1Framing::None => {
+                    write_all_watched_with_sleep(
+                        &mut self.stream,
+                        &self.out,
+                        &mut self.write_watch,
+                        self.write_idle,
+                        &mut self.stall_sleep,
+                    )
+                    .await
                 }
-                H1Framing::Length | H1Framing::Close => self.out.extend_from_slice(bytes),
-                _ => {}
-            }
-            let res = write_all_watched_with_sleep(
-                &mut self.stream,
-                &self.out,
-                &mut self.write_watch,
-                self.write_idle,
-                &mut self.stall_sleep,
-            )
-            .await;
+                H1Framing::Length | H1Framing::Close => {
+                    let spare = self.coalesce_cap().saturating_sub(self.out.len());
+                    if bytes.len() <= spare {
+                        self.out.extend_from_slice(bytes);
+                        write_all_watched_with_sleep(
+                            &mut self.stream,
+                            &self.out,
+                            &mut self.write_watch,
+                            self.write_idle,
+                            &mut self.stall_sleep,
+                        )
+                        .await
+                    } else {
+                        write_all_vectored_watched_with_sleep(
+                            &mut self.stream,
+                            &[&self.out, bytes],
+                            &mut self.write_watch,
+                            self.write_idle,
+                            &mut self.stall_sleep,
+                        )
+                        .await
+                    }
+                }
+                H1Framing::Chunked if bytes.is_empty() => {
+                    write_all_watched_with_sleep(
+                        &mut self.stream,
+                        &self.out,
+                        &mut self.write_watch,
+                        self.write_idle,
+                        &mut self.stall_sleep,
+                    )
+                    .await
+                }
+                H1Framing::Chunked => {
+                    let mut size = [0u8; 18];
+                    let line = write::chunk_size_line(bytes.len(), &mut size);
+                    let extra = line
+                        .len()
+                        .saturating_add(bytes.len())
+                        .saturating_add(write::CRLF.len());
+                    let spare = self.coalesce_cap().saturating_sub(self.out.len());
+                    if extra <= spare {
+                        self.out.extend_from_slice(line);
+                        self.out.extend_from_slice(bytes);
+                        self.out.extend_from_slice(write::CRLF);
+                        write_all_watched_with_sleep(
+                            &mut self.stream,
+                            &self.out,
+                            &mut self.write_watch,
+                            self.write_idle,
+                            &mut self.stall_sleep,
+                        )
+                        .await
+                    } else {
+                        write_all_vectored_watched_with_sleep(
+                            &mut self.stream,
+                            &[&self.out, line, bytes, write::CRLF],
+                            &mut self.write_watch,
+                            self.write_idle,
+                            &mut self.stall_sleep,
+                        )
+                        .await
+                    }
+                }
+            };
             self.check_slow(res)?;
-            if S::NEEDS_FLUSH {
-                let res = flush_watched_with_sleep(
-                    &mut self.stream,
-                    &mut self.write_watch,
-                    self.write_idle,
-                    &mut self.stall_sleep,
-                )
-                .await;
-                return self.check_slow(res);
+        } else {
+            if bytes.is_empty() || self.framing_out == H1Framing::None {
+                return Ok(());
             }
-            return Ok(());
-        }
-        if self.head_pending
-            && !bytes.is_empty()
-            && matches!(self.framing_out, H1Framing::Length | H1Framing::Close)
-        {
-            self.head_pending = false;
-            let res = write_all_vectored_watched_with_sleep(
-                &mut self.stream,
-                &[&self.out, bytes],
-                &mut self.write_watch,
-                self.write_idle,
-                &mut self.stall_sleep,
-            )
-            .await;
+            let res = match self.framing_out {
+                H1Framing::Chunked => {
+                    let mut size = [0u8; 18];
+                    let line = write::chunk_size_line(bytes.len(), &mut size);
+                    write_all_vectored_watched_with_sleep(
+                        &mut self.stream,
+                        &[line, bytes, write::CRLF],
+                        &mut self.write_watch,
+                        self.write_idle,
+                        &mut self.stall_sleep,
+                    )
+                    .await
+                }
+                H1Framing::Length | H1Framing::Close => {
+                    write_all_watched_with_sleep(
+                        &mut self.stream,
+                        bytes,
+                        &mut self.write_watch,
+                        self.write_idle,
+                        &mut self.stall_sleep,
+                    )
+                    .await
+                }
+                H1Framing::None => unreachable!(),
+            };
             self.check_slow(res)?;
-            if S::NEEDS_FLUSH {
-                let res = flush_watched_with_sleep(
-                    &mut self.stream,
-                    &mut self.write_watch,
-                    self.write_idle,
-                    &mut self.stall_sleep,
-                )
-                .await;
-                return self.check_slow(res);
-            }
-            return Ok(());
         }
-        self.write_pending_head().await?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let res = match self.framing_out {
-            H1Framing::Chunked => {
-                let mut size = [0u8; 18];
-                let line = write::chunk_size_line(bytes.len(), &mut size);
-                write_all_vectored_watched_with_sleep(
-                    &mut self.stream,
-                    &[line, bytes, write::CRLF],
-                    &mut self.write_watch,
-                    self.write_idle,
-                    &mut self.stall_sleep,
-                )
-                .await
-            }
-            H1Framing::None => return Ok(()),
-            H1Framing::Length | H1Framing::Close => {
-                write_all_watched_with_sleep(
-                    &mut self.stream,
-                    bytes,
-                    &mut self.write_watch,
-                    self.write_idle,
-                    &mut self.stall_sleep,
-                )
-                .await
-            }
-        };
-        self.check_slow(res)?;
         if S::NEEDS_FLUSH {
             let res = flush_watched_with_sleep(
                 &mut self.stream,
@@ -577,12 +807,30 @@ impl<S: Stream> BodySink for Client<S> {
         Ok(())
     }
 
-    async fn end(&mut self, trailers: &[u8]) -> std::io::Result<()> {
+    async fn end(&mut self, trailers: &[u8]) -> io::Result<()> {
         if self.head_pending && self.framing_out == H1Framing::Chunked {
-            self.out.extend_from_slice(write::LAST_CHUNK);
-            self.out.extend_from_slice(trailers);
-            self.out.extend_from_slice(write::CRLF);
-            self.framing_out = H1Framing::None;
+            let extra = write::LAST_CHUNK
+                .len()
+                .saturating_add(trailers.len())
+                .saturating_add(write::CRLF.len());
+            if extra <= self.coalesce_cap().saturating_sub(self.out.len()) {
+                self.out.extend_from_slice(write::LAST_CHUNK);
+                self.out.extend_from_slice(trailers);
+                self.out.extend_from_slice(write::CRLF);
+                self.framing_out = H1Framing::None;
+            } else {
+                self.head_pending = false;
+                self.framing_out = H1Framing::None;
+                let res = write_all_vectored_watched_with_sleep(
+                    &mut self.stream,
+                    &[&self.out, write::LAST_CHUNK, trailers, write::CRLF],
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                self.check_slow(res)?;
+            }
         }
         self.write_pending_head().await?;
         if self.framing_out == H1Framing::Chunked {
@@ -952,7 +1200,7 @@ mod tests {
     };
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    use super::{Client, HeadRead, OUT_MAX_CAP, Stream, host_without_port};
+    use super::{Client, HeadRead, OUT_INIT_CAP, OUT_MAX_CAP, Stream, host_without_port};
     use crate::downstream::{BodyLength, BodySink, ConnInfo, Downstream, ResponseStart};
 
     #[test]
@@ -1335,27 +1583,31 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut client = Client::new(DeferredFlush::new(), test_info());
-            let payload = vec![b'a'; 32 * 1024];
+            let large_header = vec![b'h'; 8 * 1024];
+            let fields = |sink: &mut dyn crate::downstream::FieldSink| {
+                sink.field(b"X-Large", &large_header);
+            };
             let start = ResponseStart {
                 status: 200,
                 reason: b"OK",
-                length: BodyLength::Known(payload.len() as u64),
+                length: BodyLength::Known(4),
                 bodiless_length: None,
                 keep_alive: true,
                 upgrade: None,
                 flush: false,
             };
-            client.start(&start, &|_| {}).await.unwrap();
-            client.data(&payload).await.unwrap();
+            client.start(&start, &fields).await.unwrap();
+            client.data(b"body").await.unwrap();
             assert!(
-                client.out.capacity() >= payload.len(),
-                "mid-connection coalescing should keep capacity for keep-alive reuse"
+                client.out.capacity() > OUT_MAX_CAP,
+                "large response head should grow out capacity"
             );
-            assert!(client.stream.flushed.ends_with(&payload));
+            assert!(client.stream.flushed.ends_with(b"body"));
             // Starting another response mid-connection reuses capacity without churn.
-            client.start(&start, &|_| {}).await.unwrap();
-            assert!(client.out.capacity() >= payload.len());
-            client.data(&payload).await.unwrap();
+            let grown_cap = client.out.capacity();
+            client.start(&start, &fields).await.unwrap();
+            assert_eq!(client.out.capacity(), grown_cap);
+            client.data(b"body").await.unwrap();
             // Entering an idle wait between requests trims `out` back down.
             let head = client
                 .read_head(&ServerTimeouts::default(), &Limits::default())
@@ -1399,6 +1651,8 @@ mod tests {
         Take(usize),
         /// Yield `Poll::Pending` once and wake immediately.
         PendingOnce,
+        /// Sleep for `Duration`, then consume up to `usize` bytes.
+        DelayThenTake(Duration, usize),
         /// Yield `Poll::Pending` forever (to trigger slow-write timeout).
         StallForever,
         /// Return `Poll::Ready(Ok(0))` (triggers `WriteZero`).
@@ -1407,21 +1661,33 @@ mod tests {
 
     struct ScriptedVectoredStream<const FLUSH: bool> {
         steps: std::collections::VecDeque<VectoredStep>,
+        read_chunks: std::collections::VecDeque<Vec<u8>>,
+        delay: Option<(Pin<Box<tokio::time::Sleep>>, usize)>,
         written: Vec<u8>,
         vectored_calls: usize,
         saw_multi_slice: bool,
+        max_slices_seen: usize,
         flush_calls: usize,
+        stall_flush: bool,
     }
 
     impl<const FLUSH: bool> ScriptedVectoredStream<FLUSH> {
         fn new(steps: impl IntoIterator<Item = VectoredStep>) -> Self {
             Self {
                 steps: steps.into_iter().collect(),
+                read_chunks: std::collections::VecDeque::new(),
+                delay: None,
                 written: Vec::new(),
                 vectored_calls: 0,
                 saw_multi_slice: false,
+                max_slices_seen: 0,
                 flush_calls: 0,
+                stall_flush: false,
             }
+        }
+
+        fn push_read(&mut self, bytes: &[u8]) {
+            self.read_chunks.push_back(bytes.to_vec());
         }
     }
 
@@ -1433,10 +1699,20 @@ mod tests {
 
     impl<const FLUSH: bool> AsyncRead for ScriptedVectoredStream<FLUSH> {
         fn poll_read(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
-            _: &mut ReadBuf<'_>,
+            buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
+            let Some(front) = self.read_chunks.front_mut() else {
+                return Poll::Ready(Ok(()));
+            };
+            let take = front.len().min(buf.remaining());
+            buf.put_slice(&front[..take]);
+            if take == front.len() {
+                self.read_chunks.pop_front();
+            } else {
+                front.drain(..take);
+            }
             Poll::Ready(Ok(()))
         }
     }
@@ -1456,8 +1732,19 @@ mod tests {
             cx: &mut Context<'_>,
             bufs: &[io::IoSlice<'_>],
         ) -> Poll<io::Result<usize>> {
+            use std::future::Future;
+            if let Some((sleep, limit)) = self.delay.as_mut() {
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                let limit = *limit;
+                self.delay = None;
+                return Poll::Ready(Ok(self.consume_slices(bufs, limit)));
+            }
             self.vectored_calls += 1;
-            if bufs.len() >= 2 && !bufs[0].is_empty() && !bufs[1].is_empty() {
+            let non_empty = bufs.iter().filter(|s| !s.is_empty()).count();
+            self.max_slices_seen = self.max_slices_seen.max(non_empty);
+            if non_empty >= 2 {
                 self.saw_multi_slice = true;
             }
             let step = match self.steps.front().copied() {
@@ -1473,22 +1760,17 @@ mod tests {
                     cx.waker().wake_by_ref();
                     Poll::Pending
                 }
+                VectoredStep::DelayThenTake(dur, limit) => {
+                    let mut sleep = Box::pin(tokio::time::sleep(dur));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        self.delay = Some((sleep, limit));
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(self.consume_slices(bufs, limit)))
+                }
                 VectoredStep::StallForever => Poll::Pending,
                 VectoredStep::Zero => Poll::Ready(Ok(0)),
-                VectoredStep::Take(limit) => {
-                    let mut left = limit;
-                    let mut total = 0usize;
-                    for s in bufs {
-                        if left == 0 {
-                            break;
-                        }
-                        let take = s.len().min(left);
-                        self.written.extend_from_slice(&s[..take]);
-                        total += take;
-                        left -= take;
-                    }
-                    Poll::Ready(Ok(total))
-                }
+                VectoredStep::Take(limit) => Poll::Ready(Ok(self.consume_slices(bufs, limit))),
             }
         }
 
@@ -1498,11 +1780,31 @@ mod tests {
 
         fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.flush_calls += 1;
+            if self.stall_flush {
+                return Poll::Pending;
+            }
             Poll::Ready(Ok(()))
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
+        }
+    }
+
+    impl<const FLUSH: bool> ScriptedVectoredStream<FLUSH> {
+        fn consume_slices(&mut self, bufs: &[io::IoSlice<'_>], limit: usize) -> usize {
+            let mut left = limit;
+            let mut total = 0usize;
+            for s in bufs {
+                if left == 0 {
+                    break;
+                }
+                let take = s.len().min(left);
+                self.written.extend_from_slice(&s[..take]);
+                total += take;
+                left -= take;
+            }
+            total
         }
     }
 
@@ -1518,7 +1820,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let payload: Vec<u8> = (0..super::COALESCE_LIMIT + 12_345)
+            let payload: Vec<u8> = (0usize..64 * 1024 + 12_345)
                 .map(|i| (i.wrapping_mul(29) & 0xff) as u8)
                 .collect();
             let start = ResponseStart {
@@ -1582,6 +1884,7 @@ mod tests {
             let err = zero_client.data(&payload).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WriteZero);
             assert!(!zero_client.was_aborted_slow());
+            assert!(zero_client.is_closed());
 
             // 4. Slow-write stall during vectored write trips RateWatch timeout
             // and marks `aborted_slow`.
@@ -1605,7 +1908,604 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::TimedOut);
             assert!(crate::slow::is_slow_write_error(&err));
             assert!(slow_client.was_aborted_slow());
+            assert!(slow_client.is_closed());
             assert!(started.elapsed() < Duration::from_secs(1));
         });
+    }
+
+    #[test]
+    fn client_data_keep_alive_never_grows_out_capacity_for_16k_and_64k_bodies() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut stream = ScriptedVectoredStream::<true>::new([]);
+            for _ in 0..8 {
+                stream.push_read(b"GET /static HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            }
+            let mut client = Client::new(stream, test_info());
+            let initial_cap = client.out.capacity();
+            let initial_ptr = client.out.as_ptr();
+            assert_eq!(initial_cap, OUT_INIT_CAP);
+
+            let timeouts = ServerTimeouts::default();
+            let limits = Limits::default();
+
+            // 1. Tiny body fits in `OUT_INIT_CAP` and coalesces into `out` with zero realloc.
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            let tiny = vec![b't'; 64];
+            let start_tiny = ResponseStart {
+                status: 200,
+                reason: b"OK",
+                length: BodyLength::Known(tiny.len() as u64),
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: None,
+                flush: false,
+            };
+            client.start(&start_tiny, &|_| {}).await.unwrap();
+            client.data(&tiny).await.unwrap();
+            client.end(b"").await.unwrap();
+            assert_eq!(client.out.capacity(), initial_cap);
+            assert_eq!(client.out.as_ptr(), initial_ptr);
+            assert!(!client.stream.saw_multi_slice);
+
+            // 2. Repeated 2 KiB, 16 KiB, and 64 KiB responses over keep-alive
+            // (including idle `read_head` + `trim_out` between requests) must
+            // use vectored writes and NEVER reallocate `self.out`.
+            for size in [2 * 1024, 16 * 1024, 16 * 1024, 64 * 1024, 64 * 1024] {
+                assert!(matches!(
+                    client.read_head(&timeouts, &limits).await,
+                    HeadRead::Ready
+                ));
+                assert_eq!(client.out.capacity(), initial_cap);
+                assert_eq!(client.out.as_ptr(), initial_ptr);
+                client.stream.written.clear();
+                client.stream.saw_multi_slice = false;
+
+                let body: Vec<u8> = (0usize..size)
+                    .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                    .collect();
+                let start = ResponseStart {
+                    status: 200,
+                    reason: b"OK",
+                    length: BodyLength::Known(body.len() as u64),
+                    bodiless_length: None,
+                    keep_alive: true,
+                    upgrade: None,
+                    flush: false,
+                };
+                client.start(&start, &|_| {}).await.unwrap();
+                let head = client.out.clone();
+                client.data(&body).await.unwrap();
+                client.end(b"").await.unwrap();
+
+                assert!(
+                    client.stream.saw_multi_slice,
+                    "size {size} must bypass self.out copy and use vectored write"
+                );
+                assert_eq!(
+                    client.out.capacity(),
+                    initial_cap,
+                    "size {size} must not grow out capacity"
+                );
+                assert_eq!(
+                    client.out.as_ptr(),
+                    initial_ptr,
+                    "size {size} must not reallocate out buffer"
+                );
+                assert!(client.stream.written.starts_with(&head));
+                assert_eq!(&client.stream.written[head.len()..], body.as_slice());
+            }
+
+            // 3. 16 KiB chunked response with pending head also uses vectored
+            // write `[head, chunk_size, body, CRLF]` without growing `out`.
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            client.stream.written.clear();
+            client.stream.saw_multi_slice = false;
+            let chunked_body = vec![b'c'; 16 * 1024];
+            let start_chunked = ResponseStart {
+                status: 200,
+                reason: b"OK",
+                length: BodyLength::Unknown,
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: None,
+                flush: false,
+            };
+            client.start(&start_chunked, &|_| {}).await.unwrap();
+            let head = client.out.clone();
+            client.data(&chunked_body).await.unwrap();
+            client.end(b"").await.unwrap();
+            assert!(client.stream.saw_multi_slice);
+            assert_eq!(client.out.capacity(), initial_cap);
+            assert_eq!(client.out.as_ptr(), initial_ptr);
+            let mut expected = head;
+            expected.extend_from_slice(b"4000\r\n");
+            expected.extend_from_slice(&chunked_body);
+            expected.extend_from_slice(b"\r\n0\r\n\r\n");
+            assert_eq!(client.stream.written, expected);
+        });
+    }
+
+    #[test]
+    fn send_static_head_and_body_head_empty_single_and_multichunk_keep_alive() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let timeouts = ServerTimeouts::default();
+            let limits = Limits::default();
+            let idle = Duration::from_secs(5);
+            let chunk_size = 256 * 1024;
+
+            // 1. HEAD (head_only = true) sends headers only, returns 0, and
+            // keeps the connection clean for the next keep-alive request.
+            let mut stream = ScriptedVectoredStream::<true>::new([]);
+            stream.push_read(b"HEAD /a HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.push_read(b"GET /b HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.push_read(b"GET /c HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.push_read(b"GET /d HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            stream.push_read(b"GET /e HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let mut client = Client::new(stream, test_info());
+            let initial_cap = client.out.capacity();
+            let initial_ptr = client.out.as_ptr();
+
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            let body_16k: Vec<u8> = (0..16 * 1024).map(|i| (i & 0xff) as u8).collect();
+            let h_prefix = b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\n";
+            let h_date = b"Date: Tue, 22 Dec 2026 06:00:00 GMT\r\n";
+            let h_end = b"\r\n";
+            let sent = client
+                .send_static_head_and_body(
+                    &[h_prefix, h_date, h_end],
+                    &body_16k,
+                    true,
+                    true,
+                    idle,
+                    chunk_size,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, 0);
+            assert!(!client.is_closed());
+            assert_eq!(client.stream.flush_calls, 1);
+            assert_eq!(client.out.capacity(), initial_cap);
+            assert_eq!(client.out.as_ptr(), initial_ptr);
+            let mut expected_head = Vec::new();
+            expected_head.extend_from_slice(h_prefix);
+            expected_head.extend_from_slice(h_date);
+            expected_head.extend_from_slice(h_end);
+            assert_eq!(client.stream.written, expected_head);
+
+            // 2. GET with empty body over the same keep-alive connection (also
+            // exercises `chunk_size == 0` defensively without panicking).
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(client.head.target(), b"/b");
+            client.stream.written.clear();
+            let empty_head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            let sent = client
+                .send_static_head_and_body(&[empty_head], b"", false, true, idle, 0)
+                .await
+                .unwrap();
+            assert_eq!(sent, 0);
+            assert_eq!(client.stream.written, empty_head);
+            assert!(!client.is_closed());
+
+            // 3. GET with 16 KiB single-chunk body (including an empty slice in
+            // head_slices that must be skipped cleanly) in one vectored call.
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(client.head.target(), b"/c");
+            client.stream.written.clear();
+            client.stream.vectored_calls = 0;
+            client.stream.flush_calls = 0;
+            let sent = client
+                .send_static_head_and_body(
+                    &[h_prefix, b"", h_date, h_end],
+                    &body_16k,
+                    false,
+                    true,
+                    idle,
+                    chunk_size,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, body_16k.len() as u64);
+            assert_eq!(client.stream.vectored_calls, 1);
+            assert_eq!(client.stream.flush_calls, 1);
+            assert_eq!(client.stream.max_slices_seen, 4);
+            assert_eq!(client.out.capacity(), initial_cap);
+            assert_eq!(client.out.as_ptr(), initial_ptr);
+            let mut expected_16k = expected_head.clone();
+            expected_16k.extend_from_slice(&body_16k);
+            assert_eq!(client.stream.written, expected_16k);
+
+            // 4. 8 head slices + body (boundary) and 10 head slices + body
+            // (overflow fallback) both deliver exact bytes without growing `out`.
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            client.stream.written.clear();
+            let eight_heads: [&[u8]; 8] = [
+                b"HTTP/1.1 200 OK\r\n",
+                b"A: 1\r\n",
+                b"B: 2\r\n",
+                b"C: 3\r\n",
+                b"D: 4\r\n",
+                b"E: 5\r\n",
+                b"Content-Length: 4\r\n",
+                b"\r\n",
+            ];
+            let sent = client
+                .send_static_head_and_body(&eight_heads, b"test", false, true, idle, chunk_size)
+                .await
+                .unwrap();
+            assert_eq!(sent, 4);
+            let mut exp8: Vec<u8> = eight_heads.concat();
+            exp8.extend_from_slice(b"test");
+            assert_eq!(client.stream.written, exp8);
+
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            client.stream.written.clear();
+            let ten_heads: [&[u8]; 10] = [
+                b"HTTP/1.1 200 OK\r\n",
+                b"H1: 1\r\n",
+                b"H2: 2\r\n",
+                b"H3: 3\r\n",
+                b"H4: 4\r\n",
+                b"H5: 5\r\n",
+                b"H6: 6\r\n",
+                b"H7: 7\r\n",
+                b"Content-Length: 5\r\n",
+                b"\r\n",
+            ];
+            let sent = client
+                .send_static_head_and_body(&ten_heads, b"hello", false, true, idle, chunk_size)
+                .await
+                .unwrap();
+            assert_eq!(sent, 5);
+            let mut exp10: Vec<u8> = ten_heads.concat();
+            exp10.extend_from_slice(b"hello");
+            assert_eq!(client.stream.written, exp10);
+            assert_eq!(client.out.capacity(), initial_cap);
+            assert_eq!(client.out.as_ptr(), initial_ptr);
+
+            // 5. >256 KiB multi-chunk body (520 KiB = 3 chunks of 256 KiB,
+            // 256 KiB, 8 KiB): each chunk sleeps 50 ms under a 110 ms per-chunk
+            // timeout. Total duration (>= 140 ms) exceeds one 110 ms timeout,
+            // proving per-chunk timeout resets cleanly across chunks.
+            let big_body: Vec<u8> = (0usize..520 * 1024)
+                .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+                .collect();
+            let big_head = b"HTTP/1.1 200 OK\r\nContent-Length: 532480\r\n\r\n";
+            let mut multi_client = Client::new(
+                ScriptedVectoredStream::<true>::new([
+                    VectoredStep::DelayThenTake(Duration::from_millis(50), usize::MAX),
+                    VectoredStep::DelayThenTake(Duration::from_millis(50), usize::MAX),
+                    VectoredStep::DelayThenTake(Duration::from_millis(50), usize::MAX),
+                ]),
+                test_info(),
+            );
+            let started = Instant::now();
+            let sent = multi_client
+                .send_static_head_and_body(
+                    &[big_head],
+                    &big_body,
+                    false,
+                    true,
+                    Duration::from_millis(110),
+                    chunk_size,
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(sent, big_body.len() as u64);
+            assert!(
+                elapsed >= Duration::from_millis(135),
+                "expected 3 delayed chunks (> single idle), elapsed {elapsed:?}"
+            );
+            assert_eq!(multi_client.stream.flush_calls, 3);
+            assert!(!multi_client.is_closed());
+            assert_eq!(multi_client.out.capacity(), OUT_INIT_CAP);
+            let mut expected_big = big_head.to_vec();
+            expected_big.extend_from_slice(&big_body);
+            assert_eq!(multi_client.stream.written, expected_big);
+
+            // 6. Multi-chunk stall on chunk 2 trips the per-chunk idle timeout
+            // and marks the connection closed so keep-alive can never desync.
+            let mut stalled_chunk2 = Client::new(
+                ScriptedVectoredStream::<true>::new([
+                    VectoredStep::Take(usize::MAX),
+                    VectoredStep::StallForever,
+                ]),
+                test_info(),
+            );
+            let err = stalled_chunk2
+                .send_static_head_and_body(
+                    &[big_head],
+                    &big_body,
+                    false,
+                    true,
+                    Duration::from_millis(60),
+                    chunk_size,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(stalled_chunk2.is_closed());
+            assert!(!stalled_chunk2.was_aborted_slow());
+        });
+    }
+
+    #[test]
+    fn send_static_head_and_body_partial_pending_flush_write_zero_slow_and_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let h0 = b"HTTP/1.1 200 OK\r\nETag: \"abc\"\r\n";
+            let h1 = b"Date: Tue, 22 Dec 2026 06:00:00 GMT\r\n";
+            let h2 = b"Content-Length: 32768\r\n";
+            let h3 = b"\r\n";
+            let body: Vec<u8> = (0usize..32 * 1024)
+                .map(|i| (i.wrapping_mul(13) & 0xff) as u8)
+                .collect();
+            let mut expected = Vec::new();
+            expected.extend_from_slice(h0);
+            expected.extend_from_slice(h1);
+            expected.extend_from_slice(h2);
+            expected.extend_from_slice(h3);
+            expected.extend_from_slice(&body);
+
+            // 1. NEEDS_FLUSH = true: partial writes across every head/body slice
+            // boundary plus Poll::Pending cycles.
+            let mut client = Client::new(
+                ScriptedVectoredStream::<true>::new([
+                    VectoredStep::Take(8),
+                    VectoredStep::Take(h0.len() - 8 + 5),
+                    VectoredStep::PendingOnce,
+                    VectoredStep::Take(h1.len() - 5 + h2.len() + 1),
+                    VectoredStep::Take(1 + 19),
+                    VectoredStep::PendingOnce,
+                    VectoredStep::Take(4096),
+                    VectoredStep::Take(usize::MAX),
+                ]),
+                test_info(),
+            );
+            let sent = client
+                .send_static_head_and_body(
+                    &[h0, h1, h2, h3],
+                    &body,
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, body.len() as u64);
+            assert!(client.stream.saw_multi_slice);
+            assert_eq!(client.stream.flush_calls, 1);
+            assert_eq!(client.stream.written, expected);
+            assert!(!client.is_closed());
+
+            // 2. NEEDS_FLUSH = false (plain TCP): completes with 0 flushes.
+            let mut tcp_like = Client::new(
+                ScriptedVectoredStream::<false>::new([
+                    VectoredStep::Take(11),
+                    VectoredStep::PendingOnce,
+                    VectoredStep::Take(usize::MAX),
+                ]),
+                test_info(),
+            );
+            let sent = tcp_like
+                .send_static_head_and_body(
+                    &[h0, h1, h2, h3],
+                    &body,
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, body.len() as u64);
+            assert_eq!(tcp_like.stream.flush_calls, 0);
+            assert_eq!(tcp_like.stream.written, expected);
+
+            // 3. WriteZero mid-write fails closed and permanently poisons the
+            // connection against keep-alive reuse even with pipelined bytes.
+            let mut zero_client = Client::new(
+                ScriptedVectoredStream::<true>::new([VectoredStep::Take(12), VectoredStep::Zero]),
+                test_info(),
+            );
+            let mut pipelined = &b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            zero_client.buf.read_from(&mut pipelined).await.unwrap();
+            let err = zero_client
+                .send_static_head_and_body(
+                    &[h0, h1, h2, h3],
+                    &body,
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert!(!zero_client.was_aborted_slow());
+            assert!(zero_client.is_closed());
+            assert!(matches!(
+                zero_client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Closed)
+            ));
+            assert!(matches!(
+                zero_client
+                    .read_head(&ServerTimeouts::default(), &Limits::default())
+                    .await,
+                HeadRead::Closed
+            ));
+            let reuse_err = zero_client
+                .send_static_head_and_body(
+                    &[b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"],
+                    b"",
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(reuse_err.kind(), io::ErrorKind::BrokenPipe);
+
+            // 4. RateWatch slow-write timeout aborts promptly and marks both
+            // `aborted_slow` and `closed`.
+            let mut slow_client = Client::new(
+                ScriptedVectoredStream::<true>::new([
+                    VectoredStep::Take(10),
+                    VectoredStep::StallForever,
+                ]),
+                test_info(),
+            );
+            slow_client.configure_write_watch(&ServerTimeouts {
+                read_header: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                body_idle: Duration::from_millis(80),
+                grace: Duration::from_secs(1),
+                min_body_rate: Some(4096),
+            });
+            let started = Instant::now();
+            let err = slow_client
+                .send_static_head_and_body(
+                    &[h0, h1, h2, h3],
+                    &body,
+                    false,
+                    true,
+                    Duration::from_millis(80),
+                    256 * 1024,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(crate::slow::is_slow_write_error(&err));
+            assert!(slow_client.was_aborted_slow());
+            assert!(slow_client.is_closed());
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            // 5. Stalled poll_flush under NEEDS_FLUSH = true also respects idle
+            // timeout and marks the connection closed.
+            let mut flush_stall = Client::new(ScriptedVectoredStream::<true>::new([]), test_info());
+            flush_stall.stream.stall_flush = true;
+            let err = flush_stall
+                .send_static_head_and_body(
+                    &[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"],
+                    b"ok",
+                    false,
+                    true,
+                    Duration::from_millis(50),
+                    256 * 1024,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(flush_stall.is_closed());
+
+            // 6. !keep_alive completes cleanly, returns body length, and marks
+            // the connection closed so buffered/subsequent requests are never parsed.
+            let mut close_client =
+                Client::new(ScriptedVectoredStream::<true>::new([]), test_info());
+            let mut reqs = &b"GET /1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\nGET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            close_client.buf.read_from(&mut reqs).await.unwrap();
+            assert!(matches!(
+                close_client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            let close_head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+            let sent = close_client
+                .send_static_head_and_body(
+                    &[close_head],
+                    b"done",
+                    false,
+                    false,
+                    Duration::from_secs(5),
+                    256 * 1024,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, 4);
+            assert!(!close_client.was_aborted_slow());
+            assert!(close_client.is_closed());
+            assert_eq!(
+                close_client.stream.written,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+            );
+            assert!(matches!(
+                close_client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Closed)
+            ));
+            assert!(matches!(
+                close_client
+                    .read_head(&ServerTimeouts::default(), &Limits::default())
+                    .await,
+                HeadRead::Closed
+            ));
+        });
+
+        // 7. Fast Poll::Ready writes execute outside any Tokio runtime,
+        // proving zero timer registrations and zero Box<Sleep> allocations on
+        // the uncontended fast path.
+        {
+            use std::{future::Future, pin::pin, task::Waker};
+            let mut fast_client = Client::new(ScriptedVectoredStream::<true>::new([]), test_info());
+            fast_client.configure_write_watch(&ServerTimeouts {
+                read_header: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                body_idle: Duration::from_secs(60),
+                grace: Duration::from_secs(1),
+                min_body_rate: Some(4096),
+            });
+            let mut cx = Context::from_waker(Waker::noop());
+            {
+                let fut = pin!(fast_client.send_static_head_and_body(
+                    &[b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"],
+                    b"ready",
+                    false,
+                    true,
+                    Duration::from_secs(60),
+                    256 * 1024,
+                ));
+                match fut.poll(&mut cx) {
+                    Poll::Ready(Ok(5)) => {}
+                    other => panic!("expected Ready(Ok(5)), got {other:?}"),
+                }
+            }
+            assert!(fast_client.stall_sleep.is_none());
+            assert_eq!(
+                fast_client.stream.written,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready"
+            );
+        }
     }
 }

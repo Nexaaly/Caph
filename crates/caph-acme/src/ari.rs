@@ -221,6 +221,7 @@ mod tests {
             not_before: SystemTime::UNIX_EPOCH,
             not_after: SystemTime::UNIX_EPOCH,
             dns_names: Vec::new(),
+            ip_addrs: Vec::new(),
         };
         assert_eq!(
             cert_id(&info).as_deref(),

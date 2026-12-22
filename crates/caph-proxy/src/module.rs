@@ -16,7 +16,7 @@ use std::{
 };
 
 use caph_config::{HeaderAction, HeaderOp};
-use caph_http::h1::RequestHead;
+use caph_http::{h1::RequestHead, hpack::FieldList};
 
 /// Maximum retained buffer capacity inside a recycled [`ModuleResponse`] or
 /// worker scratch buffer (256 KiB). Buffers grown past this threshold shrink
@@ -40,27 +40,65 @@ const SCRATCH_INIT_CAP: usize = 512;
 #[derive(Clone, Copy, Debug, Default)]
 pub enum ModuleHeaders<'a> {
     /// Borrowed directly from Caph's parsed HTTP/1.x [`RequestHead`] (also used
-    /// on the HTTP/2 and HTTP/3 slow path when `needs_headers()` is `true` or
-    /// when a request has a body).
+    /// on the HTTP/2 and HTTP/3 body/slow paths).
     Head(&'a RequestHead),
+    /// Borrowed directly from an HPACK/QPACK decoded [`FieldList`] on the
+    /// HTTP/2 and HTTP/3 inline fast paths, synthesizing `(b"host", authority)`
+    /// once and filtering pseudo-headers and duplicate `host`/`content-length`
+    /// fields to match `fields::to_http1`.
+    Fields {
+        fields: &'a FieldList,
+        authority: &'a [u8],
+    },
     /// Borrowed from an explicit slice of `(name, value)` pairs.
     Slice(&'a [(&'a [u8], &'a [u8])]),
-    /// Empty header view used by HTTP/2 and HTTP/3 inline fast paths when
-    /// [`Module::needs_headers`] returns `false`.
+    /// Empty header view (for tests or synthetic requests).
     #[default]
     Empty,
 }
 
-enum HeaderIterInner<A, B> {
+struct FieldsHeaderIter<'a, I> {
+    host: Option<&'a [u8]>,
+    inner: I,
+    seen_cl: bool,
+}
+
+impl<'a, I> Iterator for FieldsHeaderIter<'a, I>
+where
+    I: Iterator<Item = (&'a [u8], &'a [u8])>,
+{
+    type Item = (&'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(auth) = self.host.take() {
+            return Some((b"host", auth));
+        }
+        for (name, value) in self.inner.by_ref() {
+            if name.starts_with(b":") || name == b"host" {
+                continue;
+            }
+            if name == b"content-length" && std::mem::replace(&mut self.seen_cl, true) {
+                continue;
+            }
+            return Some((name, value));
+        }
+        None
+    }
+}
+
+enum HeaderIterInner<'a, A, B, C> {
     Head(A),
-    Slice(B),
+    Fields(FieldsHeaderIter<'a, B>),
+    Slice(C),
     Empty,
 }
 
-impl<'a, A, B> Iterator for HeaderIterInner<A, B>
+impl<'a, A, B, C> Iterator for HeaderIterInner<'a, A, B, C>
 where
     A: Iterator<Item = (&'a [u8], &'a [u8])>,
     B: Iterator<Item = (&'a [u8], &'a [u8])>,
+    C: Iterator<Item = (&'a [u8], &'a [u8])>,
 {
     type Item = (&'a [u8], &'a [u8]);
 
@@ -68,6 +106,7 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             HeaderIterInner::Head(it) => it.next(),
+            HeaderIterInner::Fields(it) => it.next(),
             HeaderIterInner::Slice(it) => it.next(),
             HeaderIterInner::Empty => None,
         }
@@ -80,6 +119,13 @@ impl<'a> ModuleHeaders<'a> {
     pub fn iter(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         match *self {
             ModuleHeaders::Head(head) => HeaderIterInner::Head(head.headers()),
+            ModuleHeaders::Fields { fields, authority } => {
+                HeaderIterInner::Fields(FieldsHeaderIter {
+                    host: (!authority.is_empty()).then_some(authority),
+                    inner: fields.iter(),
+                    seen_cl: false,
+                })
+            }
             ModuleHeaders::Slice(slice) => HeaderIterInner::Slice(slice.iter().copied()),
             ModuleHeaders::Empty => HeaderIterInner::Empty,
         }
@@ -90,6 +136,17 @@ impl<'a> ModuleHeaders<'a> {
     pub fn get(&self, name: &[u8]) -> Option<&'a [u8]> {
         match *self {
             ModuleHeaders::Head(head) => head.header(name),
+            ModuleHeaders::Fields { fields, authority } => {
+                if name.eq_ignore_ascii_case(b"host") {
+                    return (!authority.is_empty()).then_some(authority);
+                }
+                fields
+                    .iter()
+                    .find(|(n, _)| {
+                        !n.starts_with(b":") && *n != b"host" && n.eq_ignore_ascii_case(name)
+                    })
+                    .map(|(_, v)| v)
+            }
             ModuleHeaders::Slice(slice) => slice
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -197,11 +254,15 @@ pub trait Module: Send + Sync + 'static {
         64 * 1024
     }
 
-    /// Whether this module inspects `req.headers`. Defaults to `true` so
-    /// handlers always receive incoming request headers on HTTP/1.1, HTTP/2,
-    /// and HTTP/3 unless they explicitly opt out by returning `false` (which
-    /// unlocks the zero-allocation HTTP/2 and HTTP/3 inline fast paths with
-    /// [`ModuleHeaders::Empty`]).
+    /// Whether this module inspects `req.headers`. Defaults to `true`.
+    ///
+    /// HTTP/1.1, HTTP/2, and HTTP/3 all supply zero-copy incoming headers
+    /// directly on their inline fast paths (`ModuleHeaders::Head` on HTTP/1.1
+    /// and `ModuleHeaders::Fields` on HTTP/2 and HTTP/3). When `true`, requests
+    /// carrying multiple `cookie` fields over HTTP/2 or HTTP/3 fall through to
+    /// the normal path so `cookie` lines are joined with `"; "` per RFC 9113
+    /// section 8.2.3. Returning `false` keeps even multi-cookie requests on
+    /// the inline fast path.
     fn needs_headers(&self) -> bool {
         true
     }
@@ -732,6 +793,39 @@ mod tests {
                 "byte cap must prevent caching all 6 large entries"
             );
         });
+    }
+
+    #[test]
+    fn module_headers_fields_matches_h1_semantics() {
+        let mut fields = FieldList::default();
+        fields.push(b":method", b"GET");
+        fields.push(b":scheme", b"https");
+        fields.push(b":authority", b"localhost:8443");
+        fields.push(b":path", b"/spec/headers");
+        fields.push(b"host", b"localhost:8443");
+        fields.push(b"x-probe", b"alpha");
+        fields.push(b"content-length", b"0");
+        fields.push(b"content-length", b"0");
+        fields.push(b"x-probe", b"beta");
+
+        let headers = ModuleHeaders::Fields {
+            fields: &fields,
+            authority: b"localhost:8443",
+        };
+        let collected: Vec<(&[u8], &[u8])> = headers.iter().collect();
+        assert_eq!(
+            collected,
+            vec![
+                (&b"host"[..], &b"localhost:8443"[..]),
+                (&b"x-probe"[..], &b"alpha"[..]),
+                (&b"content-length"[..], &b"0"[..]),
+                (&b"x-probe"[..], &b"beta"[..]),
+            ]
+        );
+        assert_eq!(headers.get(b"Host"), Some(&b"localhost:8443"[..]));
+        assert_eq!(headers.get(b"X-Probe"), Some(&b"alpha"[..]));
+        assert_eq!(headers.get(b":method"), None);
+        assert_eq!(headers.get(b"x-missing"), None);
     }
 
     #[test]

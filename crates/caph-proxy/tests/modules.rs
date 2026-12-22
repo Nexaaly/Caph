@@ -3191,3 +3191,156 @@ fn h1_fast_and_slow_module_panic_returns_500_with_site_headers_and_preserves_kee
         listeners.stop_all();
     });
 }
+
+#[test]
+fn h2_inline_headers_and_https_ip_fallback_authority() {
+    struct HeaderEchoMod;
+    impl Module for HeaderEchoMod {
+        fn needs_headers(&self) -> bool {
+            true
+        }
+
+        fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+            if req.path == b"/spec" {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"spec ok");
+                return;
+            }
+            resp.set_status(200);
+            resp.set_content_type(b"text/plain");
+            let out = resp.body_mut();
+            out.clear();
+            for (name, value) in req.headers.iter() {
+                out.extend_from_slice(name);
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(value);
+                out.push(b'\n');
+            }
+        }
+    }
+
+    block_on(async {
+        let dir = TempDir::new("h2-inline-headers-ip-fallback");
+        let (cert_path, key_path, cert_der) =
+            write_cert_pair(&dir, "ip-fallback", &["localhost", "127.0.0.1"]);
+        let plain_port = free_port();
+        let tls_port = free_port();
+        let cfg_str = format!(
+            "{{\n  accessLog off\n  httpPort {plain_port}\n  httpsPort {tls_port}\n}}\n\
+             http://localhost:{plain_port}, http://127.0.0.1:{plain_port}, :{plain_port} {{\n\
+               module /spec /spec/* specmod\n\
+             }}\n\
+             https://localhost:{tls_port}, https://127.0.0.1:{tls_port} {{\n\
+               tls {cert} {key} fallback\n\
+               module /spec /spec/* specmod\n\
+             }}\n",
+            cert = cert_path.display(),
+            key = key_path.display(),
+        );
+        let mut reg = ModuleRegistry::new();
+        reg.register("specmod", Arc::new(HeaderEchoMod));
+        let config = caph_config::load_str("Caphfile", &cfg_str, &|_| None).unwrap();
+        let shared = Shared::new_with_modules(config, reg).unwrap();
+        let mut listeners = Listeners::default();
+        listeners.reconcile(&shared).await.unwrap();
+
+        let tls_addr: SocketAddr = ([127, 0, 0, 1], tls_port).into();
+
+        // 1. SNI `localhost` hits inline H2 fast path AND still receives headers.
+        let mut h2_sni = H2Client::connect(
+            tls_addr,
+            client_tls_config(&[&cert_der], &[b"h2"], true),
+            "localhost",
+        )
+        .await;
+        let auth_local = format!("localhost:{tls_port}");
+        let s1 = h2_sni
+            .send_request(
+                "GET",
+                &auth_local,
+                "/spec/headers",
+                &[(b"x-probe", b"inline-ok")],
+                None,
+            )
+            .await;
+        let (h1, b1) = h2_sni.recv_stream(s1).await;
+        assert_eq!(
+            h2_header_map(&h1).get(":status").map(String::as_str),
+            Some("200")
+        );
+        let b1_str = String::from_utf8(b1).unwrap();
+        assert!(
+            b1_str.contains(&format!("host: {auth_local}\n")),
+            "{b1_str}"
+        );
+        assert!(b1_str.contains("x-probe: inline-ok\n"), "{b1_str}");
+
+        // Multiple cookies fall back to RFC 9113 `; ` joining.
+        let s2 = h2_sni
+            .send_request(
+                "GET",
+                &auth_local,
+                "/spec/headers",
+                &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
+                None,
+            )
+            .await;
+        let (h2_resp, b2) = h2_sni.recv_stream(s2).await;
+        assert_eq!(
+            h2_header_map(&h2_resp).get(":status").map(String::as_str),
+            Some("200")
+        );
+        let b2_str = String::from_utf8(b2).unwrap();
+        assert!(b2_str.contains("cookie: a=1; b=2\n"), "{b2_str}");
+
+        // 2. No-SNI client connecting to IP `127.0.0.1` (`h2spec` pattern):
+        //    `:authority: 127.0.0.1:<port>` succeeds with 200 OK (NOT 421).
+        let mut h2_ip = H2Client::connect(
+            tls_addr,
+            client_tls_config(&[&cert_der], &[b"h2"], false),
+            "127.0.0.1",
+        )
+        .await;
+        let auth_ip = format!("127.0.0.1:{tls_port}");
+        let s3 = h2_ip
+            .send_request("GET", &auth_ip, "/spec", &[], None)
+            .await;
+        let (h3, b3) = h2_ip.recv_stream(s3).await;
+        assert_eq!(
+            h2_header_map(&h3).get(":status").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(b3, b"spec ok");
+
+        let s4 = h2_ip
+            .send_request(
+                "GET",
+                &auth_ip,
+                "/spec/headers",
+                &[(b"x-ip-check", b"yes")],
+                None,
+            )
+            .await;
+        let (h4, b4) = h2_ip.recv_stream(s4).await;
+        assert_eq!(
+            h2_header_map(&h4).get(":status").map(String::as_str),
+            Some("200")
+        );
+        let b4_str = String::from_utf8(b4).unwrap();
+        assert!(b4_str.contains(&format!("host: {auth_ip}\n")), "{b4_str}");
+        assert!(b4_str.contains("x-ip-check: yes\n"), "{b4_str}");
+
+        // Unconfigured host on the same no-SNI connection must still be rejected with 421.
+        let s5 = h2_ip
+            .send_request("GET", &format!("other.test:{tls_port}"), "/spec", &[], None)
+            .await;
+        let (h5, _) = h2_ip.recv_stream(s5).await;
+        assert_eq!(
+            h2_header_map(&h5).get(":status").map(String::as_str),
+            Some("421")
+        );
+
+        listeners.stop_all();
+    });
+}

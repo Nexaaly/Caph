@@ -73,12 +73,18 @@ pub fn load(
     let leaf = &certified.cert[0];
     let info = x509::parse(leaf).map_err(|e| format!("{file}: {e}"))?;
     if let Some(name) = names.iter().find(|name| !covers(&info, name)) {
+        let listed: Vec<String> = info
+            .dns_names
+            .iter()
+            .cloned()
+            .chain(info.ip_addrs.iter().map(ToString::to_string))
+            .collect();
         return Err(format!(
             "{file} does not cover {name}; it names {}",
-            if info.dns_names.is_empty() {
+            if listed.is_empty() {
                 "no host (no subjectAltName)".to_owned()
             } else {
-                info.dns_names.join(", ")
+                listed.join(", ")
             }
         ));
     }
@@ -141,7 +147,10 @@ fn verify(
     // A host under a wildcard, since the verifier wants a concrete name.
     let host = match name.strip_prefix('*') {
         Some(suffix) => format!("caph-check{suffix}"),
-        None => name.to_owned(),
+        None => name
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned(),
     };
     let server_name = ServerName::try_from(host).map_err(|e| e.to_string())?;
     let since_epoch = now
@@ -349,6 +358,7 @@ SAAwRQIgc9I+WUJrCBkkPzTiH+0cX2BTQQ0yBnSj2xD8DOD/opECIQDzkJYGeQfs
     fn wildcard_cover_check_is_case_insensitive() {
         let info = x509::CertInfo {
             dns_names: vec!["*.example.test".into()],
+            ip_addrs: Vec::new(),
             not_before: SystemTime::UNIX_EPOCH,
             not_after: SystemTime::UNIX_EPOCH,
             authority_key_id: None,

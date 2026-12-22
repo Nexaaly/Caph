@@ -73,6 +73,79 @@ impl Connection {
         true
     }
 
+    /// Sends a pre-encoded stateless HPACK response head (`blocks` concatenated)
+    /// on `id`, flushing any pending encoder dynamic table size updates
+    /// (RFC 7541 sections 4.2 and 6.3) at offset 0 of the `HEADERS` field block
+    /// before `blocks`.
+    ///
+    /// Performs the same stream-state validation and close accounting as
+    /// [`Connection::send_response`]. Returns `false` if the connection failed,
+    /// the stream is gone or closed for sending, or a final response was
+    /// already sent.
+    ///
+    /// Caller invariant: `blocks` must contain only stateless HPACK instructions
+    /// (static indexed `1..=61`, literal without indexing, or literal never
+    /// indexed; never incremental indexing `0x40` and never dynamic indices
+    /// `>= 62`).
+    pub fn send_preencoded_response(
+        &mut self,
+        id: u32,
+        blocks: &[&[u8]],
+        end_stream: bool,
+    ) -> bool {
+        let Some(stream) = self.sendable(id) else {
+            return false;
+        };
+        if stream.responded {
+            return false;
+        }
+        stream.responded = true;
+        self.write_preencoded_headers(id, blocks, end_stream);
+        if end_stream {
+            self.ended(id);
+        }
+        true
+    }
+
+    pub(super) fn write_preencoded_headers(&mut self, id: u32, blocks: &[&[u8]], end_stream: bool) {
+        self.block.clear();
+        // RFC 7541 sections 4.2 and 6.3: emit any pending table size updates
+        // at offset 0 before the first header field.
+        self.encoder.flush_table_size_updates(&mut self.block);
+        let update_len = self.block.len();
+        let blocks_len = blocks
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        let total_len = update_len.saturating_add(blocks_len);
+        if total_len <= self.peer_max_frame {
+            let flags = frame::END_HEADERS | if end_stream { frame::END_STREAM } else { 0 };
+            frame::write_header(&mut self.out, total_len, frame::HEADERS, flags, id);
+            if update_len > 0 {
+                self.out.extend_from_slice(&self.block);
+            }
+            for block in blocks {
+                self.out.extend_from_slice(block);
+            }
+        } else {
+            self.block.reserve(blocks_len);
+            for block in blocks {
+                self.block.extend_from_slice(block);
+            }
+            frame::headers(
+                &mut self.out,
+                id,
+                &self.block,
+                end_stream,
+                self.peer_max_frame,
+            );
+        }
+        self.trace.record(
+            "tx HEADERS stream={a} preencoded={b}",
+            u64::from(id),
+            total_len as u64,
+        );
+    }
+
     /// Queues response body bytes; [`Connection::flush`] sends them.
     pub fn queue_data(&mut self, id: u32, data: Vec<u8>) -> bool {
         self.queue_data_at(id, data, 0)

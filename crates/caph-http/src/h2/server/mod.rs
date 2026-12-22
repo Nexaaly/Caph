@@ -221,6 +221,10 @@ pub struct Connection {
     out: Vec<u8>,
     /// Read cursor into `out` for amortized partial socket writes.
     out_offset: usize,
+    /// Set when an inline response declined for output backpressure below
+    /// `OUTPUT_HIGH_WATER`; pauses further frame intake until output drains to
+    /// half of `OUTPUT_HIGH_WATER` so pipelined bursts never spin into the slow path.
+    output_paused: bool,
     decoder: Decoder,
     encoder: Encoder,
     fields: FieldList,
@@ -279,6 +283,7 @@ impl Connection {
             phase: Phase::Preface,
             out,
             out_offset: 0,
+            output_paused: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
             fields: FieldList::default(),
@@ -349,6 +354,9 @@ impl Connection {
             self.out.truncate(self.out.len() - self.out_offset);
             self.out_offset = 0;
         }
+        if self.output_paused && self.pending_output_len() <= OUTPUT_HIGH_WATER / 2 {
+            self.output_paused = false;
+        }
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -358,7 +366,9 @@ impl Connection {
     /// Whether the driver should read more input now: not after a
     /// connection error, and not while the peer is not reading our output.
     pub fn wants_read(&self) -> bool {
-        self.phase != Phase::Failed && self.pending_output_len() < OUTPUT_HIGH_WATER
+        self.phase != Phase::Failed
+            && self.pending_output_len() < OUTPUT_HIGH_WATER
+            && !(self.output_paused && self.pending_output_len() > OUTPUT_HIGH_WATER / 2)
     }
 
     /// The connection has nothing left to do once the output is written.
@@ -433,9 +443,44 @@ impl Connection {
                 .any(|stream| stream.send_open && stream.closed_by.is_none() && stream.has_output())
     }
 
-    /// Consumes as many complete frames of `input` as there are; returns the
-    /// bytes used. Keep the rest and call again with more.
+    /// Consumes complete frames from `input` while [`Connection::wants_read`]
+    /// holds; returns the bytes used.
+    ///
+    /// Intake pauses at a frame boundary once pending output reaches
+    /// `OUTPUT_HIGH_WATER` (or `output_paused` trips, resuming once pending
+    /// output drains to `OUTPUT_HIGH_WATER / 2`), so callers must preserve
+    /// `&input[used..]` and call again once [`Connection::wants_read`] becomes
+    /// `true` without waiting for another socket read.
     pub fn recv(&mut self, input: &[u8], now: Instant) -> usize {
+        self.recv_inner(input, now, &mut fast::NoFastPath)
+    }
+
+    /// Consumes complete frames from `input` while [`Connection::wants_read`]
+    /// holds, invoking `on_fast` inline for each new `GET`/`HEAD` request with
+    /// `END_STREAM` that passes full RFC 9113 sections 8.2 and 8.3 validation
+    /// and carries no conditional, range, expectation, or repeated
+    /// `accept-encoding` fields.
+    ///
+    /// When `on_fast` answers via [`FastH2Responder::send_preencoded`], the
+    /// response is written or queued inline and no [`Event::Request`] is
+    /// emitted; otherwise the request falls through seamlessly to the normal
+    /// HTTP/1.1 rebuild and [`Event::Request`] path. Like [`Connection::recv`],
+    /// intake pauses at a frame boundary under `OUTPUT_HIGH_WATER` backpressure
+    /// (resuming at `OUTPUT_HIGH_WATER / 2`), so callers must keep
+    /// `&input[used..]` and resume once [`Connection::wants_read`] is `true`.
+    pub fn recv_with_fast_path<F>(&mut self, input: &[u8], now: Instant, on_fast: F) -> usize
+    where
+        F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),
+    {
+        self.recv_inner(input, now, &mut fast::WithFastPath(on_fast))
+    }
+
+    fn recv_inner<H: fast::FastHook>(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+        fast_path: &mut H,
+    ) -> usize {
         let mut used = 0;
         if self.phase == Phase::Preface {
             let n = input.len().min(PREFACE.len());
@@ -450,6 +495,12 @@ impl Connection {
             self.phase = Phase::Settings;
         }
         while self.phase != Phase::Failed && input.len() - used >= HEADER_LEN {
+            if self.output_paused && self.pending_output_len() <= OUTPUT_HIGH_WATER / 2 {
+                self.output_paused = false;
+            }
+            if !self.wants_read() {
+                break;
+            }
             let header =
                 FrameHeader::parse(input[used..used + HEADER_LEN].try_into().expect("9 bytes"));
             // Section 4.2: we never raise SETTINGS_MAX_FRAME_SIZE above 2^14.
@@ -466,7 +517,7 @@ impl Connection {
                 u64::from(header.stream),
                 u64::from(header.length),
             );
-            self.frame(header, &input[used + HEADER_LEN..end], now);
+            self.frame(header, &input[used + HEADER_LEN..end], now, fast_path);
             used = end;
         }
         if self.phase == Phase::Failed {
@@ -476,7 +527,13 @@ impl Connection {
         used
     }
 
-    fn frame(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+    fn frame<H: fast::FastHook>(
+        &mut self,
+        header: FrameHeader,
+        payload: &[u8],
+        now: Instant,
+        fast_path: &mut H,
+    ) {
         if self.phase == Phase::Settings
             && (header.kind != frame::SETTINGS || header.has(frame::ACK))
         {
@@ -490,7 +547,7 @@ impl Connection {
         }
         match header.kind {
             frame::DATA => self.on_data(header, payload, now),
-            frame::HEADERS => self.on_headers(header, payload, now),
+            frame::HEADERS => self.on_headers(header, payload, now, fast_path),
             frame::PRIORITY => self.on_priority(header, payload, now),
             frame::RST_STREAM => self.on_rst_stream(header, payload, now),
             frame::SETTINGS => self.on_settings(header, payload, now),
@@ -499,7 +556,7 @@ impl Connection {
             frame::PING => self.on_ping(header, payload, now),
             frame::GOAWAY => self.on_goaway(header, payload),
             frame::WINDOW_UPDATE => self.on_window_update(header, payload, now),
-            frame::CONTINUATION => self.on_continuation(header, payload, now),
+            frame::CONTINUATION => self.on_continuation(header, payload, now, fast_path),
             // Section 5.5: unknown frame types are ignored.
             _ => self.spend_junk(now),
         }
@@ -618,7 +675,10 @@ impl Connection {
 }
 
 mod app;
+mod fast;
 mod frames;
+
+pub use fast::{FastH2Method, FastH2Request, FastH2Responder, validate_fast_request};
 
 /// Trace names for received frames (static, so recording stays cheap).
 fn rx_name(kind: u8, end_stream: bool) -> &'static str {

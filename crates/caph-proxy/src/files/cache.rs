@@ -12,24 +12,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-use caph_config::{Coding, Encode};
+use caph_config::{Coding, Encode, HeaderOp};
 use caph_files::{
     Conditions, FileIdentity, Outcome as FileOutcome, Validators, mime,
     resolve::is_precompressed_extension,
 };
 
 use super::{
-    BUFFER_COMPRESS_LIMIT, FileCacheKey, MAIN_THREAD_CACHE_BUDGET, MAX_CACHE_ENTRIES,
-    MAX_STALE_AGE, MAX_TOMBSTONES, MAX_WORKER_CACHE_BUDGET, MIN_WORKER_CACHE_BUDGET, OwnedBody,
-    REVALIDATE_INFLIGHT_WINDOW, REVALIDATE_INTERVAL, TOTAL_CACHE_BUDGET,
-    resolve::{LoadedFile, SelectedRep, evaluate_sidecar, select_base_representation},
+    BUFFER_COMPRESS_LIMIT, FastStaticHit, FastStaticQuery, FileCacheKey, MAIN_THREAD_CACHE_BUDGET,
+    MAX_CACHE_ENTRIES, MAX_STALE_AGE, MAX_TOMBSTONES, MAX_WORKER_CACHE_BUDGET,
+    MIN_WORKER_CACHE_BUDGET, OwnedBody, REVALIDATE_INFLIGHT_WINDOW, REVALIDATE_INTERVAL,
+    TOTAL_CACHE_BUDGET,
+    resolve::{
+        LoadedFile, SelectedRep, evaluate_sidecar, negotiate_dynamic, select_base_representation,
+    },
     sidecar_slot,
 };
+use crate::{downstream::FieldSink, headers};
 
 /// Realistic fixed overhead per cached slot: inline key + entry structs +
 /// HashMap bucket/control metadata (~64 bytes).
 pub(super) const ENTRY_FIXED_OVERHEAD: usize =
     std::mem::size_of::<CacheSlotKey>() + std::mem::size_of::<CachedEntry>() + 64;
+/// Heap allocation header estimate for a dynamically sized `Arc<[u8]>`
+/// (strong/weak atomic reference counters plus allocator alignment/metadata).
+pub(super) const ARC_ALLOC_OVERHEAD: usize = 32;
 
 pub(super) fn worker_cache_budget() -> usize {
     if crate::workers::current().is_none() {
@@ -175,6 +182,137 @@ impl Hash for dyn SlotKeyRef + '_ {
     }
 }
 
+/// Preformatted HTTP/1.1 head bytes and pre-encoded stateless HPACK bytes
+/// for one cached `200 OK` static file variant, packed into a single `Arc<[u8]>`.
+///
+/// Excludes `Date` (supplied per request from the 1-second thread-local cache),
+/// per-connection `Alt-Svc`, and HTTP/1.1 `Connection: close` / trailing `\r\n`,
+/// so one cached entry stays safe across listeners and ports sharing the site.
+#[derive(Clone)]
+pub struct PrebuiltHeads {
+    buf: Arc<[u8]>,
+    h1_len: u32,
+}
+
+impl PrebuiltHeads {
+    /// Preformatted HTTP/1.1 status line and static header lines (ending with
+    /// `\r\n`, without `date`, `Alt-Svc`, `Connection: close`, or final `\r\n`).
+    #[inline]
+    pub fn h1(&self) -> &[u8] {
+        &self.buf[..self.h1_len as usize]
+    }
+
+    /// Pre-encoded stateless HPACK header block (`:status: 200` plus static
+    /// fields and `content-length`, without `date` or `alt-svc`).
+    #[inline]
+    pub fn h2(&self) -> &[u8] {
+        &self.buf[self.h1_len as usize..]
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.buf.len().saturating_add(ARC_ALLOC_OVERHEAD)
+    }
+}
+
+/// Formats `n` in base 10 into a stack buffer with zero heap allocation.
+fn format_u64(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
+/// Builds preformatted HTTP/1.1 and stateless HPACK response heads matching
+/// `files::send::send_file_head`, `headers::response_fields`, `Client::start`,
+/// and `MuxStream::start` for a `200 OK` variant.
+///
+/// Returns `None` when `site_rules` contains dynamic `{var}` templates or
+/// overrides/deletes `Date`.
+pub(super) fn build_prebuilt_heads(
+    etag: &str,
+    last_modified: &str,
+    content_type: &'static str,
+    coding: Option<Coding>,
+    body_len: u64,
+    site_rules: &[HeaderOp],
+) -> Option<PrebuiltHeads> {
+    if !headers::is_static_response_rules(site_rules) {
+        return None;
+    }
+
+    struct DualStaticSink<'a> {
+        h1: &'a mut Vec<u8>,
+        h2: &'a mut Vec<u8>,
+        skip_synthetic_date: bool,
+    }
+
+    impl FieldSink for DualStaticSink<'_> {
+        fn field(&mut self, name: &[u8], value: &[u8]) {
+            if self.skip_synthetic_date && name == b"Date" && value.is_empty() {
+                self.skip_synthetic_date = false;
+                return;
+            }
+            caph_http::h1::write::header(self.h1, name, value);
+            if !headers::is_h2_connection_specific(name) {
+                caph_http::hpack::encode_stateless_field(
+                    name,
+                    headers::trim_ows(value),
+                    false,
+                    self.h2,
+                );
+            }
+        }
+    }
+
+    let mut h1 = Vec::with_capacity(384);
+    let mut h2 = Vec::with_capacity(192);
+    h1.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    caph_http::hpack::encode_stateless_status(200, &mut h2);
+
+    // Leading synthetic `(b"Date", b"")` lets `Rules::mark_present` suppress
+    // any `?Date` default rule identically to `send_file_head` without baking
+    // a stale timestamp into the cached block.
+    let base_fields: [(&[u8], &[u8]); 6] = [
+        (b"Date", b""),
+        (b"ETag", etag.as_bytes()),
+        (b"Last-Modified", last_modified.as_bytes()),
+        (b"Content-Type", content_type.as_bytes()),
+        match coding {
+            Some(c) => (b"Content-Encoding", c.token().as_bytes()),
+            None => (b"Accept-Ranges", b"bytes"),
+        },
+        (b"Vary", b"Accept-Encoding"),
+    ];
+
+    {
+        let mut sink = DualStaticSink {
+            h1: &mut h1,
+            h2: &mut h2,
+            skip_synthetic_date: true,
+        };
+        headers::write_static_response_fields(&mut sink, &base_fields, site_rules);
+    }
+
+    caph_http::h1::write::content_length(&mut h1, body_len);
+    let mut len_buf = [0u8; 20];
+    let len_bytes = format_u64(body_len, &mut len_buf);
+    caph_http::hpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h2);
+
+    let h1_len = u32::try_from(h1.len()).ok()?;
+    h1.reserve_exact(h2.len());
+    h1.extend_from_slice(&h2);
+    Some(PrebuiltHeads {
+        buf: Arc::<[u8]>::from(h1),
+        h1_len,
+    })
+}
+
 /// Shared immutable representation returned from a fresh cache hit.
 pub(super) struct CachedPayload {
     pub(super) bytes: Option<Arc<[u8]>>,
@@ -194,6 +332,8 @@ pub(super) struct CachedSidecar {
     pub(super) validators: Validators,
     pub(super) etag: Arc<str>,
     pub(super) last_modified: Arc<str>,
+    /// Preformatted H1 and stateless HPACK heads for this sidecar variant.
+    pub(super) fast_heads: Option<PrebuiltHeads>,
 }
 
 pub(super) enum SidecarState {
@@ -206,9 +346,12 @@ impl SidecarState {
     fn heap_bytes(&self) -> usize {
         match self {
             SidecarState::Present(sc) => {
-                sc.bytes.as_ref().map_or(0, |b| b.len())
+                sc.bytes
+                    .as_ref()
+                    .map_or(0, |b| b.len().saturating_add(ARC_ALLOC_OVERHEAD))
                     + sc.etag.len() * 2
                     + sc.last_modified.len()
+                    + sc.fast_heads.as_ref().map_or(0, PrebuiltHeads::heap_bytes)
             }
             SidecarState::Unknown | SidecarState::Missing { .. } => 0,
         }
@@ -242,6 +385,8 @@ pub(super) struct CachedEntry {
     pub(super) etag: Arc<str>,
     pub(super) last_modified: Arc<str>,
     pub(super) identity: Option<Arc<[u8]>>,
+    /// Preformatted H1 and stateless HPACK heads for the identity variant.
+    pub(super) identity_heads: Option<PrebuiltHeads>,
     pub(super) sidecars: [SidecarState; 3],
     pub(super) bytes_used: usize,
     pub(super) last_used: u64,
@@ -276,6 +421,7 @@ impl CachedEntry {
             etag,
             last_modified,
             identity: None,
+            identity_heads: None,
             sidecars: [
                 SidecarState::Unknown,
                 SidecarState::Unknown,
@@ -299,9 +445,23 @@ impl CachedEntry {
     }
 
     fn set_identity(&mut self, bytes: Arc<[u8]>) -> isize {
-        let old = self.identity.as_ref().map_or(0, |b| b.len());
-        let new = bytes.len();
+        let old = self
+            .identity
+            .as_ref()
+            .map_or(0, |b| b.len().saturating_add(ARC_ALLOC_OVERHEAD));
+        let new = bytes.len().saturating_add(ARC_ALLOC_OVERHEAD);
         self.identity = Some(bytes);
+        self.bytes_used = self.bytes_used - old + new;
+        new as isize - old as isize
+    }
+
+    fn set_identity_heads(&mut self, heads: Option<PrebuiltHeads>) -> isize {
+        let old = self
+            .identity_heads
+            .as_ref()
+            .map_or(0, PrebuiltHeads::heap_bytes);
+        let new = heads.as_ref().map_or(0, PrebuiltHeads::heap_bytes);
+        self.identity_heads = heads;
         self.bytes_used = self.bytes_used - old + new;
         new as isize - old as isize
     }
@@ -578,6 +738,10 @@ thread_local! {
 
 pub(super) fn current_cache() -> Arc<Mutex<FileCache>> {
     FILE_CACHE.with(Arc::clone)
+}
+
+pub(super) fn with_current_cache<R>(f: impl FnOnce(&Arc<Mutex<FileCache>>) -> R) -> R {
+    FILE_CACHE.with(f)
 }
 
 pub(super) fn lock_cache(cache: &Mutex<FileCache>) -> MutexGuard<'_, FileCache> {
@@ -879,6 +1043,102 @@ pub(super) fn lookup_cache_at(
     }
 }
 
+pub(super) fn lookup_fast_at(
+    cache_arc: &Mutex<FileCache>,
+    q: &FastStaticQuery<'_>,
+    sidecar_cands: &[Coding],
+    now: Instant,
+) -> Option<FastStaticHit> {
+    let mut cache = lock_cache(cache_arc);
+    let revalidate = cache.revalidate;
+    let max_stale_age = cache.max_stale_age;
+    let tick = cache.next_tick();
+    if !cache.sync_generation(q.key.instance, q.key.generation) {
+        return None;
+    }
+    let lookup = LookupKey(q.key, q.path);
+    let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
+
+    let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until);
+    let base_age = now.saturating_duration_since(entry.base_checked_at);
+    if base_age >= max_stale_age || (base_age >= revalidate && !inflight_active) {
+        return None;
+    }
+
+    entry.last_used = tick;
+
+    // 1. Precompressed sidecar selection (exact parity with `lookup_cache_at`).
+    if !entry.already_compressed && entry.base_id.len > 0 {
+        for &coding in sidecar_cands {
+            let Some(slot) = sidecar_slot(coding) else {
+                continue;
+            };
+            match &entry.sidecars[slot] {
+                SidecarState::Present(sc) => {
+                    let sc_age = now.saturating_duration_since(sc.checked_at);
+                    if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                        return None;
+                    }
+                    let heads = sc.fast_heads.as_ref()?;
+                    let body = if q.head_only || sc.id.len == 0 {
+                        None
+                    } else {
+                        let bytes = sc.bytes.as_ref()?;
+                        if bytes.len() as u64 != sc.id.len {
+                            return None;
+                        }
+                        Some(Arc::clone(bytes))
+                    };
+                    return Some(FastStaticHit {
+                        heads: heads.clone(),
+                        body,
+                        body_len: sc.id.len,
+                    });
+                }
+                SidecarState::Missing { checked_at, .. } => {
+                    let sc_age = now.saturating_duration_since(*checked_at);
+                    if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                        return None;
+                    }
+                    continue;
+                }
+                SidecarState::Unknown => return None,
+            }
+        }
+    }
+
+    // 2. Bail to slow path if `compress` would dynamically compress this file
+    // (covers both GET dynamic compression and HEAD dynamic ETag/omitted CL).
+    if negotiate_dynamic(
+        q.encode,
+        q.can_stream,
+        q.accept_encoding,
+        entry.content_type,
+        entry.base_id.len,
+    )
+    .is_some()
+    {
+        return None;
+    }
+
+    // 3. Identity fast hit.
+    let heads = entry.identity_heads.as_ref()?;
+    let body = if q.head_only || entry.base_id.len == 0 {
+        None
+    } else {
+        let bytes = entry.identity.as_ref()?;
+        if bytes.len() as u64 != entry.base_id.len {
+            return None;
+        }
+        Some(Arc::clone(bytes))
+    };
+    Some(FastStaticHit {
+        heads: heads.clone(),
+        body,
+        body_len: entry.base_id.len,
+    })
+}
+
 pub(super) fn invalidate_cache(
     cache_arc: &Mutex<FileCache>,
     key: FileCacheKey,
@@ -889,12 +1149,14 @@ pub(super) fn invalidate_cache(
     lock_cache(cache_arc).invalidate(key, path, done_seq, guard_token);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_cache(
     cache_arc: &Mutex<FileCache>,
     key: FileCacheKey,
     path: &[u8],
     loaded: &LoadedFile,
     probe_sidecars: &[Coding],
+    rules: &[HeaderOp],
     guard_token: Option<u64>,
 ) {
     let mut cache = lock_cache(cache_arc);
@@ -974,6 +1236,20 @@ pub(super) fn update_cache(
         delta_bytes += entry.set_identity(Arc::clone(bytes));
     }
 
+    let wants_identity_heads =
+        entry.identity.is_some() || matches!(loaded.rep, SelectedRep::Identity { .. });
+    if wants_identity_heads && entry.identity_heads.is_none() {
+        let heads = build_prebuilt_heads(
+            &entry.etag,
+            &entry.last_modified,
+            entry.content_type,
+            None,
+            entry.base_id.len,
+            rules,
+        );
+        delta_bytes += entry.set_identity_heads(heads);
+    }
+
     for &missing_coding in &probe_sidecars[..loaded.missing_sidecars] {
         if let Some(slot) = sidecar_slot(missing_coding)
             && entry.sidecars[slot]
@@ -1005,7 +1281,7 @@ pub(super) fn update_cache(
             .start_seq()
             .is_none_or(|s| s <= loaded.start_seq)
         {
-            let (bytes, reused_etag, reused_lm) = match &entry.sidecars[slot] {
+            let (bytes, reused_etag, reused_lm, reused_heads) = match &entry.sidecars[slot] {
                 SidecarState::Present(prev) if prev.id == *id => {
                     let b = if *cacheable && let OwnedBody::Memory(ref mem) = *body {
                         Some(Arc::clone(mem))
@@ -1016,6 +1292,7 @@ pub(super) fn update_cache(
                         b,
                         Some(Arc::clone(&prev.etag)),
                         Some(Arc::clone(&prev.last_modified)),
+                        prev.fast_heads.clone(),
                     )
                 }
                 _ => {
@@ -1024,17 +1301,30 @@ pub(super) fn update_cache(
                     } else {
                         None
                     };
-                    (b, None, None)
+                    (b, None, None, None)
                 }
             };
+            let sc_etag = reused_etag.unwrap_or_else(|| Arc::from(etag.as_str()));
+            let sc_lm = reused_lm.unwrap_or_else(|| Arc::from(last_modified.as_str()));
+            let fast_heads = reused_heads.or_else(|| {
+                build_prebuilt_heads(
+                    &sc_etag,
+                    &sc_lm,
+                    entry.content_type,
+                    Some(*coding),
+                    id.len,
+                    rules,
+                )
+            });
             let cached = CachedSidecar {
                 id: *id,
                 checked_at: loaded.checked_at,
                 start_seq: loaded.start_seq,
                 bytes,
                 validators: validators.clone(),
-                etag: reused_etag.unwrap_or_else(|| Arc::from(etag.as_str())),
-                last_modified: reused_lm.unwrap_or_else(|| Arc::from(last_modified.as_str())),
+                etag: sc_etag,
+                last_modified: sc_lm,
+                fast_heads,
             };
             delta_bytes += entry.set_sidecar(slot, SidecarState::Present(cached));
         }

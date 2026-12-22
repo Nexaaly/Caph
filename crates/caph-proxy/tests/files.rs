@@ -446,3 +446,479 @@ fn keep_alive_sequential_requests_stay_framed_across_sidecar_replacement() {
         assert!(buf.is_empty(), "no stray framing bytes left on wire");
     });
 }
+
+fn single_thread_block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+async fn read_h1_from<S>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+    head_only: bool,
+) -> (
+    u16,
+    std::collections::BTreeMap<String, Vec<String>>,
+    Vec<u8>,
+)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let split = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+            .await
+            .expect("timed out reading response head")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF reading response head");
+    };
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("HTTP status");
+    let mut headers: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((n, v)) = line.split_once(':') {
+            headers
+                .entry(n.trim().to_ascii_lowercase())
+                .or_default()
+                .push(v.trim().to_owned());
+        }
+    }
+    let body_len = if head_only || status == 304 || status == 204 {
+        0usize
+    } else {
+        headers
+            .get("content-length")
+            .and_then(|vals| vals.first())
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(0)
+    };
+    while buf.len() < split + body_len {
+        let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+            .await
+            .expect("timed out reading response body")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF mid-body");
+    }
+    let body = buf[split..split + body_len].to_vec();
+    buf.drain(..split + body_len);
+    (status, headers, body)
+}
+
+fn headers_without_date(
+    headers: &std::collections::BTreeMap<String, Vec<String>>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.as_str() != "date")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+#[test]
+fn h1_fast_path_cold_warm_parity_multi_port_isolation_and_gate_bailouts() {
+    use caph_codec::base64::pem;
+    use caph_http::io::flush;
+    use caph_tls::selfsigned;
+    use rustls::{
+        RootCertStore,
+        pki_types::{CertificateDer, ServerName},
+    };
+    use std::sync::Arc;
+
+    single_thread_block_on(async {
+        let root = std::env::temp_dir().join(format!("caph-files-h1-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let www = root.join("www");
+        std::fs::create_dir_all(&www).unwrap();
+
+        let plain_js = b"export const greeting = 'hello from caph static fast path';\n".repeat(25);
+        let br_js = caph_codec::brotli::brotli(&plain_js, caph_codec::zstd::Level::Fast);
+        let gz_js = caph_codec::gzip::gzip(&plain_js);
+        let zst_js = caph_codec::zstd::zstd(&plain_js, caph_codec::zstd::Level::Fast);
+        let dyn_html = b"<p>dynamic compress test payload</p>\n".repeat(40);
+        std::fs::write(www.join("app.js"), &plain_js).unwrap();
+        std::fs::write(www.join("app.js.br"), &br_js).unwrap();
+        std::fs::write(www.join("app.js.gz"), &gz_js).unwrap();
+        std::fs::write(www.join("app.js.zst"), &zst_js).unwrap();
+        std::fs::write(www.join("dyn.html"), &dyn_html).unwrap();
+        std::fs::write(www.join("target.txt"), b"REWRITTEN_TARGET").unwrap();
+
+        let issued =
+            selfsigned::generate(&["app.test", "other.test"], Duration::from_secs(3600), &[])
+                .unwrap();
+        let cert_path = root.join("cert.pem");
+        let key_path = root.join("key.pem");
+        std::fs::write(&cert_path, pem("CERTIFICATE", &issued.cert_der)).unwrap();
+        std::fs::write(&key_path, pem("PRIVATE KEY", &issued.key_pkcs8)).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+        let tls_client_cfg = caph_tls::config::client_config(roots, &[b"http/1.1"]).unwrap();
+
+        // 1. Multi-port TLS site (shared FileCacheKey across :8443 with Alt-Svc and
+        // :8444 without Alt-Svc) + separate plain HTTP site (:8081, never HSTS or Alt-Svc).
+        let make_caphfile = |extra_hdr: &str| {
+            format!(
+                "{{\n  access_log off\n}}\n\
+                 https://app.test:8443, https://app.test:8444 {{\n  \
+                   tls {cert} {key}\n  \
+                   header X-Custom {extra_hdr}\n  \
+                   encode zstd gzip\n  \
+                   rewrite /alias /target.txt\n  \
+                   files {www}\n\
+                 }}\n\
+                 http://app.test:8081 {{\n  \
+                   header X-Custom {extra_hdr}\n  \
+                   files {www}\n\
+                 }}\n\
+                 https://other.test:8443 {{\n  \
+                   tls {cert} {key}\n  \
+                   rateLimit 1/1m {{\n    burst 1\n  }}\n  \
+                   files {www}\n\
+                 }}\n",
+                cert = cert_path.display(),
+                key = key_path.display(),
+                www = www.display(),
+            )
+        };
+        let shared = Shared::new(
+            caph_config::load_str("Caphfile", &make_caphfile("v1"), &|_| None).unwrap(),
+        )
+        .unwrap();
+        // Advertise HTTP/3 ONLY on :8443, never on :8444 or :8081!
+        shared.set_alt_svc(8443, Some(caph_proxy::h3::alt_svc(8443)));
+
+        let l8443 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a8443 = l8443.local_addr().unwrap();
+        let l8444 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a8444 = l8444.local_addr().unwrap();
+        let l8081 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a8081 = l8081.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            l8443,
+            8443,
+            true,
+            stopped.clone(),
+        ));
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            l8444,
+            8444,
+            true,
+            stopped.clone(),
+        ));
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            l8081,
+            8081,
+            false,
+            stopped.clone(),
+        ));
+
+        // Connect TLS H1 to :8443 (with Alt-Svc + default HSTS).
+        let tcp8443 = TcpStream::connect(a8443).await.unwrap();
+        let mut tls8443 = caph_tls::stream::connect(
+            tcp8443,
+            Arc::clone(&tls_client_cfg),
+            ServerName::try_from("app.test").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut buf8443 = Vec::new();
+
+        // Cold vs warm parity across .br, .gz, .zst, identity, GET & HEAD on HTTPS :8443.
+        for &(ae, expected_ce, expected_body) in &[
+            ("br;q=1, gzip;q=0.8", Some("br"), br_js.as_slice()),
+            ("gzip", Some("gzip"), gz_js.as_slice()),
+            ("zstd", Some("zstd"), zst_js.as_slice()),
+            ("", None, plain_js.as_slice()),
+        ] {
+            let ae_hdr = if ae.is_empty() {
+                String::new()
+            } else {
+                format!("Accept-Encoding: {ae}\r\n")
+            };
+            let req = format!("GET /app.js HTTP/1.1\r\nHost: app.test\r\n{ae_hdr}\r\n");
+            write_all(&mut tls8443, req.as_bytes()).await.unwrap();
+            flush(&mut tls8443).await.unwrap();
+            let (st1, h1, b1) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+            assert_eq!(st1, 200);
+            assert_eq!(b1, expected_body);
+            assert_eq!(
+                h1.get("content-encoding")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                expected_ce
+            );
+            assert_eq!(
+                h1.get("strict-transport-security")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some("max-age=31536000")
+            );
+            assert_eq!(
+                h1.get("alt-svc")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some("h3=\":8443\"; ma=86400")
+            );
+            assert_eq!(
+                h1.get("x-custom")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some("v1")
+            );
+
+            // Second GET (warm fast path): exact header-for-header + body parity!
+            write_all(&mut tls8443, req.as_bytes()).await.unwrap();
+            flush(&mut tls8443).await.unwrap();
+            let (st2, h2, b2) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+            assert_eq!(st2, 200);
+            assert_eq!(b2, b1);
+            assert_eq!(headers_without_date(&h2), headers_without_date(&h1));
+            assert!(h2.contains_key("date"));
+
+            // HEAD (warm fast path): exact header-for-header parity + empty body!
+            let head_req = format!("HEAD /app.js HTTP/1.1\r\nHost: app.test\r\n{ae_hdr}\r\n");
+            write_all(&mut tls8443, head_req.as_bytes()).await.unwrap();
+            flush(&mut tls8443).await.unwrap();
+            let (sth, hh, bh) = read_h1_from(&mut tls8443, &mut buf8443, true).await;
+            assert_eq!(sth, 200);
+            assert!(bh.is_empty());
+            assert_eq!(headers_without_date(&hh), headers_without_date(&h1));
+        }
+
+        // Multi-port isolation: :8444 shares the SAME site & FileCacheKey as warmed :8443,
+        // so it hits the cached PrebuiltHeads and MUST NOT leak :8443's Alt-Svc!
+        let tcp8444 = TcpStream::connect(a8444).await.unwrap();
+        let mut tls8444 = caph_tls::stream::connect(
+            tcp8444,
+            Arc::clone(&tls_client_cfg),
+            ServerName::try_from("app.test").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut buf8444 = Vec::new();
+        write_all(
+            &mut tls8444,
+            b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls8444).await.unwrap();
+        let (st44, h44, b44) = read_h1_from(&mut tls8444, &mut buf8444, false).await;
+        assert_eq!(st44, 200);
+        assert_eq!(b44, br_js);
+        assert!(
+            !h44.contains_key("alt-svc"),
+            ":8444 must NEVER inherit :8443 Alt-Svc: {h44:?}"
+        );
+        assert_eq!(
+            h44.get("strict-transport-security")
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("max-age=31536000")
+        );
+
+        // Plain HTTP :8081 must NEVER receive default HSTS or Alt-Svc (cold AND warm)!
+        let mut plain8081 = TcpStream::connect(a8081).await.unwrap();
+        let mut buf8081 = Vec::new();
+        for _ in 0..2 {
+            write_all(
+                &mut plain8081,
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (stp, hp, bp) = read_h1_from(&mut plain8081, &mut buf8081, false).await;
+            assert_eq!(stp, 200);
+            assert_eq!(bp, br_js);
+            assert!(!hp.contains_key("strict-transport-security"));
+            assert!(!hp.contains_key("alt-svc"));
+        }
+
+        // Gate bailouts on warmed :8443:
+        // (a) If-None-Match -> 304
+        write_all(
+            &mut tls8443,
+            b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls8443).await.unwrap();
+        let (_, h_ref, _) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+        let etag = h_ref["etag"][0].clone();
+        let inm_req = format!(
+            "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-None-Match: {etag}\r\n\r\n"
+        );
+        write_all(&mut tls8443, inm_req.as_bytes()).await.unwrap();
+        flush(&mut tls8443).await.unwrap();
+        let (st304, _, b304) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+        assert_eq!(st304, 304);
+        assert!(b304.is_empty());
+
+        // (b) Range -> 206
+        write_all(
+            &mut tls8443,
+            b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nRange: bytes=0-5\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls8443).await.unwrap();
+        let (st206, h206, b206) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+        assert_eq!(st206, 206);
+        assert_eq!(b206, &plain_js[..6]);
+        assert!(!h206.contains_key("content-encoding"));
+
+        // (c) Dynamic compress without sidecar -> zstd dynamically compressed on cold AND warm!
+        for _ in 0..2 {
+            write_all(
+                &mut tls8443,
+                b"GET /dyn.html HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: zstd\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            flush(&mut tls8443).await.unwrap();
+            let (stdyn, hdyn, bdyn) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+            assert_eq!(stdyn, 200);
+            assert_eq!(
+                hdyn.get("content-encoding")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some("zstd")
+            );
+            assert!(bdyn.len() < dyn_html.len());
+        }
+
+        // (d) Rewrite route (/alias -> /target.txt)
+        write_all(
+            &mut tls8443,
+            b"GET /alias HTTP/1.1\r\nHost: app.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls8443).await.unwrap();
+        let (strw, _, brw) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+        assert_eq!(strw, 200);
+        assert_eq!(brw, b"REWRITTEN_TARGET");
+
+        // (e) Non-canonical paths (.., %, ?)
+        for raw_path in ["/x/../app.js", "/app%2Ejs", "/app.js?v=1"] {
+            let req = format!("GET {raw_path} HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            write_all(&mut tls8443, req.as_bytes()).await.unwrap();
+            flush(&mut tls8443).await.unwrap();
+            let (st, _, b) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+            assert_eq!(st, 200, "path={raw_path}");
+            assert_eq!(b, plain_js);
+        }
+
+        // (f) rateLimit site: 1st request 200, 2nd request 429 (never bypassed by fast path!).
+        let tcp_rl = TcpStream::connect(a8443).await.unwrap();
+        let mut tls_rl = caph_tls::stream::connect(
+            tcp_rl,
+            Arc::clone(&tls_client_cfg),
+            ServerName::try_from("other.test").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut buf_rl = Vec::new();
+        write_all(
+            &mut tls_rl,
+            b"GET /app.js HTTP/1.1\r\nHost: other.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls_rl).await.unwrap();
+        let (st_ok, _, _) = read_h1_from(&mut tls_rl, &mut buf_rl, false).await;
+        assert_eq!(st_ok, 200);
+        write_all(
+            &mut tls_rl,
+            b"GET /app.js HTTP/1.1\r\nHost: other.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls_rl).await.unwrap();
+        let (st_429, _, _) = read_h1_from(&mut tls_rl, &mut buf_rl, false).await;
+        assert_eq!(st_429, 429, "rateLimit must never be bypassed by fast path");
+
+        // (g) SNI mismatch with distinct host certificate check -> bails to slow path (421 when
+        // Host does not match a listener host or distinct cert).
+        let tcp_sni = TcpStream::connect(a8443).await.unwrap();
+        let mut tls_sni = caph_tls::stream::connect(
+            tcp_sni,
+            Arc::clone(&tls_client_cfg),
+            ServerName::try_from("app.test").unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut buf_sni = Vec::new();
+        write_all(
+            &mut tls_sni,
+            b"GET /app.js HTTP/1.1\r\nHost: unknown.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls_sni).await.unwrap();
+        let (st_421, _, _) = read_h1_from(&mut tls_sni, &mut buf_sni, false).await;
+        assert_eq!(st_421, 421);
+
+        // (h) Stale entry (> 1s) triggers revalidation and serves updated disk bytes!
+        let new_plain = b"UPDATED_AFTER_REVALIDATE_INTERVAL";
+        let tmp = www.join("app.js.tmp");
+        std::fs::write(&tmp, new_plain).unwrap();
+        std::fs::rename(&tmp, www.join("app.js")).unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        write_all(
+            &mut tls8443,
+            b"GET /app.js HTTP/1.1\r\nHost: app.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls8443).await.unwrap();
+        let (st_fresh, _, b_fresh) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+        assert_eq!(st_fresh, 200);
+        assert_eq!(b_fresh, new_plain);
+
+        // (i) Config reload immediately updates static headers on live keep-alive connection!
+        shared
+            .reload(caph_config::load_str("Caphfile", &make_caphfile("v2"), &|_| None).unwrap())
+            .unwrap();
+        write_all(
+            &mut tls8443,
+            b"GET /app.js HTTP/1.1\r\nHost: app.test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        flush(&mut tls8443).await.unwrap();
+        let (st_rel, h_rel, b_rel) = read_h1_from(&mut tls8443, &mut buf8443, false).await;
+        assert_eq!(st_rel, 200);
+        assert_eq!(b_rel, new_plain);
+        assert_eq!(
+            h_rel
+                .get("x-custom")
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("v2")
+        );
+
+        let _ = stop.send(true);
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}

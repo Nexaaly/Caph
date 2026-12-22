@@ -1111,7 +1111,7 @@ fn cross_thread_guard_drop_publish_and_invalidation_target_origin_cache_only() {
 
     // Cache A lives on thread A; Cache B lives on thread B.
     let cache_a = Arc::new(Mutex::new(FileCache::new(worker_cache_budget())));
-    update_cache(&cache_a, key, b"/app.js", &loaded_v1, &[], None);
+    update_cache(&cache_a, key, b"/app.js", &loaded_v1, &[], &[], None);
 
     let cond = Conditions {
         method: b"GET",
@@ -1147,7 +1147,7 @@ fn cross_thread_guard_drop_publish_and_invalidation_target_origin_cache_only() {
         let cache_b = current_cache();
         *lock_cache(&cache_b) = FileCache::new(worker_cache_budget());
         let loaded_b = sample_loaded(&v1_for_b, b"VERSION_ONE", t0, 10, 11);
-        update_cache(&cache_b, key, b"/app.js", &loaded_b, &[], None);
+        update_cache(&cache_b, key, b"/app.js", &loaded_b, &[], &[], None);
 
         let cond_b = Conditions {
             method: b"GET",
@@ -1197,7 +1197,7 @@ fn cross_thread_guard_drop_publish_and_invalidation_target_origin_cache_only() {
         );
 
         // 2. Publishing V2 to cache A from thread B updates ONLY cache A.
-        update_cache(&cache_a_for_b, key, b"/app.js", &loaded_v2, &[], None);
+        update_cache(&cache_a_for_b, key, b"/app.js", &loaded_v2, &[], &[], None);
         assert_eq!(
             lock_cache(&cache_a_for_b)
                 .entries
@@ -1248,7 +1248,7 @@ fn completion_ordering_tombstones_prevent_resurrection_and_stale_wipes() {
     let cache = Mutex::new(FileCache::new(worker_cache_budget()));
     let v1 = sample_loaded(&v1_path, b"V1", t0, 1, 2);
     invalidate_cache(&cache, key, b"/a", 4, None);
-    update_cache(&cache, key, b"/a", &v1, &[], None);
+    update_cache(&cache, key, b"/a", &v1, &[], &[], None);
     assert!(
         lock_cache(&cache).entries.is_empty(),
         "delayed V1 [1,2] after NotFound [3,4] must not resurrect"
@@ -1257,7 +1257,7 @@ fn completion_ordering_tombstones_prevent_resurrection_and_stale_wipes() {
     // (b) Delayed NotFound [1, 2] after newer V2 [3, 4] does NOT evict V2.
     let cache = Mutex::new(FileCache::new(worker_cache_budget()));
     let v2 = sample_loaded(&v2_path, b"V2_NEW", t0, 3, 4);
-    update_cache(&cache, key, b"/b", &v2, &[], None);
+    update_cache(&cache, key, b"/b", &v2, &[], &[], None);
     invalidate_cache(&cache, key, b"/b", 2, None);
     assert_eq!(
         lock_cache(&cache).entries.len(),
@@ -1268,7 +1268,7 @@ fn completion_ordering_tombstones_prevent_resurrection_and_stale_wipes() {
     // (c1) Overlapping V1 [1, 4] + NotFound [2, 3]: V1 publishes first, then NotFound.
     let cache = Mutex::new(FileCache::new(worker_cache_budget()));
     let v1_overlap = sample_loaded(&v1_path, b"V1", t0, 1, 4);
-    update_cache(&cache, key, b"/c", &v1_overlap, &[], None);
+    update_cache(&cache, key, b"/c", &v1_overlap, &[], &[], None);
     invalidate_cache(&cache, key, b"/c", 3, None);
     assert!(
         lock_cache(&cache).entries.is_empty(),
@@ -1278,7 +1278,7 @@ fn completion_ordering_tombstones_prevent_resurrection_and_stale_wipes() {
     // (c2) Overlapping V1 [1, 4] + NotFound [2, 3]: NotFound arrives first, then V1.
     let cache = Mutex::new(FileCache::new(worker_cache_budget()));
     invalidate_cache(&cache, key, b"/c", 3, None);
-    update_cache(&cache, key, b"/c", &v1_overlap, &[], None);
+    update_cache(&cache, key, b"/c", &v1_overlap, &[], &[], None);
     assert!(
         lock_cache(&cache).entries.is_empty(),
         "overlapping NotFound[2,3] then V1[1,4] must end absent"
@@ -1309,12 +1309,12 @@ fn completion_ordering_tombstones_prevent_resurrection_and_stale_wipes() {
     }
     // Late publish with start_seq <= tombstone_floor (10) is rejected even for evicted slot.
     let zombie = sample_loaded(&v1_path, b"V1", t0, 10, 11);
-    update_cache(&cache, key, b"/gone-0", &zombie, &[], None);
+    update_cache(&cache, key, b"/gone-0", &zombie, &[], &[], None);
     assert!(lock_cache(&cache).entries.is_empty());
 
     // Fresh publish with start_seq > tombstone_floor succeeds.
     let fresh = sample_loaded(&v2_path, b"V2_NEW", t0, 11, 12);
-    update_cache(&cache, key, b"/fresh", &fresh, &[], None);
+    update_cache(&cache, key, b"/fresh", &fresh, &[], &[], None);
     assert_eq!(lock_cache(&cache).entries.len(), 1);
 }
 
@@ -1383,7 +1383,7 @@ fn post_read_fstat_mismatch_retries_to_consistent_snapshot_or_fails_closed() {
             site: 0,
             route: 0,
         };
-        update_cache(&cache, key, b"/live.txt", &loaded, &[], None);
+        update_cache(&cache, key, b"/live.txt", &loaded, &[], &[], None);
         assert_eq!(lock_cache(&cache).entries.len(), 1);
 
         let edit_path2 = file_path.clone();
@@ -1534,6 +1534,7 @@ fn eviction_replacement_and_out_of_order_completion_preserve_owned_body_and_orde
             b"/app.js",
             &loaded_v1,
             &[Coding::Br],
+            &[],
             Some(guard.token),
         );
         guard.disarm();
@@ -1592,8 +1593,8 @@ fn eviction_replacement_and_out_of_order_completion_preserve_owned_body_and_orde
         };
         assert!(newer_v2.start_seq > older_v1.start_seq);
 
-        update_cache(&cache, key, b"/app.js", &newer_v2, &[Coding::Br], None);
-        update_cache(&cache, key, b"/app.js", &older_v1, &[Coding::Br], None);
+        update_cache(&cache, key, b"/app.js", &newer_v2, &[Coding::Br], &[], None);
+        update_cache(&cache, key, b"/app.js", &older_v1, &[Coding::Br], &[], None);
 
         let mut d_old = CaptureDownstream::new(
             b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
@@ -1827,8 +1828,8 @@ fn tight_budget_realistic_accounting_sparse_shrink_generation_instance_and_rewri
             route: 1,
         };
 
-        // Choose budget fitting exactly 2 entries under realistic inline + string accounting.
-        let one_entry_est = ENTRY_FIXED_OVERHEAD + 7 + 68 + 29 + 150;
+        // Choose budget fitting exactly 2 entries under realistic inline + string + Arc + prebuilt head accounting.
+        let one_entry_est = ENTRY_FIXED_OVERHEAD + 7 + 68 + 29 + 150 + 360 + 64;
         let budget = one_entry_est * 2 + 128;
         let cache = current_cache();
         lock_cache(&cache).budget = budget;
@@ -1949,7 +1950,7 @@ fn tight_budget_realistic_accounting_sparse_shrink_generation_instance_and_rewri
         for i in 0..300usize {
             let p = format!("/mass-{i}");
             let loaded = sample_loaded(&p_file, &body_150, t0, (i + 1) as u64, (i + 2) as u64);
-            update_cache(&shrink_cache, key_r1, p.as_bytes(), &loaded, &[], None);
+            update_cache(&shrink_cache, key_r1, p.as_bytes(), &loaded, &[], &[], None);
         }
         let peak_cap = lock_cache(&shrink_cache).entries.capacity();
         assert!(peak_cap >= 300, "peak_cap={peak_cap}");
@@ -2478,14 +2479,14 @@ fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_
     // 1. V1 (start_seq=1) delayed -> V2 (start_seq=3) published -> LRU eviction
     // drops V2 -> delayed V1 arrives and MUST be rejected (never resurrects!).
     let v2_loaded = sample_loaded(&v2_path, b"NEW_V2_PAYLOAD", t0, 3, 4);
-    let one_entry_budget = ENTRY_FIXED_OVERHEAD + 160;
+    let one_entry_budget = ENTRY_FIXED_OVERHEAD + 604;
     let cache = Mutex::new(FileCache::new(one_entry_budget));
-    update_cache(&cache, key, b"/target", &v2_loaded, &[], None);
+    update_cache(&cache, key, b"/target", &v2_loaded, &[], &[], None);
     assert_eq!(lock_cache(&cache).entries.len(), 1);
 
     // Insert another entry so LRU pressure evicts `/target` (V2, start_seq=3).
     let filler_loaded = sample_loaded(&filler_path, b"FILLER_PAYLOAD", t0, 5, 6);
-    update_cache(&cache, key, b"/other", &filler_loaded, &[], None);
+    update_cache(&cache, key, b"/other", &filler_loaded, &[], &[], None);
     {
         let c = lock_cache(&cache);
         assert_eq!(c.entries.len(), 1);
@@ -2497,7 +2498,7 @@ fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_
 
     // Delayed V1 (start_seq=1) arrives after V2 was evicted -> MUST be rejected!
     let v1_delayed = sample_loaded(&v1_path, b"OLD_V1", t0, 1, 2);
-    update_cache(&cache, key, b"/target", &v1_delayed, &[], None);
+    update_cache(&cache, key, b"/target", &v1_delayed, &[], &[], None);
     {
         let c = lock_cache(&cache);
         assert!(
@@ -2508,7 +2509,7 @@ fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_
 
     // Newer V3 (start_seq=7 > 3) on `/target` succeeds cleanly.
     let v3_loaded = sample_loaded(&v2_path, b"NEW_V3_PAYLOAD", t0, 7, 8);
-    update_cache(&cache, key, b"/target", &v3_loaded, &[], None);
+    update_cache(&cache, key, b"/target", &v3_loaded, &[], &[], None);
     assert!(
         lock_cache(&cache)
             .entries
@@ -2518,25 +2519,25 @@ fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_
     );
 
     // 2. Over-budget `remove_entry()` preserves watermark so older V1 is rejected.
-    let tiny_cache = Mutex::new(FileCache::new(ENTRY_FIXED_OVERHEAD + 140));
+    let tiny_cache = Mutex::new(FileCache::new(ENTRY_FIXED_OVERHEAD + 584));
     let oversized_body = vec![b'X'; 512];
     let oversized_path = dir.write("oversized.txt", &oversized_body);
     let v2_over = sample_loaded(&oversized_path, &oversized_body, t0, 20, 21);
-    update_cache(&tiny_cache, key, b"/big", &v2_over, &[], None);
+    update_cache(&tiny_cache, key, b"/big", &v2_over, &[], &[], None);
     assert!(
         lock_cache(&tiny_cache).entries.is_empty(),
         "over-budget entry must be removed"
     );
     // Delayed smaller V1 (start_seq=10 < 20) would fit budget but MUST be rejected!
     let v1_small = sample_loaded(&v1_path, b"V1", t0, 10, 11);
-    update_cache(&tiny_cache, key, b"/big", &v1_small, &[], None);
+    update_cache(&tiny_cache, key, b"/big", &v1_small, &[], &[], None);
     assert!(
         lock_cache(&tiny_cache).entries.is_empty(),
         "delayed V1 must not publish after over-budget V2 watermark"
     );
     // Newer small V3 (start_seq=25 > 20) publishes cleanly.
     let v3_small = sample_loaded(&v1_path, b"V3", t0, 25, 26);
-    update_cache(&tiny_cache, key, b"/big", &v3_small, &[], None);
+    update_cache(&tiny_cache, key, b"/big", &v3_small, &[], &[], None);
     assert_eq!(lock_cache(&tiny_cache).entries.len(), 1);
 
     // 3. Fixed-size hashed tombstones: 300 distinct 8 KiB 404 paths stay capped at
@@ -2637,7 +2638,7 @@ fn buffered_dynamic_compression_512k_to_1m_retries_or_fails_closed_without_cachi
             _ => panic!("expected SelectedRep::Dynamic"),
         };
 
-        update_cache(&cache, key, b"/bundle.js", &loaded, &[], None);
+        update_cache(&cache, key, b"/bundle.js", &loaded, &[], &[], None);
         {
             let c = lock_cache(&cache);
             assert_eq!(c.entries.len(), 1);
@@ -2714,4 +2715,602 @@ fn buffered_dynamic_compression_512k_to_1m_retries_or_fails_closed_without_cachi
             "persistent 600 KiB mutation must invalidate cache and never publish stale metadata"
         );
     });
+}
+
+#[test]
+fn prebuilt_heads_match_slow_path_stay_stateless_and_account_exact_bytes() {
+    use caph_config::{HeaderAction, HeaderOp, Pos, Template};
+    use caph_http::{
+        h1::ResponseHead,
+        hpack::{Decoder, FieldList, STATIC, decode_int, decode_str},
+    };
+
+    fn assert_strictly_stateless(block: &[u8]) {
+        let mut pos = 0usize;
+        let mut scratch = Vec::new();
+        while pos < block.len() {
+            let b = block[pos];
+            if b & 0x80 != 0 {
+                let (idx, used) = decode_int(&block[pos..], 7).expect("indexed int");
+                assert!(
+                    (1..=STATIC.len() as u64).contains(&idx),
+                    "indexed field {idx} outside static table"
+                );
+                pos += used;
+            } else {
+                assert_ne!(b & 0xc0, 0x40, "forbidden Incremental Indexing (0x40)");
+                assert_ne!(b & 0xe0, 0x20, "unexpected table size update (0x20)");
+                let (idx, used) = decode_int(&block[pos..], 4).expect("literal name int");
+                assert!(idx <= STATIC.len() as u64);
+                pos += used;
+                if idx == 0 {
+                    scratch.clear();
+                    pos += decode_str(&block[pos..], 7, &mut scratch).expect("literal name");
+                }
+                scratch.clear();
+                pos += decode_str(&block[pos..], 7, &mut scratch).expect("literal value");
+            }
+        }
+        assert_eq!(pos, block.len());
+    }
+
+    let op = |action: HeaderAction, name: &str, value: &str| HeaderOp {
+        action,
+        name: name.to_owned(),
+        value: Template::parse(value, &Pos::default()).unwrap(),
+    };
+
+    // Dynamic `{var}` templates and `Date` Set/Remove rules are ineligible.
+    assert!(
+        super::cache::build_prebuilt_heads(
+            "\"e1\"",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "text/plain",
+            None,
+            10,
+            &[op(HeaderAction::Set, "X-Host", "{host}")],
+        )
+        .is_none()
+    );
+    assert!(
+        super::cache::build_prebuilt_heads(
+            "\"e1\"",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "text/plain",
+            None,
+            10,
+            &[op(HeaderAction::Remove, "Date", "")],
+        )
+        .is_none()
+    );
+    assert!(
+        super::cache::build_prebuilt_heads(
+            "\"e1\"",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "text/plain",
+            None,
+            10,
+            &[op(
+                HeaderAction::Set,
+                "date",
+                "Thu, 01 Jan 1970 00:00:00 GMT"
+            )],
+        )
+        .is_none()
+    );
+
+    // Complex static rule set: default HSTS, custom Cache-Control with OWS,
+    // Set override, Remove, ?Date (must be suppressed), +Date (must be emitted).
+    let rules = vec![
+        op(
+            HeaderAction::Default,
+            "Strict-Transport-Security",
+            "max-age=31536000",
+        ),
+        op(HeaderAction::Set, "Cache-Control", " public, max-age=3600 "),
+        op(HeaderAction::Default, "Date", "should-not-appear"),
+        op(HeaderAction::Add, "X-Extra", "v1"),
+        op(HeaderAction::Add, "X-Extra", "v2"),
+        op(HeaderAction::Remove, "Last-Modified", ""),
+    ];
+
+    for (coding, len) in [
+        (None, 1234u64),
+        (Some(Coding::Br), 567u64),
+        (Some(Coding::Gzip), 678u64),
+        (Some(Coding::Zstd), 456u64),
+    ] {
+        let heads = super::cache::build_prebuilt_heads(
+            "\"0123456789abcdef\"",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "text/javascript; charset=utf-8",
+            coding,
+            len,
+            &rules,
+        )
+        .expect("static rules must build prebuilt heads");
+
+        // Verify H1 head parses cleanly when combined with date + CRLF.
+        let mut h1_wire = Vec::new();
+        h1_wire.extend_from_slice(heads.h1());
+        let date_line = caph_codec::time::http_date_header_line();
+        h1_wire.extend_from_slice(&date_line);
+        h1_wire.extend_from_slice(b"\r\n");
+        let mut resp = ResponseHead::new();
+        assert_eq!(
+            resp.parse(&h1_wire, &Limits::default()).unwrap(),
+            Some(h1_wire.len())
+        );
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.header(b"etag"), Some(&b"\"0123456789abcdef\""[..]));
+        assert_eq!(resp.header(b"last-modified"), None, "removed by rule");
+        assert_eq!(
+            resp.header(b"content-type"),
+            Some(&b"text/javascript; charset=utf-8"[..])
+        );
+        assert_eq!(resp.header(b"vary"), Some(&b"Accept-Encoding"[..]));
+        assert_eq!(
+            resp.header(b"strict-transport-security"),
+            Some(&b"max-age=31536000"[..])
+        );
+        assert_eq!(
+            resp.header(b"cache-control"),
+            Some(&b"public, max-age=3600"[..])
+        );
+        assert_eq!(resp.content_length(), Some(len));
+        assert_eq!(
+            resp.headers()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(b"date"))
+                .count(),
+            1,
+            "?Date default must be suppressed"
+        );
+        let extras: Vec<&[u8]> = resp
+            .headers()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(b"x-extra"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(extras, vec![&b"v1"[..], &b"v2"[..]]);
+        if let Some(c) = coding {
+            assert_eq!(resp.header(b"content-encoding"), Some(c.token().as_bytes()));
+            assert_eq!(resp.header(b"accept-ranges"), None);
+        } else {
+            assert_eq!(resp.header(b"content-encoding"), None);
+            assert_eq!(resp.header(b"accept-ranges"), Some(&b"bytes"[..]));
+        }
+
+        // Verify H2 head is strictly stateless and decodes with trimmed OWS.
+        assert_strictly_stateless(heads.h2());
+        let (date_hpack, date_hpack_len) = caph_http::hpack::http_date_hpack_field();
+        let mut h2_wire = Vec::new();
+        h2_wire.extend_from_slice(heads.h2());
+        h2_wire.extend_from_slice(&date_hpack[..date_hpack_len]);
+        let mut dec = Decoder::new(4096);
+        let mut list = FieldList::default();
+        dec.decode(&h2_wire, 64 * 1024, &mut list).unwrap();
+        assert!(
+            dec.table().is_empty(),
+            "stateless block must not mutate HPACK table"
+        );
+        let pairs: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(pairs[0], (&b":status"[..], &b"200"[..]));
+        assert!(pairs.contains(&(&b"cache-control"[..], &b"public, max-age=3600"[..])));
+        assert!(pairs.contains(&(&b"strict-transport-security"[..], &b"max-age=31536000"[..])));
+        let len_s = len.to_string();
+        assert!(pairs.contains(&(&b"content-length"[..], len_s.as_bytes())));
+        assert!(!pairs.iter().any(|(n, _)| *n == b"last-modified"));
+        assert_eq!(pairs.iter().filter(|(n, _)| *n == b"date").count(), 1);
+    }
+
+    // Verify exact `bytes_used` / `total_bytes` accounting across identity + sidecar
+    // updates, base replacement, and removal.
+    let dir = TempDir::new("prebuilt-accounting");
+    let p1 = dir.write("app.js", b"console.log(1);");
+    let br1 = dir.write("app.js.br", b"BR_V1_DATA");
+    let key = FileCacheKey {
+        instance: 70,
+        generation: 1,
+        site: 0,
+        route: 0,
+    };
+    let t0 = Instant::now();
+    let cache = Mutex::new(FileCache::new(worker_cache_budget()));
+
+    // Populate sidecar first (identity_heads must stay None, zero wasted bytes).
+    let br_meta = std::fs::metadata(&br1).unwrap();
+    let br_id = FileIdentity::from_metadata(&br_meta).unwrap();
+    let base_meta = std::fs::metadata(&p1).unwrap();
+    let base_id = FileIdentity::from_metadata(&base_meta).unwrap();
+    let sc_validators = caph_files::Validators::for_sidecar_identity(&base_id, &br_id, "br");
+    let sc_loaded = LoadedFile {
+        checked_at: t0,
+        start_seq: 1,
+        done_seq: 2,
+        rewritten: false,
+        base_id,
+        base_path: p1.clone(),
+        content_type: caph_files::mime::content_type(&p1),
+        base_body: OwnedBody::Empty,
+        base_cacheable: false,
+        rep: SelectedRep::Sidecar {
+            coding: Coding::Br,
+            id: br_id,
+            validators: sc_validators.clone(),
+            etag: sc_validators.etag(),
+            last_modified: sc_validators.last_modified(),
+            body: OwnedBody::Memory(Arc::from(&b"BR_V1_DATA"[..])),
+            cacheable: true,
+        },
+        outcome: FileOutcome::Full,
+        missing_sidecars: 0,
+    };
+    update_cache(
+        &cache,
+        key,
+        b"/app.js",
+        &sc_loaded,
+        &[Coding::Br],
+        &rules,
+        None,
+    );
+    {
+        let c = lock_cache(&cache);
+        let e = c.entries.values().next().unwrap();
+        assert!(e.identity_heads.is_none());
+        let expected: usize = c.entries.values().map(|x| x.bytes_used).sum();
+        assert_eq!(c.total_bytes, expected);
+    }
+
+    // Now populate identity variant too.
+    let id_loaded = sample_loaded(&p1, b"console.log(1);", t0, 3, 4);
+    update_cache(&cache, key, b"/app.js", &id_loaded, &[], &rules, None);
+    let old_etag = {
+        let c = lock_cache(&cache);
+        let e = c.entries.values().next().unwrap();
+        assert!(e.identity_heads.is_some());
+        let heads = e.identity_heads.as_ref().unwrap();
+        assert_eq!(
+            heads.heap_bytes(),
+            heads.h1().len() + heads.h2().len() + super::cache::ARC_ALLOC_OVERHEAD
+        );
+        let expected: usize = c.entries.values().map(|x| x.bytes_used).sum();
+        assert_eq!(c.total_bytes, expected);
+        e.etag.clone()
+    };
+
+    // Replace base file on disk -> identity_heads rebuilds with new ETag and exact accounting.
+    let p2 = dir.write("app_v2.js", b"console.log('version two longer');");
+    let v2_loaded = sample_loaded(&p2, b"console.log('version two longer');", t0, 5, 6);
+    update_cache(&cache, key, b"/app.js", &v2_loaded, &[], &rules, None);
+    {
+        let c = lock_cache(&cache);
+        let e = c.entries.values().next().unwrap();
+        assert_ne!(e.etag, old_etag);
+        let heads = e.identity_heads.as_ref().unwrap();
+        assert!(
+            std::str::from_utf8(heads.h1())
+                .unwrap()
+                .contains(e.etag.as_ref()),
+            "rebuilt H1 head must carry updated ETag"
+        );
+        let expected: usize = c.entries.values().map(|x| x.bytes_used).sum();
+        assert_eq!(c.total_bytes, expected);
+    }
+
+    lock_cache(&cache).remove_entry(key, b"/app.js");
+    assert_eq!(lock_cache(&cache).total_bytes, 0);
+}
+
+#[test]
+fn try_fast_static_hit_enforces_staleness_sidecars_dynamic_encode_head_and_reload() {
+    let dir = TempDir::new("fast-lookup");
+    let app_path = dir.write(
+        "app.js",
+        b"console.log('hello world');".repeat(30).as_slice(),
+    );
+    let br_path = dir.write("app.js.br", b"BROTLI_SIDECAR");
+    let empty_path = dir.write("empty.txt", b"");
+    let big_path = dir.write("big.bin", &vec![b'B'; 600 * 1024]);
+    let png_path = dir.write("img.png", &[0x89, b'P', b'N', b'G', 1, 2, 3, 4]);
+
+    let key = FileCacheKey {
+        instance: 71,
+        generation: 1,
+        site: 0,
+        route: 0,
+    };
+    let t0 = Instant::now();
+    let cache = Arc::new(Mutex::new(FileCache::new(worker_cache_budget())));
+
+    // Seed /app.js with identity + .br sidecar + .zst missing + .gz unknown.
+    let app_bytes = std::fs::read(&app_path).unwrap();
+    let id_loaded = sample_loaded(&app_path, &app_bytes, t0, 1, 2);
+    update_cache(&cache, key, b"/app.js", &id_loaded, &[], &[], None);
+
+    let base_id = FileIdentity::from_metadata(&std::fs::metadata(&app_path).unwrap()).unwrap();
+    let br_id = FileIdentity::from_metadata(&std::fs::metadata(&br_path).unwrap()).unwrap();
+    let sc_val = caph_files::Validators::for_sidecar_identity(&base_id, &br_id, "br");
+    let sc_loaded = LoadedFile {
+        checked_at: t0,
+        start_seq: 3,
+        done_seq: 4,
+        rewritten: false,
+        base_id,
+        base_path: app_path.clone(),
+        content_type: caph_files::mime::content_type(&app_path),
+        base_body: OwnedBody::Empty,
+        base_cacheable: false,
+        rep: SelectedRep::Sidecar {
+            coding: Coding::Br,
+            id: br_id,
+            validators: sc_val.clone(),
+            etag: sc_val.etag(),
+            last_modified: sc_val.last_modified(),
+            body: OwnedBody::Memory(Arc::from(&b"BROTLI_SIDECAR"[..])),
+            cacheable: true,
+        },
+        outcome: FileOutcome::Full,
+        missing_sidecars: 1, // marks zstd missing when probe_sidecars = [Zstd, Br]
+    };
+    update_cache(
+        &cache,
+        key,
+        b"/app.js",
+        &sc_loaded,
+        &[Coding::Zstd, Coding::Br],
+        &[],
+        None,
+    );
+
+    let enc = Encode {
+        codings: vec![Coding::Gzip, Coding::Br],
+        minimum_length: 64,
+    };
+
+    // 1. Fresh sidecar hit (zstd missing -> falls through to br present).
+    let q_br = super::FastStaticQuery {
+        key,
+        path: b"/app.js",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: Some(b"zstd, br"),
+        encode: Some(&enc),
+        rules: &[],
+    };
+    let hit = super::cache::lookup_fast_at(
+        &cache,
+        &q_br,
+        &[Coding::Zstd, Coding::Br],
+        t0 + Duration::from_millis(200),
+    )
+    .expect("fresh br sidecar hit");
+    assert_eq!(hit.body.as_deref(), Some(&b"BROTLI_SIDECAR"[..]));
+    assert_eq!(hit.body_len, 14);
+
+    // 2. Unknown sidecar (.gz) must miss so slow path probes disk.
+    let q_gz = super::FastStaticQuery {
+        accept_encoding: Some(b"gzip"),
+        ..q_br
+    };
+    assert!(
+        super::cache::lookup_fast_at(
+            &cache,
+            &q_gz,
+            &[Coding::Gzip],
+            t0 + Duration::from_millis(200),
+        )
+        .is_none(),
+        "Unknown sidecar must miss"
+    );
+
+    // 3. Dynamic compression candidate (sidecar missing, compress enabled) must miss on BOTH GET and HEAD!
+    let mut all_missing = sample_loaded(&app_path, &app_bytes, t0, 5, 6);
+    all_missing.missing_sidecars = 3;
+    update_cache(
+        &cache,
+        key,
+        b"/dyn.js",
+        &all_missing,
+        &[Coding::Zstd, Coding::Br, Coding::Gzip],
+        &[],
+        None,
+    );
+    let q_dyn_get = super::FastStaticQuery {
+        key,
+        path: b"/dyn.js",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: Some(b"gzip"),
+        encode: Some(&enc),
+        rules: &[],
+    };
+    assert!(
+        super::cache::lookup_fast_at(
+            &cache,
+            &q_dyn_get,
+            &[Coding::Gzip],
+            t0 + Duration::from_millis(100),
+        )
+        .is_none(),
+        "GET dynamic compress candidate must miss"
+    );
+    let q_dyn_head = super::FastStaticQuery {
+        head_only: true,
+        ..q_dyn_get
+    };
+    assert!(
+        super::cache::lookup_fast_at(
+            &cache,
+            &q_dyn_head,
+            &[Coding::Gzip],
+            t0 + Duration::from_millis(100),
+        )
+        .is_none(),
+        "HEAD dynamic compress candidate must miss (omits Content-Length + dynamic ETag)"
+    );
+    // Plain request without Accept-Encoding hits identity even with compress enabled!
+    let q_dyn_plain = super::FastStaticQuery {
+        accept_encoding: None,
+        ..q_dyn_get
+    };
+    let plain_hit =
+        super::cache::lookup_fast_at(&cache, &q_dyn_plain, &[], t0 + Duration::from_millis(100))
+            .expect("identity hit when client sends no Accept-Encoding");
+    assert_eq!(plain_hit.body.as_deref(), Some(app_bytes.as_slice()));
+
+    // Non-compressible .png still hits fast path even with compress enabled and Accept-Encoding: gzip!
+    let png_bytes = std::fs::read(&png_path).unwrap();
+    let mut png_loaded = sample_loaded(&png_path, &png_bytes, t0, 7, 8);
+    png_loaded.missing_sidecars = 1;
+    update_cache(
+        &cache,
+        key,
+        b"/img.png",
+        &png_loaded,
+        &[Coding::Gzip],
+        &[],
+        None,
+    );
+    let q_png = super::FastStaticQuery {
+        key,
+        path: b"/img.png",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: Some(b"gzip"),
+        encode: Some(&enc),
+        rules: &[],
+    };
+    let png_hit = super::cache::lookup_fast_at(
+        &cache,
+        &q_png,
+        &[Coding::Gzip],
+        t0 + Duration::from_millis(100),
+    )
+    .expect("non-compressible png must hit fast path");
+    assert_eq!(png_hit.body.as_deref(), Some(png_bytes.as_slice()));
+
+    // 4. Empty 0-byte file hits cleanly with body = None, body_len = 0.
+    let empty_loaded = sample_loaded(&empty_path, b"", t0, 9, 10);
+    update_cache(&cache, key, b"/empty.txt", &empty_loaded, &[], &[], None);
+    let q_empty = super::FastStaticQuery {
+        key,
+        path: b"/empty.txt",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: None,
+        encode: None,
+        rules: &[],
+    };
+    let empty_hit = super::cache::lookup_fast_at(&cache, &q_empty, &[], t0).unwrap();
+    assert!(empty_hit.body.is_none());
+    assert_eq!(empty_hit.body_len, 0);
+
+    // 5. Large > 512 KiB metadata-only file: HEAD hits, GET misses!
+    let big_id = FileIdentity::from_metadata(&std::fs::metadata(&big_path).unwrap()).unwrap();
+    let big_val = caph_files::Validators::from_identity(&big_id);
+    let big_loaded = LoadedFile {
+        checked_at: t0,
+        start_seq: 11,
+        done_seq: 12,
+        rewritten: false,
+        base_id: big_id,
+        base_path: big_path.clone(),
+        content_type: caph_files::mime::content_type(&big_path),
+        base_body: OwnedBody::Empty,
+        base_cacheable: false,
+        rep: SelectedRep::Identity {
+            etag: big_val.etag(),
+            last_modified: big_val.last_modified(),
+        },
+        outcome: FileOutcome::Full,
+        missing_sidecars: 0,
+    };
+    update_cache(&cache, key, b"/big.bin", &big_loaded, &[], &[], None);
+    let q_big_get = super::FastStaticQuery {
+        key,
+        path: b"/big.bin",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: None,
+        encode: None,
+        rules: &[],
+    };
+    assert!(
+        super::cache::lookup_fast_at(&cache, &q_big_get, &[], t0).is_none(),
+        "GET on uncached >512 KiB file must miss"
+    );
+    let q_big_head = super::FastStaticQuery {
+        head_only: true,
+        ..q_big_get
+    };
+    let big_head_hit = super::cache::lookup_fast_at(&cache, &q_big_head, &[], t0)
+        .expect("HEAD on metadata-cached >512 KiB file hits");
+    assert!(big_head_hit.body.is_none());
+    assert_eq!(big_head_hit.body_len, 600 * 1024);
+
+    // 6. Staleness gates: >= 1s without lease misses; 1.1s WITH active lease hits; >= 2s ALWAYS misses!
+    assert!(
+        super::cache::lookup_fast_at(
+            &cache,
+            &q_br,
+            &[Coding::Zstd, Coding::Br],
+            t0 + REVALIDATE_INTERVAL,
+        )
+        .is_none(),
+        "stale >= 1s without lease must miss"
+    );
+    // Simulate active revalidation lease acquired at t0 + 1.05s.
+    {
+        let mut c = lock_cache(&cache);
+        let entry = c
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.path.as_ref() == b"/app.js")
+            .unwrap()
+            .1;
+        entry.inflight = Some((99, t0 + Duration::from_millis(1300)));
+    }
+    assert!(
+        super::cache::lookup_fast_at(
+            &cache,
+            &q_br,
+            &[Coding::Zstd, Coding::Br],
+            t0 + Duration::from_millis(1150),
+        )
+        .is_some(),
+        "bounded stale hit under active revalidation lease must succeed"
+    );
+    // Extend lease past MAX_STALE_AGE (2s) -> hard cap MUST still miss!
+    {
+        let mut c = lock_cache(&cache);
+        let entry = c
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.path.as_ref() == b"/app.js")
+            .unwrap()
+            .1;
+        entry.inflight = Some((99, t0 + Duration::from_secs(5)));
+    }
+    assert!(
+        super::cache::lookup_fast_at(
+            &cache,
+            &q_br,
+            &[Coding::Zstd, Coding::Br],
+            t0 + super::MAX_STALE_AGE,
+        )
+        .is_none(),
+        "hard MAX_STALE_AGE cap must miss even with active lease"
+    );
+
+    // 7. Reload generation bump clears cache and returns None.
+    let next_gen = FileCacheKey {
+        generation: 2,
+        ..key
+    };
+    let q_next = super::FastStaticQuery {
+        key: next_gen,
+        ..q_empty
+    };
+    assert!(super::cache::lookup_fast_at(&cache, &q_next, &[], t0).is_none());
+    assert!(lock_cache(&cache).entries.is_empty());
 }

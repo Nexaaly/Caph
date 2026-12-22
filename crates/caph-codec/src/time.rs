@@ -92,24 +92,33 @@ pub fn http_date_bytes(seconds: i64) -> [u8; 29] {
     out
 }
 
-/// Current time as an IMF-fixdate, cached per thread for the current second so
-/// high-throughput response paths avoid calendar math and heap allocation.
-pub fn http_date_now() -> [u8; 29] {
+/// Current time as a preformatted HTTP/1.1 `date` header line
+/// (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes), cached per thread
+/// for the current second with zero heap allocation.
+pub fn http_date_header_line() -> [u8; 37] {
     thread_local! {
-        static CACHED: Cell<(i64, [u8; 29])> = const {
-            Cell::new((i64::MIN, *b"Thu, 01 Jan 1970 00:00:00 GMT"))
+        static CACHED: Cell<(i64, [u8; 37])> = const {
+            Cell::new((i64::MIN, *b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"))
         };
     }
     let seconds = unix_seconds(SystemTime::now());
     CACHED.with(|cell| {
-        let (cached_sec, cached_bytes) = cell.get();
+        let (cached_sec, cached_line) = cell.get();
         if cached_sec == seconds {
-            return cached_bytes;
+            return cached_line;
         }
-        let fresh = http_date_bytes(seconds);
+        let mut fresh = *b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n";
+        fresh[6..35].copy_from_slice(&http_date_bytes(seconds));
         cell.set((seconds, fresh));
         fresh
     })
+}
+
+/// Current time as an IMF-fixdate, cached per thread for the current second so
+/// high-throughput response paths avoid calendar math and heap allocation.
+pub fn http_date_now() -> [u8; 29] {
+    let line = http_date_header_line();
+    line[6..35].try_into().expect("29-byte IMF-fixdate")
 }
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format a sender may generate.
@@ -435,6 +444,42 @@ mod tests {
                 "http_date_now() {text} outside [{before}, {after}]"
             );
             assert_eq!(sample, http_date_bytes(parsed_secs));
+        }
+    }
+
+    #[test]
+    fn http_date_header_line_matches_formatted_date_exactly() {
+        let before = unix_seconds(SystemTime::now());
+        let first = http_date_header_line();
+        let second = http_date_header_line();
+        let after = unix_seconds(SystemTime::now());
+
+        for line in [first, second] {
+            assert_eq!(line.len(), 37);
+            assert_eq!(&line[..6], b"date: ");
+            assert_eq!(&line[35..], b"\r\n");
+            let date_str = std::str::from_utf8(&line[6..35]).expect("ASCII IMF-fixdate");
+            let parsed = parse_http_date(date_str).expect("valid IMF-fixdate");
+            let parsed_secs = unix_seconds(parsed);
+            assert!(
+                (before..=after).contains(&parsed_secs),
+                "http_date_header_line() {date_str} outside [{before}, {after}]"
+            );
+            let expected = format!("date: {}\r\n", http_date(at(parsed_secs as u64)));
+            assert_eq!(line.as_slice(), expected.as_bytes());
+        }
+
+        // Verify shared 1-second cache consistency with http_date_now() within a
+        // single clock second (retry once if a second boundary rolled over).
+        for _ in 0..2 {
+            let s0 = unix_seconds(SystemTime::now());
+            let line = http_date_header_line();
+            let now = http_date_now();
+            let s1 = unix_seconds(SystemTime::now());
+            if s0 == s1 {
+                assert_eq!(&line[6..35], &now);
+                return;
+            }
         }
     }
 }

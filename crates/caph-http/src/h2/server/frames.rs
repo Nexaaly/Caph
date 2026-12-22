@@ -6,6 +6,7 @@ use std::{collections::VecDeque, time::Instant};
 use super::{
     CLOSED_MEMORY, ClosedBy, Connection, Continuation, Event, MAX_CONTINUATION_FRAMES, Phase,
     Stream,
+    fast::{FastH2Responder, FastHook, validate_fast_request},
 };
 use crate::{
     fields as request,
@@ -99,7 +100,13 @@ impl Connection {
         }
     }
 
-    pub(super) fn on_headers(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+    pub(super) fn on_headers<H: FastHook>(
+        &mut self,
+        header: FrameHeader,
+        payload: &[u8],
+        now: Instant,
+        fast_path: &mut H,
+    ) {
         let id = header.stream;
         if id == 0 {
             return self.connection_error(ErrorCode::Protocol);
@@ -127,6 +134,7 @@ impl Connection {
                 self_dependent,
                 fragment,
                 now,
+                fast_path,
             );
         } else {
             if fragment.len() > self.config.max_field_block {
@@ -143,7 +151,13 @@ impl Connection {
         }
     }
 
-    pub(super) fn on_continuation(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+    pub(super) fn on_continuation<H: FastHook>(
+        &mut self,
+        header: FrameHeader,
+        payload: &[u8],
+        now: Instant,
+        fast_path: &mut H,
+    ) {
         let Some(mut pending) = self.continuation.take() else {
             // Section 6.10: CONTINUATION must follow HEADERS without END_HEADERS.
             return self.connection_error(ErrorCode::Protocol);
@@ -169,6 +183,7 @@ impl Connection {
                 pending.self_dependent,
                 &pending.block,
                 now,
+                fast_path,
             );
         } else {
             self.continuation = Some(pending);
@@ -177,13 +192,14 @@ impl Connection {
 
     /// A complete field block: decoded first in every case, since HPACK
     /// state is shared by the whole connection (section 4.3).
-    pub(super) fn field_block(
+    pub(super) fn field_block<H: FastHook>(
         &mut self,
         id: u32,
         end_stream: bool,
         self_dependent: bool,
         block: &[u8],
         now: Instant,
+        fast_path: &mut H,
     ) {
         let mut fields = std::mem::take(&mut self.fields);
         let decoded = self
@@ -195,12 +211,19 @@ impl Connection {
             }
             Err(HpackError::TooLarge) => self.headers_too_large(id, end_stream, now),
             Ok(()) if self_dependent => self.stream_error(id, ErrorCode::Protocol, now),
-            Ok(()) => self.headers(id, end_stream, &fields, now),
+            Ok(()) => self.headers(id, end_stream, &fields, now, fast_path),
         }
         self.fields = fields;
     }
 
-    pub(super) fn headers(&mut self, id: u32, end_stream: bool, fields: &FieldList, now: Instant) {
+    pub(super) fn headers<H: FastHook>(
+        &mut self,
+        id: u32,
+        end_stream: bool,
+        fields: &FieldList,
+        now: Instant,
+        fast_path: &mut H,
+    ) {
         if id.is_multiple_of(2) {
             return self.connection_error(ErrorCode::Protocol);
         }
@@ -210,7 +233,7 @@ impl Connection {
             return;
         }
         if id > self.highest {
-            return self.new_stream(id, end_stream, fields, now);
+            return self.new_stream(id, end_stream, fields, now, fast_path);
         }
         let Some(stream) = self.streams.get_mut(&id).filter(|s| !s.closed()) else {
             return self.headers_on_closed(id);
@@ -234,12 +257,13 @@ impl Connection {
         self.after_close(id);
     }
 
-    pub(super) fn new_stream(
+    pub(super) fn new_stream<H: FastHook>(
         &mut self,
         id: u32,
         end_stream: bool,
         fields: &FieldList,
         now: Instant,
+        fast_path: &mut H,
     ) {
         // Section 5.1.1: clients use odd identifiers.
         if id.is_multiple_of(2) {
@@ -257,6 +281,16 @@ impl Connection {
         // Section 5.1.2: over the limit is REFUSED_STREAM, which clients retry.
         if self.streams.len() >= self.config.max_concurrent_streams as usize {
             return self.stream_error(id, ErrorCode::RefusedStream, now);
+        }
+        if H::ENABLED
+            && end_stream
+            && let Some(req) = validate_fast_request(id, fields)
+        {
+            let mut responder = FastH2Responder::new(self, id, req.method);
+            fast_path.call(&req, &mut responder);
+            if responder.is_handled() {
+                return;
+            }
         }
         match request::to_http1(fields, end_stream, true, &mut self.scratch) {
             Err(_) => self.stream_error(id, ErrorCode::Protocol, now),

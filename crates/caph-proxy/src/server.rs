@@ -273,6 +273,8 @@ async fn serve_plain_active(
     client.buf = buf;
     let limits = Limits::default();
     let mut runtime = shared.current();
+    let mut shutdown_rx = shared.shutdown_signal();
+    let mut shutting_down = *shutdown_rx.borrow_and_update();
     let mut served = false;
     // The idle deadline, and the quiet boundary (none: park at once).
     let mut idle_deadline: Option<(Instant, Option<Instant>)> = None;
@@ -358,17 +360,44 @@ async fn serve_plain_active(
                 break None;
             }
         }
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+        }
+        let timeouts = runtime.config.global.timeouts;
         let started = Instant::now();
         let gap = completed.map(|at| started.saturating_duration_since(at));
         rhythm = gap;
         client.configure_write_watch(&timeouts);
-        let outcome = match serve_request(shared, &runtime, &mut client).await {
-            Ok(outcome) => outcome,
-            Err(_) => break None,
+        if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
+            shutting_down = *shutdown_rx.borrow_and_update();
+        }
+        let keep_alive = if let Some((hit, head_only, keep_alive)) =
+            try_h1_fast_static(shutting_down, &runtime, &client, started)
+        {
+            if send_h1_fast_static(
+                &mut client,
+                &hit,
+                &[],
+                head_only,
+                keep_alive,
+                timeouts.body_idle,
+            )
+            .await
+            .is_err()
+            {
+                break None;
+            }
+            keep_alive
+        } else {
+            let outcome = match serve_request(shared, &runtime, &mut client).await {
+                Ok(outcome) => outcome,
+                Err(_) => break None,
+            };
+            log_access(&client, &runtime, &outcome, started);
+            outcome.keep_alive
         };
-        log_access(&client, &runtime, &outcome, started);
         served = true;
-        if !outcome.keep_alive || client.was_aborted_slow() {
+        if !keep_alive || client.was_aborted_slow() {
             break None;
         }
         // RFC 9112 section 9.3: buffered pipelined bytes already start the
@@ -527,8 +556,19 @@ async fn serve_connection_with_shutdown<S: Stream>(
     if tls {
         info.alt_svc = shared.alt_svc(port);
     }
+    let alt_svc_h1: Box<[u8]> = info
+        .alt_svc
+        .as_deref()
+        .map(|value| {
+            let mut line = Vec::with_capacity(b"Alt-Svc: ".len() + value.len() + 2);
+            caph_http::h1::write::header(&mut line, b"Alt-Svc", value.as_bytes());
+            line.into_boxed_slice()
+        })
+        .unwrap_or_default();
     let mut client = Client::new(stream, info);
     let mut runtime = shared.current();
+    let mut shutdown_rx = shared.shutdown_signal();
+    let mut shutting_down = *shutdown_rx.borrow_and_update();
     let limits = Limits::default();
     let mut served = false;
     loop {
@@ -566,19 +606,46 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 break;
             }
         }
-        let started = Instant::now();
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+        }
+        let timeouts = runtime.config.global.timeouts;
         client.configure_write_watch(&timeouts);
-        let outcome = match serve_request(&shared, &runtime, &mut client).await {
-            Ok(outcome) => outcome,
-            Err(_) => break, // the client connection failed mid-response
+        if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
+            shutting_down = *shutdown_rx.borrow_and_update();
+        }
+        let started = Instant::now();
+        let keep_alive = if let Some((hit, head_only, keep_alive)) =
+            try_h1_fast_static(shutting_down, &runtime, &client, started)
+        {
+            if send_h1_fast_static(
+                &mut client,
+                &hit,
+                &alt_svc_h1,
+                head_only,
+                keep_alive,
+                timeouts.body_idle,
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            keep_alive
+        } else {
+            let outcome = match serve_request(&shared, &runtime, &mut client).await {
+                Ok(outcome) => outcome,
+                Err(_) => break, // the client connection failed mid-response
+            };
+            log_access(&client, &runtime, &outcome, started);
+            outcome.keep_alive
         };
-        log_access(&client, &runtime, &outcome, started);
         served = true;
         // A response that promised keep-alive is honored even when shutdown
         // began meanwhile: closing now would race the client's next request
         // (RFC 9112 section 9.6 wants the close announced). That request is
         // answered with `Connection: close`; the drain bounds the wait.
-        if !outcome.keep_alive || client.was_aborted_slow() {
+        if !keep_alive || client.was_aborted_slow() {
             break;
         }
     }
@@ -985,6 +1052,196 @@ fn prepare_request<D: Downstream>(
     }
     let req = RequestBuf::from_request(raw_host, &host, &client.info().remote, &target);
     Ok((site_index, req, trusted))
+}
+
+/// Fast-path check for a canonical queryless ASCII origin-form path, reusing
+/// [`caph_http::uri::is_canonical_origin_no_query`] so path safety rules can
+/// never drift from `caph_http::uri` and non-canonical paths never allocate
+/// before falling back to [`prepare_request`].
+pub(crate) fn canonical_static_path(raw: &[u8]) -> Option<&[u8]> {
+    caph_http::uri::is_canonical_origin_no_query(raw).then_some(raw)
+}
+
+/// Shared zero-allocation static fast-path router and cache lookup used by both
+/// HTTP/1.1 (`server.rs`) and inline HTTP/2 (`h2/mod.rs`).
+///
+/// Enforces every routing, host/port/SNI, rate-limit, access-log, static-header,
+/// and disk-following cache gate. Any ineligible condition or cache miss returns
+/// `None` so the request falls seamlessly through to [`serve_request`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_fast_static(
+    runtime: &Runtime,
+    info: &ConnInfo,
+    raw_target: &[u8],
+    raw_host: &[u8],
+    head_only: bool,
+    can_stream: bool,
+    accept_encoding: Option<&[u8]>,
+    now: Instant,
+) -> Option<files::FastStaticHit> {
+    if runtime.config.global.access_log {
+        return None;
+    }
+    let path = canonical_static_path(raw_target)?;
+    if raw_host.is_empty() {
+        return None;
+    }
+
+    let config = &runtime.config;
+    let trusted = config.global.trusts(info.peer);
+    if !trusted
+        && let Some(explicit_port) = authority_port(raw_host)
+        && explicit_port != info.port
+        && explicit_port != info.local_port
+    {
+        return None;
+    }
+    let host = host_without_port(raw_host);
+    let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
+    if let Some(sni) = info.sni.as_deref()
+        && !sni.eq_ignore_ascii_case(&host)
+    {
+        // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+        // so `shared.certs` lock stays off the hot path.
+        return None;
+    }
+
+    let site = &config.sites[site_index];
+    if !site.rate_limits.is_empty() {
+        return None;
+    }
+    if !crate::headers::is_static_response_rules(&site.response_headers) {
+        return None;
+    }
+
+    // Exact first-match route walk; bail if any earlier Rewrite/Proxy/Respond/Redirect matches.
+    let mut matched_route = None;
+    for (route_index, route) in site.routes.iter().enumerate() {
+        if !route.paths.matches(path) {
+            continue;
+        }
+        match &route.handler {
+            Handler::Files(_) => {
+                matched_route = Some(route_index);
+                break;
+            }
+            Handler::Rewrite { .. }
+            | Handler::Proxy(_)
+            | Handler::Respond { .. }
+            | Handler::Redirect { .. } => return None,
+        }
+    }
+    let route_index = matched_route?;
+
+    let cache_key = files::FileCacheKey {
+        instance: runtime.instance,
+        generation: runtime.generation,
+        site: site_index,
+        route: route_index,
+    };
+    files::try_fast_static_hit(
+        &files::FastStaticQuery {
+            key: cache_key,
+            path,
+            head_only,
+            can_stream,
+            accept_encoding,
+            encode: site.encode.as_ref(),
+            rules: &site.response_headers,
+        },
+        now,
+    )
+}
+
+/// Checks HTTP/1.1-specific fast-path gates and delegates to [`try_fast_static`].
+fn try_h1_fast_static<S: Stream>(
+    shutting_down: bool,
+    runtime: &Runtime,
+    client: &Client<S>,
+    now: Instant,
+) -> Option<(files::FastStaticHit, bool, bool)> {
+    if shutting_down {
+        return None;
+    }
+    let head = &client.head;
+    if head.version() != caph_http::h1::Version::Http11
+        || !matches!(
+            head.framing(),
+            caph_http::h1::Framing::None | caph_http::h1::Framing::Length(0)
+        )
+        || head.expect_continue()
+    {
+        return None;
+    }
+    let head_only = match head.method() {
+        b"GET" => false,
+        b"HEAD" => true,
+        _ => return None,
+    };
+    let raw_host = head.host()?;
+
+    let mut accept_encoding: Option<&[u8]> = None;
+    for (name, value) in head.headers() {
+        match name.len() {
+            5 if name.eq_ignore_ascii_case(b"range") => return None,
+            8 if name.eq_ignore_ascii_case(b"if-match")
+                || name.eq_ignore_ascii_case(b"if-range") =>
+            {
+                return None;
+            }
+            13 if name.eq_ignore_ascii_case(b"if-none-match") => return None,
+            15 if name.eq_ignore_ascii_case(b"accept-encoding") => {
+                if accept_encoding.replace(value).is_some() {
+                    return None;
+                }
+            }
+            17 if name.eq_ignore_ascii_case(b"if-modified-since") => return None,
+            19 if name.eq_ignore_ascii_case(b"if-unmodified-since") => return None,
+            _ => {}
+        }
+    }
+
+    let hit = try_fast_static(
+        runtime,
+        &client.info,
+        head.target(),
+        raw_host,
+        head_only,
+        true,
+        accept_encoding,
+        now,
+    )?;
+    let keep_alive = head.keep_alive();
+    Some((hit, head_only, keep_alive))
+}
+
+/// Emits a preformatted HTTP/1.1 static fast-path response via vectored I/O.
+async fn send_h1_fast_static<S: Stream>(
+    client: &mut Client<S>,
+    hit: &files::FastStaticHit,
+    alt_svc_h1: &[u8],
+    head_only: bool,
+    keep_alive: bool,
+    idle: Duration,
+) -> io::Result<u64> {
+    let date_line = caph_codec::time::http_date_header_line();
+    let tail: &[u8] = if keep_alive {
+        b"\r\n"
+    } else {
+        b"Connection: close\r\n\r\n"
+    };
+    let head_slices: [&[u8]; 4] = [hit.h1_head(), &date_line, alt_svc_h1, tail];
+    let body = hit.body.as_deref().unwrap_or(&[]);
+    client
+        .send_static_head_and_body(
+            &head_slices,
+            body,
+            head_only,
+            keep_alive,
+            idle,
+            files::STATIC_CHUNK,
+        )
+        .await
 }
 
 /// Routes one request and runs its handler, whatever protocol it came on.
@@ -1396,7 +1653,7 @@ pub fn log_access<D: Downstream>(
     outcome: &Outcome,
     started: Instant,
 ) {
-    if !caph_obs::log::access_enabled() {
+    if !runtime.config.global.access_log || !caph_obs::log::access_enabled() {
         return;
     }
     let abs_authority = parse_target_ref(client.head().target())
@@ -1865,5 +2122,208 @@ mod tests {
         for idx in [0usize, 1, 31, 63, 64, 65, 127, 128, 191, 192] {
             assert!(charged.contains(idx));
         }
+    }
+
+    #[test]
+    fn canonical_static_path_is_strict_subset_of_canonical_uri() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"/", true),
+            (b"/index.html", true),
+            (b"/assets/app.v1.2.js", true),
+            (b"/docs/", true),
+            (b"/a/b..", true),
+            (b"/v1.2/users:list/@me~-_!$&'()*+,=", true),
+            // Must reject queries, percent-encoding, dot-segments, hidden files,
+            // ACME challenge paths, double slashes, parameters, backslashes, controls.
+            (b"/?a=1", false),
+            (b"/app.js?v=1", false),
+            (b"/app.js#", false),
+            (b"/.", false),
+            (b"/..", false),
+            (b"/a/../b", false),
+            (b"/a/./b", false),
+            (b"/.env", false),
+            (b"/.well-known/acme-challenge/tok", false),
+            (b"/a//b", false),
+            (b"//", false),
+            (b"/a%20b", false),
+            (b"/a%2e", false),
+            (b"/a;p=1", false),
+            (b"/a\\b", false),
+            (b"/a b", false),
+            (b"/a\x00b", false),
+            (b"*", false),
+            (b"http://app.test/a", false),
+            (b"", false),
+        ];
+        for &(raw, expected) in cases {
+            let got = super::canonical_static_path(raw);
+            assert_eq!(
+                got.is_some(),
+                expected,
+                "canonical_static_path mismatch for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            if let Some(path) = got {
+                assert_eq!(path, raw);
+                let parsed = parse_target_ref(raw).expect("accepted path must parse");
+                assert!(parsed.is_canonical());
+                assert_eq!(parsed.path(), raw);
+                assert_eq!(parsed.route_path(), raw);
+                assert!(parsed.query().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn h1_static_fast_path_matches_slow_path_and_proves_execution() {
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir()
+                .join(format!("caph-server-h1-fast-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("app.js"), b"console.log('fast');").unwrap();
+            std::fs::write(dir.join("app.js.br"), b"BROTLI_FAST_BYTES").unwrap();
+
+            let cfg = format!(
+                "{{\n  access_log off\n}}\n\
+                 http://app.test:8080 {{\n  \
+                   header X-Static yes\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let shared = Shared::new(caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap())
+                .unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_shared = Arc::clone(&shared);
+            let server_task = tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                serve_connection(server_shared, stream, peer, 8080, false, None).await;
+            });
+
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+            async fn read_resp(
+                head_only: bool,
+                client: &mut tokio::net::TcpStream,
+                buf: &mut Vec<u8>,
+            ) -> (Vec<u8>, ResponseHead, Vec<u8>) {
+                let split = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = read_buf(client, buf).await.unwrap();
+                    assert!(n > 0);
+                };
+                let raw_head = buf[..split].to_vec();
+                let mut parsed = ResponseHead::new();
+                parsed.parse(&raw_head, &Limits::default()).unwrap();
+                let cl = if head_only || parsed.status() == 304 {
+                    0
+                } else {
+                    parsed.content_length().unwrap_or(0) as usize
+                };
+                while buf.len() < split + cl {
+                    let n = read_buf(client, buf).await.unwrap();
+                    assert!(n > 0);
+                }
+                let body = buf[split..split + cl].to_vec();
+                buf.drain(..split + cl);
+                (raw_head, parsed, body)
+            }
+
+            let req = b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br, gzip\r\n\r\n";
+
+            // 1. Cold request takes slow path (`Date:` capitalized).
+            write_all(&mut client, req).await.unwrap();
+            let (raw1, head1, body1) = read_resp(false, &mut client, &mut buf).await;
+            assert!(
+                raw1.windows(6).any(|w| w == b"Date: "),
+                "cold request must take slow path: {}",
+                String::from_utf8_lossy(&raw1)
+            );
+            assert_eq!(head1.status(), 200);
+            assert_eq!(body1, b"BROTLI_FAST_BYTES");
+
+            // 2. Warm request takes H1 fast path (`date:` lowercase from `http_date_header_line`).
+            write_all(&mut client, req).await.unwrap();
+            let (raw2, head2, body2) = read_resp(false, &mut client, &mut buf).await;
+            assert!(
+                raw2.windows(6).any(|w| w == b"date: "),
+                "warm request must hit H1 fast path: {}",
+                String::from_utf8_lossy(&raw2)
+            );
+            assert_eq!(head2.status(), 200);
+            assert_eq!(body2, body1);
+            for hdr in [
+                &b"content-type"[..],
+                b"content-encoding",
+                b"content-length",
+                b"etag",
+                b"last-modified",
+                b"vary",
+                b"x-static",
+            ] {
+                assert_eq!(
+                    head2.header(hdr),
+                    head1.header(hdr),
+                    "header parity mismatch for {}",
+                    String::from_utf8_lossy(hdr)
+                );
+            }
+
+            // 3. Warm HEAD hits fast path with matching Content-Length and zero body.
+            write_all(
+                &mut client,
+                b"HEAD /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (raw3, head3, body3) = read_resp(true, &mut client, &mut buf).await;
+            assert!(raw3.windows(6).any(|w| w == b"date: "));
+            assert_eq!(head3.status(), 200);
+            assert_eq!(head3.content_length(), Some(body1.len() as u64));
+            assert!(body3.is_empty());
+
+            // 4. Non-canonical path bails cleanly to slow path (`Date:`).
+            write_all(
+                &mut client,
+                b"GET /sub/../app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (raw4, head4, body4) = read_resp(false, &mut client, &mut buf).await;
+            assert!(raw4.windows(6).any(|w| w == b"Date: "));
+            assert_eq!(head4.status(), 200);
+            assert_eq!(body4, body1);
+
+            // 5. Connection: close on warm hit still uses fast path and closes cleanly.
+            write_all(
+                &mut client,
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (raw5, head5, body5) = read_resp(false, &mut client, &mut buf).await;
+            assert!(raw5.windows(6).any(|w| w == b"date: "));
+            assert_eq!(head5.header(b"connection"), Some(&b"close"[..]));
+            assert_eq!(body5, body1);
+            assert_eq!(read_buf(&mut client, &mut buf).await.unwrap(), 0);
+
+            server_task.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["fuzz", "verification"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.89" # File::try_lock
 license = "Apache-2.0"

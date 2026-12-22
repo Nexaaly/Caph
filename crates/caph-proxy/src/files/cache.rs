@@ -34,6 +34,9 @@ use crate::{downstream::FieldSink, headers};
 /// HashMap bucket/control metadata (~64 bytes).
 pub(super) const ENTRY_FIXED_OVERHEAD: usize =
     std::mem::size_of::<CacheSlotKey>() + std::mem::size_of::<CachedEntry>() + 64;
+/// Heap allocation header estimate for a dynamically sized `Arc<[u8]>`
+/// (strong/weak atomic reference counters plus allocator alignment/metadata).
+pub(super) const ARC_ALLOC_OVERHEAD: usize = 32;
 
 pub(super) fn worker_cache_budget() -> usize {
     if crate::workers::current().is_none() {
@@ -208,7 +211,7 @@ impl PrebuiltHeads {
 
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.buf.len()
+        self.buf.len().saturating_add(ARC_ALLOC_OVERHEAD)
     }
 }
 
@@ -343,7 +346,9 @@ impl SidecarState {
     fn heap_bytes(&self) -> usize {
         match self {
             SidecarState::Present(sc) => {
-                sc.bytes.as_ref().map_or(0, |b| b.len())
+                sc.bytes
+                    .as_ref()
+                    .map_or(0, |b| b.len().saturating_add(ARC_ALLOC_OVERHEAD))
                     + sc.etag.len() * 2
                     + sc.last_modified.len()
                     + sc.fast_heads.as_ref().map_or(0, PrebuiltHeads::heap_bytes)
@@ -440,8 +445,11 @@ impl CachedEntry {
     }
 
     fn set_identity(&mut self, bytes: Arc<[u8]>) -> isize {
-        let old = self.identity.as_ref().map_or(0, |b| b.len());
-        let new = bytes.len();
+        let old = self
+            .identity
+            .as_ref()
+            .map_or(0, |b| b.len().saturating_add(ARC_ALLOC_OVERHEAD));
+        let new = bytes.len().saturating_add(ARC_ALLOC_OVERHEAD);
         self.identity = Some(bytes);
         self.bytes_used = self.bytes_used - old + new;
         new as isize - old as isize

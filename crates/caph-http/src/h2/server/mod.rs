@@ -221,6 +221,10 @@ pub struct Connection {
     out: Vec<u8>,
     /// Read cursor into `out` for amortized partial socket writes.
     out_offset: usize,
+    /// Set when an inline response declined for output backpressure below
+    /// `OUTPUT_HIGH_WATER`; pauses further frame intake until output drains to
+    /// half of `OUTPUT_HIGH_WATER` so pipelined bursts never spin into the slow path.
+    output_paused: bool,
     decoder: Decoder,
     encoder: Encoder,
     fields: FieldList,
@@ -279,6 +283,7 @@ impl Connection {
             phase: Phase::Preface,
             out,
             out_offset: 0,
+            output_paused: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
             fields: FieldList::default(),
@@ -349,6 +354,9 @@ impl Connection {
             self.out.truncate(self.out.len() - self.out_offset);
             self.out_offset = 0;
         }
+        if self.output_paused && self.pending_output_len() <= OUTPUT_HIGH_WATER / 2 {
+            self.output_paused = false;
+        }
     }
 
     pub fn poll_event(&mut self) -> Option<Event> {
@@ -358,7 +366,9 @@ impl Connection {
     /// Whether the driver should read more input now: not after a
     /// connection error, and not while the peer is not reading our output.
     pub fn wants_read(&self) -> bool {
-        self.phase != Phase::Failed && self.pending_output_len() < OUTPUT_HIGH_WATER
+        self.phase != Phase::Failed
+            && self.pending_output_len() < OUTPUT_HIGH_WATER
+            && !(self.output_paused && self.pending_output_len() > OUTPUT_HIGH_WATER / 2)
     }
 
     /// The connection has nothing left to do once the output is written.
@@ -475,6 +485,12 @@ impl Connection {
             self.phase = Phase::Settings;
         }
         while self.phase != Phase::Failed && input.len() - used >= HEADER_LEN {
+            if self.output_paused && self.pending_output_len() <= OUTPUT_HIGH_WATER / 2 {
+                self.output_paused = false;
+            }
+            if !self.wants_read() {
+                break;
+            }
             let header =
                 FrameHeader::parse(input[used..used + HEADER_LEN].try_into().expect("9 bytes"));
             // Section 4.2: we never raise SETTINGS_MAX_FRAME_SIZE above 2^14.
@@ -652,7 +668,7 @@ mod app;
 mod fast;
 mod frames;
 
-pub use fast::{FastH2Method, FastH2Request, FastH2Responder};
+pub use fast::{FastH2Method, FastH2Request, FastH2Responder, validate_fast_request};
 
 /// Trace names for received frames (static, so recording stays cheap).
 fn rx_name(kind: u8, end_stream: bool) -> &'static str {

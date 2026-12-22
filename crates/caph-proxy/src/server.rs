@@ -372,7 +372,7 @@ async fn serve_plain_active(
             shutting_down = *shutdown_rx.borrow_and_update();
         }
         let keep_alive = if let Some((hit, head_only, keep_alive)) =
-            try_h1_fast_static(shutting_down, &runtime, &client)
+            try_h1_fast_static(shutting_down, &runtime, &client, started)
         {
             if send_h1_fast_static(
                 &mut client,
@@ -614,8 +614,9 @@ async fn serve_connection_with_shutdown<S: Stream>(
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
+        let started = Instant::now();
         let keep_alive = if let Some((hit, head_only, keep_alive)) =
-            try_h1_fast_static(shutting_down, &runtime, &client)
+            try_h1_fast_static(shutting_down, &runtime, &client, started)
         {
             if send_h1_fast_static(
                 &mut client,
@@ -632,7 +633,6 @@ async fn serve_connection_with_shutdown<S: Stream>(
             }
             keep_alive
         } else {
-            let started = Instant::now();
             let outcome = match serve_request(&shared, &runtime, &mut client).await {
                 Ok(outcome) => outcome,
                 Err(_) => break, // the client connection failed mid-response
@@ -1054,62 +1054,21 @@ fn prepare_request<D: Downstream>(
     Ok((site_index, req, trusted))
 }
 
-/// Lookup table matching `caph_http::uri::CANONICAL_PCHAR`: RFC 3986 section 3.3
-/// `pchar` bytes excluding `%` and `;` (and `/`, `?`, `#`, `\`, controls, spaces).
-const CANONICAL_STATIC_PCHAR: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        let c = b as u8;
-        table[b] = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b'='
-                    | b':'
-                    | b'@'
-            );
-        b += 1;
-    }
-    table
-};
-
-/// Fast-path scan for a canonical queryless ASCII origin-form path.
+/// Fast-path check for a canonical queryless ASCII origin-form path, reusing
+/// [`parse_target_ref`] so path safety rules can never drift from `caph_http::uri`.
 ///
-/// Accepts ONLY paths starting with `/` that contain no `?`, `#`, `%`, `;`, `\`,
-/// `//`, `/.` (blocking `.`, `..`, hidden dotfiles, and
-/// `/.well-known/acme-challenge/`), spaces, controls, or non-ASCII bytes.
+/// Accepts ONLY `ParsedTarget::Canonical` with no query (`path_len == raw.len()`):
+/// starts with `/`, contains no `?`, `#`, `%`, `;`, `\`, `//`, `/.` (blocking
+/// `.`, `..`, hidden dotfiles, and `/.well-known/acme-challenge/`), spaces,
+/// controls, or non-ASCII bytes.
 pub(crate) fn canonical_static_path(raw: &[u8]) -> Option<&[u8]> {
-    if raw.first() != Some(&b'/') {
-        return None;
+    match parse_target_ref(raw).ok()? {
+        ParsedTarget::Canonical {
+            raw: text,
+            path_len,
+        } if path_len == text.len() => Some(text.as_bytes()),
+        _ => None,
     }
-    let mut prev_slash = true;
-    for &b in &raw[1..] {
-        if b == b'/' {
-            if prev_slash {
-                return None;
-            }
-            prev_slash = true;
-        } else if b == b'.' && prev_slash {
-            return None;
-        } else if CANONICAL_STATIC_PCHAR[usize::from(b)] {
-            prev_slash = false;
-        } else {
-            return None;
-        }
-    }
-    Some(raw)
 }
 
 /// Shared zero-allocation static fast-path router and cache lookup used by both
@@ -1118,6 +1077,7 @@ pub(crate) fn canonical_static_path(raw: &[u8]) -> Option<&[u8]> {
 /// Enforces every routing, host/port/SNI, rate-limit, access-log, static-header,
 /// and disk-following cache gate. Any ineligible condition or cache miss returns
 /// `None` so the request falls seamlessly through to [`serve_request`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_fast_static(
     runtime: &Runtime,
     info: &ConnInfo,
@@ -1126,8 +1086,9 @@ pub(crate) fn try_fast_static(
     head_only: bool,
     can_stream: bool,
     accept_encoding: Option<&[u8]>,
+    now: Instant,
 ) -> Option<files::FastStaticHit> {
-    if runtime.config.global.access_log || caph_obs::log::access_enabled() {
+    if runtime.config.global.access_log {
         return None;
     }
     let path = canonical_static_path(raw_target)?;
@@ -1187,15 +1148,18 @@ pub(crate) fn try_fast_static(
         site: site_index,
         route: route_index,
     };
-    files::try_fast_static_hit(&files::FastStaticQuery {
-        key: cache_key,
-        path,
-        head_only,
-        can_stream,
-        accept_encoding,
-        encode: site.encode.as_ref(),
-        rules: &site.response_headers,
-    })
+    files::try_fast_static_hit(
+        &files::FastStaticQuery {
+            key: cache_key,
+            path,
+            head_only,
+            can_stream,
+            accept_encoding,
+            encode: site.encode.as_ref(),
+            rules: &site.response_headers,
+        },
+        now,
+    )
 }
 
 /// Checks HTTP/1.1-specific fast-path gates and delegates to [`try_fast_static`].
@@ -1203,6 +1167,7 @@ fn try_h1_fast_static<S: Stream>(
     shutting_down: bool,
     runtime: &Runtime,
     client: &Client<S>,
+    now: Instant,
 ) -> Option<(files::FastStaticHit, bool, bool)> {
     if shutting_down {
         return None;
@@ -1253,6 +1218,7 @@ fn try_h1_fast_static<S: Stream>(
         head_only,
         true,
         accept_encoding,
+        now,
     )?;
     let keep_alive = head.keep_alive();
     Some((hit, head_only, keep_alive))
@@ -1696,7 +1662,7 @@ pub fn log_access<D: Downstream>(
     outcome: &Outcome,
     started: Instant,
 ) {
-    if !caph_obs::log::access_enabled() {
+    if !runtime.config.global.access_log || !caph_obs::log::access_enabled() {
         return;
     }
     let abs_authority = parse_target_ref(client.head().target())

@@ -417,7 +417,9 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   `files::try_fast_static_hit`, gating on canonical queryless paths, host/port/SNI agreement, empty
   `rate_limits`, direct `Handler::Files`, static `response_headers`, disabled `access_log`, no conditional or
   range headers, no dynamic compression, bounded staleness, a connection cached `Runtime` refreshed only on
-  generation changes, and an atomic `shutdown_rx` check.
+  generation changes, and an atomic `shutdown_rx` check. Pre encoded HTTP/2 static headers use stateless
+  HPACK without dynamic table indexing to avoid per request encoding CPU (roughly 60 bytes larger on
+  typical responses), and the static fast paths run when `accessLog off` is set.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the

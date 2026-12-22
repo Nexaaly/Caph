@@ -69,6 +69,7 @@ pub struct FastH2Responder<'a> {
     stream_id: u32,
     method: FastH2Method,
     handled: bool,
+    direct_bytes: usize,
 }
 
 impl<'a> FastH2Responder<'a> {
@@ -78,6 +79,7 @@ impl<'a> FastH2Responder<'a> {
             stream_id,
             method,
             handled: false,
+            direct_bytes: 0,
         }
     }
 
@@ -85,6 +87,15 @@ impl<'a> FastH2Responder<'a> {
     #[inline]
     pub fn is_handled(&self) -> bool {
         self.handled
+    }
+
+    /// Response `DATA` payload bytes written directly to the connection output
+    /// buffer by [`FastH2Responder::send_preencoded`] without entering the
+    /// queued `Connection::flush` path (used by the driver to credit slow-read
+    /// progress metering without allocating an `Event::Drained`).
+    #[inline]
+    pub fn direct_data_bytes(&self) -> usize {
+        self.direct_bytes
     }
 
     /// Answers the stream inline with pre-encoded stateless HPACK header
@@ -106,6 +117,25 @@ impl<'a> FastH2Responder<'a> {
         if self.handled {
             return false;
         }
+
+        let max_frame = self.conn.peer_max_frame.max(1);
+        // Up to 6 bytes for two 5-bit HPACK dynamic table size updates (<= 4096).
+        let header_bytes = blocks
+            .iter()
+            .fold(6usize, |acc, b| acc.saturating_add(b.len()));
+        let header_frames = header_bytes.max(1).div_ceil(max_frame);
+        let headers_wire =
+            header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN));
+
+        // Enforce OUTPUT_HIGH_WATER for EVERY inline response (HEAD, empty GET,
+        // direct body, and queued fallback) before writing any bytes to `out`.
+        if self.conn.pending_output_len().saturating_add(headers_wire) > OUTPUT_HIGH_WATER {
+            if self.conn.pending_output_len() > 0 {
+                self.conn.output_paused = true;
+            }
+            return false;
+        }
+
         self.handled = true;
 
         let body = match self.method {
@@ -121,14 +151,6 @@ impl<'a> FastH2Responder<'a> {
         };
 
         let body_len = bytes.len() as i64;
-        let max_frame = self.conn.peer_max_frame.max(1);
-        // Up to 6 bytes for two 5-bit HPACK dynamic table size updates (<= 4096).
-        let header_bytes = blocks
-            .iter()
-            .fold(6usize, |acc, b| acc.saturating_add(b.len()));
-        let header_frames = header_bytes.max(1).div_ceil(max_frame);
-        let headers_wire =
-            header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN));
         let data_frames = bytes.len().div_ceil(max_frame);
         let data_wire = bytes
             .len()
@@ -152,6 +174,7 @@ impl<'a> FastH2Responder<'a> {
                 );
             }
             self.conn.send_window -= body_len;
+            self.direct_bytes = bytes.len();
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
             return true;
         }
@@ -277,7 +300,7 @@ fn valid_value(value: &[u8]) -> bool {
 /// the normal slow path (non-`GET`/`HEAD`, non-`http`/`https`, `:protocol`,
 /// non-zero `content-length`, conditional/range/expectation headers, repeated
 /// `accept-encoding`, or HTTP/1.1 head limits).
-pub(super) fn validate_fast_request<'a>(
+pub fn validate_fast_request<'a>(
     stream_id: u32,
     fields: &'a FieldList,
 ) -> Option<FastH2Request<'a>> {
@@ -478,5 +501,428 @@ mod tests {
                 "valid_value interior mismatch at 0x{b:02x}"
             );
         }
+    }
+
+    #[test]
+    fn validate_fast_request_strictly_implies_to_http1_with_identical_routing_fields() {
+        use crate::{fields::to_http1, h1::Framing};
+
+        let make_list = |pairs: &[(&[u8], &[u8])]| -> FieldList {
+            let mut list = FieldList::default();
+            for &(n, v) in pairs {
+                list.push(n, v);
+            }
+            list
+        };
+
+        let long_path_ok = format!("/{}", "a".repeat(MAX_FAST_TARGET_BYTES - 1));
+        let long_path_over = format!("/{}", "a".repeat(MAX_FAST_TARGET_BYTES));
+
+        type FieldPair<'a> = (&'a [u8], &'a [u8]);
+        type ParityCase<'a> = (&'a str, &'a [FieldPair<'a>], bool);
+
+        let cases: &[ParityCase<'_>] = &[
+            (
+                "minimal GET with authority",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", b"/index.html"),
+                ],
+                true,
+            ),
+            (
+                "minimal HEAD with host only",
+                &[
+                    (b":method", b"HEAD"),
+                    (b":scheme", b"http"),
+                    (b":path", b"/app.js"),
+                    (b"host", b"app.test:8080"),
+                ],
+                true,
+            ),
+            (
+                "matching authority and host with default https port + case diff",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"App.Test:443"),
+                    (b":path", b"/a/b"),
+                    (b"host", b"app.test"),
+                    (b"te", b"Trailers"),
+                    (b"content-length", b"0"),
+                    (b"cookie", b"a=1"),
+                    (b"cookie", b"b=2"),
+                    (b"accept-encoding", b"br, gzip"),
+                    (b"x-trace", b"ok\t1"),
+                ],
+                true,
+            ),
+            (
+                "matching IPv6 authority and host",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"[::1]:8443"),
+                    (b":path", b"/v6"),
+                    (b"host", b"[::1]:8443"),
+                ],
+                true,
+            ),
+            (
+                "max allowed target length",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", long_path_ok.as_bytes()),
+                ],
+                true,
+            ),
+            (
+                "overlong target bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", long_path_over.as_bytes()),
+                ],
+                false,
+            ),
+            (
+                "mismatched host and authority bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"host", b"b.test"),
+                ],
+                false,
+            ),
+            (
+                "invalid host port leading zero bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test:0443"),
+                    (b":path", b"/"),
+                ],
+                false,
+            ),
+            (
+                "pseudo after regular bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b"x-a", b"1"),
+                    (b":path", b"/"),
+                ],
+                false,
+            ),
+            (
+                "uppercase header name bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"X-Upper", b"1"),
+                ],
+                false,
+            ),
+            (
+                "leading space in value bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"x-a", b" lead"),
+                ],
+                false,
+            ),
+            (
+                "trailing tab in value bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"x-a", b"trail\t"),
+                ],
+                false,
+            ),
+            (
+                "CR/LF control in value bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"x-a", b"a\r\nb"),
+                ],
+                false,
+            ),
+            (
+                "non-zero content-length bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"content-length", b"1"),
+                ],
+                false,
+            ),
+            (
+                "te non-trailers bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"te", b"gzip"),
+                ],
+                false,
+            ),
+            (
+                "connection header bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"connection", b"keep-alive"),
+                ],
+                false,
+            ),
+            (
+                "conditional if-none-match bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"if-none-match", b"\"abc\""),
+                ],
+                false,
+            ),
+            (
+                "range header bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"range", b"bytes=0-10"),
+                ],
+                false,
+            ),
+            (
+                "duplicate accept-encoding bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b"accept-encoding", b"br"),
+                    (b"accept-encoding", b"gzip"),
+                ],
+                false,
+            ),
+            (
+                "asterisk path bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"*"),
+                ],
+                false,
+            ),
+            (
+                "protocol pseudo bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                    (b":protocol", b"websocket"),
+                ],
+                false,
+            ),
+            (
+                "ftp scheme bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"ftp"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/"),
+                ],
+                false,
+            ),
+        ];
+
+        let mut scratch = Vec::new();
+        for &(label, pairs, expect_some) in cases {
+            let list = make_list(pairs);
+            let fast = validate_fast_request(1, &list);
+            assert_eq!(fast.is_some(), expect_some, "case mismatch: {label}");
+            if let Some(req) = fast {
+                let slow = to_http1(&list, true, true, &mut scratch).unwrap_or_else(|e| {
+                    panic!("to_http1 rejected fast-accepted case {label}: {e:?}")
+                });
+                assert_eq!(slow.head.method(), req.method.as_bytes(), "{label}");
+                assert_eq!(slow.head.target(), req.path, "{label}");
+                assert_eq!(slow.head.host(), Some(req.authority), "{label}");
+                assert!(
+                    matches!(slow.head.framing(), Framing::None | Framing::Length(0)),
+                    "{label}"
+                );
+            }
+        }
+
+        // Exact header-count boundary: 127 regular headers + 1 synthesized host = 128 (ok);
+        // 128 regular headers + 1 synthesized host = 129 (must bail to slow path).
+        let mut at_limit = make_list(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"a.test"),
+            (b":path", b"/"),
+        ]);
+        for i in 0..127 {
+            let name = format!("x-h{i}");
+            at_limit.push(name.as_bytes(), b"1");
+        }
+        let fast_ok = validate_fast_request(3, &at_limit).expect("128 headers allowed");
+        let slow_ok = to_http1(&at_limit, true, true, &mut scratch).expect("to_http1 agrees");
+        assert_eq!(slow_ok.head.host(), Some(fast_ok.authority));
+
+        at_limit.push(b"x-overflow", b"1");
+        assert!(
+            validate_fast_request(5, &at_limit).is_none(),
+            "129 headers must bail"
+        );
+    }
+
+    #[test]
+    fn pipelined_2500_head_and_empty_get_burst_enforces_output_high_water_and_completes() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, Event, PREFACE, frame::FrameHeader},
+            hpack::{Decoder, Encoder, encode_stateless_field, encode_stateless_status},
+        };
+
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut client_dec = Decoder::new(4096);
+        let now = Instant::now();
+
+        // Build a > 1 KiB stateless response head (mimicking large CSP / site headers).
+        let big_csp = "default-src 'self'; ".repeat(64);
+        let mut preencoded = Vec::new();
+        encode_stateless_status(200, &mut preencoded);
+        encode_stateless_field(b"content-type", b"text/plain", false, &mut preencoded);
+        encode_stateless_field(b"content-length", b"0", false, &mut preencoded);
+        encode_stateless_field(
+            b"content-security-policy",
+            big_csp.trim().as_bytes(),
+            false,
+            &mut preencoded,
+        );
+        assert!(preencoded.len() > 1024);
+
+        let mut input = PREFACE.to_vec();
+        frame::settings(&mut input, &[]);
+        const TOTAL: u32 = 2500;
+        for i in 0..TOTAL {
+            let sid = 1 + i * 2;
+            let method: &[u8] = if i % 2 == 0 { b"HEAD" } else { b"GET" };
+            let mut block = Vec::new();
+            client_enc.encode(
+                [
+                    (&b":method"[..], method),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", b"/empty"),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            frame::headers(&mut input, sid, &block, true, 16_384);
+        }
+
+        let mut offset = 0usize;
+        let mut peak_output = 0usize;
+        let mut completed_streams = 0u32;
+        let mut fallback_events = 0u32;
+        let mut batches = 0u32;
+        let mut wire_buf = Vec::new();
+
+        while offset < input.len() {
+            batches += 1;
+            assert!(batches < 200, "backpressure loop must make steady progress");
+            let used = conn.recv_with_fast_path(&input[offset..], now, |_req, resp| {
+                resp.send_preencoded(&[&preencoded], None);
+            });
+            assert!(used > 0, "must consume frames when output was drained");
+            offset += used;
+            peak_output = peak_output.max(conn.output_slice().len());
+            assert!(
+                conn.output_slice().len() <= OUTPUT_HIGH_WATER,
+                "inline HEAD/empty GET burst blew past OUTPUT_HIGH_WATER: {} > {}",
+                conn.output_slice().len(),
+                OUTPUT_HIGH_WATER
+            );
+
+            // Handle any single boundary request that declined cleanly to slow path.
+            while let Some(ev) = conn.poll_event() {
+                if let Event::Request { stream, .. } = ev {
+                    fallback_events += 1;
+                    assert!(conn.send_preencoded_response(stream, &[&preencoded], true));
+                    conn.app_done(stream);
+                }
+            }
+            conn.flush();
+            // Simulate socket draining the output buffer.
+            wire_buf.extend_from_slice(conn.output_slice());
+            conn.advance_output(conn.output_slice().len());
+            assert!(conn.wants_read());
+        }
+
+        assert!(
+            batches > 5,
+            "2,500 >1 KiB responses must pause across multiple backpressure batches, got {batches}"
+        );
+        assert!(
+            fallback_events <= batches,
+            "at most one boundary request per batch may fall back to slow path: {fallback_events} vs {batches}"
+        );
+        assert_eq!(conn.active_streams(), 0);
+        assert!(conn.failure().is_none());
+
+        // Decode every response frame on the wire and confirm all 2,500 streams answered 200.
+        let mut rest = wire_buf.as_slice();
+        while rest.len() >= frame::HEADER_LEN {
+            let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + hdr.length as usize;
+            let payload = &rest[frame::HEADER_LEN..end];
+            rest = &rest[end..];
+            if hdr.kind == frame::HEADERS {
+                let mut list = FieldList::default();
+                client_dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                assert_eq!(list.iter().next(), Some((&b":status"[..], &b"200"[..])));
+                assert!(hdr.has(frame::END_STREAM));
+                completed_streams += 1;
+            }
+            assert_ne!(hdr.kind, frame::RST_STREAM, "no stream may be refused");
+            assert_ne!(hdr.kind, frame::GOAWAY, "no GOAWAY allowed");
+        }
+        assert!(rest.is_empty());
+        assert_eq!(completed_streams, TOTAL);
     }
 }

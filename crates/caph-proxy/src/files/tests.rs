@@ -1828,8 +1828,8 @@ fn tight_budget_realistic_accounting_sparse_shrink_generation_instance_and_rewri
             route: 1,
         };
 
-        // Choose budget fitting exactly 2 entries under realistic inline + string + prebuilt head accounting.
-        let one_entry_est = ENTRY_FIXED_OVERHEAD + 7 + 68 + 29 + 150 + 360;
+        // Choose budget fitting exactly 2 entries under realistic inline + string + Arc + prebuilt head accounting.
+        let one_entry_est = ENTRY_FIXED_OVERHEAD + 7 + 68 + 29 + 150 + 360 + 64;
         let budget = one_entry_est * 2 + 128;
         let cache = current_cache();
         lock_cache(&cache).budget = budget;
@@ -2479,7 +2479,7 @@ fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_
     // 1. V1 (start_seq=1) delayed -> V2 (start_seq=3) published -> LRU eviction
     // drops V2 -> delayed V1 arrives and MUST be rejected (never resurrects!).
     let v2_loaded = sample_loaded(&v2_path, b"NEW_V2_PAYLOAD", t0, 3, 4);
-    let one_entry_budget = ENTRY_FIXED_OVERHEAD + 540;
+    let one_entry_budget = ENTRY_FIXED_OVERHEAD + 604;
     let cache = Mutex::new(FileCache::new(one_entry_budget));
     update_cache(&cache, key, b"/target", &v2_loaded, &[], &[], None);
     assert_eq!(lock_cache(&cache).entries.len(), 1);
@@ -2519,7 +2519,7 @@ fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_
     );
 
     // 2. Over-budget `remove_entry()` preserves watermark so older V1 is rejected.
-    let tiny_cache = Mutex::new(FileCache::new(ENTRY_FIXED_OVERHEAD + 520));
+    let tiny_cache = Mutex::new(FileCache::new(ENTRY_FIXED_OVERHEAD + 584));
     let oversized_body = vec![b'X'; 512];
     let oversized_path = dir.write("oversized.txt", &oversized_body);
     let v2_over = sample_loaded(&oversized_path, &oversized_body, t0, 20, 21);
@@ -2968,6 +2968,11 @@ fn prebuilt_heads_match_slow_path_stay_stateless_and_account_exact_bytes() {
         let c = lock_cache(&cache);
         let e = c.entries.values().next().unwrap();
         assert!(e.identity_heads.is_some());
+        let heads = e.identity_heads.as_ref().unwrap();
+        assert_eq!(
+            heads.heap_bytes(),
+            heads.h1().len() + heads.h2().len() + super::cache::ARC_ALLOC_OVERHEAD
+        );
         let expected: usize = c.entries.values().map(|x| x.bytes_used).sum();
         assert_eq!(c.total_bytes, expected);
         e.etag.clone()

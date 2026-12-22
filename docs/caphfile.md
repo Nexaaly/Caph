@@ -331,7 +331,12 @@ the root; any before it are path patterns.
   `206` range slices stream straight from disk after metadata selection, and
   cached HTTP/1.1 bodies over 256 KiB enforce the idle timeout per 256 KiB
   chunk. In flight responses and streaming reads hold memory outside the cached
-  residency target until they finish.
+  residency target until they finish. When `accessLog off` is set and the site
+  uses static `responseHeader` values without `rateLimit`, cached static `GET`
+  and `HEAD` hits take preformatted HTTP/1.1 and inline HTTP/2 fast paths;
+  inline HTTP/2 responses use stateless HPACK without dynamic header indexing
+  to save per request encoding CPU (roughly 60 bytes larger on typical
+  responses).
 
 ### reply
 

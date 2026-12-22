@@ -163,15 +163,16 @@ impl FastStaticHit {
 /// Returns `None` on any miss, stale entry needing revalidation, unchecked
 /// sidecar, dynamic compression candidate, uncached body (`> MAX_CACHED_FILE`),
 /// or non-static header rule so callers fall seamlessly through to [`serve`].
-pub fn try_fast_static_hit(q: &FastStaticQuery<'_>) -> Option<FastStaticHit> {
+pub fn try_fast_static_hit(
+    q: &FastStaticQuery<'_>,
+    now: std::time::Instant,
+) -> Option<FastStaticHit> {
     if !headers::is_static_response_rules(q.rules) {
         return None;
     }
     let (sidecar_buf, sidecar_n) = negotiate_sidecars(q.encode, q.accept_encoding);
     let sidecar_cands = &sidecar_buf[..sidecar_n];
-    with_current_cache(|cache_arc| {
-        lookup_fast_at(cache_arc, q, sidecar_cands, std::time::Instant::now())
-    })
+    with_current_cache(|cache_arc| lookup_fast_at(cache_arc, q, sidecar_cands, now))
 }
 
 pub struct FileRequest<'a> {

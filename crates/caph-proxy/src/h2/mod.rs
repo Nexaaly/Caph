@@ -112,6 +112,8 @@ pub(crate) async fn serve<S: Stream>(
         io,
         conn: Connection::new(Config::default()),
         input: Vec::with_capacity(32 * 1024),
+        buffered_input_ready: false,
+        fast_drained_bytes: 0,
         commands,
         commands_tx,
         streams: HashMap::new(),
@@ -198,6 +200,12 @@ struct Driver<S> {
     io: S,
     conn: Connection,
     input: Vec<u8>,
+    /// True when `recv_with_fast_path`/`recv` paused mid-batch for output
+    /// backpressure with complete frames still sitting in `self.input`.
+    buffered_input_ready: bool,
+    /// Direct inline fast-path `DATA` bytes written straight to `self.conn.out`
+    /// without emitting `Event::Drained`, credited to `write_watch` on the next poll.
+    fast_drained_bytes: usize,
     commands: UnboundedReceiver<Command>,
     commands_tx: UnboundedSender<Command>,
     streams: HashMap<u32, Arc<Shared>>,
@@ -285,10 +293,92 @@ impl<S: Stream> Driver<S> {
         earliest
     }
 
+    fn process_input(&mut self, now: Instant) {
+        if self.server.generation() != self.seen_gen {
+            self.runtime = self.server.current();
+            self.seen_gen = self.runtime.generation;
+        }
+        if !self.shutting_down && self.shutdown_rx.has_changed().unwrap_or(true) {
+            self.shutting_down = *self.shutdown_rx.borrow_and_update();
+        }
+        let fast_allowed = !self.closing
+            && !self.aborted_slow
+            && self.grace_timer.is_none()
+            && !self.shutting_down
+            && !self.runtime.config.global.access_log;
+        let mut fast_handled = false;
+        let mut fast_direct_bytes = 0usize;
+        let used = if fast_allowed {
+            let runtime = &self.runtime;
+            let info = &self.info;
+            let alt_svc = &self.alt_svc_hpack;
+            self.conn
+                .recv_with_fast_path(&self.input, now, |req, resp| {
+                    let Some(mut hit) = try_fast_static(
+                        runtime,
+                        info,
+                        req.path,
+                        req.authority,
+                        req.method.is_head(),
+                        true,
+                        req.accept_encoding,
+                        now,
+                    ) else {
+                        return;
+                    };
+                    let (date_buf, date_len) = caph_http::hpack::http_date_hpack_field();
+                    let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
+                    let sent = if alt_svc.is_empty() {
+                        let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
+                        resp.send_preencoded(&blocks, body)
+                    } else {
+                        let blocks: [&[u8]; 3] = [hit.h2_head(), &date_buf[..date_len], alt_svc];
+                        resp.send_preencoded(&blocks, body)
+                    };
+                    if sent {
+                        fast_handled = true;
+                        fast_direct_bytes =
+                            fast_direct_bytes.saturating_add(resp.direct_data_bytes());
+                    }
+                })
+        } else {
+            self.conn.recv(&self.input, now)
+        };
+        if fast_handled {
+            self.last_fast_activity = Some(now);
+        }
+        if fast_direct_bytes > 0 {
+            self.fast_drained_bytes = self.fast_drained_bytes.saturating_add(fast_direct_bytes);
+        }
+        self.input.drain(..used);
+        if !self.conn.is_awaiting_preface() {
+            self.preface_deadline = None;
+        }
+        if !self.conn.wants_read() && !self.input.is_empty() {
+            // Output hit OUTPUT_HIGH_WATER mid-batch: keep buffered frames ready
+            // to resume once output drains without needing another socket read
+            // or falsely starting a partial-frame header deadline.
+            self.buffered_input_ready = true;
+            self.partial_frame_started = None;
+        } else {
+            self.buffered_input_ready = false;
+            if self.input.capacity() - self.input.len() < 16 * 1024 {
+                self.input.reserve(32 * 1024);
+            }
+            if self.input.is_empty() || self.conn.is_awaiting_preface() {
+                self.partial_frame_started = None;
+            } else if used > 0 {
+                self.partial_frame_started = Some(now);
+            } else {
+                self.partial_frame_started.get_or_insert(now);
+            }
+        }
+    }
+
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             let mut progress = false;
-            let mut drained_bytes = 0usize;
+            let mut drained_bytes = std::mem::take(&mut self.fast_drained_bytes);
 
             while let Poll::Ready(Some(command)) = self.commands.poll_recv(cx) {
                 self.apply(command);
@@ -428,122 +518,60 @@ impl<S: Stream> Driver<S> {
                 return Poll::Ready(());
             }
 
-            if self.conn.wants_read() && !self.eof {
-                match poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input) {
-                    Poll::Ready(Ok(0)) => {
-                        // RFC 8446 section 6.1 / RFC 9113 section 6.8: clean
-                        // peer EOF (close_notify or TCP FIN) stops reading;
-                        // cancel streams with incomplete request bodies, send
-                        // GOAWAY, and keep driving completed requests and
-                        // queued output until `is_finished()` or `eof_timer`.
-                        self.eof = true;
-                        self.closing = true;
-                        self.write_stall_at = None;
-                        self.write_timer = None;
-                        self.partial_frame_started = None;
-                        self.header_timer = None;
-                        self.header_deadline = None;
-                        self.eof_timer =
-                            Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
-                        let incomplete: Vec<u32> = self
-                            .streams
-                            .iter()
-                            .filter_map(|(&id, shared)| {
-                                let ended = shared
-                                    .inbound
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .ended;
-                                (!ended).then_some(id)
-                            })
-                            .collect();
-                        for id in incomplete {
-                            if let Some(shared) = self.streams.get(&id) {
-                                shared.reset(code(ErrorCode::Cancel));
-                            }
-                            self.conn.reset(id, ErrorCode::Cancel);
-                        }
-                        self.conn.shutdown_now();
-                        progress = true;
-                    }
-                    Poll::Ready(Err(_)) => {
-                        // Transport error: nothing we write will arrive.
-                        self.eof = true;
-                        return Poll::Ready(());
-                    }
-                    Poll::Ready(Ok(_)) => {
-                        let now = Instant::now();
-                        if self.server.generation() != self.seen_gen {
-                            self.runtime = self.server.current();
-                            self.seen_gen = self.runtime.generation;
-                        }
-                        if !self.shutting_down && self.shutdown_rx.has_changed().unwrap_or(true) {
-                            self.shutting_down = *self.shutdown_rx.borrow_and_update();
-                        }
-                        let fast_allowed = !self.closing
-                            && !self.aborted_slow
-                            && self.grace_timer.is_none()
-                            && !self.shutting_down
-                            && !self.runtime.config.global.access_log
-                            && !caph_obs::log::access_enabled();
-                        let mut fast_handled = false;
-                        let used = if fast_allowed {
-                            let runtime = &self.runtime;
-                            let info = &self.info;
-                            let alt_svc = &self.alt_svc_hpack;
-                            self.conn
-                                .recv_with_fast_path(&self.input, now, |req, resp| {
-                                    let Some(mut hit) = try_fast_static(
-                                        runtime,
-                                        info,
-                                        req.path,
-                                        req.authority,
-                                        req.method.is_head(),
-                                        true,
-                                        req.accept_encoding,
-                                    ) else {
-                                        return;
-                                    };
-                                    let (date_buf, date_len) =
-                                        caph_http::hpack::http_date_hpack_field();
-                                    let body =
-                                        (!req.method.is_head()).then(|| hit.body.take()).flatten();
-                                    let sent = if alt_svc.is_empty() {
-                                        let blocks: [&[u8]; 2] =
-                                            [hit.h2_head(), &date_buf[..date_len]];
-                                        resp.send_preencoded(&blocks, body)
-                                    } else {
-                                        let blocks: [&[u8]; 3] =
-                                            [hit.h2_head(), &date_buf[..date_len], alt_svc];
-                                        resp.send_preencoded(&blocks, body)
-                                    };
-                                    if sent {
-                                        fast_handled = true;
-                                    }
-                                })
-                        } else {
-                            self.conn.recv(&self.input, now)
-                        };
-                        if fast_handled {
-                            self.last_fast_activity = Some(now);
-                        }
-                        self.input.drain(..used);
-                        if self.input.capacity() - self.input.len() < 16 * 1024 {
-                            self.input.reserve(32 * 1024);
-                        }
-                        if !self.conn.is_awaiting_preface() {
-                            self.preface_deadline = None;
-                        }
-                        if self.input.is_empty() || self.conn.is_awaiting_preface() {
+            if self.conn.wants_read() {
+                if self.buffered_input_ready {
+                    self.buffered_input_ready = false;
+                    self.process_input(Instant::now());
+                    progress = true;
+                } else if !self.eof {
+                    match poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input) {
+                        Poll::Ready(Ok(0)) => {
+                            // RFC 8446 section 6.1 / RFC 9113 section 6.8: clean
+                            // peer EOF (close_notify or TCP FIN) stops reading;
+                            // cancel streams with incomplete request bodies, send
+                            // GOAWAY, and keep driving completed requests and
+                            // queued output until `is_finished()` or `eof_timer`.
+                            self.eof = true;
+                            self.closing = true;
+                            self.write_stall_at = None;
+                            self.write_timer = None;
                             self.partial_frame_started = None;
-                        } else if used > 0 {
-                            self.partial_frame_started = Some(now);
-                        } else {
-                            self.partial_frame_started.get_or_insert(now);
+                            self.header_timer = None;
+                            self.header_deadline = None;
+                            self.eof_timer =
+                                Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
+                            let incomplete: Vec<u32> = self
+                                .streams
+                                .iter()
+                                .filter_map(|(&id, shared)| {
+                                    let ended = shared
+                                        .inbound
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .ended;
+                                    (!ended).then_some(id)
+                                })
+                                .collect();
+                            for id in incomplete {
+                                if let Some(shared) = self.streams.get(&id) {
+                                    shared.reset(code(ErrorCode::Cancel));
+                                }
+                                self.conn.reset(id, ErrorCode::Cancel);
+                            }
+                            self.conn.shutdown_now();
+                            progress = true;
                         }
-                        progress = true;
+                        Poll::Ready(Err(_)) => {
+                            // Transport error: nothing we write will arrive.
+                            self.eof = true;
+                            return Poll::Ready(());
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            self.process_input(Instant::now());
+                            progress = true;
+                        }
+                        Poll::Pending => {}
                     }
-                    Poll::Pending => {}
                 }
             }
 
@@ -598,7 +626,9 @@ impl<S: Stream> Driver<S> {
                 self.idle_timer
                     .as_mut()
                     .reset(tokio::time::Instant::from_std(deadline));
-                let _ = self.idle_timer.as_mut().poll(cx);
+                if self.idle_timer.as_mut().poll(cx).is_ready() {
+                    fired = true;
+                }
             } else {
                 if !self.closing && !self.aborted_slow {
                     self.closing = true;
@@ -820,6 +850,7 @@ mod tests {
         inbound_eof: bool,
         read_waker: Option<Waker>,
         written: Vec<u8>,
+        max_write_slice: usize,
         /// How many bytes `poll_write` may accept before returning `Pending`.
         write_budget: Option<usize>,
         write_waker: Option<Waker>,
@@ -856,6 +887,10 @@ mod tests {
         fn written(&self) -> Vec<u8> {
             self.0.lock().unwrap().written.clone()
         }
+
+        fn max_write_slice(&self) -> usize {
+            self.0.lock().unwrap().max_write_slice
+        }
     }
 
     struct MockStream(Arc<Mutex<MockState>>);
@@ -866,6 +901,7 @@ mod tests {
             inbound_eof: false,
             read_waker: None,
             written: Vec::new(),
+            max_write_slice: 0,
             write_budget,
             write_waker: None,
         }));
@@ -900,6 +936,7 @@ mod tests {
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
             let mut state = self.0.lock().unwrap();
+            state.max_write_slice = state.max_write_slice.max(buf.len());
             let allowed = match state.write_budget {
                 None => buf.len(),
                 Some(0) => {
@@ -1838,6 +1875,373 @@ mod tests {
                 &mut saw_goaway,
             );
             assert!(saw_goaway, "idle close must emit GOAWAY");
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn inline_h2_pipelined_2500_head_burst_stays_within_output_budget_and_completes_without_extra_read()
+     {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        fn encode_req(enc: &mut Encoder, stream: u32, method: &[u8], path: &[u8]) -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], method),
+                    (b":scheme", b"http"),
+                    (b":authority", b"app.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let dir = std::env::temp_dir()
+                .join(format!("caph-h2-fast-2500-burst-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("empty.txt"), b"").unwrap();
+
+            let big_csp = "default-src 'self'; ".repeat(64);
+            let big_csp = big_csp.trim();
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 5s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  \
+                   header Content-Security-Policy \"{big_csp}\"\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12353".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+
+            // Warm `/empty.txt` so PrebuiltHeads is resident before the burst.
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            init.extend_from_slice(&encode_req(&mut enc, 1, b"GET", b"/empty.txt"));
+            peer.push_input(&init);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut cursor = 0usize;
+            let mut responses: BTreeMap<u32, bool> = BTreeMap::new();
+            let mut saw_error = false;
+            loop {
+                let written = peer.written();
+                let mut rest = &written[cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    cursor += end;
+                    rest = &rest[end..];
+                    if hdr.kind == frame::HEADERS {
+                        let mut list = FieldList::default();
+                        dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                        assert_eq!(list.iter().next(), Some((&b":status"[..], &b"200"[..])));
+                        responses.insert(hdr.stream, hdr.has(frame::END_STREAM));
+                    } else if hdr.kind == frame::DATA {
+                        assert!(payload.is_empty(), "empty.txt body must be 0 bytes");
+                        if hdr.has(frame::END_STREAM) {
+                            responses.insert(hdr.stream, true);
+                        }
+                    } else if matches!(hdr.kind, frame::RST_STREAM | frame::GOAWAY) {
+                        saw_error = true;
+                    }
+                }
+                if responses.get(&1) == Some(&true) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!saw_error);
+
+            // Freeze writes, then deliver ALL 2,500 pipelined HEAD + empty GET requests
+            // in ONE single <= 32 KiB socket read (never pushing any further input bytes!).
+            peer.set_write_budget(Some(0));
+            const BURST: u32 = 2500;
+            let mut burst = Vec::with_capacity(BURST as usize * 16);
+            for i in 0..BURST {
+                let sid = 3 + i * 2;
+                let method: &[u8] = if i % 2 == 0 { b"HEAD" } else { b"GET" };
+                burst.extend_from_slice(&encode_req(&mut enc, sid, method, b"/empty.txt"));
+            }
+            assert!(
+                burst.len() <= 32 * 1024,
+                "expected 2,500 indexed requests to fit in one 32 KiB read, got {}",
+                burst.len()
+            );
+            peer.push_input(&burst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Prove the entire 2,500-request burst was drained in ONE socket read.
+            assert!(
+                peer.0.lock().unwrap().inbound.is_empty(),
+                "all 2,500 requests must be read in one 32 KiB socket read"
+            );
+
+            // Unblock writes in 64 KiB steps so Driver must repeatedly resume
+            // `buffered_input_ready` without any further socket reads while keeping
+            // `conn.output_slice().len()` strictly bounded near OUTPUT_HIGH_WATER!
+            let total_expected = 1 + BURST as usize;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while responses.values().filter(|&&done| done).count() < total_expected {
+                peer.set_write_budget(Some(64 * 1024));
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                let written = peer.written();
+                let mut rest = &written[cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    cursor += end;
+                    rest = &rest[end..];
+                    if hdr.kind == frame::HEADERS {
+                        let mut list = FieldList::default();
+                        dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                        assert_eq!(list.iter().next(), Some((&b":status"[..], &b"200"[..])));
+                        responses.insert(hdr.stream, hdr.has(frame::END_STREAM));
+                    } else if hdr.kind == frame::DATA {
+                        assert!(payload.is_empty(), "empty.txt body must be 0 bytes");
+                        if hdr.has(frame::END_STREAM) {
+                            responses.insert(hdr.stream, true);
+                        }
+                    } else if matches!(hdr.kind, frame::RST_STREAM | frame::GOAWAY) {
+                        saw_error = true;
+                    }
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for 2,500 pipelined responses: completed {}",
+                    responses.values().filter(|&&done| done).count()
+                );
+            }
+            assert!(!saw_error, "no RST_STREAM or GOAWAY allowed during burst");
+            assert_eq!(responses.len(), total_expected);
+            let total_wire = peer.written().len();
+            assert!(
+                total_wire > 2 * 1024 * 1024,
+                "expected >2 MiB total wire bytes across 2,500 large-header responses, got {total_wire}"
+            );
+            let peak_out = peer.max_write_slice();
+            assert!(
+                peak_out <= 256 * 1024 + 4096,
+                "Driver output buffer must stay bounded near OUTPUT_HIGH_WATER (256 KiB), peaked at {peak_out} B"
+            );
+
+            peer.set_write_budget(None);
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly on EOF")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn inline_h2_direct_data_credits_rate_watch_while_another_stream_is_window_blocked() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        fn encode_req(enc: &mut Encoder, stream: u32, path: &[u8]) -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"http"),
+                    (b":authority", b"app.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-fast-ratewatch-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let fast_body = vec![b'F'; 16 * 1024];
+            let slow_body = vec![b'S'; 128 * 1024];
+            std::fs::write(dir.join("fast.bin"), &fast_body).unwrap();
+            std::fs::write(dir.join("slow.bin"), &slow_body).unwrap();
+
+            // Short 220ms idle/grace with `minBodyRate 4KiB/s`: without progress
+            // credit from inline direct DATA responses, a blocked stream cuts
+            // the connection with GOAWAY(ENHANCE_YOUR_CALM) around ~220ms.
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 220ms\n    minBodyRate 4KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12354".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            let mut bodies: BTreeMap<u32, (Vec<u8>, bool)> = BTreeMap::new();
+            let mut saw_goaway = false;
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         bodies: &mut BTreeMap<u32, (Vec<u8>, bool)>,
+                         saw_goaway: &mut bool| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = bodies.entry(hdr.stream).or_default();
+                            if hdr.has(frame::END_STREAM) {
+                                entry.1 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = bodies.entry(hdr.stream).or_default();
+                            entry.0.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                entry.1 = true;
+                            }
+                        }
+                        frame::GOAWAY => *saw_goaway = true,
+                        _ => {}
+                    }
+                }
+            };
+
+            // Warm `/fast.bin` on stream 1 and raise connection window so inline
+            // 16 KiB responses take the direct DATA path cleanly.
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 16 * 1024)]);
+            frame::window_update(&mut init, 0, 2 * 1024 * 1024);
+            init.extend_from_slice(&encode_req(&mut enc, 1, b"/fast.bin"));
+            peer.push_input(&init);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                if bodies.get(&1).is_some_and(|e| e.1) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(bodies[&1].0, fast_body);
+
+            // Stream 3 requests `/slow.bin` (128 KiB): sends 16 KiB and then stays
+            // blocked at 0 stream flow-control window (`pending_flow == true`).
+            peer.push_input(&encode_req(&mut enc, 3, b"/slow.bin"));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+            assert_eq!(bodies.get(&3).map_or(0, |e| e.0.len()), 16 * 1024);
+            assert!(!bodies[&3].1);
+
+            // Keep fetching cached `/fast.bin` (direct inline DATA) past the 220ms
+            // slow-read grace window (~480ms total = >2x the timeout!).
+            for step in 0..12u32 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let sid = 5 + step * 2;
+                peer.push_input(&encode_req(&mut enc, sid, b"/fast.bin"));
+                let wait_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                    if bodies.get(&sid).is_some_and(|e| e.1) {
+                        break;
+                    }
+                    assert!(
+                        !saw_goaway,
+                        "inline direct DATA progress must keep connection alive (step {step})"
+                    );
+                    assert!(tokio::time::Instant::now() < wait_dl);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(bodies[&sid].0, fast_body);
+            }
+            assert!(!saw_goaway);
+
+            // Now unblock stream 3 with WINDOW_UPDATE and verify it finishes intact!
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 3, 256 * 1024);
+            peer.push_input(&wu);
+            let wait_s3 = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                if bodies.get(&3).is_some_and(|e| e.1) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < wait_s3);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!saw_goaway);
+            assert_eq!(bodies[&3].0, slow_body);
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly on EOF")
+                .unwrap();
             assert_eq!(server.connections.load(Ordering::Relaxed), 0);
             let _ = std::fs::remove_dir_all(&dir);
         });

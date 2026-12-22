@@ -35,11 +35,22 @@ pub fn extension(oid: &[u64], critical: bool, value_der: &[u8]) -> Vec<u8> {
     der::sequence(&[&der::oid(oid), &critical_der, &der::octet_string(value_der)])
 }
 
-/// A subjectAltName extension listing `names` as dNSNames (RFC 5280 section 4.2.1.6).
+/// A subjectAltName extension listing `names`: DNS names as dNSName [2] and
+/// IP literals as iPAddress [7] (RFC 5280 section 4.2.1.6).
 pub fn subject_alt_name(names: &[&str]) -> Vec<u8> {
     let alt_names: Vec<Vec<u8>> = names
         .iter()
-        .map(|n| der::implicit_primitive(2, n.as_bytes()))
+        .map(|n| {
+            match n
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+            {
+                Ok(std::net::IpAddr::V4(v4)) => der::implicit_primitive(7, &v4.octets()),
+                Ok(std::net::IpAddr::V6(v6)) => der::implicit_primitive(7, &v6.octets()),
+                Err(_) => der::implicit_primitive(2, n.as_bytes()),
+            }
+        })
         .collect();
     let alt_refs: Vec<&[u8]> = alt_names.iter().map(Vec::as_slice).collect();
     extension(SUBJECT_ALT_NAME, false, &der::sequence(&alt_refs))

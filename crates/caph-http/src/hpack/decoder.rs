@@ -14,7 +14,7 @@ use super::{
 };
 
 /// Decoded fields in one reusable buffer.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct FieldList {
     data: Vec<u8>,
     fields: Vec<(Range<usize>, Range<usize>)>,

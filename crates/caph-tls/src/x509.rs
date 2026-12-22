@@ -6,7 +6,10 @@
 //! trustworthy; we only read a certificate we already hold to know when to
 //! renew it and which names it covers.
 
-use std::time::SystemTime;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::SystemTime,
+};
 
 use caph_codec::der::{
     self, DerError, Reader, TAG_BIT_STRING, TAG_INTEGER, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE,
@@ -20,6 +23,7 @@ const TAG_ISSUER_UID: u8 = 0x81; // [1] IMPLICIT
 const TAG_SUBJECT_UID: u8 = 0x82; // [2] IMPLICIT
 const TAG_EXTENSIONS: u8 = 0xa3; // [3] EXPLICIT
 const TAG_DNS_NAME: u8 = 0x82; // GeneralName dNSName [2] IMPLICIT IA5String
+const TAG_IP_ADDR: u8 = 0x87; // GeneralName iPAddress [7] IMPLICIT OCTET STRING
 const TAG_KEY_ID: u8 = 0x80; // AuthorityKeyIdentifier keyIdentifier [0] IMPLICIT
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,12 +37,20 @@ pub struct CertInfo {
     pub not_after: SystemTime,
     /// subjectAltName DNS names, lowercase, as written (`*.example.com` included).
     pub dns_names: Vec<String>,
+    /// subjectAltName IP addresses (RFC 5280 section 4.2.1.6: 4-byte IPv4 or
+    /// 16-byte IPv6).
+    pub ip_addrs: Vec<IpAddr>,
 }
 
 impl CertInfo {
-    /// Whether the certificate names `host`: an exact SAN, or a wildcard SAN
-    /// covering exactly one extra label (RFC 9525 section 6.3).
+    /// Whether the certificate names `host`: an exact IP SAN (for IP literals),
+    /// an exact DNS SAN, or a wildcard DNS SAN covering exactly one extra label
+    /// (RFC 9525 section 6.3).
     pub fn covers(&self, host: &str) -> bool {
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<IpAddr>() {
+            return self.ip_addrs.contains(&ip);
+        }
         let host = host.to_ascii_lowercase();
         self.dns_names
             .iter()
@@ -91,6 +103,7 @@ pub fn parse(certificate: &[u8]) -> Result<CertInfo, DerError> {
     tbs.optional(TAG_SUBJECT_UID)?;
 
     let mut dns_names = Vec::new();
+    let mut ip_addrs = Vec::new();
     let mut authority_key_id = None;
     if let Some(extensions) = tbs.optional(TAG_EXTENSIONS)? {
         let mut list = Reader::new(extensions).nested(TAG_SEQUENCE)?;
@@ -109,6 +122,14 @@ pub fn parse(certificate: &[u8]) -> Result<CertInfo, DerError> {
                             .filter(|n| n.is_ascii())
                             .ok_or(DerError("dNSName is not ASCII"))?;
                         dns_names.push(name.to_ascii_lowercase());
+                    } else if tag == TAG_IP_ADDR {
+                        if let Ok(octets) = <[u8; 4]>::try_from(name) {
+                            ip_addrs.push(IpAddr::V4(Ipv4Addr::from(octets)));
+                        } else if let Ok(octets) = <[u8; 16]>::try_from(name) {
+                            ip_addrs.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                        } else {
+                            return Err(DerError("iPAddress SAN must be 4 or 16 bytes"));
+                        }
                     }
                 }
             } else if oid == AUTHORITY_KEY_ID {
@@ -128,6 +149,7 @@ pub fn parse(certificate: &[u8]) -> Result<CertInfo, DerError> {
         not_before,
         not_after,
         dns_names,
+        ip_addrs,
     })
 }
 
@@ -191,6 +213,47 @@ mod tests {
             two_thirds.duration_since(info.not_before).unwrap(),
             Duration::from_secs(8400), // (9000 + 3600 backdated) * 2/3
         );
+    }
+
+    #[test]
+    fn reads_ip_sans_and_rejects_bad_ip_san_length() {
+        let issued = selfsigned::generate(
+            &["localhost", "127.0.0.1", "::1"],
+            Duration::from_secs(3600),
+            &[],
+        )
+        .unwrap();
+        let info = parse(&issued.cert_der).unwrap();
+        assert_eq!(info.dns_names, ["localhost"]);
+        assert_eq!(
+            info.ip_addrs,
+            [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            ]
+        );
+        assert!(info.covers("localhost"));
+        assert!(info.covers("127.0.0.1"));
+        assert!(info.covers("::1"));
+        assert!(info.covers("[::1]"));
+        assert!(!info.covers("127.0.0.2"));
+        assert!(!info.covers("other.test"));
+
+        // Bracketed IPv6 in selfsigned generator also encodes as an IP SAN.
+        let bracketed = selfsigned::generate(&["[::1]"], Duration::from_secs(3600), &[]).unwrap();
+        let binfo = parse(&bracketed.cert_der).unwrap();
+        assert_eq!(binfo.ip_addrs, [IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+        assert!(binfo.covers("::1") && binfo.covers("[::1]"));
+
+        // Malformed 3-byte iPAddress SAN (neither 4-byte IPv4 nor 16-byte IPv6) is rejected.
+        let bad_san = selfsigned::extension(
+            SUBJECT_ALT_NAME,
+            false,
+            &caph_codec::der::sequence(&[&caph_codec::der::implicit_primitive(7, &[127, 0, 1])]),
+        );
+        let bad_cert =
+            selfsigned::generate(&["bad-ip.test"], Duration::from_secs(3600), &[bad_san]).unwrap();
+        assert!(parse(&bad_cert.cert_der).is_err());
     }
 
     #[test]

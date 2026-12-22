@@ -267,6 +267,7 @@ mod tests {
             not_before: now - Duration::from_secs(issued_ago),
             not_after: now - Duration::from_secs(issued_ago) + Duration::from_secs(lifetime),
             dns_names: names.iter().map(|s| s.to_string()).collect(),
+            ip_addrs: Vec::new(),
         }
     }
 

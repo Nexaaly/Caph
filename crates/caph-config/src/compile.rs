@@ -62,13 +62,16 @@ pub fn compile(document: Document) -> Result<Config, ConfigError> {
                             .is_ok() =>
                     {
                         // RFC 6066 section 3: clients send no SNI for an IP
-                        // address, and certificates are chosen by SNI, so
-                        // every handshake here would fail.
-                        return Err(ConfigError::at(
-                            &token.pos,
-                            format!("HTTPS on the IP address `{host}` cannot work: clients send no server name for IP addresses"),
-                        )
-                        .with_hint("use a host name, or serve it over http://"));
+                        // address. Without a manual `tls ... fallback`
+                        // certificate, every handshake would fail.
+                        if !matches!(site.tls, Some(SiteTls::Files { fallback: true, .. })) {
+                            return Err(ConfigError::at(
+                                &token.pos,
+                                format!("HTTPS on the IP address `{host}` cannot work without `tls <cert> <key> fallback`: clients send no server name for IP addresses"),
+                            )
+                            .with_hint("add `fallback` to your `tls` directive, use a host name, or serve it over http://"));
+                        }
+                        host.clone()
                     }
                     HostPattern::Exact(host) => host.clone(),
                     HostPattern::Wildcard(suffix) => format!("*{suffix}"),

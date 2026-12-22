@@ -1207,7 +1207,7 @@ fn try_serve_h3_fast(
     else {
         return false;
     };
-    if matched.module.needs_headers() {
+    if matched.module.needs_headers() && req.has_multi_cookie {
         return false;
     }
     let mut scratch_guard = crate::module::PooledModuleScratch::take();
@@ -1216,7 +1216,10 @@ fn try_serve_h3_fast(
         method: req.method_bytes(),
         path: req.path,
         query: req.query,
-        headers: crate::module::ModuleHeaders::Empty,
+        headers: crate::module::ModuleHeaders::Fields {
+            fields: req.fields,
+            authority: req.authority,
+        },
         body: &[],
         scheme: info.scheme(),
         port: info.port,

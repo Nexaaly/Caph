@@ -67,6 +67,11 @@ pub struct FastH2Request<'a> {
     pub authority: &'a [u8],
     pub scheme: &'a [u8],
     pub accept_encoding: Option<&'a [u8]>,
+    /// Borrowed decoded HPACK field list for zero-copy inline header access.
+    pub fields: &'a FieldList,
+    /// True when the request carried more than one `cookie` field (which
+    /// RFC 9113 section 8.2.3 joins with `"; "` on the HTTP/1.1 slow path).
+    pub has_multi_cookie: bool,
 }
 
 impl<'a> FastH2Request<'a> {
@@ -466,6 +471,7 @@ pub fn validate_fast_request<'a>(
     let mut accept_encoding: Option<&'a [u8]> = None;
     let mut regular = false;
     let mut saw_cookie = false;
+    let mut has_multi_cookie = false;
     let mut saw_cl = false;
     let mut h1_headers = 1usize; // synthesized `host` header line
     let mut regular_bytes = 0usize;
@@ -546,6 +552,7 @@ pub fn validate_fast_request<'a>(
                     h1_headers += 1;
                     regular_bytes = regular_bytes.saturating_add(6 + 4 + value.len());
                 } else {
+                    has_multi_cookie = true;
                     regular_bytes = regular_bytes.saturating_add(2 + value.len());
                 }
             }
@@ -625,6 +632,8 @@ pub fn validate_fast_request<'a>(
         authority,
         scheme,
         accept_encoding,
+        fields,
+        has_multi_cookie,
     })
 }
 

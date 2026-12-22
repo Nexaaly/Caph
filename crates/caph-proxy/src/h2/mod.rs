@@ -348,7 +348,9 @@ impl<S: Stream> Driver<S> {
                     else {
                         return;
                     };
-                    if matched.module.needs_headers() || !resp.can_try_inline() {
+                    if (matched.module.needs_headers() && req.has_multi_cookie)
+                        || !resp.can_try_inline()
+                    {
                         return;
                     }
                     let mut scratch_guard = PooledModuleScratch::take();
@@ -357,7 +359,10 @@ impl<S: Stream> Driver<S> {
                         method: req.method_bytes(),
                         path: req.path,
                         query: req.query,
-                        headers: ModuleHeaders::Empty,
+                        headers: ModuleHeaders::Fields {
+                            fields: req.fields,
+                            authority: req.authority,
+                        },
                         body: &[],
                         scheme: info.scheme(),
                         port: info.port,

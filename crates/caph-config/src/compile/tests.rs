@@ -77,6 +77,13 @@ fn https_on_an_ip_address_is_refused() {
         config("http://192.0.2.1 {\n}\n").is_ok(),
         "plain HTTP is fine"
     );
+    let fb =
+        config("https://localhost:8443, https://127.0.0.1:8443 {\n  tls a.pem b.pem fallback\n}\n")
+            .expect("HTTPS on IP address works with `tls ... fallback`");
+    assert_eq!(fb.sites[0].tls_names, ["localhost", "127.0.0.1"]);
+    let https = &fb.listener(8443).unwrap().hosts;
+    assert_eq!(https.lookup("localhost"), Some(0));
+    assert_eq!(https.lookup("127.0.0.1"), Some(0));
 }
 
 #[test]

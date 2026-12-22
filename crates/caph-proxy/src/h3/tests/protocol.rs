@@ -409,6 +409,7 @@ fn overdue_timer_after_zero_packet_drive_backs_off_without_spinning() {
 
         let (wakes, waker) = counting_waker();
         let mut cx = Context::from_waker(&waker);
+        let before_poll = Instant::now();
         assert_eq!(h.reactor.poll(&mut cx), Poll::Pending);
 
         assert!(!h.reactor.tx_blocked, "socket is NOT blocked");
@@ -418,16 +419,14 @@ fn overdue_timer_after_zero_packet_drive_backs_off_without_spinning() {
             "drive must have produced 0 packets"
         );
         assert!(
-            h.conn()
-                .next_deadline()
-                .is_some_and(|d| d <= Instant::now()),
+            h.conn().next_deadline().is_some_and(|d| d <= before_poll),
             "overdue deadline must still be due"
         );
         assert!(
             h.conn()
                 .scheduled_deadline
-                .is_some_and(|d| d > Instant::now()),
-            "scheduled_deadline must be backed off into the future by BLOCKED_TIMER_RETRY"
+                .is_some_and(|d| d >= before_poll + Duration::from_millis(4)),
+            "scheduled_deadline must be backed off forward by BLOCKED_TIMER_RETRY"
         );
         assert_eq!(
             wakes.0.load(Ordering::SeqCst),

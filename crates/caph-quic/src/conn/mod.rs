@@ -185,7 +185,7 @@ pub(super) enum PmtuState {
     /// Waiting for `State::Established` and the first 1-RTT ACK confirming the path.
     Waiting,
     /// Probing `target` (up to [`PMTU_MAX_PROBES`] attempts). `probe_deadline`
-    /// gives standalone `in_flight: false` probes a reliable retry timeout
+    /// gives standalone `pmtu_probe: true` probes a reliable retry timeout
     /// independent of `ack_eliciting_in_flight` PTO accounting.
     Probing {
         target: usize,
@@ -576,10 +576,24 @@ impl Connection {
         self.max_datagram_size
     }
 
+    /// Retires any outstanding standalone PMTU probe from recovery tracking,
+    /// releasing its `bytes_in_flight` once before leaving [`PmtuState::Probing`].
+    pub(super) fn retire_pmtu_probe(&mut self) {
+        if let PmtuState::Probing {
+            in_flight_pn: Some(pn),
+            ..
+        } = self.pmtu
+        {
+            self.recovery.forget_packet(Space::Data, pn);
+        }
+    }
+
     /// Reacts to a kernel `EMSGSIZE` send failure by immediately clamping
-    /// `max_datagram_size` back to [`MIN_DATAGRAM_SIZE`] and permanently
-    /// disabling further DPLPMTUD probes on this connection.
+    /// `max_datagram_size` back to [`MIN_DATAGRAM_SIZE`], retiring any
+    /// outstanding PMTU probe so its reserved `bytes_in_flight` are freed, and
+    /// permanently disabling further DPLPMTUD probes on this connection.
     pub fn on_emsgsize(&mut self) {
+        self.retire_pmtu_probe();
         self.max_datagram_size = MIN_DATAGRAM_SIZE;
         self.recovery
             .set_max_datagram_size(MIN_DATAGRAM_SIZE as u64);
@@ -870,6 +884,7 @@ impl Connection {
                                 .set_max_datagram_size(MIN_DATAGRAM_SIZE as u64);
                             self.pmtu_blackhole_ptos = 0;
                             if self.pmtu != PmtuState::Disabled {
+                                self.retire_pmtu_probe();
                                 self.pmtu = PmtuState::Cooldown {
                                     reprobe_at: now + PMTU_BLACKHOLE_COOLDOWN,
                                 };

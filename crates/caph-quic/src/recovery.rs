@@ -507,8 +507,9 @@ impl Recovery {
         };
         let duration = (self.rtt.pto_base() + self.max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD;
         // Runs of consecutive packet numbers are packets none of which was
-        // acknowledged; an ACK (or an expired PMTU probe retired via
-        // `forget_packet`, which is conservative) breaks a run.
+        // acknowledged; an ACK, an expired PMTU probe retired via
+        // `forget_packet`, or a lost PMTU probe filtered out below breaks a
+        // run, which is conservative.
         let mut run: Option<(u64, Option<Instant>, Option<Instant>)> = None;
         for packet in lost
             .iter()

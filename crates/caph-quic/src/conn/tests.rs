@@ -1764,3 +1764,206 @@ fn pmtu_probe_reserves_cwnd_and_releases_on_timeout_without_reducing_cwnd() {
         "queued app data transmits cleanly"
     );
 }
+
+#[test]
+fn pmtu_probe_accounting_on_emsgsize_migration_ack_and_threshold_loss() {
+    fn setup_ready_to_probe(remote: SocketAddr) -> (Client, Connection, Instant) {
+        let (server_config, client_config) = configs();
+        let mut client = Client::new(client_config);
+        let mut now = Instant::now();
+        let local = cid::generate();
+        let mut server =
+            Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..32 {
+            let mut moved = false;
+            while let Some(mut d) = client.datagram() {
+                server.handle_datagram(remote, &mut d, now);
+                moved = true;
+            }
+            if server.state() == State::Established && server.pmtu != super::PmtuState::Waiting {
+                break;
+            }
+            while server.poll_transmit(now, &mut buf).is_some() {
+                client.receive(buf.clone());
+                moved = true;
+            }
+            if !moved {
+                break;
+            }
+            now += Duration::from_millis(1);
+        }
+        assert!(matches!(
+            server.pmtu,
+            super::PmtuState::Probing {
+                sent: 0,
+                in_flight_pn: None,
+                ..
+            }
+        ));
+        (client, server, now)
+    }
+
+    // 1. EMSGSIZE during an outstanding probe at the 2400 B minimum cwnd floor:
+    //    must immediately release the 1452 B probe from `bytes_in_flight` so
+    //    queued application data is never stalled, keep cwnd unchanged, and
+    //    prevent double-release.
+    {
+        let remote: SocketAddr = "127.0.0.1:50031".parse().unwrap();
+        let (mut client, mut server, now) = setup_ready_to_probe(remote);
+        client.outgoing.push((0, b"hi".to_vec(), true));
+        while let Some(mut d) = client.datagram() {
+            server.handle_datagram(remote, &mut d, now);
+        }
+        assert_eq!(server.streams().accept_bidi(), Some(0));
+        server.streams().write(0, &[0x55; 4096]);
+        server.streams().finish(0);
+
+        // Simulate persistent congestion dropping cwnd to its 2400 B floor.
+        server.recovery.cc.on_persistent_congestion();
+        let cwnd_floor = server.recovery.cc.window();
+        assert_eq!(cwnd_floor, 2 * MIN_DATAGRAM_SIZE as u64);
+        assert_eq!(server.recovery.cc.in_flight(), 0);
+
+        let mut buf = Vec::new();
+        assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+        assert_eq!(buf.len(), PMTU_TARGET_V4);
+        let super::PmtuState::Probing {
+            in_flight_pn: Some(probe_pn),
+            ..
+        } = server.pmtu
+        else {
+            panic!("expected in-flight probe");
+        };
+        assert_eq!(server.recovery.cc.in_flight(), PMTU_TARGET_V4 as u64);
+        // Only 948 B left (< 1200 B): application data cannot go out while probe is in flight.
+        assert_eq!(server.poll_transmit(now, &mut buf), None);
+
+        // Kernel rejects the probe with EMSGSIZE -> bytes_in_flight drops back to 0!
+        server.on_emsgsize();
+        assert_eq!(server.max_datagram_size(), MIN_DATAGRAM_SIZE);
+        assert_eq!(server.recovery.cc.window(), cwnd_floor);
+        assert_eq!(
+            server.recovery.cc.in_flight(),
+            0,
+            "on_emsgsize() must release outstanding PMTU probe bytes_in_flight"
+        );
+        // Double-release guard.
+        server
+            .recovery
+            .forget_packet(crate::recovery::Space::Data, probe_pn);
+        assert_eq!(server.recovery.cc.in_flight(), 0);
+
+        // Queued application data now transmits immediately at <= 1200 B!
+        assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+        assert!(buf.len() <= MIN_DATAGRAM_SIZE);
+    }
+
+    // 2. IP migration during an outstanding probe: `retire_pmtu_probe()` frees
+    //    the old probe's bytes BEFORE `reset_path()` snapshots `bytes_in_flight`.
+    {
+        let remote: SocketAddr = "127.0.0.1:50032".parse().unwrap();
+        let (mut client, mut server, now) = setup_ready_to_probe(remote);
+        assert_eq!(server.recovery.cc.in_flight(), 0);
+        let mut buf = Vec::new();
+        assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+        assert_eq!(buf.len(), PMTU_TARGET_V4);
+        let super::PmtuState::Probing {
+            in_flight_pn: Some(probe_pn),
+            ..
+        } = server.pmtu
+        else {
+            panic!("expected in-flight probe");
+        };
+        assert_eq!(server.recovery.cc.in_flight(), PMTU_TARGET_V4 as u64);
+
+        // Client migrates to a different IP address (`!port_only`).
+        let migrated_remote: SocketAddr = "127.0.0.2:50032".parse().unwrap();
+        let pn = client.next_pn[2];
+        client.next_pn[2] += 1;
+        let mut pkt = Vec::new();
+        let pn_at = packet::write_short_header(&mut pkt, &client.dcid, false, false, pn, 2);
+        let header_end = pkt.len();
+        frame::write_ping(&mut pkt);
+        pkt.resize(header_end + 32, 0);
+        client
+            .one_rtt
+            .as_mut()
+            .unwrap()
+            .seal(&mut pkt, 0, pn_at, header_end, pn);
+        server.handle_datagram(migrated_remote, &mut pkt, now);
+
+        assert_eq!(server.pmtu, super::PmtuState::Waiting);
+        assert_eq!(
+            server.recovery.cc.in_flight(),
+            0,
+            "IP migration must retire outstanding probe bytes before reset_path"
+        );
+        // Double-release guard.
+        server
+            .recovery
+            .forget_packet(crate::recovery::Space::Data, probe_pn);
+        assert_eq!(server.recovery.cc.in_flight(), 0);
+    }
+
+    // 3. Probe ACK releases exact `bytes_in_flight` back to 0.
+    {
+        let remote: SocketAddr = "127.0.0.1:50033".parse().unwrap();
+        let (mut client, mut server, mut now) = setup_ready_to_probe(remote);
+        assert_eq!(server.recovery.cc.in_flight(), 0);
+        let mut buf = Vec::new();
+        assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+        assert_eq!(buf.len(), PMTU_TARGET_V4);
+        assert_eq!(server.recovery.cc.in_flight(), PMTU_TARGET_V4 as u64);
+
+        client.receive(buf.clone());
+        now += Duration::from_millis(1);
+        while let Some(mut d) = client.datagram() {
+            server.handle_datagram(remote, &mut d, now);
+        }
+        assert_eq!(server.max_datagram_size(), PMTU_TARGET_V4);
+        assert_eq!(
+            server.recovery.cc.in_flight(),
+            0,
+            "acked PMTU probe must release exact bytes_in_flight"
+        );
+    }
+
+    // 4. Probe packet-threshold loss releases exact `bytes_in_flight` without
+    //    reducing `cwnd`.
+    {
+        let remote: SocketAddr = "127.0.0.1:50034".parse().unwrap();
+        let (mut client, mut server, mut now) = setup_ready_to_probe(remote);
+        let cwnd_before = server.recovery.cc.window();
+        let mut buf = Vec::new();
+        // Drop probe #1.
+        assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+        assert_eq!(buf.len(), PMTU_TARGET_V4);
+        assert_eq!(server.recovery.cc.in_flight(), PMTU_TARGET_V4 as u64);
+
+        client.outgoing.push((0, b"a".to_vec(), false));
+        while let Some(mut d) = client.datagram() {
+            server.handle_datagram(remote, &mut d, now);
+        }
+        assert_eq!(server.streams().accept_bidi(), Some(0));
+        for _ in 0..4 {
+            server.streams().write(0, b"x");
+            now += Duration::from_millis(1);
+            assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+            client.receive(buf.clone());
+        }
+        now += Duration::from_millis(1);
+        while let Some(mut d) = client.datagram() {
+            server.handle_datagram(remote, &mut d, now);
+        }
+        assert_eq!(
+            server.recovery.cc.in_flight(),
+            0,
+            "packet-threshold lost PMTU probe must release exact bytes_in_flight"
+        );
+        assert!(
+            server.recovery.cc.window() >= cwnd_before,
+            "packet-threshold lost PMTU probe must not reduce cwnd"
+        );
+    }
+}

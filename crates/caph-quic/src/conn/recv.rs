@@ -232,6 +232,9 @@ impl Connection {
                 .max_datagram_size
                 .max(MIN_DATAGRAM_SIZE)
                 .min(peer_max);
+            // Retire any outstanding PMTU probe before resetting path state so
+            // its bytes are not stranded in the new path's `bytes_in_flight`.
+            self.retire_pmtu_probe();
             self.recovery.reset_path(self.max_datagram_size as u64);
             if self.pmtu != PmtuState::Disabled {
                 self.pmtu = PmtuState::Waiting;

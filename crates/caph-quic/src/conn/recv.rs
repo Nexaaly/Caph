@@ -32,6 +32,9 @@ impl Connection {
             }
             _ => {}
         }
+        if self.expire_handshake_if_due(now) {
+            return;
+        }
         let datagram_len = datagram.len() as u64;
         if remote == self.remote
             && let Some((received, _)) = &mut self.amplification
@@ -187,7 +190,7 @@ impl Connection {
         if !self.spaces[space.index()].discarded {
             self.spaces[space.index()].on_received(pn, ack_eliciting, now, MAX_ACK_DELAY);
         }
-        self.idle_deadline = now + self.idle_period();
+        self.reset_idle_deadline(now);
         self.idle_restart_on_send = true;
         if remote != self.remote && !probing && is_largest {
             self.migrate(remote, datagram_len);
@@ -575,7 +578,7 @@ impl Connection {
         while (self.issued.len() as u64) < limit.min(MAX_ISSUED_CIDS) {
             self.issue_cid();
         }
-        self.idle_deadline = now + self.idle_period();
+        self.reset_idle_deadline(now);
     }
 
     fn issue_cid(&mut self) {

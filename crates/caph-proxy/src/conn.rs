@@ -2,7 +2,11 @@
 //! with the idle and header timeouts (the slowloris defense), and the
 //! [`Downstream`] implementation handlers use to answer it.
 
-use std::time::{Duration, Instant};
+use std::{
+    os::fd::{AsRawFd, RawFd},
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 use caph_config::ServerTimeouts;
 use caph_http::{
@@ -15,27 +19,52 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::{
     downstream::{
         BodyFailure, BodyLength, BodySink, BodySource, ConnInfo, Downstream, Fields, H1Framing,
-        Next, Protocol, ResponseStart, h1_data, h1_end, h1_fill, h1_try_next,
+        Next, Protocol, ResponseStart, h1_fill, h1_try_next,
     },
     headers::Lines,
+    slow::{
+        RateWatch, flush_watched_with_sleep, is_slow_write_error,
+        write_all_vectored_watched_with_sleep, write_all_watched_with_sleep,
+    },
 };
 
 /// Anything a connection can run over: plain TCP or TLS.
 pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
+    /// Whether `poll_flush` can buffer bytes that need flushing on the wire.
+    /// `TcpStream::poll_flush` is a no-op in Tokio, so plain TCP skips the
+    /// watched flush wrapper completely.
+    const NEEDS_FLUSH: bool = true;
+
     /// The plain TCP socket underneath, when bytes written to the stream go
     /// to it unchanged (so they may be spliced there); `None` for TLS.
     fn as_tcp(&self) -> Option<&tokio::net::TcpStream> {
         None
     }
-}
 
-impl Stream for tokio::net::TcpStream {
-    fn as_tcp(&self) -> Option<&tokio::net::TcpStream> {
-        Some(self)
+    /// Underlying TCP file descriptor (for both plain TCP and TLS-over-TCP)
+    /// so confirmed slow-attack aborts can apply `SO_LINGER(1, 0)` RST.
+    fn raw_fd(&self) -> Option<RawFd> {
+        None
     }
 }
 
-impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnection> {}
+impl Stream for tokio::net::TcpStream {
+    const NEEDS_FLUSH: bool = false;
+
+    fn as_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        Some(self)
+    }
+
+    fn raw_fd(&self) -> Option<RawFd> {
+        Some(self.as_raw_fd())
+    }
+}
+
+impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnection> {
+    fn raw_fd(&self) -> Option<RawFd> {
+        Some(self.get_ref().as_raw_fd())
+    }
+}
 
 /// Request bodies we answer without reading are drained up to this size so
 /// the connection can be reused; larger ones close the connection instead.
@@ -73,6 +102,17 @@ pub struct Client<S> {
     framing_out: H1Framing,
     /// `out` holds a response head not yet written.
     head_pending: bool,
+    /// Sustained client write rate watch (Slow Read defense; zero overhead
+    /// on fast `Poll::Ready` writes).
+    write_watch: RateWatch,
+    /// Cap passed to `RateWatch::next_wait` on write backpressure.
+    write_idle: Duration,
+    /// Lazily allocated stall timer reused across backpressure cycles on this
+    /// connection so keep-alive responses do not reallocate per `EAGAIN`.
+    stall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Set ONLY on confirmed slow-attack aborts so connection teardown applies
+    /// `SO_LINGER(1, 0)` RST and skips graceful `SHUTDOWN_TIMEOUT`.
+    aborted_slow: bool,
 }
 
 pub enum HeadRead {
@@ -159,6 +199,40 @@ impl<S: Stream> Client<S> {
             continue_sent: false,
             framing_out: H1Framing::None,
             head_pending: false,
+            write_watch: RateWatch::disabled(),
+            write_idle: Duration::from_secs(60),
+            stall_sleep: None,
+            aborted_slow: false,
+        }
+    }
+
+    /// Arms a fresh per-response sustained write rate watch from `timeouts`.
+    pub(crate) fn configure_write_watch(&mut self, timeouts: &ServerTimeouts) {
+        self.write_watch = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
+        self.write_idle = timeouts.body_idle;
+    }
+
+    pub(crate) fn was_aborted_slow(&self) -> bool {
+        self.aborted_slow
+    }
+
+    pub(crate) fn mark_aborted_slow(&mut self) {
+        self.aborted_slow = true;
+    }
+
+    #[inline]
+    fn check_slow(&mut self, res: std::io::Result<()>) -> std::io::Result<()> {
+        if let Err(ref e) = res {
+            self.mark_slow_if(e);
+        }
+        res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_slow_if(&mut self, e: &std::io::Error) {
+        if is_slow_write_error(e) {
+            self.aborted_slow = true;
         }
     }
 
@@ -324,7 +398,15 @@ impl<S: Stream> Client<S> {
     async fn write_pending_head(&mut self) -> std::io::Result<()> {
         if self.head_pending {
             self.head_pending = false;
-            write_all(&mut self.stream, &self.out).await?;
+            let res = write_all_watched_with_sleep(
+                &mut self.stream,
+                &self.out,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            self.check_slow(res)?;
         }
         Ok(())
     }
@@ -405,11 +487,68 @@ impl<S: Stream> BodySink for Client<S> {
                 H1Framing::Length | H1Framing::Close => self.out.extend_from_slice(bytes),
                 _ => {}
             }
-            write_all(&mut self.stream, &self.out).await?;
-            return caph_http::io::flush(&mut self.stream).await;
+            let res = write_all_watched_with_sleep(
+                &mut self.stream,
+                &self.out,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            self.check_slow(res)?;
+            if S::NEEDS_FLUSH {
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                return self.check_slow(res);
+            }
+            return Ok(());
         }
         self.write_pending_head().await?;
-        h1_data(&mut self.stream, self.framing_out, bytes).await
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let res = match self.framing_out {
+            H1Framing::Chunked => {
+                let mut size = [0u8; 18];
+                let line = write::chunk_size_line(bytes.len(), &mut size);
+                write_all_vectored_watched_with_sleep(
+                    &mut self.stream,
+                    &[line, bytes, write::CRLF],
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await
+            }
+            H1Framing::None => return Ok(()),
+            H1Framing::Length | H1Framing::Close => {
+                write_all_watched_with_sleep(
+                    &mut self.stream,
+                    bytes,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await
+            }
+        };
+        self.check_slow(res)?;
+        if S::NEEDS_FLUSH {
+            let res = flush_watched_with_sleep(
+                &mut self.stream,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            return self.check_slow(res);
+        }
+        Ok(())
     }
 
     async fn end(&mut self, trailers: &[u8]) -> std::io::Result<()> {
@@ -420,7 +559,28 @@ impl<S: Stream> BodySink for Client<S> {
             self.framing_out = H1Framing::None;
         }
         self.write_pending_head().await?;
-        h1_end(&mut self.stream, self.framing_out, trailers).await
+        if self.framing_out == H1Framing::Chunked {
+            let res = write_all_vectored_watched_with_sleep(
+                &mut self.stream,
+                &[write::LAST_CHUNK, trailers, write::CRLF],
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            self.check_slow(res)?;
+        }
+        if S::NEEDS_FLUSH {
+            let res = flush_watched_with_sleep(
+                &mut self.stream,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            return self.check_slow(res);
+        }
+        Ok(())
     }
 }
 
@@ -452,10 +612,27 @@ impl<S: Stream> Downstream for Client<S> {
             && !self.continue_sent
         {
             self.continue_sent = true;
-            write_all(&mut self.stream, b"HTTP/1.1 100 Continue\r\n\r\n").await?;
-            // RFC 9110 section 10.1.1: flush 100 Continue before waiting for
-            // the client's body so buffered streams (TLS) send it on the wire.
-            caph_http::io::flush(&mut self.stream).await?;
+            let res = write_all_watched_with_sleep(
+                &mut self.stream,
+                b"HTTP/1.1 100 Continue\r\n\r\n",
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            self.check_slow(res)?;
+            if S::NEEDS_FLUSH {
+                // RFC 9110 section 10.1.1: flush 100 Continue before waiting for
+                // the client's body so buffered streams (TLS) send it on the wire.
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                self.check_slow(res)?;
+            }
         }
         Ok(())
     }
@@ -472,10 +649,28 @@ impl<S: Stream> Downstream for Client<S> {
         write::status_line(&mut out, status, b"");
         fields(&mut Lines(&mut out));
         write::end_head(&mut out);
-        write_all(&mut self.stream, &out).await?;
-        // RFC 8297 / 9110 section 15.2: interim responses must flush to the
-        // client before the proxy waits for the final upstream response head.
-        caph_http::io::flush(&mut self.stream).await
+        let res = write_all_watched_with_sleep(
+            &mut self.stream,
+            &out,
+            &mut self.write_watch,
+            self.write_idle,
+            &mut self.stall_sleep,
+        )
+        .await;
+        self.check_slow(res)?;
+        if S::NEEDS_FLUSH {
+            // RFC 8297 / 9110 section 15.2: interim responses must flush to the
+            // client before the proxy waits for the final upstream response head.
+            let res = flush_watched_with_sleep(
+                &mut self.stream,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            return self.check_slow(res);
+        }
+        Ok(())
     }
 
     async fn start(
@@ -517,13 +712,26 @@ impl<S: Stream> Downstream for Client<S> {
         self.head_pending = true;
         if response.flush {
             self.write_pending_head().await?;
-            caph_http::io::flush(&mut self.stream).await?;
+            if S::NEEDS_FLUSH {
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                self.check_slow(res)?;
+            }
         }
         Ok(())
     }
 
     fn can_splice(&self) -> bool {
         self.framing_out == H1Framing::Length && self.stream.as_tcp().is_some()
+    }
+
+    fn mark_aborted_slow(&mut self) {
+        self.aborted_slow = true;
     }
 
     async fn splice_target(&mut self) -> std::io::Result<Option<&tokio::net::TcpStream>> {
@@ -570,6 +778,7 @@ impl<S: Stream> Downstream for Client<S> {
         self.buf.release();
         self.body_chunk = None;
         self.out = Vec::new();
+        self.stall_sleep = None;
         if !early_client.is_empty() {
             timed(
                 tokio::time::timeout(idle, async {
@@ -612,6 +821,87 @@ pub fn host_without_port(authority: &[u8]) -> std::borrow::Cow<'_, str> {
             let (start, end) = host(&text);
             Cow::Owned(text[start..end].to_ascii_lowercase())
         }
+    }
+}
+
+/// Splits `authority` (`host[:port]` or `[ipv6][:port]`) into host slice and
+/// optional explicit port slice (without the leading `:`), or `None` if
+/// syntactically malformed.
+fn split_authority(authority: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    if authority.is_empty() || authority.len() > 255 {
+        return None;
+    }
+    if authority[0] == b'[' {
+        let close = authority.iter().position(|&b| b == b']')?;
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        let port = match rest {
+            [] => None,
+            [b':', digits @ ..] => Some(digits),
+            _ => return None,
+        };
+        return Some((host, port));
+    }
+    match authority.iter().position(|&b| b == b':') {
+        Some(colon) => Some((&authority[..colon], Some(&authority[colon + 1..]))),
+        None => Some((authority, None)),
+    }
+}
+
+fn parse_strict_port(digits: &[u8]) -> Option<u16> {
+    if digits.is_empty() || digits.len() > 5 || digits[0] == b'0' {
+        return None;
+    }
+    let mut port = 0u32;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        port = port * 10 + u32::from(b - b'0');
+    }
+    u16::try_from(port).ok().filter(|&p| p > 0)
+}
+
+/// Strict `Host` / authority syntax check (RFC 9110 section 7.2, RFC 3986
+/// section 3.2): delegates to the single-pass `caph_http::h1::head::valid_host`.
+#[inline]
+pub(crate) fn valid_authority(authority: &[u8]) -> bool {
+    caph_http::h1::head::valid_host(authority)
+}
+
+/// Explicit valid port on `authority`, if one was sent.
+pub(crate) fn authority_port(authority: &[u8]) -> Option<u16> {
+    let (_, port) = split_authority(authority)?;
+    parse_strict_port(port?)
+}
+
+/// RFC 3986 section 6.2.3 / RFC 9112 section 3.2.2 scheme-normalized authority
+/// equality (case-insensitive, optional single trailing dot, implicit default
+/// port `:80`/`:443`), zero allocations.
+pub(crate) fn same_authority(a: &[u8], b: &[u8], scheme: &str) -> bool {
+    fn norm_host(h: &[u8]) -> &[u8] {
+        h.strip_suffix(b".").unwrap_or(h)
+    }
+    let (Some((ha, pa)), Some((hb, pb))) = (split_authority(a), split_authority(b)) else {
+        return false;
+    };
+    if !norm_host(ha).eq_ignore_ascii_case(norm_host(hb)) {
+        return false;
+    }
+    let default_port = match scheme {
+        "http" => Some(80u16),
+        "https" => Some(443u16),
+        _ => None,
+    };
+    let resolve = |p: Option<&[u8]>| -> Option<Option<u16>> {
+        match p {
+            Some(digits) => Some(Some(parse_strict_port(digits)?)),
+            None => Some(default_port),
+        }
+    };
+    match (resolve(pa), resolve(pb)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
     }
 }
 
@@ -1068,6 +1358,7 @@ mod tests {
                 idle: Duration::MAX,
                 body_idle: Duration::MAX,
                 grace: Duration::MAX,
+                min_body_rate: None,
             };
             assert!(matches!(
                 client.read_head(&huge, &Limits::default()).await,

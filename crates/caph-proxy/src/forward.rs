@@ -34,12 +34,13 @@ use crate::{
     local::{self, Local},
     pump::{PumpError, Side, pump, splice_body},
     runtime::ProxyRuntime,
+    slow::RateWatch,
     splice, websocket,
 };
 use caph_config::{Balance, Encode, HeaderOp, ProxySpec, RequestVars, Transport};
 use caph_http::{
     buf::{RecvBuf, Scratch},
-    h1::{Decoder, Framing, HeadError},
+    h1::{Decoder, Framing, HeadError, head::parse_decimal},
     io::{Either, race},
 };
 
@@ -61,6 +62,8 @@ pub struct Request<'a> {
     pub site_rules: &'a [HeaderOp],
     pub trusted: bool,
     pub body_idle: Duration,
+    /// Global minimum sustained client body rate (`None` disables rate checks).
+    pub min_body_rate: Option<u64>,
     /// The client allows keep-alive and we are not shutting down.
     pub keep_alive: bool,
     /// The site's `encode` settings.
@@ -168,7 +171,22 @@ pub(crate) async fn exchange<D: Downstream>(
     let mut request_complete = true;
     let mut stale_retry = true;
     loop {
-        match send_request(d, &mut stream, &head, framing, request.body_idle).await {
+        let mut interims = 0u8;
+        let upload_rate = RateWatch::for_body_idle(request.min_body_rate, request.body_idle);
+        match send_request(
+            d,
+            &mut stream,
+            &mut up_buf,
+            &mut response,
+            &mut interims,
+            &head,
+            framing,
+            spec,
+            request,
+            upload_rate,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(SendFailure::HeadNotSent) if reused && stale_retry => {
                 // Plain socket failed on byte 0: nothing left the process.
@@ -226,7 +244,17 @@ pub(crate) async fn exchange<D: Downstream>(
                 });
             }
         }
-        match read_final_head(d, &mut stream, &mut up_buf, &mut response, spec, request).await {
+        match read_final_head(
+            d,
+            &mut stream,
+            &mut up_buf,
+            &mut response,
+            &mut interims,
+            spec,
+            request,
+        )
+        .await
+        {
             Ok(()) => {
                 if matches!(spec.balance, Balance::P2cEwma) {
                     upstream.latency.observe(sent.elapsed());
@@ -319,11 +347,13 @@ pub(crate) async fn exchange<D: Downstream>(
         match hooks.head(response.status(), response.headers()) {
             AtHead::Relay => {}
             AtHead::Serve(served) => {
-                // A 304 has no body to skip, so its connection is reusable.
+                // A 304 has no body to skip, so its connection is reusable if
+                // no unexpected upstream bytes are already queued on the wire.
                 if upstream_framing == Framing::None
                     && response.keep_alive()
                     && request_complete
                     && up_buf.is_empty()
+                    && stream.idle_and_open()
                 {
                     let keep =
                         keep_duration(spec.timeouts.keepalive, response.keep_alive_timeout());
@@ -372,13 +402,25 @@ pub(crate) async fn exchange<D: Downstream>(
     let keep_client =
         request.keep_alive && request_complete && (length != BodyLength::Unknown || d.can_stream());
 
+    // RFC 9110 section 8.6: 1xx and 204 MUST NOT emit Content-Length.
+    // RFC 9113 section 8.1.1 / RFC 9114 section 4.1.2: collapse comma-separated
+    // identical Content-Length lists (e.g. `5, 5`) into one canonical decimal.
+    let mut cl_buf = [0u8; 20];
+    let bodiless_length = if upstream_framing == Framing::None
+        && response.status() != 204
+        && !(100..200).contains(&response.status())
+    {
+        response
+            .header(b"content-length")
+            .and_then(|raw| canonical_content_length(raw, &mut cl_buf))
+    } else {
+        None
+    };
     let start = ResponseStart {
         status: response.status(),
         reason: response.reason(),
         length,
-        bodiless_length: (upstream_framing == Framing::None)
-            .then(|| response.header(b"content-length"))
-            .flatten(),
+        bodiless_length,
         keep_alive: keep_client,
         upgrade: None,
         // The head goes out at once only when no body bytes came with it: a
@@ -432,7 +474,16 @@ pub(crate) async fn exchange<D: Downstream>(
                 && d.can_splice() =>
         {
             let upstream_socket = stream.as_tcp().expect("checked above");
-            let pumped = splice_body(d, upstream_socket, &mut up_buf, n, spec.timeouts.idle).await;
+            let write_watch = RateWatch::for_body_idle(request.min_body_rate, request.body_idle);
+            let pumped = splice_body(
+                d,
+                upstream_socket,
+                &mut up_buf,
+                n,
+                spec.timeouts.idle,
+                write_watch,
+            )
+            .await;
             let done = pumped.is_ok();
             (pumped, done, true)
         }
@@ -482,7 +533,8 @@ pub(crate) async fn exchange<D: Downstream>(
         && response_keep_alive
         && upstream_framing != Framing::UntilClose
         && decoder_done
-        && up_buf.is_empty();
+        && up_buf.is_empty()
+        && stream.idle_and_open();
     if reusable {
         upstream.checkin(
             stream,
@@ -495,6 +547,38 @@ pub(crate) async fn exchange<D: Downstream>(
         keep_alive: keep_client && body_ok,
         upstream: label,
     })
+}
+
+/// Parses a single `Content-Length` value or collapses an identical
+/// comma-separated list (`5, 5`) into a canonical ASCII decimal integer inside
+/// `buf` (RFC 9110 section 8.6, RFC 9113 section 8.1.1, RFC 9114 section 4.1.2).
+pub(crate) fn canonical_content_length<'b>(raw: &[u8], buf: &'b mut [u8; 20]) -> Option<&'b [u8]> {
+    let mut parsed: Option<u64> = None;
+    for part in raw.split(|&b| b == b',') {
+        let mut s = part;
+        while let [b' ' | b'\t', rest @ ..] = s {
+            s = rest;
+        }
+        while let [rest @ .., b' ' | b'\t'] = s {
+            s = rest;
+        }
+        let n = parse_decimal(s)?;
+        match parsed {
+            None => parsed = Some(n),
+            Some(prev) if prev == n => {}
+            Some(_) => return None,
+        }
+    }
+    let mut n = parsed?;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return Some(&buf[i..]);
+        }
+    }
 }
 
 /// A response we generate: status and RFC 9209 Proxy-Status error.
@@ -782,6 +866,7 @@ mod tests {
                 site_rules: &[],
                 trusted: false,
                 body_idle: Duration::from_secs(5),
+                min_body_rate: None,
                 keep_alive: true,
                 encode: None,
                 cache: None,
@@ -975,6 +1060,7 @@ mod tests {
                     site_rules: &[],
                     trusted: false,
                     body_idle: Duration::from_millis(80),
+                    min_body_rate: None,
                     keep_alive: true,
                     encode: None,
                     cache: None,
@@ -1020,6 +1106,7 @@ mod tests {
                     site_rules: &[],
                     trusted: false,
                     body_idle: Duration::from_secs(5),
+                    min_body_rate: None,
                     keep_alive: true,
                     encode: None,
                     cache: None,

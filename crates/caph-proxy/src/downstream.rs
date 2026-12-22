@@ -42,6 +42,9 @@ pub struct ConnInfo {
     pub remote: String,
     /// The configured port of the listener that accepted the connection.
     pub port: u16,
+    /// The OS socket local port that accepted the connection (equals `port`
+    /// in production; may differ when tests bind an ephemeral port).
+    pub local_port: u16,
     pub tls: bool,
     /// The TLS SNI name, for the certificate check in routing.
     pub sni: Option<String>,
@@ -80,10 +83,16 @@ impl ConnInfo {
             peer: ip,
             remote: ip_text(ip),
             port,
+            local_port: port,
             tls,
             sni,
             alt_svc: None,
         }
+    }
+
+    pub fn with_local_port(mut self, local_port: u16) -> ConnInfo {
+        self.local_port = local_port;
+        self
     }
 
     pub fn scheme(&self) -> &'static str {
@@ -294,6 +303,11 @@ pub trait Downstream: BodySource + BodySink {
     fn can_splice(&self) -> bool {
         false
     }
+
+    /// Marks this connection as aborted due to a confirmed slow-read or
+    /// slow-write attack so TCP teardown uses `SO_LINGER(1, 0)` RST instead of
+    /// leaving a `FIN-WAIT-1` orphan.
+    fn mark_aborted_slow(&mut self) {}
 
     /// The client's plain TCP socket, once everything before the body is on
     /// the wire, when the body may be spliced into it (`crate::splice`):

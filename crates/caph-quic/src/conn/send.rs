@@ -64,7 +64,12 @@ impl Connection {
                 self.write_close(buf, limit);
                 return self.finish_datagram(buf);
             }
-            State::Handshake | State::Established => {}
+            State::Handshake => {
+                if self.expire_handshake_if_due(now) {
+                    return None;
+                }
+            }
+            State::Established => {}
         }
         if let Some(keys) = &mut self.one_rtt {
             // RFC 9001 section 6.6: enforce AEAD key-usage limit before any 1-RTT send.
@@ -428,7 +433,7 @@ impl Connection {
             (buf.len() - l.start) as u64,
         );
         if p.eliciting && self.idle_restart_on_send {
-            self.idle_deadline = now + self.idle_period();
+            self.reset_idle_deadline(now);
             self.idle_restart_on_send = false;
         }
         self.recovery.on_packet_sent(

@@ -25,7 +25,9 @@ pub fn automatic(command: &Command) {
     if let Ok(installed) = install()
         && installed.changed
     {
-        eprintln!("Caph: Bash completion installed; open a new terminal to use Tab.");
+        crate::commands::stderr_line(format_args!(
+            "Caph: Bash completion installed; open a new terminal to use Tab."
+        ));
     }
 }
 

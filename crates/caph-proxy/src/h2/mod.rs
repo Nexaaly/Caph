@@ -37,6 +37,7 @@ use crate::{
     mux::{Command, MuxStream, Shared},
     runtime::Shared as Server,
     server::{ConnGuard, log_access, serve_request},
+    slow::RateWatch,
 };
 
 /// Our stream IDs are HTTP/2's 31-bit ones, widened for the shared type.
@@ -51,6 +52,9 @@ fn code(error: ErrorCode) -> u64 {
 /// How long a graceful shutdown waits for the client to acknowledge the
 /// first GOAWAY before naming the last stream anyway.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// Maximum time a slow-aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
+/// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
+const ABORT_FLUSH: Duration = Duration::from_millis(100);
 
 /// Serves HTTP/2 on an accepted connection (ALPN `h2`) until it closes.
 pub(crate) async fn serve<S: Stream>(
@@ -60,7 +64,10 @@ pub(crate) async fn serve<S: Stream>(
     conn_guard: ConnGuard,
 ) {
     let (commands_tx, commands) = mpsc::unbounded_channel();
-    let idle = server.current().config.global.timeouts.idle;
+    let timeouts = server.current().config.global.timeouts;
+    let idle = timeouts.idle;
+    let read_header = timeouts.read_header;
+    let write_watch = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
     let shutdown_signal = {
         let mut signal = server.shutdown_signal();
         Box::pin(async move {
@@ -85,8 +92,18 @@ pub(crate) async fn serve<S: Stream>(
         commands_tx,
         streams: HashMap::new(),
         idle,
+        read_header,
+        preface_deadline: Instant::now().checked_add(read_header),
+        partial_frame_started: None,
+        header_timer: None,
+        header_deadline: None,
         idle_timer: Box::pin(tokio::time::sleep(idle)),
+        write_watch,
+        write_stall_at: None,
         write_timer: None,
+        abort_timer: None,
+        aborted_slow: false,
+        force_linger_abort: false,
         eof_timer: None,
         closing: false,
         shutdown_signal,
@@ -119,7 +136,25 @@ pub(crate) async fn serve<S: Stream>(
         shared.reset(code(ErrorCode::Cancel));
     }
     driver.streams.clear();
-    let _ = tokio::time::timeout(Duration::from_secs(5), shutdown(&mut driver.io)).await;
+    if driver.force_linger_abort {
+        if let Some(fd) = driver.io.raw_fd() {
+            let _ = caph_sys::set_linger_abort(fd);
+        }
+    } else {
+        let shutdown_limit = if driver.aborted_slow {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
+        if tokio::time::timeout(shutdown_limit, shutdown(&mut driver.io))
+            .await
+            .is_err()
+            && driver.aborted_slow
+            && let Some(fd) = driver.io.raw_fd()
+        {
+            let _ = caph_sys::set_linger_abort(fd);
+        }
+    }
     // `Drop` resets streams on panic and drops `_conn_guard` to decrement `server.connections`.
 }
 
@@ -134,9 +169,27 @@ struct Driver<S> {
     commands_tx: UnboundedSender<Command>,
     streams: HashMap<u32, Arc<Shared>>,
     idle: Duration,
+    read_header: Duration,
+    /// Hard deadline for the HTTP/2 client preface + initial `SETTINGS` frame
+    /// (RFC 9113 section 3.4); never reset on partial bytes.
+    preface_deadline: Option<Instant>,
+    /// Start time of an incomplete buffered HTTP/2 frame in `self.input`;
+    /// cleared once the buffer drains to a frame boundary.
+    partial_frame_started: Option<Instant>,
+    /// Bounds preface, partial-frame, and `CONTINUATION` completion by `read_header`.
+    header_timer: Option<Pin<Box<Sleep>>>,
+    header_deadline: Option<Instant>,
     idle_timer: Pin<Box<Sleep>>,
+    /// Sustained throughput meter for socket/flow-control write stalls.
+    write_watch: RateWatch,
+    /// When the current write or flow-control stall began.
+    write_stall_at: Option<Instant>,
     /// Bounds how long pending output may stall on an unreadable peer.
     write_timer: Option<Pin<Box<Sleep>>>,
+    /// Short bounded flush window for `GOAWAY(ENHANCE_YOUR_CALM)` after a slow abort.
+    abort_timer: Option<Pin<Box<Sleep>>>,
+    aborted_slow: bool,
+    force_linger_abort: bool,
     /// Bounds how long active streams and queued output may drain after clean peer EOF.
     eof_timer: Option<Pin<Box<Sleep>>>,
     /// True once `shutdown_now` was sent (idle timeout or shutdown grace).
@@ -155,10 +208,51 @@ impl<S> Drop for Driver<S> {
 }
 
 impl<S: Stream> Driver<S> {
+    fn abort_slow_connection(&mut self, already_failed: bool) {
+        self.aborted_slow = true;
+        self.write_stall_at = None;
+        self.write_timer = None;
+        self.header_timer = None;
+        self.header_deadline = None;
+        if !already_failed {
+            self.conn.fail_connection(ErrorCode::EnhanceYourCalm);
+        }
+        self.abort_timer = Some(Box::pin(tokio::time::sleep(ABORT_FLUSH)));
+    }
+
+    fn next_header_deadline(&self) -> Option<Instant> {
+        if self.aborted_slow || self.conn.is_finished() || self.eof {
+            return None;
+        }
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |d: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        };
+        if self.conn.is_awaiting_preface()
+            && let Some(d) = self.preface_deadline
+        {
+            consider(d);
+        }
+        if let Some(d) = self.conn.next_header_deadline(self.read_header) {
+            consider(d);
+        }
+        if self.conn.wants_read()
+            && !self.input.is_empty()
+            && let Some(started) = self.partial_frame_started
+            && let Some(d) = started.checked_add(self.read_header)
+        {
+            consider(d);
+        }
+        earliest
+    }
+
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             let mut progress = false;
-            let mut drained_any = false;
+            let mut drained_bytes = 0usize;
 
             while let Poll::Ready(Some(command)) = self.commands.poll_recv(cx) {
                 self.apply(command);
@@ -166,8 +260,8 @@ impl<S: Stream> Driver<S> {
             }
             self.conn.flush();
             while let Some(event) = self.conn.poll_event() {
-                if matches!(event, Event::Drained { bytes, .. } if bytes > 0) {
-                    drained_any = true;
+                if let Event::Drained { bytes, .. } = event {
+                    drained_bytes += bytes;
                 }
                 self.dispatch(event);
                 progress = true;
@@ -175,13 +269,18 @@ impl<S: Stream> Driver<S> {
 
             // Write everything we can; a peer that stopped reading makes us
             // stop reading too (`wants_read`).
-            let mut wrote = false;
+            let mut wrote_bytes = 0usize;
             while !self.conn.output_slice().is_empty() {
                 match Pin::new(&mut self.io).poll_write(cx, self.conn.output_slice()) {
-                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
+                        if self.aborted_slow {
+                            self.force_linger_abort = true;
+                        }
+                        return Poll::Ready(());
+                    }
                     Poll::Ready(Ok(n)) => {
                         self.conn.advance_output(n);
-                        wrote = true;
+                        wrote_bytes += n;
                     }
                     Poll::Pending => break,
                 }
@@ -190,7 +289,12 @@ impl<S: Stream> Driver<S> {
             let mut flush_pending = false;
             if out_empty {
                 match Pin::new(&mut self.io).poll_flush(cx) {
-                    Poll::Ready(Err(_)) => return Poll::Ready(()),
+                    Poll::Ready(Err(_)) => {
+                        if self.aborted_slow {
+                            self.force_linger_abort = true;
+                        }
+                        return Poll::Ready(());
+                    }
                     Poll::Ready(Ok(())) => {
                         if self.conn.is_finished() {
                             return Poll::Ready(());
@@ -199,33 +303,88 @@ impl<S: Stream> Driver<S> {
                     Poll::Pending => flush_pending = true,
                 }
             }
-            let pending_flow = self.conn.has_pending_output();
-            if drained_any || (wrote && !pending_flow) {
-                // Reset the stall timer on real wire or flow-control progress,
-                // not when small control frames (such as PING ACKs) flush
-                // while stream output remains blocked at window 0.
-                self.write_timer = None;
-            }
-            if wrote {
+            if wrote_bytes > 0 {
                 progress = true;
             }
-            // RFC 9113 section 6.9: bound stalls caused by peer flow control
-            // (zero window) just like socket backpressure, so a client that
-            // stops sending WINDOW_UPDATE cannot pin the connection forever.
-            if !out_empty || flush_pending || pending_flow {
-                let limit = if self.closing {
-                    self.idle.min(SHUTDOWN_GRACE)
-                } else {
-                    self.idle
-                };
-                let timer = self
-                    .write_timer
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
-                if timer.as_mut().poll(cx).is_ready() {
+            if self.aborted_slow {
+                if let Some(timer) = self.abort_timer.as_mut()
+                    && timer.as_mut().poll(cx).is_ready()
+                {
+                    self.force_linger_abort = true;
                     return Poll::Ready(());
                 }
             } else {
-                self.write_timer = None;
+                let pending_flow = self.conn.has_pending_output();
+                let stalled = !out_empty || flush_pending || pending_flow;
+                // Credit real stream flow-control drains when flow-controlled so
+                // PING ACKs cannot reset or top up the slow-read meter; when
+                // socket-backpressured, credit bytes written to the transport.
+                let progress_bytes = if pending_flow {
+                    drained_bytes
+                } else {
+                    wrote_bytes
+                };
+                if !stalled {
+                    if let Some(started) = self.write_stall_at.take()
+                        && !self.write_watch.charge(started.elapsed())
+                    {
+                        self.abort_slow_connection(false);
+                        continue;
+                    }
+                    if progress_bytes > 0 {
+                        self.write_watch.credit_bytes(progress_bytes);
+                    }
+                    self.write_timer = None;
+                    if self.conn.active_streams() == 0 {
+                        self.write_watch.reset();
+                    }
+                } else {
+                    // RFC 9113 section 6.9 / 10.5: bound stalls and 1-byte
+                    // WINDOW_UPDATE drips with sustained throughput metering
+                    // (`RateWatch`), capped by `idle` / `SHUTDOWN_GRACE`.
+                    let limit = if self.closing {
+                        self.idle.min(SHUTDOWN_GRACE)
+                    } else {
+                        self.idle
+                    };
+                    if progress_bytes > 0 {
+                        if let Some(started) = self.write_stall_at.take()
+                            && !self.write_watch.charge(started.elapsed())
+                        {
+                            self.abort_slow_connection(false);
+                            continue;
+                        }
+                        self.write_watch.credit_bytes(progress_bytes);
+                        let wait = self.write_watch.next_wait(limit);
+                        self.write_stall_at = Some(Instant::now());
+                        let next = tokio::time::Instant::now() + wait;
+                        match self.write_timer.as_mut() {
+                            Some(timer) => timer.as_mut().reset(next),
+                            None => {
+                                self.write_timer = Some(Box::pin(tokio::time::sleep_until(next)))
+                            }
+                        }
+                    } else if self.write_stall_at.is_none() {
+                        let wait = self.write_watch.next_wait(limit);
+                        self.write_stall_at = Some(Instant::now());
+                        self.write_timer = Some(Box::pin(tokio::time::sleep(wait)));
+                    }
+                    if let Some(timer) = self.write_timer.as_mut()
+                        && timer.as_mut().poll(cx).is_ready()
+                    {
+                        if let Some(started) = self.write_stall_at.take() {
+                            let _ = self.write_watch.charge(started.elapsed());
+                        }
+                        if self.closing {
+                            if !out_empty || flush_pending {
+                                self.force_linger_abort = true;
+                            }
+                            return Poll::Ready(());
+                        }
+                        self.abort_slow_connection(false);
+                        continue;
+                    }
+                }
             }
             if let Some(timer) = self.eof_timer.as_mut()
                 && timer.as_mut().poll(cx).is_ready()
@@ -243,7 +402,11 @@ impl<S: Stream> Driver<S> {
                         // queued output until `is_finished()` or `eof_timer`.
                         self.eof = true;
                         self.closing = true;
+                        self.write_stall_at = None;
                         self.write_timer = None;
+                        self.partial_frame_started = None;
+                        self.header_timer = None;
+                        self.header_deadline = None;
                         self.eof_timer =
                             Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
                         let incomplete: Vec<u32> = self
@@ -273,10 +436,21 @@ impl<S: Stream> Driver<S> {
                         return Poll::Ready(());
                     }
                     Poll::Ready(Ok(_)) => {
-                        let used = self.conn.recv(&self.input, Instant::now());
+                        let now = Instant::now();
+                        let used = self.conn.recv(&self.input, now);
                         self.input.drain(..used);
                         if self.input.capacity() - self.input.len() < 16 * 1024 {
                             self.input.reserve(32 * 1024);
+                        }
+                        if !self.conn.is_awaiting_preface() {
+                            self.preface_deadline = None;
+                        }
+                        if self.input.is_empty() || self.conn.is_awaiting_preface() {
+                            self.partial_frame_started = None;
+                        } else if used > 0 {
+                            self.partial_frame_started = Some(now);
+                        } else {
+                            self.partial_frame_started.get_or_insert(now);
                         }
                         progress = true;
                     }
@@ -291,17 +465,45 @@ impl<S: Stream> Driver<S> {
         }
     }
 
-    /// Idle timeout, process shutdown, and the graceful-shutdown grace.
+    /// Header deadline, idle timeout, process shutdown, and the graceful-shutdown grace.
     /// Returns whether anything happened.
     fn poll_timers(&mut self, cx: &mut Context<'_>) -> bool {
         let mut fired = false;
+        if let Some(deadline) = self.next_header_deadline() {
+            let now = Instant::now();
+            if now >= deadline {
+                let already_failed = self.conn.expire_continuation(now, self.read_header);
+                self.abort_slow_connection(already_failed);
+                return true;
+            }
+            if self.header_deadline != Some(deadline) {
+                let target = tokio::time::Instant::from_std(deadline);
+                match self.header_timer.as_mut() {
+                    Some(timer) => timer.as_mut().reset(target),
+                    None => self.header_timer = Some(Box::pin(tokio::time::sleep_until(target))),
+                }
+                self.header_deadline = Some(deadline);
+            }
+            if let Some(timer) = self.header_timer.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                let fire_now = Instant::now().max(deadline);
+                let already_failed = self.conn.expire_continuation(fire_now, self.read_header);
+                self.abort_slow_connection(already_failed);
+                return true;
+            }
+        } else {
+            self.header_timer = None;
+            self.header_deadline = None;
+        }
         if self.conn.active_streams() > 0 {
             self.idle_timer
                 .as_mut()
                 .reset(tokio::time::Instant::now() + self.idle);
         } else if self.idle_timer.as_mut().poll(cx).is_ready() {
-            if !self.closing {
+            if !self.closing && !self.aborted_slow {
                 self.closing = true;
+                self.write_stall_at = None;
                 self.write_timer = None;
                 self.conn.shutdown_now();
                 fired = true;
@@ -318,8 +520,9 @@ impl<S: Stream> Driver<S> {
         if let Some(timer) = self.grace_timer.as_mut()
             && timer.as_mut().poll(cx).is_ready()
         {
-            if !self.closing {
+            if !self.closing && !self.aborted_slow {
                 self.closing = true;
+                self.write_stall_at = None;
                 self.write_timer = None;
                 self.conn.shutdown_now();
                 fired = true;
@@ -1028,6 +1231,118 @@ mod tests {
                 vec![0],
                 "idle timeout must reset unread request half with NO_ERROR, never INTERNAL_ERROR"
             );
+        });
+    }
+
+    #[test]
+    fn continuation_held_past_read_header_fails_with_enhance_your_calm() {
+        block_on(async {
+            let caphfile = "{\n  access_log off\n  timeouts {\n    readHeader 120ms\n    idle 10s\n  }\n}\nhttp://app.test:8080 {\n  respond \"ok\"\n}\n";
+            let config = caph_config::load_str("Caphfile", caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12350".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            frame::settings(&mut init, &[]);
+            // Open a HEADERS frame on stream 1 WITHOUT END_HEADERS so the
+            // connection enters CONTINUATION state, then stall forever.
+            let mut block = Vec::new();
+            Encoder::new().encode([(&b":method"[..], &b"GET"[..])].into_iter(), &mut block);
+            frame::write_header(
+                &mut init,
+                block.len(),
+                frame::HEADERS,
+                0, // neither END_HEADERS nor END_STREAM
+                1,
+            );
+            init.extend_from_slice(&block);
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+            tokio::time::timeout(Duration::from_millis(800), driver)
+                .await
+                .expect("stalled CONTINUATION must time out at readHeader")
+                .unwrap();
+
+            let frames = parse_frames(&peer.written());
+            let goaway_code = frames.iter().find_map(|(kind, _, _, payload)| {
+                (*kind == frame::GOAWAY && payload.len() >= 8)
+                    .then(|| u32::from_be_bytes(payload[4..8].try_into().unwrap()))
+            });
+            assert_eq!(
+                goaway_code,
+                Some(ErrorCode::EnhanceYourCalm.to_u32()),
+                "expected GOAWAY(ENHANCE_YOUR_CALM), got frames={frames:?}"
+            );
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn one_byte_window_update_drip_aborts_with_enhance_your_calm() {
+        block_on(async {
+            let body = "y".repeat(32 * 1024);
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 10s\n    bodyIdle 400ms\n    minBodyRate 4KiB/s\n  }}\n}}\nhttp://app.test:8080 {{\n  respond \"{body}\"\n}}\n"
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12351".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 0)]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let started = Instant::now();
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+            let dripper = tokio::spawn({
+                let peer = peer.clone();
+                async move {
+                    let mut upd = Vec::new();
+                    frame::window_update(&mut upd, 1, 1);
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        peer.push_input(&upd);
+                    }
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("1-byte WINDOW_UPDATE drip must abort via RateWatch")
+                .unwrap();
+            dripper.abort();
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "expected abort near grace (200ms), took {:?}",
+                started.elapsed()
+            );
+            let frames = parse_frames(&peer.written());
+            let goaway_code = frames.iter().find_map(|(kind, _, _, payload)| {
+                (*kind == frame::GOAWAY && payload.len() >= 8)
+                    .then(|| u32::from_be_bytes(payload[4..8].try_into().unwrap()))
+            });
+            assert_eq!(
+                goaway_code,
+                Some(ErrorCode::EnhanceYourCalm.to_u32()),
+                "expected GOAWAY(ENHANCE_YOUR_CALM) on slow-read drip, got {frames:?}"
+            );
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
         });
     }
 }

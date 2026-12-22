@@ -109,4 +109,37 @@ mod tests {
         assert!(config("localhost:9000 {$EMPTY:}").is_err());
         assert!(config("localhost:9000, \"\"").is_err());
     }
+
+    #[test]
+    fn comma_lists_handle_unix_mixed_tcp_and_quoted_spaces() {
+        let c = config("unix:/run/a.sock, unix:///run/b.sock, 127.0.0.1:8080").unwrap();
+        let Handler::Proxy(spec) = &c.sites[0].routes[0].handler else {
+            panic!("not a proxy");
+        };
+        assert_eq!(
+            spec.upstreams,
+            [
+                crate::UpstreamAddr::unix("/run/a.sock"),
+                crate::UpstreamAddr::unix("/run/b.sock"),
+                crate::UpstreamAddr::tcp("127.0.0.1", 8080),
+            ]
+        );
+
+        let spaced = config("\"unix:/run/my app.sock\", unix:/run/b.sock").unwrap();
+        let Handler::Proxy(spec) = &spaced.sites[0].routes[0].handler else {
+            panic!("not a proxy");
+        };
+        assert_eq!(
+            spec.upstreams,
+            [
+                crate::UpstreamAddr::unix("/run/my app.sock"),
+                crate::UpstreamAddr::unix("/run/b.sock"),
+            ]
+        );
+
+        // Error position points at the invalid Unix upstream after a comma.
+        let err = config("unix:/run/a.sock, unix:relative.sock").unwrap_err();
+        assert_eq!(err.pos.line, 2);
+        assert_eq!(err.pos.col, "    reverseProxy unix:/run/a.sock, ".len() + 1);
+    }
 }

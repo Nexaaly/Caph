@@ -304,6 +304,7 @@ mod tests {
                 site_rules: &[],
                 trusted: false,
                 body_idle: Duration::from_secs(1),
+                min_body_rate: None,
                 keep_alive: true,
                 encode: None,
                 cache: None,

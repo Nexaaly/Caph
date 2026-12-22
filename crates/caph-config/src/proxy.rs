@@ -115,7 +115,9 @@ pub(crate) fn proxy(d: &Directive) -> Result<Route, ConfigError> {
                 odd.label()
             ),
         )
-        .with_hint("use h2c:// for every cleartext upstream, or `transport http2` for all"));
+        .with_hint(
+            "use h2c:// or h2c+unix: for every cleartext upstream, or `transport http2` for all",
+        ));
     }
     // Every HTTPS upstream of the route shares its TLS options.
     if let Some(tls) = spec.upstreams.iter().find_map(|u| u.tls.clone()) {
@@ -232,9 +234,16 @@ fn health(option: &Directive) -> Result<HealthCheck, ConfigError> {
                 };
                 let mut host = values::host_name(name, arg)?;
                 if let Some(port) = port {
-                    let port = port.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| {
-                        ConfigError::at(&arg.pos, format!("invalid port in `{}`", arg.text))
-                    })?;
+                    let valid_digits = !port.is_empty()
+                        && !port.starts_with('0')
+                        && port.bytes().all(|b| b.is_ascii_digit());
+                    let port = valid_digits
+                        .then(|| port.parse::<u16>().ok())
+                        .flatten()
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| {
+                            ConfigError::at(&arg.pos, format!("invalid port in `{}`", arg.text))
+                        })?;
                     host = format!("{host}:{port}");
                 }
                 check.host = Some(host);
@@ -366,6 +375,42 @@ mod tests {
         assert!(mixed.contains("different HTTP versions"), "{mixed}");
         let bad = transports(&site("proxy a:80 {\n    transport http3\n  }")).unwrap_err();
         assert!(bad.contains("unknown transport"), "{bad}");
+
+        // Unix sockets with h2c+unix: and transport http2 compile identically.
+        let via_scheme =
+            crate::load_str("t", &site("reverseProxy h2c+unix:/run/grpc.sock"), &|_| {
+                None
+            })
+            .unwrap();
+        let via_option = crate::load_str(
+            "t",
+            &site("reverseProxy unix:/run/grpc.sock {\n    transport http2\n  }"),
+            &|_| None,
+        )
+        .unwrap();
+        let (Handler::Proxy(a), Handler::Proxy(b)) = (
+            &via_scheme.sites[0].routes[0].handler,
+            &via_option.sites[0].routes[0].handler,
+        ) else {
+            panic!("not a proxy");
+        };
+        assert_eq!(a.upstreams, b.upstreams);
+        assert_eq!(a.upstreams[0].label(), "h2c+unix:/run/grpc.sock");
+
+        // Mixed h2c+unix: and h2c:// work together; mixed h2c+unix: and unix: fail.
+        assert_eq!(
+            transports(&site(
+                "reverseProxy h2c+unix:/run/a.sock, h2c://127.0.0.1:50051"
+            ))
+            .unwrap(),
+            [Transport::Http2, Transport::Http2]
+        );
+        let mixed_unix =
+            transports(&site("reverseProxy h2c+unix:/run/a.sock, unix:/run/b.sock")).unwrap_err();
+        assert!(
+            mixed_unix.contains("different HTTP versions"),
+            "{mixed_unix}"
+        );
     }
 
     #[test]
@@ -385,6 +430,8 @@ mod tests {
             ),
             ("health /h {\nhost bad_host!\n}", "invalid host name"),
             ("health /h {\nhost a.test:0\n}", "invalid port"),
+            ("health /h {\nhost a.test:00443\n}", "invalid port"),
+            ("health /h {\nhost a.test:+80\n}", "invalid port"),
             ("health /h {\npath /x\n}", "unknown health option"),
         ] {
             let got = health_of(&site(&format!("    {body}"))).unwrap_err();
@@ -435,6 +482,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.message.contains("needs an https:// upstream"), "{e}");
+
+        for option in ["tlsCa /etc/caph/ca.pem", "tlsServerName api.internal"] {
+            let e = crate::load_str(
+                "t",
+                &format!("http://a.test {{\n  reverseProxy unix:/run/app.sock {{\n    {option}\n  }}\n}}\n"),
+                &|_| None,
+            )
+            .unwrap_err();
+            assert!(
+                e.message.contains("needs an https:// upstream"),
+                "{option}: {e}"
+            );
+        }
+
+        // Mixed HTTPS + Unix route keeps TLS settings strictly on HTTPS upstreams.
+        let mixed = proxy(
+            "http://a.test {\n  reverseProxy https://10.0.0.5:8443, unix:/run/app.sock {\n    tlsCa /etc/caph/ca.pem\n    tlsServerName api.internal\n  }\n}\n",
+        );
+        assert!(mixed.upstreams[0].tls.is_some());
+        assert_eq!(mixed.upstreams[1].tls, None);
     }
 
     #[test]

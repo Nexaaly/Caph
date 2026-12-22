@@ -58,6 +58,15 @@ const CLIENT_CLAIMS: &[&[u8]] = &[
     b"x-cluster-client-ip",
     b"cf-connecting-ip",
     b"fastly-client-ip",
+    b"x-forwarded-protocol",
+    b"x-forwarded-uri",
+    b"x-original-uri",
+    b"x-http-destinationurl",
+    b"x-custom-ip-authorization",
+    b"x-envoy-external-address",
+    b"fly-client-ip",
+    b"x-azure-clientip",
+    b"x-vercel-forwarded-for",
 ];
 
 /// Whether a client field never reaches an upstream, trusted peer or not.
@@ -79,9 +88,62 @@ pub(crate) fn is_stripped_client_header(name: &[u8], trusted: bool, is_hop_by_ho
         || never_forwarded(name)
         || (!trusted
             && (CLIENT_CLAIMS.iter().any(|c| name.eq_ignore_ascii_case(c))
-                || name.eq_ignore_ascii_case(b"x-forwarded-for")
-                || name.eq_ignore_ascii_case(b"x-forwarded-proto")
-                || name.eq_ignore_ascii_case(b"x-forwarded-host")))
+                || is_regenerated_forwarding(name)))
+}
+
+/// Forwarding headers Caph always regenerates for upstream requests.
+pub(crate) fn is_regenerated_forwarding(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"x-forwarded-for")
+        || name.eq_ignore_ascii_case(b"x-forwarded-proto")
+        || name.eq_ignore_ascii_case(b"x-forwarded-host")
+}
+
+/// Computes the exact `(X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host)`
+/// values Caph will send upstream. Shared by `write_upstream_request` and the
+/// response cache so `Vary` evaluation matches the upstream-visible headers
+/// (RFC 9111 section 4.1). Allocates nothing for untrusted peers or when a
+/// trusted peer sent no `X-Forwarded-For` header.
+pub(crate) fn effective_forwarding<'h, 'a>(
+    client_headers: impl Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
+    is_hop_by_hop: impl Fn(&[u8]) -> bool,
+    trusted: bool,
+    client_ip: &'a [u8],
+    scheme: &'a [u8],
+    host: &'a [u8],
+    xff_buf: &'a mut Vec<u8>,
+) -> (&'a [u8], &'a [u8], &'a [u8])
+where
+    'h: 'a,
+{
+    let existing = |target: &'static [u8]| {
+        let hop = &is_hop_by_hop;
+        client_headers
+            .clone()
+            .filter(move |(n, _)| !hop(n) && n.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v)
+    };
+    let xff = if trusted && existing(b"x-forwarded-for").next().is_some() {
+        xff_buf.clear();
+        for value in existing(b"x-forwarded-for") {
+            xff_buf.extend_from_slice(value);
+            xff_buf.extend_from_slice(b", ");
+        }
+        xff_buf.extend_from_slice(client_ip);
+        xff_buf.as_slice()
+    } else {
+        client_ip
+    };
+    let xfp = if trusted {
+        existing(b"x-forwarded-proto").next().unwrap_or(scheme)
+    } else {
+        scheme
+    };
+    let xfh = if trusted {
+        existing(b"x-forwarded-host").next().unwrap_or(host)
+    } else {
+        host
+    };
+    (xff, xfp, xfh)
 }
 
 /// Header rules in application order; later rules override earlier ones.
@@ -101,7 +163,7 @@ impl<'a> Rules<'a> {
     }
 
     /// True when a Set or Remove rule replaces every incoming field of this name.
-    fn overrides(&self, name: &[u8]) -> bool {
+    pub(crate) fn overrides(&self, name: &[u8]) -> bool {
         self.ops().any(|op| {
             matches!(op.action, HeaderAction::Set | HeaderAction::Remove)
                 && name.eq_ignore_ascii_case(op.name.as_bytes())
@@ -110,7 +172,7 @@ impl<'a> Rules<'a> {
 
     /// Marks the `?Name` rules whose field the message already carries (bit
     /// `i` for the `i`th rule), so [`Self::write`] leaves them out.
-    fn mark_present(&self, name: &[u8], present: &mut u64) {
+    pub(crate) fn mark_present(&self, name: &[u8], present: &mut u64) {
         for (i, op) in self.ops().enumerate().take(64) {
             if op.action == HeaderAction::Default && name.eq_ignore_ascii_case(op.name.as_bytes()) {
                 *present |= 1 << i;
@@ -120,7 +182,7 @@ impl<'a> Rules<'a> {
 
     /// Writes the rules' own fields: the last Set per name, every Add, and a
     /// `?Name` field only where the message and the other rules have none.
-    fn write(
+    pub(crate) fn write(
         &self,
         out: &mut dyn FieldSink,
         vars: &RequestVars<'_>,
@@ -233,10 +295,35 @@ pub fn write_upstream_request<'h, S: RequestSink>(
     let mut present = 0;
     // A `header_up Host` rule's value is written with the rules below.
     write_unless_overridden(out, rules, b"Host", request.host, &mut present);
-    let existing = |name: &'static [u8]| values(client_headers.clone(), name);
-    for (name, value) in client_headers.clone() {
-        if is_hop_by_hop(name)
-            || never_forwarded(name)
+    let mut forwarded_for = Vec::new();
+    let (xff, xfp, xfh) = if request.trusted {
+        effective_forwarding(
+            client_headers.clone(),
+            &is_hop_by_hop,
+            true,
+            request.client_ip.as_bytes(),
+            request.scheme.as_bytes(),
+            request.host,
+            &mut forwarded_for,
+        )
+    } else {
+        (
+            request.client_ip.as_bytes(),
+            request.scheme.as_bytes(),
+            request.host,
+        )
+    };
+    let mut via = Vec::new();
+    for (name, value) in client_headers {
+        if is_hop_by_hop(name) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(b"via") {
+            via.extend_from_slice(value);
+            via.extend_from_slice(b", ");
+            continue;
+        }
+        if never_forwarded(name)
             || REGENERATED_UP.iter().any(|r| name.eq_ignore_ascii_case(r))
             || (!request.trusted && CLIENT_CLAIMS.iter().any(|c| name.eq_ignore_ascii_case(c)))
             || (request.websocket_key.is_some() && name.eq_ignore_ascii_case(b"sec-websocket-key"))
@@ -250,55 +337,12 @@ pub fn write_upstream_request<'h, S: RequestSink>(
         out.field(name, value);
     }
 
-    // X-Forwarded-For: extend a trusted proxy's chain, otherwise start fresh
-    // so clients cannot forge their address (the upstream trusts this field).
-    let mut forwarded_for = Vec::new();
-    if request.trusted && existing(b"x-forwarded-for").next().is_some() {
-        for value in existing(b"x-forwarded-for") {
-            forwarded_for.extend_from_slice(value);
-            forwarded_for.extend_from_slice(b", ");
-        }
-        forwarded_for.extend_from_slice(request.client_ip.as_bytes());
-        write_unless_overridden(out, rules, b"X-Forwarded-For", &forwarded_for, &mut present);
-    } else {
-        write_unless_overridden(
-            out,
-            rules,
-            b"X-Forwarded-For",
-            request.client_ip.as_bytes(),
-            &mut present,
-        );
-    }
-    let proto = if request.trusted {
-        existing(b"x-forwarded-proto").next()
-    } else {
-        None
-    };
-    write_unless_overridden(
-        out,
-        rules,
-        b"X-Forwarded-Proto",
-        proto.unwrap_or(request.scheme.as_bytes()),
-        &mut present,
-    );
-    let forwarded_host = if request.trusted {
-        existing(b"x-forwarded-host").next()
-    } else {
-        None
-    };
-    write_unless_overridden(
-        out,
-        rules,
-        b"X-Forwarded-Host",
-        forwarded_host.unwrap_or(request.host),
-        &mut present,
-    );
+    // X-Forwarded-*: share one helper with cache Vary evaluation and respect
+    // `is_hop_by_hop` consistently across both paths.
+    write_unless_overridden(out, rules, b"X-Forwarded-For", xff, &mut present);
+    write_unless_overridden(out, rules, b"X-Forwarded-Proto", xfp, &mut present);
+    write_unless_overridden(out, rules, b"X-Forwarded-Host", xfh, &mut present);
 
-    let mut via = Vec::new();
-    for value in existing(b"via") {
-        via.extend_from_slice(value);
-        via.extend_from_slice(b", ");
-    }
     rules.mark_present(b"Via", &mut present);
     if via.is_empty() {
         out.field(b"Via", VIA);
@@ -316,16 +360,6 @@ pub fn write_upstream_request<'h, S: RequestSink>(
     out.framing(request.framing);
     rules.write(out, vars, &mut String::new(), present);
     out.end();
-}
-
-/// Values of every field named `name` (case-insensitive), in order.
-fn values<'h>(
-    headers: impl Iterator<Item = (&'h [u8], &'h [u8])>,
-    name: &'static [u8],
-) -> impl Iterator<Item = &'h [u8]> {
-    headers
-        .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v)
 }
 
 fn write_unless_overridden(

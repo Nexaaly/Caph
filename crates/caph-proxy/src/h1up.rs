@@ -2,22 +2,32 @@
 //! (head, then the client's body, answering `Expect: 100-continue` ourselves)
 //! and reading until the final response head, relaying 103 Early Hints.
 
-use std::{cell::RefCell, future::poll_fn, pin::Pin, time::Duration};
+use std::{
+    cell::RefCell,
+    future::poll_fn,
+    pin::Pin,
+    task::Poll,
+    time::{Duration, Instant},
+};
 
 use crate::{
-    downstream::{Downstream, FieldSink, H1Framing, H1Sink},
+    downstream::{Downstream, FieldSink, H1Framing, Next, h1_data, h1_end},
     forward::{Failure, Request},
     headers::{Rules, response_fields},
-    pump::{Side, pump},
+    slow::RateWatch,
     upconn::UpstreamStream,
 };
 use caph_config::ProxySpec;
 use caph_http::{
     buf::RecvBuf,
     h1::{Framing, Limits, ResponseHead},
-    io::{flush, write_all},
+    io::{Either, flush, race, write_all},
 };
 use tokio::io::AsyncWrite;
+
+/// Maximum consecutive 1xx interim responses (such as `103 Early Hints`)
+/// accepted before the final response head (matches `h2up`, RFC 9110 §15.2).
+const MAX_INTERIM: u8 = 8;
 
 /// Pooled [`ResponseHead`] instances kept per worker thread.
 const RESPONSE_POOL_PER_THREAD: usize = 16;
@@ -107,14 +117,15 @@ pub(crate) enum SendFailure {
 }
 
 /// Writes `head` to `up` within `idle`, distinguishing a proven 0-byte first
-/// write error on plain TCP from any partial write, TLS write, or flush error.
+/// write error on plain TCP or Unix sockets from any partial write, TLS write,
+/// or flush error.
 async fn write_head(
     up: &mut UpstreamStream,
     head: &[u8],
     idle: Duration,
     flush_now: bool,
 ) -> Result<(), SendFailure> {
-    write_head_to(up, up.as_tcp().is_some(), head, idle, flush_now).await
+    write_head_to(up, up.is_plain(), head, idle, flush_now).await
 }
 
 async fn write_head_to<W: AsyncWrite + Unpin>(
@@ -152,34 +163,297 @@ async fn write_head_to<W: AsyncWrite + Unpin>(
         .map_err(|_| SendFailure::HeadWrite)?
 }
 
+/// Incremental classification of bytes already buffered in `up_buf` while
+/// uploading an HTTP/1 request body.
+#[derive(Debug, PartialEq, Eq)]
+enum EarlyHead {
+    /// No complete head yet and still under `Limits::max_head_bytes`; retain
+    /// buffered bytes in `up_buf` and keep uploading.
+    Incomplete,
+    /// Complete `103 Early Hints` head (`consumed` bytes) within `MAX_INTERIM`.
+    /// Consume those bytes, relay `103` downstream, and keep uploading.
+    EarlyHints(usize),
+    /// Complete non-101, non-103 `1xx` informational head (e.g. `100 Continue`,
+    /// `102 Processing`) within `MAX_INTERIM`. Consume and keep uploading.
+    Informational { status: u16, consumed: usize },
+    /// Final response (`>= 200`), `101 Switching Protocols`, malformed or
+    /// oversized head, or `> MAX_INTERIM` informational head. Leave buffered
+    /// bytes intact in `up_buf` for `read_final_head` and stop uploading.
+    Stop,
+}
+
+/// Incrementally parses the head at the front of `up_buf` during upload.
+/// Preserves unread bytes for `read_final_head` whenever returning
+/// [`EarlyHead::Incomplete`] or [`EarlyHead::Stop`].
+fn classify_early_head(
+    up_buf: &RecvBuf,
+    response: &mut ResponseHead,
+    limits: &Limits,
+    interims: &mut u8,
+) -> EarlyHead {
+    if up_buf.is_empty() {
+        return EarlyHead::Incomplete;
+    }
+    match response.parse(up_buf.as_slice(), limits) {
+        Ok(None) => EarlyHead::Incomplete,
+        Ok(Some(consumed)) => match response.status() {
+            101 => EarlyHead::Stop,
+            status @ 100..=199 => {
+                // RFC 9110 section 15.2: keep the (MAX_INTERIM + 1)th head
+                // unconsumed in `up_buf` so `read_final_head` observes it
+                // immediately and aborts with 502 instead of waiting.
+                if *interims >= MAX_INTERIM {
+                    return EarlyHead::Stop;
+                }
+                *interims = interims.saturating_add(1);
+                if status == 103 {
+                    EarlyHead::EarlyHints(consumed)
+                } else {
+                    EarlyHead::Informational { status, consumed }
+                }
+            }
+            _ => EarlyHead::Stop,
+        },
+        Err(_) => EarlyHead::Stop,
+    }
+}
+
+/// Relays a parsed `103 Early Hints` response head downstream within `limit`.
+async fn relay_103<D: Downstream>(
+    d: &mut D,
+    response: &ResponseHead,
+    request: &Request<'_>,
+    limit: Duration,
+) -> Result<(), ()> {
+    let rules = Rules::new(&[], &[]);
+    let hop = |name: &[u8]| response.is_hop_by_hop(name);
+    let write_fields = |sink: &mut dyn FieldSink| {
+        response_fields(sink, false, response.headers(), hop, &rules, request.vars);
+    };
+    match tokio::time::timeout(limit, d.interim(103, &write_fields)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
+}
+
+/// Non-blocking single read from `up` into `up_buf`. For TLS upstreams, TLS 1.3
+/// `NewSessionTicket` handshake records are absorbed cleanly and return
+/// `Ok(None)`.
+async fn poll_read_early(
+    up: &mut UpstreamStream,
+    up_buf: &mut RecvBuf,
+) -> Result<Option<usize>, ()> {
+    let mut read_fut = std::pin::pin!(up_buf.read_from(up));
+    poll_fn(|cx| match read_fut.as_mut().poll(cx) {
+        Poll::Ready(Ok(n)) => Poll::Ready(Ok(Some(n))),
+        Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+        Poll::Pending => Poll::Ready(Ok(None)),
+    })
+    .await
+}
+
+/// Drains any complete `1xx` informational heads buffered in `up_buf`,
+/// relaying `103 Early Hints` downstream and accounting every `1xx` against
+/// `MAX_INTERIM`. Returns `Ok(())` when uploading should continue,
+/// `Err(SendFailure::BodyWrite)` on any final response / `101` / protocol error
+/// / excessive interims, or `Err(SendFailure::ClientGone)` if relaying `103`
+/// to the client failed.
+async fn drain_early_heads<D: Downstream>(
+    d: &mut D,
+    up_buf: &mut RecvBuf,
+    response: &mut ResponseHead,
+    limits: &Limits,
+    interims: &mut u8,
+    spec: &ProxySpec,
+    request: &Request<'_>,
+) -> Result<(), SendFailure> {
+    let interim_limit = spec.timeouts.idle.min(request.body_idle);
+    loop {
+        match classify_early_head(up_buf, response, limits, interims) {
+            EarlyHead::Incomplete => return Ok(()),
+            EarlyHead::EarlyHints(consumed) => {
+                up_buf.consume(consumed);
+                relay_103(d, response, request, interim_limit)
+                    .await
+                    .map_err(|()| SendFailure::ClientGone)?;
+            }
+            EarlyHead::Informational { consumed, .. } => {
+                up_buf.consume(consumed);
+            }
+            EarlyHead::Stop => return Err(SendFailure::BodyWrite),
+        }
+    }
+}
+
+/// Non-blocking incremental probe for an early upstream response (or EOF)
+/// during a request body upload. Reads any arrived bytes directly into `up_buf`
+/// and classifies heads bounded by `Limits::max_head_bytes` and `MAX_INTERIM`:
+/// incomplete heads and `1xx` responses (excluding `101`) let the upload
+/// continue, while final responses (`>= 200` or `101`), malformed/oversized
+/// heads, excessive interims, EOF, or I/O errors abort the upload while
+/// preserving buffered bytes in `up_buf` for `read_final_head`.
+#[allow(clippy::too_many_arguments)]
+async fn probe_early_upstream<D: Downstream>(
+    d: &mut D,
+    up: &mut UpstreamStream,
+    up_buf: &mut RecvBuf,
+    response: &mut ResponseHead,
+    limits: &Limits,
+    interims: &mut u8,
+    spec: &ProxySpec,
+    request: &Request<'_>,
+) -> Result<(), SendFailure> {
+    loop {
+        match poll_read_early(up, up_buf).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(0)) | Err(()) => return Err(SendFailure::BodyWrite),
+            Ok(Some(_)) => {
+                drain_early_heads(d, up_buf, response, limits, interims, spec, request).await?;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_request<D: Downstream>(
     d: &mut D,
     up: &mut UpstreamStream,
+    up_buf: &mut RecvBuf,
+    response: &mut ResponseHead,
+    interims: &mut u8,
     head: &[u8],
     framing: Framing,
-    idle: Duration,
+    spec: &ProxySpec,
+    request: &Request<'_>,
+    mut rate: RateWatch,
 ) -> Result<(), SendFailure> {
+    let idle = request.body_idle;
     let bodiless = matches!(framing, Framing::None | Framing::Length(0));
-    write_head(up, head, idle, bodiless).await?;
+    let expect_continue = d.head().expect_continue();
+    let flush_head = bodiless || expect_continue;
+    write_head(up, head, idle, flush_head).await?;
     if bodiless {
         return Ok(());
     }
-    match tokio::time::timeout(idle, d.continue_100()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) | Err(_) => return Err(SendFailure::ClientGone),
-    }
-    let mut sink = H1Sink {
-        stream: up,
-        framing: if framing == Framing::Chunked {
-            H1Framing::Chunked
-        } else {
-            H1Framing::Length
-        },
+    response.reset();
+    let limits = Limits::default();
+    let (out_framing, mut remaining_length) = match framing {
+        Framing::Chunked => (H1Framing::Chunked, None),
+        Framing::Length(n) => (H1Framing::Length, Some(n)),
+        Framing::None | Framing::UntilClose => (H1Framing::Length, Some(0)),
     };
-    match pump(d, &mut sink, idle, None).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.side == Side::Sink => Err(SendFailure::BodyWrite),
-        Err(e) => Err(SendFailure::Client(if e.timed_out { 408 } else { 400 })),
+    let mut head_flushed = flush_head;
+    // Avoid redundant back-to-back upstream probes before an already-buffered
+    // first body chunk when there was no intervening wait after `write_head`.
+    let mut probe_upstream = false;
+    if expect_continue {
+        // RFC 9112 section 9.6 / RFC 9110 section 10.1.1: if the upstream
+        // already answered with a final status (e.g. 0.CL redirect or early
+        // 401/413) or closed before we tell the client to upload its body,
+        // stop here so delayed body bytes cannot desynchronize or poison the
+        // upstream socket.
+        probe_early_upstream(d, up, up_buf, response, &limits, interims, spec, request).await?;
+        match tokio::time::timeout(idle, d.continue_100()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return Err(SendFailure::ClientGone),
+        }
+        probe_upstream = true;
+    }
+    let mut body_wait_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        // Never probe upstream once all fixed-length bytes are already written:
+        // a fast `200 OK` arriving before `Next::End` (which writes nothing)
+        // belongs to the completed request and must not mark it incomplete.
+        let more_to_write = remaining_length != Some(0);
+        if probe_upstream && more_to_write {
+            probe_early_upstream(d, up, up_buf, response, &limits, interims, spec, request).await?;
+            probe_upstream = false;
+        }
+        match d.try_next() {
+            Ok(Next::Data(data)) => {
+                body_wait_deadline = None;
+                rate.credit_bytes(data.len());
+                let written = data.len() as u64;
+                match tokio::time::timeout(idle, h1_data(up, out_framing, data)).await {
+                    Ok(Ok(())) => {
+                        head_flushed = true;
+                        if let Some(rem) = &mut remaining_length {
+                            *rem = rem.saturating_sub(written);
+                        }
+                        probe_upstream = remaining_length != Some(0);
+                    }
+                    Ok(Err(_)) | Err(_) => return Err(SendFailure::BodyWrite),
+                }
+            }
+            Ok(Next::Wait) => {
+                if !head_flushed {
+                    match tokio::time::timeout(idle, flush(up)).await {
+                        Ok(Ok(())) => head_flushed = true,
+                        Ok(Err(_)) | Err(_) => return Err(SendFailure::BodyWrite),
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                let deadline = *body_wait_deadline.get_or_insert_with(|| {
+                    now.checked_add(idle)
+                        .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400))
+                });
+                let Some(remaining_idle) = deadline.checked_duration_since(now) else {
+                    return Err(SendFailure::Client(408));
+                };
+                if remaining_idle.is_zero() {
+                    return Err(SendFailure::Client(408));
+                }
+                let wait = rate.next_wait(remaining_idle);
+                let started = rate.is_enabled().then(Instant::now);
+                // Cancel safety: `d.fill` loses no bytes on drop (`BodySource::fill`),
+                // and `up_buf.read_from(up)` only returns Ready after appending to
+                // `up_buf`. Racing catches early upstream replies immediately
+                // during client pauses (RFC 9112 section 9.6).
+                match race(d.fill(wait), up_buf.read_from(up)).await {
+                    Either::Left(Ok(())) => {
+                        body_wait_deadline = None;
+                        if let Some(started) = started
+                            && !rate.charge(started.elapsed())
+                        {
+                            return Err(SendFailure::Client(408));
+                        }
+                        probe_upstream = remaining_length != Some(0);
+                    }
+                    Either::Left(Err(e)) => {
+                        return Err(SendFailure::Client(if e.timed_out { 408 } else { 400 }));
+                    }
+                    Either::Right(Ok(0)) | Either::Right(Err(_)) => {
+                        return Err(SendFailure::BodyWrite);
+                    }
+                    Either::Right(Ok(_)) => {
+                        let wait_elapsed = started.map(|s| s.elapsed());
+                        drain_early_heads(d, up_buf, response, &limits, interims, spec, request)
+                            .await?;
+                        // Drain any immediately queued follow-up packets (e.g. a
+                        // final response arriving right behind a `103` head) so
+                        // `MuxStream` chunks arriving concurrently never bypass it.
+                        probe_early_upstream(
+                            d, up, up_buf, response, &limits, interims, spec, request,
+                        )
+                        .await?;
+                        if let Some(elapsed) = wait_elapsed
+                            && !rate.charge(elapsed)
+                        {
+                            return Err(SendFailure::Client(408));
+                        }
+                    }
+                }
+            }
+            Ok(Next::End) => {
+                match tokio::time::timeout(idle, h1_end(up, out_framing, d.trailers())).await {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(_)) | Err(_) => return Err(SendFailure::BodyWrite),
+                }
+            }
+            Err(e) => {
+                return Err(SendFailure::Client(if e.timed_out { 408 } else { 400 }));
+            }
+        }
     }
 }
 
@@ -204,11 +478,14 @@ impl ReadFailure {
 }
 
 /// Reads response heads until a final one (or a 101), relaying 103s.
+/// Shares `interims` with [`send_request`] so total `1xx` responses across
+/// upload and post-upload never exceed `MAX_INTERIM` (RFC 9110 section 15.2).
 pub(crate) async fn read_final_head<D: Downstream>(
     d: &mut D,
     up: &mut UpstreamStream,
     buf: &mut RecvBuf,
     response: &mut ResponseHead,
+    interims: &mut u8,
     spec: &ProxySpec,
     request: &Request<'_>,
 ) -> Result<(), ReadFailure> {
@@ -218,7 +495,7 @@ pub(crate) async fn read_final_head<D: Downstream>(
     let deadline = now
         .checked_add(spec.timeouts.response_header)
         .unwrap_or_else(|| now + Duration::from_secs(365 * 86_400));
-    let mut received_any = !buf.is_empty();
+    let mut received_any = !buf.is_empty() || *interims > 0;
     loop {
         match response.parse(buf.as_slice(), &limits) {
             Ok(Some(consumed)) => {
@@ -226,6 +503,10 @@ pub(crate) async fn read_final_head<D: Downstream>(
                 match response.status() {
                     101 => return Ok(()),
                     103 => {
+                        *interims = interims.saturating_add(1);
+                        if *interims > MAX_INTERIM {
+                            return Err(ReadFailure::Protocol);
+                        }
                         let Some(left) =
                             deadline.checked_duration_since(tokio::time::Instant::now())
                         else {
@@ -234,29 +515,15 @@ pub(crate) async fn read_final_head<D: Downstream>(
                         if left.is_zero() {
                             return Err(ReadFailure::Timeout);
                         }
-                        let rules = Rules::new(&[], &[]);
-                        let hop = |name: &[u8]| response.is_hop_by_hop(name);
-                        let write_fields = |sink: &mut dyn FieldSink| {
-                            response_fields(
-                                sink,
-                                false,
-                                response.headers(),
-                                hop,
-                                &rules,
-                                request.vars,
-                            );
-                        };
-                        match tokio::time::timeout(
-                            spec.timeouts.idle.min(left),
-                            d.interim(103, &write_fields),
-                        )
-                        .await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) | Err(_) => return Err(ReadFailure::Client),
-                        }
+                        relay_103(d, response, request, spec.timeouts.idle.min(left))
+                            .await
+                            .map_err(|()| ReadFailure::Client)?;
                     }
                     100..=199 => {
+                        *interims = interims.saturating_add(1);
+                        if *interims > MAX_INTERIM {
+                            return Err(ReadFailure::Protocol);
+                        }
                         if tokio::time::Instant::now() >= deadline {
                             return Err(ReadFailure::Timeout);
                         }
@@ -398,6 +665,21 @@ mod tests {
                 )
                 .await,
                 Err(SendFailure::HeadWrite)
+            ));
+
+            // A closed Unix socket upstream also proves byte-0 HeadNotSent.
+            let (client, peer) = tokio::net::UnixStream::pair().unwrap();
+            drop(peer);
+            let mut unix = UpstreamStream::Unix(client);
+            assert!(matches!(
+                write_head(
+                    &mut unix,
+                    b"POST /pay HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                    Duration::from_secs(1),
+                    true,
+                )
+                .await,
+                Err(SendFailure::HeadNotSent)
             ));
         });
     }
@@ -596,5 +878,136 @@ mod tests {
         drop(live);
         RESPONSE_POOL.with(|pool| assert_eq!(pool.borrow().len(), RESPONSE_POOL_PER_THREAD));
         clear_response_pool();
+    }
+
+    #[test]
+    fn classify_early_head_distinguishes_incomplete_1xx_final_errors_and_cap() {
+        let limits = Limits::default();
+        let mut response = ResponseHead::new();
+        let mut interims = 0u8;
+        let mut buf = RecvBuf::default();
+
+        // Empty buffer is incomplete.
+        assert_eq!(
+            classify_early_head(&buf, &mut response, &limits, &mut interims),
+            EarlyHead::Incomplete
+        );
+
+        // Fragmented 103 head stays Incomplete until CRLFCRLF arrives, then
+        // parses as EarlyHints without losing scan progress.
+        buf.read_with(|d| {
+            d.extend_from_slice(b"HTTP/1.1 103 Early ");
+            Ok(19)
+        })
+        .unwrap();
+        assert_eq!(
+            classify_early_head(&buf, &mut response, &limits, &mut interims),
+            EarlyHead::Incomplete
+        );
+        assert_eq!(interims, 0);
+        buf.read_with(|d| {
+            let rest = b"Hints\r\nLink: </a.css>; rel=preload\r\n\r\n";
+            d.extend_from_slice(rest);
+            Ok(rest.len())
+        })
+        .unwrap();
+        let EarlyHead::EarlyHints(consumed) =
+            classify_early_head(&buf, &mut response, &limits, &mut interims)
+        else {
+            panic!("expected EarlyHints");
+        };
+        assert_eq!(consumed, buf.len());
+        assert_eq!(interims, 1);
+        assert_eq!(
+            response.header(b"link"),
+            Some(&b"</a.css>; rel=preload"[..])
+        );
+        buf.consume(consumed);
+
+        // Non-103 1xx (100, 102) classifies as Informational and increments interims.
+        buf.read_with(|d| {
+            let raw = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n";
+            d.extend_from_slice(raw);
+            Ok(raw.len())
+        })
+        .unwrap();
+        assert_eq!(
+            classify_early_head(&buf, &mut response, &limits, &mut interims),
+            EarlyHead::Informational {
+                status: 100,
+                consumed: 25,
+            }
+        );
+        buf.consume(25);
+        assert_eq!(
+            classify_early_head(&buf, &mut response, &limits, &mut interims),
+            EarlyHead::Informational {
+                status: 102,
+                consumed: 27,
+            }
+        );
+        buf.consume(27);
+        assert_eq!(interims, 3);
+
+        // 101 Switching Protocols and >= 200 final responses return Stop and keep
+        // bytes unconsumed in `buf`.
+        for raw in [
+            &b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"[..],
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            b"GARBAGE\n\n",
+        ] {
+            let mut b = RecvBuf::default();
+            b.read_with(|d| {
+                d.extend_from_slice(raw);
+                Ok(raw.len())
+            })
+            .unwrap();
+            let mut r = ResponseHead::new();
+            let mut count = 0u8;
+            assert_eq!(
+                classify_early_head(&b, &mut r, &limits, &mut count),
+                EarlyHead::Stop
+            );
+            assert_eq!(b.as_slice(), raw, "Stop must preserve buffered bytes");
+            assert_eq!(count, 0);
+        }
+
+        // Oversized head (> max_head_bytes) returns Stop.
+        let mut big = RecvBuf::default();
+        let small_limits = Limits {
+            max_head_bytes: 32,
+            ..Limits::default()
+        };
+        big.read_with(|d| {
+            d.extend_from_slice(&[b'A'; 40]);
+            Ok(40)
+        })
+        .unwrap();
+        let mut r = ResponseHead::new();
+        let mut count = 0u8;
+        assert_eq!(
+            classify_early_head(&big, &mut r, &small_limits, &mut count),
+            EarlyHead::Stop
+        );
+
+        // Exceeding MAX_INTERIM (9th 1xx) returns Stop without consuming or
+        // incrementing past MAX_INTERIM so `read_final_head` immediately fails 502.
+        let mut capped = RecvBuf::default();
+        let hint = b"HTTP/1.1 103 Early Hints\r\n\r\n";
+        capped
+            .read_with(|d| {
+                d.extend_from_slice(hint);
+                Ok(hint.len())
+            })
+            .unwrap();
+        let mut r = ResponseHead::new();
+        let mut count = MAX_INTERIM;
+        assert_eq!(
+            classify_early_head(&capped, &mut r, &limits, &mut count),
+            EarlyHead::Stop
+        );
+        assert_eq!(count, MAX_INTERIM);
+        assert_eq!(capped.as_slice(), hint);
     }
 }

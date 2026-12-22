@@ -124,10 +124,12 @@ pub struct Probed {
 
 impl Check {
     fn new(upstream: Arc<Upstream>, settings: HealthCheck) -> Check {
+        // RFC 9110 section 7.2 / RFC 9113 section 8.3.1: Host / :authority
+        // cannot carry Unix path slashes, so Unix probes default to localhost.
         let host = settings
             .host
             .clone()
-            .unwrap_or_else(|| upstream.addr.authority());
+            .unwrap_or_else(|| upstream.addr.default_probe_host());
         let request = format!(
             "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Caph-health-check\r\nAccept: */*\r\nConnection: close\r\n\r\n",
             settings.path
@@ -348,15 +350,7 @@ mod tests {
 
     fn check(fails: u32, passes: u32) -> Arc<Check> {
         let registry = Registry::default();
-        let upstream = registry.get(
-            &UpstreamAddr {
-                host: "127.0.0.1".into(),
-                port: 9,
-                tls: None,
-                transport: Default::default(),
-            },
-            None,
-        );
+        let upstream = registry.get(&UpstreamAddr::tcp("127.0.0.1", 9), None);
         let mut settings = HealthCheck::new("/healthz".into());
         (settings.fails, settings.passes) = (fails, passes);
         Checks::default().get(&upstream, &settings)
@@ -391,12 +385,7 @@ mod tests {
     fn state_is_per_upstream_and_settings() {
         let registry = Registry::default();
         let checks = Checks::default();
-        let addr = |port| UpstreamAddr {
-            host: "127.0.0.1".into(),
-            port,
-            tls: None,
-            transport: Default::default(),
-        };
+        let addr = |port| UpstreamAddr::tcp("127.0.0.1", port);
         let a = registry.get(&addr(9001), None);
         let b = registry.get(&addr(9002), None);
         let healthz = HealthCheck::new("/healthz".into());
@@ -408,5 +397,25 @@ mod tests {
         checks.retain(&HashSet::from([(addr(9001), ready.clone())]));
         assert_eq!(checks.all().len(), 1);
         assert_eq!(checks.all()[0].settings.path, "/ready");
+    }
+
+    #[test]
+    fn unix_check_defaults_probe_host_to_localhost_and_honors_override() {
+        let registry = Registry::default();
+        let checks = Checks::default();
+        let upstream = registry.get(&UpstreamAddr::unix("/run/app.sock"), None);
+
+        let default_settings = HealthCheck::new("/healthz".into());
+        let default_check = checks.get(&upstream, &default_settings);
+        assert_eq!(default_check.host, "localhost");
+        let head = std::str::from_utf8(&default_check.request).unwrap();
+        assert!(head.contains("\r\nHost: localhost\r\n"), "{head}");
+
+        let mut custom = HealthCheck::new("/healthz".into());
+        custom.host = Some("api.internal".into());
+        let custom_check = checks.get(&upstream, &custom);
+        assert_eq!(custom_check.host, "api.internal");
+        let head = std::str::from_utf8(&custom_check.request).unwrap();
+        assert!(head.contains("\r\nHost: api.internal\r\n"), "{head}");
     }
 }

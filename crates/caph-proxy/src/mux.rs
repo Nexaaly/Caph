@@ -379,14 +379,32 @@ impl Drop for MuxStream {
     }
 }
 
+// RFC 9113 section 8.2.2 / RFC 9114 section 4.2: connection-specific fields
+// (including `te` on responses and trailers, and `http2-settings`) are
+// forbidden in HTTP/2 and HTTP/3.
 fn is_connection_specific(name: &[u8]) -> bool {
     match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
         7 => name.eq_ignore_ascii_case(b"upgrade"),
         10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"http2-settings"),
         16 => name.eq_ignore_ascii_case(b"proxy-connection"),
         17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
         _ => false,
     }
+}
+
+/// Strips leading and trailing SP/HTAB (RFC 9110 section 5.5) so rendered
+/// config templates never emit edge-whitespace HTTP/2 or HTTP/3 field values
+/// (RFC 9113 section 8.2.1, RFC 9114 section 4.2).
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    value
 }
 
 /// Formats a `u64` in base 10 into a stack buffer without heap allocation.
@@ -410,7 +428,7 @@ struct Collect(PackedFields);
 impl FieldSink for Collect {
     fn field(&mut self, name: &[u8], value: &[u8]) {
         if !is_connection_specific(name) {
-            self.0.push_lower(name, value);
+            self.0.push_lower(name, trim_ows(value));
         }
     }
 }
@@ -677,15 +695,25 @@ impl Downstream for MuxStream {
 
     async fn start(&mut self, response: &ResponseStart<'_>, fields: Fields<'_>) -> io::Result<()> {
         let mut fields = collect(fields);
-        match (response.length, response.bodiless_length) {
-            (BodyLength::Known(n), _) => {
-                let mut len_buf = [0u8; 20];
-                fields.push_lowercase(b"content-length", format_u64(n, &mut len_buf));
+        // RFC 9110 section 8.6: 1xx and 204 responses MUST NOT carry
+        // Content-Length. RFC 9113 section 8.1.1 / RFC 9114 section 4.1.2:
+        // HTTP/2 and HTTP/3 require a single canonical decimal integer.
+        let forbids_cl = response.status == 204 || (100..200).contains(&response.status);
+        if !forbids_cl {
+            match (response.length, response.bodiless_length) {
+                (BodyLength::Known(n), _) => {
+                    let mut len_buf = [0u8; 20];
+                    fields.push_lowercase(b"content-length", format_u64(n, &mut len_buf));
+                }
+                (BodyLength::None, Some(length)) => {
+                    let trimmed = trim_ows(length);
+                    if let Some(n) = caph_http::h1::head::parse_decimal(trimmed) {
+                        let mut len_buf = [0u8; 20];
+                        fields.push_lowercase(b"content-length", format_u64(n, &mut len_buf));
+                    }
+                }
+                _ => {}
             }
-            (BodyLength::None, Some(length)) => {
-                fields.push_lowercase(b"content-length", length);
-            }
-            _ => {}
         }
         if let Some(alt_svc) = &self.info.alt_svc {
             fields.push_lowercase(b"alt-svc", alt_svc.as_bytes());

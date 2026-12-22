@@ -13,12 +13,14 @@ use std::{
     cell::RefCell,
     io,
     os::fd::{AsRawFd, RawFd},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use caph_http::io::{Either, race};
 use caph_sys::Pipe;
 use tokio::{io::Interest, net::TcpStream};
+
+use crate::slow::{RateWatch, SLOW_WRITE_MSG};
 
 /// Bodies shorter than this are copied as usual: a pipe round trip costs
 /// more than it saves.
@@ -42,6 +44,8 @@ thread_local! {
 pub enum Failure {
     Upstream(&'static str),
     Client(&'static str),
+    /// The client stalled below `minBodyRate` while accepting spliced bytes.
+    ClientSlow(&'static str),
 }
 
 trait SpliceIo {
@@ -81,6 +85,18 @@ pub async fn relay(
     len: u64,
     idle: Duration,
 ) -> Result<(), Failure> {
+    relay_watched(from, to, len, idle, RateWatch::disabled()).await
+}
+
+/// Like [`relay`], enforcing `write_watch` on active client write backpressure
+/// (`to.wait_writable()`), while never penalizing upstream read stalls.
+pub async fn relay_watched(
+    from: &TcpStream,
+    to: &TcpStream,
+    len: u64,
+    idle: Duration,
+    write_watch: RateWatch,
+) -> Result<(), Failure> {
     let pipe = PIPES
         .with(|pipes| pipes.borrow_mut().pop())
         .map_or_else(|| Pipe::new(PIPE_SIZE), Ok)
@@ -92,6 +108,7 @@ pub async fn relay(
         pipe.capacity,
         len,
         idle,
+        write_watch,
     )
     .await?;
     // Empty now: worth keeping for the next body on this thread.
@@ -111,6 +128,7 @@ async fn relay_with<F: SpliceIo, T: SpliceIo>(
     pipe_capacity: usize,
     len: u64,
     idle: Duration,
+    mut write_watch: RateWatch,
 ) -> Result<(), Failure> {
     let mut remaining = len;
     let mut in_pipe = 0usize;
@@ -144,6 +162,7 @@ async fn relay_with<F: SpliceIo, T: SpliceIo>(
         match to.try_write_from_pipe(pipe_read, in_pipe, remaining > 0) {
             Ok(0) => return Err(Failure::Client("client write failed")),
             Ok(n) => {
+                write_watch.credit_bytes(n);
                 in_pipe -= n;
                 since_yield += n;
                 iters += 1;
@@ -158,12 +177,19 @@ async fn relay_with<F: SpliceIo, T: SpliceIo>(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 since_yield = 0;
                 iters = 0;
-                wait(
-                    to.wait_writable(),
-                    idle,
-                    Failure::Client("client stopped reading"),
-                )
-                .await?;
+                let wait_limit = write_watch.next_wait(idle);
+                let started = write_watch.is_enabled().then(Instant::now);
+                let timeout = if write_watch.is_enabled() {
+                    Failure::ClientSlow(SLOW_WRITE_MSG)
+                } else {
+                    Failure::Client("client stopped reading")
+                };
+                wait(to.wait_writable(), wait_limit, timeout).await?;
+                if let Some(started) = started
+                    && !write_watch.charge(started.elapsed())
+                {
+                    return Err(Failure::ClientSlow(SLOW_WRITE_MSG));
+                }
             }
             Err(_) => return Err(Failure::Client("client write failed")),
         }
@@ -190,7 +216,7 @@ async fn wait(
         Either::Left(Ok(())) => Ok(()),
         Either::Left(Err(_)) => Err(match timeout {
             Failure::Upstream(_) => Failure::Upstream("upstream read failed"),
-            Failure::Client(_) => Failure::Client("client write failed"),
+            Failure::Client(_) | Failure::ClientSlow(_) => Failure::Client("client write failed"),
         }),
         Either::Right(()) => Err(timeout),
     }
@@ -387,9 +413,17 @@ mod tests {
                     chunk,
                     zero_write: false,
                 };
-                relay_with(&io, &io, (-1, -1), PIPE_SIZE, total, Duration::from_secs(5))
-                    .await
-                    .unwrap();
+                relay_with(
+                    &io,
+                    &io,
+                    (-1, -1),
+                    PIPE_SIZE,
+                    total,
+                    Duration::from_secs(5),
+                    RateWatch::disabled(),
+                )
+                .await
+                .unwrap();
                 let during = ticks.load(Ordering::Relaxed) - before;
                 stop.store(true, Ordering::Relaxed);
                 ticker.await.unwrap();
@@ -426,6 +460,7 @@ mod tests {
                 PIPE_SIZE,
                 4096,
                 Duration::from_secs(5),
+                RateWatch::disabled(),
             )
             .await
             {

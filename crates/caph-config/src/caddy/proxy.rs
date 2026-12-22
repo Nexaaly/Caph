@@ -27,14 +27,27 @@ impl Translator {
         }
         let mut upstreams = Vec::new();
         for a in args {
-            if a.text.starts_with("https://") || a.text.starts_with("unix/") || a.text.contains("{")
-            {
+            if a.text.starts_with("https://") || a.text.contains('{') {
                 return Err(unsupported(a, &format!("upstream `{}`", a.text)));
             }
-            upstreams.push(quote(&a.text));
+            if let Some(path) = a.text.strip_prefix("unix/") {
+                if !path.starts_with('/')
+                    || crate::values::validate_unix_path(path, &a.pos).is_err()
+                {
+                    return Err(
+                        unsupported(a, &format!("Unix socket upstream `{}`", a.text)).with_hint(
+                            "use an absolute filesystem socket path like unix//run/app.sock",
+                        ),
+                    );
+                }
+                upstreams.push(quote(&format!("unix:{path}")));
+            } else {
+                upstreams.push(quote(&a.text));
+            }
         }
         let mut options = Vec::new();
         let mut timeouts = Vec::new();
+        let mut has_lb_policy = false;
         for o in d.block.iter().flatten() {
             let values = || o.args.iter().map(|a| a.text.as_str()).collect::<Vec<_>>();
             match o.name.text.as_str() {
@@ -80,9 +93,13 @@ impl Translator {
                     }
                 }
                 "lb_policy" => match values().as_slice() {
-                    [p @ ("round_robin" | "random" | "first" | "least_conn")] => options.push(
-                        format!("loadBalance {}", crate::names::BALANCE.preferred(p)),
-                    ),
+                    [p @ ("round_robin" | "random" | "first" | "least_conn")] => {
+                        has_lb_policy = true;
+                        options.push(format!(
+                            "loadBalance {}",
+                            crate::names::BALANCE.preferred(p)
+                        ));
+                    }
                     _ => return Err(unsupported(&o.name, "this load-balancing policy")),
                 },
                 "lb_retries" => options.push(format!("retry {}", values().join(" "))),
@@ -119,6 +136,12 @@ impl Translator {
                     ));
                 }
             }
+        }
+        if upstreams.len() >= 2 && !has_lb_policy {
+            self.notes.push(format!(
+                "{}: `reverse_proxy` has no `lb_policy`: Caddy defaults to random selection, while Caph defaults to `roundRobin` (taking turns); set `loadBalance` (`random`, `roundRobin`, `leastBusy`, `adaptive`, `ipHash`) if needed",
+                at(&d.name.pos)
+            ));
         }
         if !timeouts.is_empty() {
             options.push(format!(

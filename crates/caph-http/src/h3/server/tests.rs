@@ -818,3 +818,198 @@ fn data_header_bytes_and_status_formatting_cover_all_tiers() {
         );
     }
 }
+
+#[test]
+fn incomplete_headers_drip_expires_at_deadline_and_spends_cancel_budget() {
+    let mut conn = connection();
+    let timeout = Duration::from_secs(10);
+    let t0 = Instant::now();
+    assert_eq!(conn.next_header_deadline(timeout), None);
+
+    // Send 1 byte of a HEADERS frame on stream 0 at t0, then drip another byte
+    // at t0 + 5s: the deadline must stay anchored at t0 + 10s.
+    let full = headers(GET);
+    conn.recv_at(0, &full[..1], false, t0).unwrap();
+    assert_eq!(conn.next_header_deadline(timeout), Some(t0 + timeout));
+
+    conn.recv_at(0, &full[1..2], false, t0 + Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        conn.next_header_deadline(timeout),
+        Some(t0 + timeout),
+        "dripping partial HEADERS must not extend read_header deadline"
+    );
+
+    // A second stream completes its HEADERS immediately and clears its deadline.
+    conn.recv_at(4, &full, true, t0 + Duration::from_secs(6))
+        .unwrap();
+    assert_eq!(conn.next_header_deadline(timeout), Some(t0 + timeout));
+
+    // Before deadline: nothing expires.
+    assert!(
+        conn.expire_headers(t0 + Duration::from_secs(9), timeout)
+            .unwrap()
+            .is_empty()
+    );
+
+    // At deadline: stream 0 aborts with H3_REQUEST_INCOMPLETE and clears deadline.
+    assert_eq!(conn.expire_headers(t0 + timeout, timeout).unwrap(), vec![0]);
+    assert_eq!(conn.next_header_deadline(timeout), None);
+    assert_eq!(
+        actions(&mut conn),
+        [Action::Abort {
+            stream: 0,
+            code: code::REQUEST_INCOMPLETE,
+        }]
+    );
+
+    // Late bytes on the expired stream are ignored and must not re-arm deadline.
+    conn.recv_at(0, &full[2..], false, t0 + Duration::from_secs(11))
+        .unwrap();
+    assert_eq!(conn.next_header_deadline(timeout), None);
+
+    // Flooding expired incomplete-header streams exhausts the cancel budget.
+    let mut flood = connection();
+    for i in 0..=(CANCEL_BURST as u64) {
+        flood.recv_at(i * 4, &full[..1], false, t0).unwrap();
+    }
+    let err = flood.expire_headers(t0 + timeout, timeout).unwrap_err();
+    assert_eq!(err.code, code::EXCESSIVE_LOAD);
+}
+
+#[test]
+fn empty_data_and_unknown_frame_floods_exhaust_junk_budget() {
+    let t0 = Instant::now();
+
+    // 1. Empty DATA frame flood on an active POST body stream.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let empty_data = data(b"");
+    let mut err_at = None;
+    for i in 0..=(JUNK_BURST as usize) {
+        if let Err(e) = conn.recv_at(0, &empty_data, false, t0) {
+            err_at = Some((i, e.code));
+            break;
+        }
+    }
+    assert_eq!(err_at, Some((JUNK_BURST as usize, code::EXCESSIVE_LOAD)));
+
+    // 2. Unknown/reserved (GREASE) frame flood on a request stream.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let mut grease = Vec::new();
+    frame::write_header(&mut grease, 0x21, 0);
+    let mut err_at = None;
+    for i in 0..=(JUNK_BURST as usize) {
+        if let Err(e) = conn.recv_at(0, &grease, false, t0) {
+            err_at = Some((i, e.code));
+            break;
+        }
+    }
+    assert_eq!(err_at, Some((JUNK_BURST as usize, code::EXCESSIVE_LOAD)));
+
+    // 3. Unknown/reserved frame flood on the control stream.
+    let mut conn = connection();
+    let mut err_at = None;
+    for i in 0..=(JUNK_BURST as usize) {
+        if let Err(e) = conn.recv_at(2, &grease, false, t0) {
+            err_at = Some((i, e.code));
+            break;
+        }
+    }
+    assert_eq!(err_at, Some((JUNK_BURST as usize, code::EXCESSIVE_LOAD)));
+
+    // 4. Steady low rate below JUNK_RATE (100/s < 200/s) is tolerated.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    for i in 0..1500u64 {
+        let at = t0 + Duration::from_millis(i * 10);
+        conn.recv_at(0, &empty_data, false, at).unwrap();
+    }
+}
+
+#[test]
+fn encode_response_and_trailers_drop_te_http2_settings_and_trim_ows() {
+    let decode_one = |bytes: &[u8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut reader = FrameReader::default();
+        reader.push(bytes);
+        let Some(Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        }) = reader.next(4096, H3Error::new(0, "")).unwrap()
+        else {
+            panic!("expected HEADERS frame");
+        };
+        let mut decoded = FieldList::default();
+        qpack::decode(&payload, 4096, &mut decoded).unwrap();
+        decoded
+            .iter()
+            .map(|(n, v)| (n.to_vec(), v.to_vec()))
+            .collect()
+    };
+
+    let mut out = Vec::new();
+    encode_response(
+        200,
+        [
+            (&b"X-Demo"[..], &b"  trimmed \t"[..]),
+            (b"TE", b"trailers"),
+            (b"HTTP2-Settings", b"AAMAAABkAAQCAAAAAAIAAAAA"),
+            (b"Connection", b"keep-alive"),
+        ],
+        &mut out,
+    );
+    assert_eq!(
+        decode_one(&out),
+        vec![
+            (b":status".to_vec(), b"200".to_vec()),
+            (b"x-demo".to_vec(), b"trimmed".to_vec()),
+        ]
+    );
+
+    out.clear();
+    encode_response_lower(
+        200,
+        [
+            (&b"x-demo"[..], &b"\t value "[..]),
+            (b"te", b"trailers"),
+            (b"http2-settings", b"AAAA"),
+        ],
+        &mut out,
+    );
+    assert_eq!(
+        decode_one(&out),
+        vec![
+            (b":status".to_vec(), b"200".to_vec()),
+            (b"x-demo".to_vec(), b"value".to_vec()),
+        ]
+    );
+
+    out.clear();
+    encode_trailers(
+        [
+            (&b"Grpc-Status"[..], &b" 0 "[..]),
+            (b"TE", b"trailers"),
+            (b"HTTP2-Settings", b"AAAA"),
+        ],
+        &mut out,
+    );
+    assert_eq!(
+        decode_one(&out),
+        vec![(b"grpc-status".to_vec(), b"0".to_vec())]
+    );
+
+    out.clear();
+    encode_trailers_lower(
+        [
+            (&b"grpc-status"[..], &b"\t0\t"[..]),
+            (b"te", b"trailers"),
+            (b"http2-settings", b"AAAA"),
+        ],
+        &mut out,
+    );
+    assert_eq!(
+        decode_one(&out),
+        vec![(b"grpc-status".to_vec(), b"0".to_vec())]
+    );
+}

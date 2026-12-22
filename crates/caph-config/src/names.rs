@@ -58,6 +58,7 @@ pub(crate) const SITE: Keywords = Keywords(&[
     ("redirect", "redirect"),
     ("rewrite", "rewrite"),
     ("responseHeader", "header"),
+    ("rateLimit", "rate_limit"),
     ("tls", "tls"),
     ("cache", "cache"),
     ("hsts", "hsts"),
@@ -87,6 +88,7 @@ pub(crate) const SERVER_TIMEOUTS: Keywords = Keywords(&[
     ("idle", "idle"),
     ("bodyIdle", "body_idle"),
     ("shutdownGrace", "grace"),
+    ("minBodyRate", "min_body_rate"),
 ]);
 
 pub(crate) const PROXY: Keywords = Keywords(&[
@@ -123,6 +125,7 @@ pub(crate) const BALANCE: Keywords = Keywords(&[
 pub(crate) const FILES: Keywords = Keywords(&[("tryFiles", "try"), ("indexFiles", "index")]);
 pub(crate) const COMPRESS: Keywords = Keywords(&[("minimumSize", "minimum_length")]);
 pub(crate) const CACHE: Keywords = Keywords(&[("maxEntrySize", "max_entry")]);
+pub(crate) const RATE_LIMIT: Keywords = Keywords(&[("burst", "burst")]);
 
 #[cfg(test)]
 mod tests;

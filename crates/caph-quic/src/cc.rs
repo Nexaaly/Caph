@@ -128,6 +128,28 @@ pub struct Pacer {
     last: Option<Instant>,
 }
 
+/// Computes `num / den` via hardware 64-bit division when operands fit in
+/// `u64`, falling back to a single out-of-line 128-bit division otherwise.
+/// Caller guarantees `den > 0`.
+#[inline]
+fn div_u128_fast(num: u128, den: u128) -> u128 {
+    if num <= u128::from(u64::MAX) {
+        if den <= u128::from(u64::MAX) {
+            u128::from((num as u64) / (den as u64))
+        } else {
+            0
+        }
+    } else {
+        div_u128_slow(num, den)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn div_u128_slow(num: u128, den: u128) -> u128 {
+    num / den
+}
+
 impl Pacer {
     pub fn new(max_datagram_size: u64) -> Pacer {
         let capacity = initial_window(max_datagram_size);
@@ -152,7 +174,7 @@ impl Pacer {
         if let Some(last) = self.last {
             let elapsed = now.saturating_duration_since(last);
             // tokens += 1.25 * window * elapsed / srtt, clamped before cast.
-            let refill_u128 = (rate_num.saturating_mul(elapsed.as_nanos()) / rate_den)
+            let refill_u128 = div_u128_fast(rate_num.saturating_mul(elapsed.as_nanos()), rate_den)
                 .min(u128::from(self.capacity));
             let refill = refill_u128 as u64;
             if refill > 0 {
@@ -162,8 +184,8 @@ impl Pacer {
                 } else {
                     // Advance `last` only by the time spent on whole tokens so
                     // frequent polls never discard fractional refill credit.
-                    let used_nanos =
-                        (refill_u128.saturating_mul(rate_den) / rate_num).min(elapsed.as_nanos());
+                    let used_nanos = div_u128_fast(refill_u128.saturating_mul(rate_den), rate_num)
+                        .min(elapsed.as_nanos());
                     let step = Duration::from_nanos(used_nanos.min(u128::from(u64::MAX)) as u64);
                     self.last = Some(last.checked_add(step).unwrap_or(now).min(now));
                 }
@@ -177,7 +199,7 @@ impl Pacer {
             return None;
         }
         let missing = bytes - self.tokens;
-        let wait_nanos = (u128::from(missing).saturating_mul(rate_den) / rate_num)
+        let wait_nanos = div_u128_fast(u128::from(missing).saturating_mul(rate_den), rate_num)
             .max(1)
             .min(u128::from(u64::MAX));
         Some(now + Duration::from_nanos(wait_nanos as u64))
@@ -267,5 +289,68 @@ mod tests {
             None,
             "250 ms at 15 KB/s must refill >1200 bytes despite 500 us polling"
         );
+    }
+
+    #[test]
+    fn div_u128_fast_matches_exact_division_across_boundaries() {
+        let nums = [
+            0u128,
+            1,
+            5,
+            12_345_678,
+            u128::from(u64::MAX) - 1,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            u128::from(u64::MAX) * 5,
+            u128::MAX - 1,
+            u128::MAX,
+        ];
+        let dens = [
+            1u128,
+            4,
+            5,
+            400_000_000,
+            u128::from(u64::MAX) - 1,
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            u128::from(u64::MAX) * 4,
+            u128::MAX,
+        ];
+        for num in nums {
+            for den in dens {
+                assert_eq!(
+                    div_u128_fast(num, den),
+                    num / den,
+                    "mismatch for {num} / {den}"
+                );
+            }
+        }
+
+        // Exercise extreme Pacer inputs hitting both fast u64 and slow u128 paths.
+        let now = Instant::now();
+        let mut pacer = Pacer::new(1200);
+        pacer.on_sent(12_000);
+        // window=0 clamps to 1 (rate_num=5), srtt=0 clamps to 1ns (rate_den=4):
+        // 1200 * 4 / 5 = 960ns; 1 * 4 / 5 = 0 clamps to 1ns.
+        assert_eq!(
+            pacer.delay(1200, 0, Duration::ZERO, now),
+            Some(now + Duration::from_nanos(960))
+        );
+        assert_eq!(
+            pacer.delay(1, 0, Duration::ZERO, now),
+            Some(now + Duration::from_nanos(1))
+        );
+        // Huge window + huge srtt hits all three `div_u128_slow` fallbacks:
+        // refill = (5 * u64::MAX * 1e9) / (4 * (u64::MAX / 1000) * 1e9) == 1250,
+        // leaving 750 missing bytes out of 2000.
+        let huge_srtt = Duration::from_secs(u64::MAX / 1_000);
+        let t1 = now + Duration::from_secs(1);
+        let at = pacer
+            .delay(2000, u64::MAX, huge_srtt, t1)
+            .expect("partial refill leaves 750 bytes missing");
+        let rate_num = u128::from(u64::MAX) * 5;
+        let rate_den = 4 * huge_srtt.as_nanos();
+        let expected_wait = ((750u128 * rate_den) / rate_num) as u64;
+        assert_eq!(at.duration_since(t1), Duration::from_nanos(expected_wait));
     }
 }

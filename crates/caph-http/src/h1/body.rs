@@ -8,10 +8,21 @@
 
 use super::head::{Framing, is_field_vchar, is_tchar};
 
-/// Longest chunk extension accepted on one chunk-size line.
-const MAX_CHUNK_EXT: usize = 4096;
-/// Largest trailer section accepted.
+/// Longest chunk extension accepted on one chunk-size line, including leading
+/// BWS and `;` (RFC 9112 section 7.1.1: servers ignore unknown extensions, so
+/// capping them limits zero-payload header drips while still fitting real
+/// extensions such as AWS SigV4 chunk signatures).
+const MAX_CHUNK_EXT: usize = 256;
+/// Initial and maximum chunk-extension byte credit across a chunked message.
+/// Each extension byte spends 1 unit; every [`EXT_CREDIT_DIVISOR`] decoded
+/// payload bytes refills 1 unit up to this cap, blocking tiny-chunk extension
+/// amplification while allowing streaming chunk signatures indefinitely.
+const MAX_CHUNK_EXT_CREDIT: usize = 1024;
+const EXT_CREDIT_DIVISOR: usize = 16;
+/// Largest trailer section accepted (including line endings).
 const MAX_TRAILERS: usize = 16 * 1024;
+/// Maximum number of trailer fields accepted per chunked message.
+const MAX_TRAILER_FIELDS: usize = 64;
 
 /// Trailer fields that must never be forwarded: framing, routing, and
 /// authentication fields whose meaning a trailer could forge
@@ -107,6 +118,12 @@ pub struct Decoder {
     /// Raw bytes of the trailer line being read.
     line: Vec<u8>,
     trailer_bytes: usize,
+    trailer_fields: usize,
+    /// Remaining cumulative chunk-extension byte budget for this body.
+    ext_credit: usize,
+    /// Decoded payload bytes modulo [`EXT_CREDIT_DIVISOR`] toward the next
+    /// chunk-extension credit unit.
+    ext_payload_rem: u8,
 }
 
 impl Decoder {
@@ -126,6 +143,9 @@ impl Decoder {
             trailers: Vec::new(),
             line: Vec::new(),
             trailer_bytes: 0,
+            trailer_fields: 0,
+            ext_credit: MAX_CHUNK_EXT_CREDIT,
+            ext_payload_rem: 0,
         }
     }
 
@@ -176,8 +196,14 @@ impl Decoder {
                     None if digits == 0 => return Err(BodyError::Malformed("missing chunk size")),
                     None => {
                         self.state = match byte {
-                            b';' => State::Ext { value, len: 0 },
-                            b' ' | b'\t' => State::ExtBws { value, len: 1 },
+                            b';' => {
+                                let len = self.spend_ext(0)?;
+                                State::Ext { value, len }
+                            }
+                            b' ' | b'\t' => {
+                                let len = self.spend_ext(0)?;
+                                State::ExtBws { value, len }
+                            }
                             b'\r' => State::SizeLf { value },
                             _ => return Err(BodyError::Malformed("invalid chunk size")),
                         };
@@ -185,28 +211,21 @@ impl Decoder {
                 },
                 State::ExtBws { value, len } => match byte {
                     b' ' | b'\t' => {
-                        if len == MAX_CHUNK_EXT {
-                            return Err(BodyError::Malformed("chunk extension too long"));
-                        }
-                        self.state = State::ExtBws {
-                            value,
-                            len: len + 1,
-                        };
+                        let len = self.spend_ext(len)?;
+                        self.state = State::ExtBws { value, len };
                     }
-                    b';' => self.state = State::Ext { value, len },
+                    b';' => {
+                        let len = self.spend_ext(len)?;
+                        self.state = State::Ext { value, len };
+                    }
                     // "5 \r\n" is whitespace with no extension: peers disagree on it.
                     _ => return Err(BodyError::Malformed("whitespace after chunk size")),
                 },
                 State::Ext { value, len } => match byte {
                     b'\r' => self.state = State::SizeLf { value },
                     b if is_field_vchar(b) => {
-                        if len == MAX_CHUNK_EXT {
-                            return Err(BodyError::Malformed("chunk extension too long"));
-                        }
-                        self.state = State::Ext {
-                            value,
-                            len: len + 1,
-                        };
+                        let len = self.spend_ext(len)?;
+                        self.state = State::Ext { value, len };
                     }
                     _ => return Err(BodyError::Malformed("invalid chunk extension")),
                 },
@@ -222,6 +241,7 @@ impl Decoder {
                 }
                 State::Data(remaining) => {
                     let n = remaining.min((input.len() - i) as u64) as usize;
+                    self.credit_ext_for_payload(n);
                     self.state = if remaining == n as u64 {
                         State::DataCr
                     } else {
@@ -298,6 +318,30 @@ impl Decoder {
         &self.trailers
     }
 
+    fn spend_ext(&mut self, len: usize) -> Result<usize, BodyError> {
+        if len >= MAX_CHUNK_EXT {
+            return Err(BodyError::Malformed("chunk extension too long"));
+        }
+        if self.ext_credit == 0 {
+            return Err(BodyError::Malformed("excessive chunk extensions"));
+        }
+        self.ext_credit -= 1;
+        Ok(len + 1)
+    }
+
+    fn credit_ext_for_payload(&mut self, payload: usize) {
+        if self.ext_credit >= MAX_CHUNK_EXT_CREDIT {
+            return;
+        }
+        let total = usize::from(self.ext_payload_rem).saturating_add(payload);
+        let gain = total / EXT_CREDIT_DIVISOR;
+        self.ext_payload_rem = (total % EXT_CREDIT_DIVISOR) as u8;
+        self.ext_credit = self
+            .ext_credit
+            .saturating_add(gain)
+            .min(MAX_CHUNK_EXT_CREDIT);
+    }
+
     fn push_trailer_byte(&mut self, byte: u8) -> Result<(), BodyError> {
         self.trailer_bytes += 1;
         if self.trailer_bytes > MAX_TRAILERS {
@@ -308,6 +352,15 @@ impl Decoder {
     }
 
     fn finish_trailer_line(&mut self) -> Result<(), BodyError> {
+        // Account for the line's trailing CRLF and bound total trailer count.
+        self.trailer_bytes = self.trailer_bytes.saturating_add(2);
+        if self.trailer_bytes > MAX_TRAILERS {
+            return Err(BodyError::Malformed("trailer section too large"));
+        }
+        self.trailer_fields += 1;
+        if self.trailer_fields > MAX_TRAILER_FIELDS {
+            return Err(BodyError::Malformed("too many trailer fields"));
+        }
         let line = &self.line;
         let colon = line
             .iter()
@@ -452,19 +505,82 @@ mod tests {
 
     #[test]
     fn caps_extensions_and_trailers() {
+        // Exact MAX_CHUNK_EXT (including `;`) is accepted.
+        let mut exact_ext = b"1;".to_vec();
+        exact_ext.extend(std::iter::repeat_n(b'a', MAX_CHUNK_EXT - 1));
+        exact_ext.extend_from_slice(b"\r\nx\r\n0\r\n\r\n");
+        assert_eq!(
+            decode_all(Framing::Chunked, &exact_ext, 64).unwrap().0,
+            b"x"
+        );
+
+        // One byte over MAX_CHUNK_EXT (counting `;`) is rejected.
         let mut long_ext = b"1;".to_vec();
-        long_ext.extend(std::iter::repeat_n(b'a', MAX_CHUNK_EXT + 1));
+        long_ext.extend(std::iter::repeat_n(b'a', MAX_CHUNK_EXT));
         long_ext.extend_from_slice(b"\r\nx\r\n0\r\n\r\n");
-        assert!(decode_all(Framing::Chunked, &long_ext, 64).is_err());
-        // Leading BWS before `;` also counts toward MAX_CHUNK_EXT.
+        assert_eq!(
+            decode_all(Framing::Chunked, &long_ext, 64).unwrap_err(),
+            BodyError::Malformed("chunk extension too long")
+        );
+
+        // Leading BWS + `;` together also count toward MAX_CHUNK_EXT.
         let mut long_bws = b"1".to_vec();
-        long_bws.extend(std::iter::repeat_n(b' ', MAX_CHUNK_EXT + 1));
+        long_bws.extend(std::iter::repeat_n(b' ', MAX_CHUNK_EXT));
         long_bws.extend_from_slice(b";a=1\r\nx\r\n0\r\n\r\n");
-        assert!(decode_all(Framing::Chunked, &long_bws, 64).is_err());
+        assert_eq!(
+            decode_all(Framing::Chunked, &long_bws, 64).unwrap_err(),
+            BodyError::Malformed("chunk extension too long")
+        );
+
         let mut long_trailer = b"0\r\nX: ".to_vec();
         long_trailer.extend(std::iter::repeat_n(b'a', MAX_TRAILERS));
         long_trailer.extend_from_slice(b"\r\n\r\n");
-        assert!(decode_all(Framing::Chunked, &long_trailer, 64).is_err());
+        assert_eq!(
+            decode_all(Framing::Chunked, &long_trailer, 64).unwrap_err(),
+            BodyError::Malformed("trailer section too large")
+        );
+
+        // Excessive trailer count is rejected even when each line is short.
+        let mut many_trailers = b"0\r\n".to_vec();
+        for _ in 0..=MAX_TRAILER_FIELDS {
+            many_trailers.extend_from_slice(b"X-T: 1\r\n");
+        }
+        many_trailers.extend_from_slice(b"\r\n");
+        assert_eq!(
+            decode_all(Framing::Chunked, &many_trailers, 64).unwrap_err(),
+            BodyError::Malformed("too many trailer fields")
+        );
+    }
+
+    #[test]
+    fn caps_cumulative_chunk_extension_overhead_without_blocking_streaming_signatures() {
+        // Repeated 1-byte chunks with 256-byte extensions exhaust MAX_CHUNK_EXT_CREDIT.
+        let mut attack = Vec::new();
+        for _ in 0..6 {
+            attack.extend_from_slice(b"1;");
+            attack.extend(std::iter::repeat_n(b'a', MAX_CHUNK_EXT - 1));
+            attack.extend_from_slice(b"\r\nx\r\n");
+        }
+        attack.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(
+            decode_all(Framing::Chunked, &attack, 64).unwrap_err(),
+            BodyError::Malformed("excessive chunk extensions")
+        );
+
+        // Legitimate streaming signatures (~81 B extension per 4 KiB chunk) stay
+        // refilled across dozens of chunks (> MAX_CHUNK_EXT_CREDIT total ext bytes).
+        let sig = format!(";chunk-signature={}", "a".repeat(64));
+        assert!(sig.len() < MAX_CHUNK_EXT);
+        let payload = vec![b'p'; 4096];
+        let mut stream = Vec::new();
+        for _ in 0..24 {
+            stream.extend_from_slice(format!("{:x}{sig}\r\n", payload.len()).as_bytes());
+            stream.extend_from_slice(&payload);
+            stream.extend_from_slice(b"\r\n");
+        }
+        stream.extend_from_slice(b"0\r\n\r\n");
+        let (out, _, _) = decode_all(Framing::Chunked, &stream, 256).unwrap();
+        assert_eq!(out.len(), 24 * 4096);
     }
 
     #[test]

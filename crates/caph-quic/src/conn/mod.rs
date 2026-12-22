@@ -65,7 +65,8 @@ pub struct Config {
     pub limits: Limits,
     /// Our max_idle_timeout.
     pub idle_timeout: Duration,
-    /// Maximum time an uncompleted handshake may sit idle before closing.
+    /// Maximum total time allowed to complete the handshake before closing,
+    /// regardless of decrypted packet or PING activity.
     pub handshake_timeout: Duration,
     /// The largest UDP payload we send (at least 1200).
     pub max_datagram_size: usize,
@@ -602,6 +603,41 @@ impl Connection {
         }
     }
 
+    /// Hard wall-clock deadline for completing the QUIC handshake against
+    /// `self.started`: decrypted packets, PINGs, and server retransmissions
+    /// never extend this deadline.
+    pub(super) fn handshake_deadline(&self) -> Option<Instant> {
+        (!self.handshake_complete)
+            .then(|| self.started.checked_add(self.config.handshake_timeout))
+            .flatten()
+    }
+
+    /// Extends `idle_deadline` per RFC 9000 section 10.1, clamped by the hard
+    /// handshake deadline while the handshake is still incomplete.
+    pub(super) fn reset_idle_deadline(&mut self, now: Instant) {
+        let next = now + self.idle_period();
+        self.idle_deadline = match self.handshake_deadline() {
+            Some(deadline) => next.min(deadline),
+            None => next,
+        };
+    }
+
+    /// Closes the connection if the hard handshake deadline has elapsed before
+    /// handshake completion. Returns `true` when closed.
+    pub(super) fn expire_handshake_if_due(&mut self, now: Instant) -> bool {
+        if self.handshake_deadline().is_some_and(|d| now >= d) {
+            self.trace.record(
+                "handshake timeout after {a}ms",
+                self.age(now).as_millis() as u64,
+                0,
+            );
+            self.ending = Ending::Idle;
+            self.state = State::Closed;
+            return true;
+        }
+        false
+    }
+
     /// When the connection next needs [`Connection::handle_timeout`].
     pub fn poll_timeout(&self) -> Option<Instant> {
         match self.state {
@@ -612,6 +648,7 @@ impl Connection {
         let blocked = self.amplification_blocked();
         let timers = [
             Some(self.idle_deadline),
+            self.handshake_deadline(),
             self.recovery.timer(self.handshake_complete, blocked),
             (!blocked)
                 .then(|| {
@@ -638,6 +675,9 @@ impl Connection {
             }
             State::Closed => return,
             _ => {}
+        }
+        if self.expire_handshake_if_due(now) {
+            return;
         }
         if now >= self.idle_deadline {
             // Section 10.1: an idle connection closes silently.

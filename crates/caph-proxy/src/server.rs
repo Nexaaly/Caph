@@ -10,6 +10,7 @@ use std::{
     cell::RefCell,
     io,
     net::SocketAddr,
+    os::fd::AsRawFd,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -18,7 +19,7 @@ use caph_config::{Handler, RequestVars};
 use caph_http::{
     buf::RecvBuf,
     h1::Limits,
-    io::shutdown,
+    io::{Either, race, shutdown},
     uri::{ParsedTarget, TargetForm, parse_target_ref},
 };
 use caph_obs::tasks::Heartbeat;
@@ -26,11 +27,15 @@ use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
     admission::Admitted,
-    conn::{Client, HeadRead, Quiet, Stream, deadline_after, host_without_port},
+    conn::{
+        Client, HeadRead, Quiet, Stream, authority_port, deadline_after, host_without_port,
+        same_authority, valid_authority,
+    },
     downstream::{ConnInfo, Downstream},
     files,
     forward::{self, Outcome, Request},
     local::{self, Local},
+    ratelimit,
     runtime::{Runtime, Shared},
     supervise::TICK,
 };
@@ -121,6 +126,14 @@ pub async fn accept_on(
                     continue; // dropping `stream` closes it, unread
                 };
                 let _ = stream.set_nodelay(true);
+                // RFC 5482: enforce TCP_USER_TIMEOUT on accepted TCP sockets
+                // (also inherited from listeners.rs, repeated here for test
+                // listeners started via accept_loop).
+                let _ = caph_sys::set_tcp_user_timeout(
+                    stream.as_raw_fd(),
+                    caph_sys::DEFAULT_TCP_USER_TIMEOUT,
+                );
+                let local_port = stream.local_addr().ok().map_or(port, |a| a.port());
                 let shared = Arc::clone(&shared);
                 let conn = ConnGuard::new(Arc::clone(&shared));
                 // Both guards live across handshake, active serving, and idle
@@ -128,7 +141,7 @@ pub async fn accept_on(
                 if tls {
                     tokio::spawn(async move {
                         let _admitted = admitted;
-                        handshake_then_serve(shared, stream, peer, port, conn).await;
+                        handshake_then_serve(shared, stream, peer, port, local_port, conn).await;
                     });
                 } else {
                     tokio::spawn(serve_plain(
@@ -170,7 +183,17 @@ pub(crate) async fn serve_plain(
     resumed: Option<Resumed>,
 ) {
     let cold = resumed.as_ref().is_some_and(|r| r.cold);
-    let (mut stream, park) = serve_plain_active(&shared, stream, peer, port, resumed).await;
+    let (mut stream, park, aborted_slow) =
+        serve_plain_active(&shared, stream, peer, port, resumed).await;
+    if aborted_slow {
+        // Confirmed slow-attack abort: send TCP RST and reclaim kernel socket
+        // buffers immediately instead of waiting SHUTDOWN_TIMEOUT / FIN-WAIT-1.
+        let _ = caph_sys::set_linger_abort(stream.as_raw_fd());
+        drop(stream);
+        drop(conn);
+        drop(admitted);
+        return;
+    }
     // Active request bursts keep their promised next request. Once genuinely
     // idle, a server may close the persistent socket (RFC 9112 section 9.6).
     if let Some((deadline, warm)) = park {
@@ -237,12 +260,16 @@ async fn serve_plain_active(
     peer: SocketAddr,
     port: u16,
     resumed: Option<Resumed>,
-) -> (tokio::net::TcpStream, Option<(Instant, bool)>) {
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    let local_port = stream.local_addr().ok().map_or(port, |a| a.port());
     let (parked_until, buf) = match resumed {
         Some(resumed) => (Some(resumed.parked_until), resumed.buf),
         None => (None, RecvBuf::default()),
     };
-    let mut client = Client::new(stream, ConnInfo::new(peer, port, false, None));
+    let mut client = Client::new(
+        stream,
+        ConnInfo::new(peer, port, false, None).with_local_port(local_port),
+    );
     client.buf = buf;
     let limits = Limits::default();
     let mut runtime = shared.current();
@@ -287,7 +314,13 @@ async fn serve_plain_active(
             // waking it (possibly for nothing) must not restart it.
             client.read_head_until(&timeouts, &limits, at).await
         } else {
-            client.read_head(&timeouts, &limits).await
+            // Brand-new silent connection before its first request: bound the
+            // wait by `read_header` (10s default) rather than `idle` (60s) so
+            // silent Slowloris sockets release their task and slot promptly.
+            let limit = timeouts.read_header.min(timeouts.idle);
+            client
+                .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                .await
         };
         let head = if matches!(head, HeadRead::Park) && shared.is_shutting_down() {
             // This response was active when shutdown began and may have
@@ -309,7 +342,9 @@ async fn serve_plain_active(
             }
             HeadRead::Closed => break None,
             HeadRead::Timeout => {
-                reject(&mut client, 408).await;
+                if !reject(&mut client, 408).await {
+                    client.mark_aborted_slow();
+                }
                 break None;
             }
             HeadRead::Invalid(e) => {
@@ -326,13 +361,14 @@ async fn serve_plain_active(
         let started = Instant::now();
         let gap = completed.map(|at| started.saturating_duration_since(at));
         rhythm = gap;
+        client.configure_write_watch(&timeouts);
         let outcome = match serve_request(shared, &runtime, &mut client).await {
             Ok(outcome) => outcome,
             Err(_) => break None,
         };
         log_access(&client, &runtime, &outcome, started);
         served = true;
-        if !outcome.keep_alive {
+        if !outcome.keep_alive || client.was_aborted_slow() {
             break None;
         }
         // RFC 9112 section 9.3: buffered pipelined bytes already start the
@@ -349,7 +385,8 @@ async fn serve_plain_active(
             )
         });
     };
-    (client.stream, park)
+    let aborted_slow = client.was_aborted_slow();
+    (client.stream, park, aborted_slow)
 }
 
 /// Completes the TLS handshake (bounded by the header read timeout, so a
@@ -359,35 +396,62 @@ async fn handshake_then_serve(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     port: u16,
+    local_port: u16,
     conn: ConnGuard,
 ) {
     let limit = shared.current().config.global.timeouts.read_header;
-    match tokio::time::timeout(limit, caph_tls::accept(stream, Arc::clone(&shared.tls))).await {
-        Ok(Ok(tls)) => {
+    let fd = stream.as_raw_fd();
+    // Cancel safety: `accept_fut` remains alive on stack while `timer` fires,
+    // so `fd` is still owned by `stream` when we set `SO_LINGER(1, 0)` right
+    // before dropping `accept_fut`.
+    let mut accept_fut = std::pin::pin!(caph_tls::accept(stream, Arc::clone(&shared.tls)));
+    let mut timer = std::pin::pin!(tokio::time::sleep(limit));
+    match race(&mut accept_fut, &mut timer).await {
+        Either::Left(Ok(tls)) => {
             let sni = tls.server_name().map(str::to_owned);
             // RFC 9113 section 3.2: HTTP/2 over TLS is chosen by ALPN "h2".
+            // Box each post-handshake protocol driver so TLS HTTP/1.1 tasks do
+            // not reserve space for the HTTP/2 driver and `accept_on` avoids
+            // copying a combined ~11.7 KiB future on stack per accept.
             if tls.alpn_protocol() == Some(b"h2") {
-                let mut info = ConnInfo::new(peer, port, true, sni);
+                let mut info = ConnInfo::new(peer, port, true, sni).with_local_port(local_port);
                 info.alt_svc = shared.alt_svc(port);
-                crate::h2::serve(shared, tls, info, conn).await;
+                Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
             } else {
-                serve_connection_guarded(shared, tls, peer, port, true, sni, conn).await;
+                Box::pin(serve_connection_with_shutdown(
+                    shared,
+                    tls,
+                    peer,
+                    port,
+                    local_port,
+                    true,
+                    sni,
+                    conn,
+                    SHUTDOWN_TIMEOUT,
+                ))
+                .await;
             }
         }
         // Counted by kind (a client rejecting our certificate shows up as
         // its alert); each is the client's doing, so logged at info.
-        Ok(Err(e)) => caph_obs::trace::anomaly(
+        Either::Left(Err(e)) => caph_obs::trace::anomaly(
             caph_obs::trace::Blame::Peer,
             &caph_tls::stream::handshake_failure(&e),
             &format!("from {peer}: {e}"),
             None,
         ),
-        Err(_) => caph_obs::trace::anomaly(
-            caph_obs::trace::Blame::Peer,
-            "tls handshake: timed out",
-            &format!("from {peer}"),
-            None,
-        ),
+        Either::Right(()) => {
+            // Confirmed slow TLS handshake abort: send RST on close to avoid
+            // FIN-WAIT-1 orphan buildup while `stream` is still alive inside
+            // `accept_fut`.
+            let _ = caph_sys::set_linger_abort(fd);
+            caph_obs::trace::anomaly(
+                caph_obs::trace::Blame::Peer,
+                "tls handshake: timed out",
+                &format!("from {peer}"),
+                None,
+            );
+        }
     }
 }
 
@@ -429,8 +493,22 @@ async fn serve_connection_guarded<S: Stream>(
     sni: Option<String>,
     conn: ConnGuard,
 ) {
-    serve_connection_with_shutdown(shared, stream, peer, port, tls, sni, conn, SHUTDOWN_TIMEOUT)
-        .await;
+    let local_port = stream
+        .as_tcp()
+        .and_then(|t| t.local_addr().ok())
+        .map_or(port, |a| a.port());
+    serve_connection_with_shutdown(
+        shared,
+        stream,
+        peer,
+        port,
+        local_port,
+        tls,
+        sni,
+        conn,
+        SHUTDOWN_TIMEOUT,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -439,29 +517,41 @@ async fn serve_connection_with_shutdown<S: Stream>(
     stream: S,
     peer: SocketAddr,
     port: u16,
+    local_port: u16,
     tls: bool,
     sni: Option<String>,
     _conn: ConnGuard,
     shutdown_limit: Duration,
 ) {
-    let mut info = ConnInfo::new(peer, port, tls, sni);
+    let mut info = ConnInfo::new(peer, port, tls, sni).with_local_port(local_port);
     if tls {
         info.alt_svc = shared.alt_svc(port);
     }
     let mut client = Client::new(stream, info);
     let mut runtime = shared.current();
     let limits = Limits::default();
+    let mut served = false;
     loop {
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        match client.read_head(&timeouts, &limits).await {
+        let head = if !served && client.buf.is_empty() {
+            let limit = timeouts.read_header.min(timeouts.idle);
+            client
+                .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                .await
+        } else {
+            client.read_head(&timeouts, &limits).await
+        };
+        match head {
             HeadRead::Ready => {}
             HeadRead::Park => unreachable!("TLS does not park"),
             HeadRead::Closed => break,
             HeadRead::Timeout => {
-                reject_within(&mut client, 408, shutdown_limit).await;
+                if !reject_within(&mut client, 408, shutdown_limit).await {
+                    client.mark_aborted_slow();
+                }
                 break;
             }
             HeadRead::Invalid(e) => {
@@ -472,34 +562,43 @@ async fn serve_connection_with_shutdown<S: Stream>(
                     &format!("from {}", client.info.remote),
                     None,
                 );
-                reject_within(&mut client, e.status, shutdown_limit).await;
+                let _ = reject_within(&mut client, e.status, shutdown_limit).await;
                 break;
             }
         }
         let started = Instant::now();
+        client.configure_write_watch(&timeouts);
         let outcome = match serve_request(&shared, &runtime, &mut client).await {
             Ok(outcome) => outcome,
             Err(_) => break, // the client connection failed mid-response
         };
         log_access(&client, &runtime, &outcome, started);
+        served = true;
         // A response that promised keep-alive is honored even when shutdown
         // began meanwhile: closing now would race the client's next request
         // (RFC 9112 section 9.6 wants the close announced). That request is
         // answered with `Connection: close`; the drain bounds the wait.
-        if !outcome.keep_alive {
+        if !outcome.keep_alive || client.was_aborted_slow() {
             break;
         }
+    }
+    if client.was_aborted_slow() {
+        if let Some(fd) = client.stream.raw_fd() {
+            let _ = caph_sys::set_linger_abort(fd);
+        }
+        return;
     }
     // RFC 8446 section 6.1: bound close_notify so a stalled peer cannot hold slots.
     let _ = tokio::time::timeout(shutdown_limit, shutdown(&mut client.stream)).await;
 }
 
 /// Answers a request we could not even parse, then the connection closes.
-async fn reject<S: Stream>(client: &mut Client<S>, status: u16) {
-    reject_within(client, status, SHUTDOWN_TIMEOUT).await;
+/// Returns `true` if the response flushed cleanly within the timeout.
+async fn reject<S: Stream>(client: &mut Client<S>, status: u16) -> bool {
+    reject_within(client, status, SHUTDOWN_TIMEOUT).await
 }
 
-async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Duration) {
+async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Duration) -> bool {
     let vars = RequestVars {
         path: "/",
         query: None,
@@ -507,11 +606,14 @@ async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Du
         scheme: client.info.scheme(),
         remote_host: "",
     };
-    let _ = tokio::time::timeout(
-        limit,
-        local::send(client, &Local::error(status, None), &[], &vars, false),
+    matches!(
+        tokio::time::timeout(
+            limit,
+            local::send(client, &Local::error(status, None), &[], &vars, false),
+        )
+        .await,
+        Ok(Ok(_))
     )
-    .await;
 }
 
 /// Initial capacity of a pooled per-request routing buffer: fits typical
@@ -787,7 +889,7 @@ fn prepare_request<D: Downstream>(
     config: &caph_config::Config,
     client: &D,
     keep_alive: bool,
-) -> Result<(usize, RequestBuf), EarlyResponse> {
+) -> Result<(usize, RequestBuf, bool), EarlyResponse> {
     if client.head().method() == b"CONNECT" {
         // A reverse proxy never tunnels arbitrary destinations.
         return Err(EarlyResponse::Error(405, false));
@@ -817,10 +919,48 @@ fn prepare_request<D: Downstream>(
         return Err(EarlyResponse::Http01(key_authorization));
     }
 
+    // RFC 9112 section 3.2.2 / RFC 9110 section 7.2: validate authority syntax
+    // strictly (no `..`, multi-dot, or leading-zero ports), and fail closed
+    // when an HTTP/1.1 absolute-form target disagrees with the Host header.
+    // HTTP/1.0 and HTTP/1.1 `Host` headers are already validated by
+    // `RequestHead::parse` via the same `valid_host` check.
     let raw_host = match target.authority() {
-        Some(authority) => authority.as_bytes(),
-        None => client.head().host().unwrap_or_default(),
+        Some(authority) => {
+            let auth = authority.as_bytes();
+            if !valid_authority(auth) {
+                return Err(EarlyResponse::Error(400, false));
+            }
+            if let Some(hdr) = client.head().host()
+                && !same_authority(hdr, auth, client.info().scheme())
+            {
+                return Err(EarlyResponse::Error(400, false));
+            }
+            auth
+        }
+        None => {
+            let hdr = client.head().host().unwrap_or_default();
+            if !hdr.is_empty()
+                && !matches!(
+                    client.protocol(),
+                    crate::downstream::Protocol::Http10 | crate::downstream::Protocol::Http11
+                )
+                && !valid_authority(hdr)
+            {
+                return Err(EarlyResponse::Error(400, false));
+            }
+            hdr
+        }
     };
+    // Prevent arbitrary port injection (`Host: example.com:1337`) from
+    // untrusted clients into upstream Host / X-Forwarded-Host / cache keys.
+    let trusted = config.global.trusts(client.info().peer);
+    if !trusted
+        && let Some(explicit_port) = authority_port(raw_host)
+        && explicit_port != client.info().port
+        && explicit_port != client.info().local_port
+    {
+        return Err(EarlyResponse::Error(421, keep_alive));
+    }
     let host = host_without_port(raw_host);
     let Some(site_index) = config
         .listener(client.info().port)
@@ -844,7 +984,7 @@ fn prepare_request<D: Downstream>(
         }
     }
     let req = RequestBuf::from_request(raw_host, &host, &client.info().remote, &target);
-    Ok((site_index, req))
+    Ok((site_index, req, trusted))
 }
 
 /// Routes one request and runs its handler, whatever protocol it came on.
@@ -864,7 +1004,7 @@ pub async fn serve_request<D: Downstream>(
         remote_host: "",
     };
 
-    let (site_index, mut req) = match prepare_request(shared, config, client, keep_alive) {
+    let (site_index, mut req, trusted) = match prepare_request(shared, config, client, keep_alive) {
         Ok(ready) => ready,
         Err(EarlyResponse::Error(status, ka)) => {
             let vars = empty_vars();
@@ -896,9 +1036,31 @@ pub async fn serve_request<D: Downstream>(
     };
 
     let site = &config.sites[site_index];
-    let trusted = config.global.trusts(client.info().peer);
+    let mut charged_rules = ChargedRules::default();
 
-    // Routing ignores path parameters (`;x`), as Java upstreams do.
+    if !site.rate_limits.is_empty()
+        && let Err(retry_after_secs) = check_rate_limit(
+            runtime,
+            site_index,
+            site,
+            req.route_path(),
+            client,
+            trusted,
+            &mut charged_rules,
+        )
+    {
+        return Box::pin(reject_rate_limited(
+            client,
+            &site.response_headers,
+            &req,
+            scheme,
+            keep_alive,
+            retry_after_secs,
+        ))
+        .await;
+    }
+
+    // Routing ignores raw path parameters (`;x`), as Java upstreams do.
     for (route_index, route) in site.routes.iter().enumerate() {
         if !route.paths.matches(req.route_path()) {
             continue;
@@ -936,8 +1098,51 @@ pub async fn serve_request<D: Downstream>(
                     )
                     .await;
                 }
+                // Re-evaluate `rateLimit` rules whenever a rewrite moves the
+                // request onto a path covered by a not-yet-charged rule so
+                // rewrites cannot bypass path-scoped rate limits.
+                if !site.rate_limits.is_empty()
+                    && let Err(retry_after_secs) = check_rate_limit(
+                        runtime,
+                        site_index,
+                        site,
+                        req.route_path(),
+                        client,
+                        trusted,
+                        &mut charged_rules,
+                    )
+                {
+                    return Box::pin(reject_rate_limited(
+                        client,
+                        &site.response_headers,
+                        &req,
+                        scheme,
+                        keep_alive,
+                        retry_after_secs,
+                    ))
+                    .await;
+                }
             }
             Handler::Proxy(spec) => {
+                // RFC 9112 section 3.2: an HTTP/1.1 upstream request requires
+                // a non-empty Host; fail closed on HTTP/1.0 requests lacking
+                // Host unless `header_up Host` supplies one.
+                if req.host_header().is_empty()
+                    && !spec
+                        .header_up
+                        .iter()
+                        .any(|op| op.name.eq_ignore_ascii_case("host"))
+                {
+                    let vars = req.vars(scheme);
+                    return respond_local(
+                        client,
+                        &Local::error(400, None),
+                        &site.response_headers,
+                        &vars,
+                        false,
+                    )
+                    .await;
+                }
                 let proxy = runtime
                     .proxy(site_index, route_index)
                     .expect("every proxy route has a runtime");
@@ -949,6 +1154,7 @@ pub async fn serve_request<D: Downstream>(
                     site_rules: &site.response_headers,
                     trusted,
                     body_idle: config.global.timeouts.body_idle,
+                    min_body_rate: config.global.timeouts.min_body_rate,
                     keep_alive,
                     encode: site.encode.as_ref(),
                     cache: runtime.cache(site_index),
@@ -1033,6 +1239,131 @@ pub async fn serve_request<D: Downstream>(
     .await
 }
 
+/// Tracks which site `rateLimit` rule indices have already been charged for
+/// the current request so post-`rewrite` re-checks never double-charge the
+/// same bucket. Uses an inline `u64` bitmask for rule indices `0..64` (zero
+/// heap allocations) and lazily allocates an overflow bitset only when a site
+/// charges a rule at index `>= 64`.
+#[derive(Default)]
+struct ChargedRules {
+    low: u64,
+    extra: Option<Box<[u64]>>,
+}
+
+impl ChargedRules {
+    #[inline]
+    fn contains(&self, rule_index: usize) -> bool {
+        if rule_index < 64 {
+            (self.low & (1u64 << rule_index)) != 0
+        } else {
+            let word_idx = (rule_index - 64) / 64;
+            let bit = 1u64 << (rule_index & 63);
+            self.extra
+                .as_deref()
+                .and_then(|words| words.get(word_idx))
+                .is_some_and(|word| (*word & bit) != 0)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, rule_index: usize, total_rules: usize) {
+        if rule_index < 64 {
+            self.low |= 1u64 << rule_index;
+        } else {
+            self.insert_extra(rule_index, total_rules);
+        }
+    }
+
+    #[cold]
+    fn insert_extra(&mut self, rule_index: usize, total_rules: usize) {
+        let word_idx = (rule_index - 64) / 64;
+        let bit = 1u64 << (rule_index & 63);
+        let needed_words = total_rules
+            .saturating_sub(64)
+            .div_ceil(64)
+            .max(word_idx + 1);
+        let words = match self.extra.as_mut() {
+            Some(existing) if word_idx < existing.len() => existing,
+            Some(existing) => {
+                let mut grown = vec![0u64; needed_words];
+                grown[..existing.len()].copy_from_slice(existing);
+                *existing = grown.into_boxed_slice();
+                existing
+            }
+            None => self
+                .extra
+                .insert(vec![0u64; needed_words].into_boxed_slice()),
+        };
+        if let Some(word) = words.get_mut(word_idx) {
+            *word |= bit;
+        }
+    }
+}
+
+/// Evaluates the site's `rateLimit` rules in file order (first match wins).
+/// Rules already recorded in `charged_rules` are skipped so post-rewrite
+/// re-checks never double-charge the same bucket. Returns `Err(retry_after_secs)`
+/// when the visitor has exceeded the matching rule.
+fn check_rate_limit<D: Downstream>(
+    runtime: &Runtime,
+    site_index: usize,
+    site: &caph_config::Site,
+    route_path: &[u8],
+    client: &D,
+    trusted: bool,
+    charged_rules: &mut ChargedRules,
+) -> Result<(), u64> {
+    let Some((rule_index, (_, limiter))) = site
+        .rate_limits
+        .iter()
+        .zip(runtime.rate_limits(site_index))
+        .enumerate()
+        .find(|(_, (rule, _))| rule.paths.matches(route_path))
+    else {
+        return Ok(());
+    };
+    if charged_rules.contains(rule_index) {
+        return Ok(());
+    }
+    let visitor = ratelimit::resolve_visitor(
+        client.info().peer,
+        trusted,
+        &runtime.config.global,
+        client.head().headers(),
+    );
+    match limiter.check(visitor) {
+        ratelimit::Decision::Allow => {
+            charged_rules.insert(rule_index, site.rate_limits.len());
+            Ok(())
+        }
+        ratelimit::Decision::Deny { retry_after_secs } => Err(retry_after_secs),
+    }
+}
+
+/// Answers a rate-limited request with RFC 6585 section 4 `429 Too Many
+/// Requests` and RFC 9110 section 10.2.3 `Retry-After` (delta-seconds >= 1).
+/// Never records a `Blame::Ours` anomaly: hitting a rate limit is expected
+/// peer behavior. Boxed at the call site so this cold path does not grow
+/// `serve_request`.
+async fn reject_rate_limited<D: Downstream>(
+    client: &mut D,
+    site_headers: &[caph_config::HeaderOp],
+    req: &RequestBuf,
+    scheme: &'static str,
+    keep_alive: bool,
+    retry_after_secs: u64,
+) -> io::Result<Outcome> {
+    let mut retry_buf = [0u8; 20];
+    let retry_after = ratelimit::format_u64(retry_after_secs.max(1), &mut retry_buf);
+    let headers = [(&b"Retry-After"[..], retry_after)];
+    let local = Local {
+        headers: &headers,
+        ..Local::error(429, None)
+    };
+    let vars = req.vars(scheme);
+    respond_local(client, &local, site_headers, &vars, keep_alive).await
+}
+
 /// Sends a response we generate, first draining a small request body so the
 /// connection can carry the next request.
 async fn respond_local<D: Downstream>(
@@ -1062,9 +1393,13 @@ pub fn log_access<D: Downstream>(
     if !caph_obs::log::access_enabled() {
         return;
     }
-    let host = client
-        .head()
-        .host()
+    let abs_authority = parse_target_ref(client.head().target())
+        .ok()
+        .and_then(|t| t.authority().map(str::to_owned));
+    let host = abs_authority
+        .as_deref()
+        .map(str::as_bytes)
+        .or_else(|| client.head().host())
         .map(host_without_port)
         .unwrap_or_default();
     let site = runtime
@@ -1110,9 +1445,9 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::{
-        ConnGuard, ROUTING_BUF_MAX_CAP, RequestBuf, SHUTDOWN_TIMEOUT, STEADY_GAP, accept_loop,
-        plain_burst_window, quiet_window, serve_connection, serve_connection_with_shutdown,
-        until_set,
+        ChargedRules, ConnGuard, ROUTING_BUF_MAX_CAP, RequestBuf, SHUTDOWN_TIMEOUT, STEADY_GAP,
+        accept_loop, plain_burst_window, quiet_window, serve_connection,
+        serve_connection_with_shutdown, until_set,
     };
     use crate::{conn::Stream, runtime::Shared};
     use caph_http::uri::parse_target_ref;
@@ -1270,6 +1605,7 @@ mod tests {
                 StalledWriteStream { incoming: b"" },
                 peer,
                 8080,
+                8080,
                 true,
                 None,
                 ConnGuard::new(Arc::clone(&shared)),
@@ -1291,6 +1627,7 @@ mod tests {
                     incoming: b"BAD REQUEST\r\n\r\n",
                 },
                 peer,
+                8080,
                 8080,
                 true,
                 None,
@@ -1490,5 +1827,37 @@ mod tests {
             ptr,
             "rewritten buffer must remain poolable"
         );
+    }
+
+    #[test]
+    fn charged_rules_inline_below_64_and_exact_overflow_at_and_above_64() {
+        let mut charged = ChargedRules::default();
+        for idx in [0usize, 1, 31, 63] {
+            assert!(!charged.contains(idx));
+            charged.insert(idx, 64);
+            assert!(charged.contains(idx));
+        }
+        assert!(
+            charged.extra.is_none(),
+            "indices below 64 must never allocate overflow storage"
+        );
+        assert!(!charged.contains(2));
+        assert!(!charged.contains(64));
+        assert!(!charged.contains(128));
+
+        // Charging indices >= 64 allocates lazily and tracks every bit exactly.
+        for idx in [64usize, 65, 127, 128, 191, 192] {
+            assert!(!charged.contains(idx));
+            charged.insert(idx, 200);
+            assert!(charged.contains(idx));
+        }
+        assert!(charged.extra.is_some());
+        for untouched in [62usize, 66, 126, 129, 190, 193, 255] {
+            assert!(!charged.contains(untouched));
+        }
+        // Earlier inline bits stay intact alongside overflow words.
+        for idx in [0usize, 1, 31, 63, 64, 65, 127, 128, 191, 192] {
+            assert!(charged.contains(idx));
+        }
     }
 }

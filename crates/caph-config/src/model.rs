@@ -110,7 +110,11 @@ impl AlertFormat {
 
 impl Global {
     /// Whether `peer` is a trusted proxy (`trusted_proxies`).
+    #[inline]
     pub fn trusts(&self, peer: IpAddr) -> bool {
+        if self.trusted_proxies.is_empty() {
+            return false;
+        }
         self.trusted_proxies.iter().any(|net| net.contains(peer))
     }
 }
@@ -157,6 +161,13 @@ pub struct AcmeDns {
     pub wildcard: Vec<String>,
 }
 
+/// Default minimum sustained client body rate (`1 KiB/s`) during active read
+/// or write stalls: catches 1 byte/s R.U.D.Y. and Slow Read drips while
+/// allowing slow mobile links and never penalizing SSE or upstream think time.
+pub const DEFAULT_MIN_BODY_RATE: u64 = 1024;
+pub const MIN_CONFIGURABLE_BODY_RATE: u64 = 64;
+pub const MAX_CONFIGURABLE_BODY_RATE: u64 = 100 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug)]
 pub struct ServerTimeouts {
     /// From the first byte of a request head to its end (slowloris defense).
@@ -167,6 +178,9 @@ pub struct ServerTimeouts {
     pub body_idle: Duration,
     /// How long in-flight requests get to finish on shutdown.
     pub grace: Duration,
+    /// Minimum sustained client body transfer rate in bytes per second
+    /// while blocked on the client (`None` is `off`).
+    pub min_body_rate: Option<u64>,
 }
 
 impl Default for ServerTimeouts {
@@ -176,6 +190,7 @@ impl Default for ServerTimeouts {
             idle: Duration::from_secs(60),
             body_idle: Duration::from_secs(60),
             grace: Duration::from_secs(30),
+            min_body_rate: Some(DEFAULT_MIN_BODY_RATE),
         }
     }
 }
@@ -223,6 +238,9 @@ pub struct Site {
     pub name: String,
     /// Tried in file order; the first match runs.
     pub routes: Vec<Route>,
+    /// Per-visitor HTTP request rate limits, tried in file order before
+    /// routing; the first matching rule governs the request.
+    pub rate_limits: Vec<RateLimitRule>,
     /// Applied to every response this site sends.
     pub response_headers: Vec<HeaderOp>,
     /// Where this site's certificate comes from, if it serves HTTPS.
@@ -235,6 +253,81 @@ pub struct Site {
     pub cache: Option<CacheSpec>,
     /// False after `hsts off`: no default `Strict-Transport-Security`.
     pub hsts: bool,
+}
+
+/// `rateLimit [paths...] <count>/<period> [{ burst <count> }]`: per-visitor
+/// HTTP request rate limit evaluated in file order before routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimitRule {
+    pub paths: PathMatcher,
+    pub spec: RateLimitSpec,
+    pub pos: Pos,
+}
+
+/// Validated GCRA rate-limit parameters for one rule. Part of the runtime
+/// registry key so reloading an unchanged rule preserves live visitor buckets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RateLimitSpec {
+    /// Sustained requests allowed per `period` (`1..=MAX_COUNT`).
+    pub count: u32,
+    /// Window over which `count` requests are paced (`MIN_PERIOD..=MAX_PERIOD`).
+    pub period: Duration,
+    /// Maximum back-to-back requests allowed (`1..=MAX_BURST`; defaults to `count`).
+    pub burst: u32,
+    /// Exact integer GCRA emission interval `ceil(period_ns / count)` (`>= 1`).
+    pub emission_interval_ns: u64,
+    /// Exact integer GCRA burst window `burst * emission_interval_ns`
+    /// (`<= MAX_BURST_WINDOW_NS`, so `now_ns + burst_window_ns` cannot overflow
+    /// `u64` for over 583 years of continuous uptime).
+    pub burst_window_ns: u64,
+}
+
+impl RateLimitSpec {
+    pub const MAX_COUNT: u32 = 10_000_000;
+    pub const MAX_BURST: u32 = 10_000_000;
+    pub const MIN_PERIOD: Duration = Duration::from_millis(1);
+    pub const MAX_PERIOD: Duration = Duration::from_secs(86_400);
+    /// 365 days in nanoseconds.
+    pub const MAX_BURST_WINDOW_NS: u64 = 365 * 86_400 * 1_000_000_000;
+
+    /// Builds a validated spec with exact checked integer arithmetic, returning
+    /// `None` if any bound or overflow check fails.
+    pub fn new(count: u32, period: Duration, burst: u32) -> Option<RateLimitSpec> {
+        if !(1..=Self::MAX_COUNT).contains(&count)
+            || !(1..=Self::MAX_BURST).contains(&burst)
+            || period < Self::MIN_PERIOD
+            || period > Self::MAX_PERIOD
+        {
+            return None;
+        }
+        let period_ns = period.as_nanos();
+        if u128::from(count) > period_ns {
+            return None;
+        }
+        let tau_ns = period_ns.div_ceil(u128::from(count));
+        let burst_window_ns = u128::from(burst)
+            .checked_mul(tau_ns)
+            .filter(|&window| window <= u128::from(Self::MAX_BURST_WINDOW_NS))?;
+        Some(RateLimitSpec {
+            count,
+            period,
+            burst,
+            emission_interval_ns: u64::try_from(tau_ns).ok()?,
+            burst_window_ns: u64::try_from(burst_window_ns).ok()?,
+        })
+    }
+
+    /// Configured period in whole milliseconds (for `caph status`).
+    pub fn period_ms(&self) -> u64 {
+        u64::try_from(self.period.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Exact integer GCRA delay variation tolerance
+    /// `(burst - 1) * emission_interval_ns`.
+    pub fn burst_tolerance_ns(&self) -> u64 {
+        self.burst_window_ns
+            .saturating_sub(self.emission_interval_ns)
+    }
 }
 
 /// `cache [size] [{ max_entry <size> }]`: responses the origin marks
@@ -406,10 +499,17 @@ impl HealthCheck {
     }
 }
 
+/// Where an upstream listens: a TCP host and port, or a local Unix domain
+/// socket filesystem path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum UpstreamTarget {
+    Tcp { host: String, port: u16 },
+    Unix(PathBuf),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UpstreamAddr {
-    pub host: String,
-    pub port: u16,
+    pub target: UpstreamTarget,
     /// HTTPS to the upstream, and how its certificate is checked. Part of
     /// the registry key, so different trust never shares a connection.
     pub tls: Option<UpstreamTls>,
@@ -441,23 +541,71 @@ pub struct UpstreamTls {
 }
 
 impl UpstreamAddr {
-    /// For logs and status: `host:port`, `h2c://host:port`, or
-    /// `https://host:port` (with ` (h2)` for HTTP/2 over TLS).
-    pub fn label(&self) -> String {
-        match (&self.tls, self.transport) {
-            (Some(_), Transport::Http1) => format!("https://{}", self.authority()),
-            (Some(_), Transport::Http2) => format!("https://{} (h2)", self.authority()),
-            (None, Transport::Http1) => self.authority(),
-            (None, Transport::Http2) => format!("h2c://{}", self.authority()),
+    /// Maximum pathname bytes for a Linux `sockaddr_un.sun_path` (`unix(7)`):
+    /// `sizeof(sun_path) == 108`, reserving one byte for the trailing NUL.
+    pub const MAX_UNIX_PATH_LEN: usize = 107;
+
+    /// Plain HTTP/1.1 TCP upstream.
+    pub fn tcp(host: impl Into<String>, port: u16) -> UpstreamAddr {
+        UpstreamAddr {
+            target: UpstreamTarget::Tcp {
+                host: host.into(),
+                port,
+            },
+            tls: None,
+            transport: Transport::Http1,
         }
     }
 
-    /// `host:port`, with IPv6 hosts bracketed; the key of the upstream registry.
+    /// Plain HTTP/1.1 Unix domain socket upstream.
+    pub fn unix(path: impl Into<PathBuf>) -> UpstreamAddr {
+        UpstreamAddr {
+            target: UpstreamTarget::Unix(path.into()),
+            tls: None,
+            transport: Transport::Http1,
+        }
+    }
+
+    /// For logs and status: `host:port`, `h2c://host:port`,
+    /// `https://host:port` (with ` (h2)` for HTTP/2 over TLS), `unix:/path`,
+    /// or `h2c+unix:/path`.
+    pub fn label(&self) -> String {
+        match &self.target {
+            UpstreamTarget::Tcp { .. } => match (&self.tls, self.transport) {
+                (Some(_), Transport::Http1) => format!("https://{}", self.authority()),
+                (Some(_), Transport::Http2) => format!("https://{} (h2)", self.authority()),
+                (None, Transport::Http1) => self.authority(),
+                (None, Transport::Http2) => format!("h2c://{}", self.authority()),
+            },
+            UpstreamTarget::Unix(path) => match self.transport {
+                Transport::Http1 => format!("unix:{}", path.display()),
+                Transport::Http2 => format!("h2c+unix:{}", path.display()),
+            },
+        }
+    }
+
+    /// `host:port` (with IPv6 hosts bracketed) for TCP, or `unix:/path` for
+    /// Unix sockets.
     pub fn authority(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
+        match &self.target {
+            UpstreamTarget::Tcp { host, port } => {
+                if host.contains(':') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
+            }
+            UpstreamTarget::Unix(path) => format!("unix:{}", path.display()),
+        }
+    }
+
+    /// Default `Host` (RFC 9110 section 7.2) or `:authority` (RFC 9113
+    /// section 8.3.1) for active health check probes. Slashes are illegal in
+    /// `Host`/`:authority`, so Unix socket probes default to `localhost`.
+    pub fn default_probe_host(&self) -> String {
+        match &self.target {
+            UpstreamTarget::Tcp { .. } => self.authority(),
+            UpstreamTarget::Unix(_) => "localhost".to_owned(),
         }
     }
 }
@@ -622,5 +770,51 @@ mod tests {
         };
         assert!(v6.contains("2001:db8:1::1".parse().unwrap()));
         assert!(!v6.contains("2001:db9::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn upstream_addr_formatting_and_probe_hosts() {
+        let tcp = UpstreamAddr::tcp("127.0.0.1", 8080);
+        assert_eq!(tcp.label(), "127.0.0.1:8080");
+        assert_eq!(tcp.authority(), "127.0.0.1:8080");
+        assert_eq!(tcp.default_probe_host(), "127.0.0.1:8080");
+
+        let v6 = UpstreamAddr::tcp("::1", 9000);
+        assert_eq!(v6.authority(), "[::1]:9000");
+        assert_eq!(v6.default_probe_host(), "[::1]:9000");
+
+        let unix = UpstreamAddr::unix("/run/app.sock");
+        assert_eq!(unix.label(), "unix:/run/app.sock");
+        assert_eq!(unix.authority(), "unix:/run/app.sock");
+        assert_eq!(unix.default_probe_host(), "localhost");
+
+        let mut h2c_unix = UpstreamAddr::unix("/run/grpc.sock");
+        h2c_unix.transport = Transport::Http2;
+        assert_eq!(h2c_unix.label(), "h2c+unix:/run/grpc.sock");
+        assert_eq!(h2c_unix.authority(), "unix:/run/grpc.sock");
+        assert_eq!(h2c_unix.default_probe_host(), "localhost");
+    }
+
+    #[test]
+    fn rate_limit_spec_checked_integer_math() {
+        let spec = RateLimitSpec::new(5, Duration::from_secs(60), 5).unwrap();
+        assert_eq!(spec.emission_interval_ns, 12_000_000_000);
+        assert_eq!(spec.burst_window_ns, 60_000_000_000);
+        assert_eq!(spec.burst_tolerance_ns(), 48_000_000_000);
+        assert_eq!(spec.period_ms(), 60_000);
+
+        // Non-divisible period rounds emission interval UP so sustained rate
+        // never exceeds the configured count/period.
+        let ceil = RateLimitSpec::new(3, Duration::from_secs(1), 1).unwrap();
+        assert_eq!(ceil.emission_interval_ns, 333_333_334);
+        assert_eq!(ceil.burst_window_ns, 333_333_334);
+        assert_eq!(ceil.burst_tolerance_ns(), 0);
+
+        assert!(RateLimitSpec::new(0, Duration::from_secs(1), 1).is_none());
+        assert!(RateLimitSpec::new(1, Duration::ZERO, 1).is_none());
+        assert!(RateLimitSpec::new(1, Duration::from_secs(1), 0).is_none());
+        assert!(RateLimitSpec::new(2_000_000, Duration::from_millis(1), 1).is_none());
+        assert!(RateLimitSpec::new(1, Duration::from_secs(86_400), 365).is_some());
+        assert!(RateLimitSpec::new(1, Duration::from_secs(86_400), 366).is_none());
     }
 }

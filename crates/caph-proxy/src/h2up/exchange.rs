@@ -42,11 +42,13 @@ use crate::{
     downstream::{BodyLength, BodySource, Downstream, FieldSink, ResponseStart},
     encode::{self, Adjusted},
     forward::{
-        Failure, Outcome, Request, client_failed, fail, fail_or_stale, is_websocket, upstream_head,
+        Failure, Outcome, Request, canonical_content_length, client_failed, fail, fail_or_stale,
+        is_websocket, upstream_head,
     },
     headers::{Rules, response_fields},
-    pump::{PumpError, Side, pump},
+    pump::{PumpError, Side, pump, pump_with_rate},
     runtime::ProxyRuntime,
+    slow::RateWatch,
     upstream::{Dial, InFlight, Upstream},
 };
 
@@ -141,13 +143,14 @@ pub(crate) async fn exchange<D: Downstream>(
         }
     }
     let idle = request.body_idle;
+    let upload_rate = RateWatch::for_body_idle(request.min_body_rate, idle);
     let outcome = match d.detach_body() {
         // Full duplex: the body goes up while the response comes down.
         Some(mut body) => {
             let client_error = ClientError::default();
             let upload_state = UploadState::default();
             let upload = std::pin::pin!(async {
-                if let Err(status) = send_body(&mut body, &stream, idle).await {
+                if let Err(status) = send_body(&mut body, &stream, idle, upload_rate).await {
                     client_error.set(status);
                 }
                 upload_state.finish();
@@ -170,7 +173,7 @@ pub(crate) async fn exchange<D: Downstream>(
             }
         }
         // HTTP/1: the body first, then the response.
-        None => match send_body(d, &stream, idle).await {
+        None => match send_body(d, &stream, idle, upload_rate).await {
             Err(status) => client_failed(d, request, status, label).await,
             Ok(request_complete) => {
                 let (up, error) = (&upstream, &no_error);
@@ -201,8 +204,9 @@ async fn send_body<S: BodySource + ?Sized>(
     body: &mut S,
     stream: &H2Stream,
     idle: Duration,
+    rate: RateWatch,
 ) -> Result<bool, u16> {
-    match pump(body, &mut stream.upload(), idle, None).await {
+    match pump_with_rate(body, &mut stream.upload(), idle, rate, None).await {
         Ok(_) => Ok(true),
         Err(PumpError {
             side: Side::Sink, ..
@@ -520,20 +524,25 @@ async fn relay<D: Downstream>(
     // desynchronize the next request.
     let keep_alive =
         request.keep_alive && request_complete && (length != BodyLength::Unknown || d.can_stream());
+    // RFC 9110 section 8.6: 1xx and 204 responses MUST NOT carry Content-Length.
+    // HEAD and 304 describe the representation using one canonical decimal;
+    // a non-204 body that ended with the head is empty (`Content-Length: 0` on
+    // HTTP/1, END_STREAM on HEADERS for HTTP/2 and HTTP/3).
+    let mut cl_buf = [0u8; 20];
+    let bodiless_length = if status == 204 || (100..200).contains(&status) {
+        None
+    } else if no_content {
+        field(b"content-length").and_then(|raw| canonical_content_length(raw, &mut cl_buf))
+    } else if head.end {
+        Some(&b"0"[..])
+    } else {
+        None
+    };
     let start = ResponseStart {
         status,
         reason: b"",
         length,
-        // HEAD and 304 describe the representation; a body that ended with
-        // the head is empty: HTTP/1 says `Content-Length: 0`, HTTP/2 and 3
-        // end the stream with the HEADERS (a gRPC trailers-only response).
-        bodiless_length: if no_content {
-            field(b"content-length")
-        } else if head.end {
-            Some(b"0")
-        } else {
-            None
-        },
+        bodiless_length,
         keep_alive,
         upgrade: None,
         flush: true,

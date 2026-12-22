@@ -22,6 +22,7 @@ pub mod model;
 mod names;
 mod parse;
 mod proxy;
+mod ratelimit;
 mod suggest;
 mod upstreams;
 mod values;

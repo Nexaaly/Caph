@@ -332,7 +332,7 @@ fn parse_target_slow(raw: &[u8]) -> Result<Target, UriError> {
     let decoded = decode_path(raw_path)?;
     let normalized = remove_dot_segments(&decoded)?;
     let encoded_path = encode_path(&normalized);
-    let route_path = without_parameters(&normalized.bytes);
+    let route_path = without_parameters(&normalized);
     Ok(Target {
         form,
         path: normalized.bytes,
@@ -386,6 +386,11 @@ fn decode_path(raw: &[u8]) -> Result<Decoded, UriError> {
             match decoded {
                 b'/' => return Err(UriError("encoded slash in path")),
                 b'\\' => return Err(UriError("encoded backslash in path")),
+                // RFC 3986 section 2.2: `%3F` (`?`) and `%23` (`#`) are
+                // gen-delims whose decode-vs-forward ambiguity causes Web Cache
+                // Deception and suffix route bypasses (`/account%3F.css`).
+                b'?' => return Err(UriError("encoded question mark in path")),
+                b'#' => return Err(UriError("encoded fragment delimiter in path")),
                 0x00..=0x1f | 0x7f => return Err(UriError("encoded control byte in path")),
                 _ => {
                     out.bytes.push(decoded);
@@ -483,17 +488,22 @@ fn encode_path(path: &Decoded) -> String {
     out
 }
 
-/// The path with each segment's parameters (from its first `;`) removed.
-fn without_parameters(path: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(path.len());
+/// The path with each segment's parameters (from its first raw `;`) removed.
+///
+/// RFC 3986 section 2.2: percent-encoded `%3B` is data rather than a parameter
+/// delimiter, so only an unencoded `;` strips trailing segment parameters,
+/// keeping `route_path` consistent with `encoded_path` (which keeps `%3B`
+/// encoded) and upstream servers such as Tomcat/Jetty.
+fn without_parameters(path: &Decoded) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.bytes.len());
     let mut in_parameters = false;
-    for &b in path {
+    for (&b, &was_encoded) in path.bytes.iter().zip(&path.encoded) {
         match b {
             b'/' => {
                 in_parameters = false;
                 out.push(b);
             }
-            b';' => in_parameters = true,
+            b';' if !was_encoded => in_parameters = true,
             _ if !in_parameters => out.push(b),
             _ => {}
         }
@@ -574,6 +584,32 @@ mod tests {
             "files and the upstream keep them"
         );
         assert_eq!(parse_target(b"/a/b/").unwrap().route_path, b"/a/b/");
+        // RFC 3986 section 2.2: percent-encoded `%3B` stays encoded upstream
+        // and is NOT a parameter delimiter, so `route_path` must not collapse
+        // `/public%3Bfoo` into `/public` or `/public%3B/secret` into `/public/secret`.
+        let encoded_semi = parse_target(b"/public%3Bfoo").unwrap();
+        assert_eq!(encoded_semi.encoded_path, "/public%3Bfoo");
+        assert_eq!(encoded_semi.route_path, b"/public;foo");
+        let encoded_dir = parse_target(b"/public%3B/secret").unwrap();
+        assert_eq!(encoded_dir.encoded_path, "/public%3B/secret");
+        assert_eq!(encoded_dir.route_path, b"/public;/secret");
+        // Mixed: raw `;` after encoded `%3B` still strips the raw parameter.
+        let mixed = parse_target(b"/a%3Bb;p=1").unwrap();
+        assert_eq!(mixed.route_path, b"/a;b");
+        assert_eq!(mixed.encoded_path, "/a%3Bb;p=1");
+    }
+
+    #[test]
+    fn encoded_query_and_fragment_delimiters_in_path_are_rejected() {
+        // Prevents Web Cache Deception via `/account%3F.css` or `/account%23.css`.
+        rejected("/account%3F.css");
+        rejected("/account%3f.css");
+        rejected("/account%23.css");
+        rejected("/%3F");
+        rejected("/%23");
+        // Encoded `%3F` and `%23` remain valid inside the query string.
+        let target = parse_target(b"/search?next=a%3Fb%23c").unwrap();
+        assert_eq!(target.query.as_deref(), Some("next=a%3Fb%23c"));
     }
 
     #[test]

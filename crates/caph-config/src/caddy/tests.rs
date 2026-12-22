@@ -256,6 +256,121 @@ fn refuses_what_it_cannot_translate_with_a_position() {
 }
 
 #[test]
+fn translates_valid_unix_upstreams_and_rejects_relative_or_abstract_ones() {
+    let translated = translate(
+        "Caddyfile",
+        "example.com {\n    reverse_proxy unix//run/app.sock unix//var/run/api.sock\n}\n",
+    )
+    .unwrap();
+    assert!(
+        translated
+            .caphfile
+            .contains("reverseProxy unix:/run/app.sock, unix:/var/run/api.sock"),
+        "{}",
+        translated.caphfile
+    );
+    let config = load_str("Caphfile", &translated.caphfile, &|_| None)
+        .unwrap_or_else(|e| panic!("{e}\n{}", translated.caphfile));
+    let Handler::Proxy(spec) = &config.sites[0].routes[0].handler else {
+        panic!("expected proxy");
+    };
+    assert_eq!(
+        spec.upstreams,
+        [
+            crate::UpstreamAddr::unix("/run/app.sock"),
+            crate::UpstreamAddr::unix("/var/run/api.sock"),
+        ]
+    );
+
+    // Quoted socket path with space translates and round-trips through load_str.
+    let spaced = translate(
+        "Caddyfile",
+        "example.com {\n    reverse_proxy \"unix//run/my app.sock\"\n}\n",
+    )
+    .unwrap();
+    let config = load_str("Caphfile", &spaced.caphfile, &|_| None)
+        .unwrap_or_else(|e| panic!("{e}\n{}", spaced.caphfile));
+    let Handler::Proxy(spec) = &config.sites[0].routes[0].handler else {
+        panic!("expected proxy");
+    };
+    assert_eq!(
+        spec.upstreams,
+        [crate::UpstreamAddr::unix("/run/my app.sock")]
+    );
+
+    let too_long = format!("unix//{}", "a".repeat(107));
+    for bad in [
+        "unix/relative.sock",
+        "unix/./relative.sock",
+        "unix/@abstract",
+        "unix/",
+        "unix//",
+        "unix//run/",
+        "unix///run/app.sock",
+        "unix//run/../etc/app.sock",
+        "unix//run/{host}.sock",
+        too_long.as_str(),
+    ] {
+        let err = translate(
+            "Caddyfile",
+            &format!("example.com {{\n    reverse_proxy {bad}\n}}\n"),
+        )
+        .err()
+        .unwrap_or_else(|| panic!("expected rejection for {bad}"));
+        assert_eq!(err.pos.line, 2, "{bad}: {err}");
+        assert_eq!(err.pos.col, 19, "{bad}: {err}");
+    }
+}
+
+#[test]
+fn multi_upstream_reverse_proxy_notes_default_load_balance_difference() {
+    // 2+ upstreams without explicit lb_policy emit a translation note.
+    for source in [
+        "example.com {\n    reverse_proxy localhost:9000 localhost:9001\n}\n",
+        "example.com {\n    reverse_proxy localhost:9000 localhost:9001 localhost:9002 {\n        header_up X-Env prod\n    }\n}\n",
+    ] {
+        let translated = translate("Caddyfile", source).unwrap();
+        assert_eq!(translated.notes.len(), 1, "{:?}", translated.notes);
+        let note = &translated.notes[0];
+        assert!(note.starts_with("Caddyfile:2:"), "{note}");
+        assert!(note.contains("random"), "{note}");
+        assert!(note.contains("roundRobin"), "{note}");
+        assert!(note.contains("loadBalance"), "{note}");
+        assert!(
+            translated.caphfile.contains(&format!("# note: {note}\n")),
+            "{}",
+            translated.caphfile
+        );
+        load_str("Caphfile", &translated.caphfile, &|_| None)
+            .unwrap_or_else(|e| panic!("{e}\n{}", translated.caphfile));
+    }
+
+    // Single upstream emits no load balancing note.
+    for source in [
+        "example.com {\n    reverse_proxy localhost:9000\n}\n",
+        "example.com {\n    reverse_proxy localhost:9000 {\n        header_up X-Env prod\n    }\n}\n",
+    ] {
+        let translated = translate("Caddyfile", source).unwrap();
+        assert!(translated.notes.is_empty(), "{:?}", translated.notes);
+    }
+
+    // 2+ upstreams with any explicit lb_policy emit no default difference note.
+    for policy in ["round_robin", "random", "first", "least_conn"] {
+        let source = format!(
+            "example.com {{\n    reverse_proxy localhost:9000 localhost:9001 {{\n        lb_policy {policy}\n    }}\n}}\n"
+        );
+        let translated = translate("Caddyfile", &source).unwrap();
+        assert!(
+            translated.notes.is_empty(),
+            "{policy}: {:?}",
+            translated.notes
+        );
+        load_str("Caphfile", &translated.caphfile, &|_| None)
+            .unwrap_or_else(|e| panic!("{policy}: {e}\n{}", translated.caphfile));
+    }
+}
+
+#[test]
 fn quotes_only_when_needed() {
     assert_eq!(quote("nosniff"), "nosniff");
     assert_eq!(quote("max-age=1; x"), "\"max-age=1; x\"");

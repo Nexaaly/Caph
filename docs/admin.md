@@ -98,6 +98,7 @@ Consumers should ignore unknown fields and tolerate new diagnostic values.
 | `upstreams` | Array of upstream breaker/counter objects. |
 | `health_checks` | Array of active probe objects. |
 | `caches` | Array of response-cache objects. |
+| `rate_limits` | Array of per visitor rate limit rule objects. |
 | `certificates_at_risk` | Array of objects with `name` (string) and `expires` (time), checking certificates actually served, including file certificates. |
 | `alerts` | Object; target and delivery state. |
 | `anomalies` | Array of counted failure-signature objects. |
@@ -142,6 +143,14 @@ or `error` (string) describe its last probe.
 Each cache contains `site` (string), and `size`, `max_entry`, `entries`,
 `bytes`, `hits`, `misses` (integers). Sizes are bytes; counts and occupancy
 describe the current cache instance, which may survive config reloads.
+
+Each rate limit contains `site` (string), `paths` (string; `*` for a site wide
+rule, or space joined canonical patterns), and `count`, `period_ms`, `burst`,
+`allowed`, `limited`, `active_clients` (integers). `period_ms` is the
+configured period in whole milliseconds, `allowed` and `limited` count
+requests since the limiter instance started, and `active_clients` counts
+visitors currently holding an unrefilled bucket. Unchanged rules keep their
+limiter instance across config reloads.
 
 `alerts` contains `target`, `format` (string?), `sent`, `retried`,
 `rejected`, `dropped`, `queued` (integers), `last_sent` (time?) and

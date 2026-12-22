@@ -58,10 +58,18 @@ pub struct OpenFile {
 
 /// Maps a canonical, decoded request path (`/docs/a b.html`) to a file.
 pub fn resolve(options: &Options<'_>, request_path: &[u8]) -> io::Result<Resolution> {
+    // Reject dotfiles and dot-directories by default (`.git`, `.env`,
+    // `.htpasswd`), allowing only top-level `/.well-known/...` (RFC 8615).
+    if has_hidden_segment(request_path) {
+        return Ok(Resolution::NotFound);
+    }
     let root = options.root.canonicalize()?;
     let mut effective = request_path.to_vec();
     for candidate in options.try_files {
         let candidate = expand(candidate, request_path);
+        if has_hidden_segment(&candidate) {
+            continue;
+        }
         let wants_dir = candidate.ends_with(b"/");
         let candidate_path = join(&root, &candidate);
         match std::fs::metadata(&candidate_path) {
@@ -136,7 +144,7 @@ fn open_contained(canonical_root: &Path, root: &Path, path: &Path) -> io::Result
     }
     let real = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     let real = strip_deleted(&file, real);
-    if !is_under(&real, canonical_root, root) {
+    if !is_allowed_under(&real, canonical_root, root) {
         return Ok(None);
     }
     Ok(Some(OpenFile {
@@ -147,18 +155,41 @@ fn open_contained(canonical_root: &Path, root: &Path, path: &Path) -> io::Result
     }))
 }
 
-fn is_under(real: &Path, canonical_root: &Path, root: &Path) -> bool {
+/// Returns `true` when any path segment begins with `.`, except a top-level
+/// `.well-known` directory (RFC 8615, needed for ACME, `security.txt`, and
+/// OpenID discovery). Dotfiles *inside* `/.well-known/` or nested `.well-known`
+/// directories remain hidden.
+fn has_hidden_segment(path: &[u8]) -> bool {
+    for (index, segment) in path
+        .split(|&b| b == b'/')
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        if segment.starts_with(b".") && !(index == 0 && segment == b".well-known") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `real` stays within `canonical_root` (re-resolving `root`
+/// once for atomic deploy symlink flips) AND its relative segments under the
+/// root contain no hidden dotfiles outside top-level `.well-known`.
+fn is_allowed_under(real: &Path, canonical_root: &Path, root: &Path) -> bool {
+    if let Ok(rel) = real.strip_prefix(canonical_root) {
+        return !has_hidden_segment(rel.as_os_str().as_bytes());
+    }
     // A deploy may flip a `current` symlink between our two resolutions of
     // the root; re-resolve once before refusing.
-    real.starts_with(canonical_root)
-        || root
-            .canonicalize()
-            .is_ok_and(|fresh| real.starts_with(fresh))
+    root.canonicalize().is_ok_and(|fresh| {
+        real.strip_prefix(&fresh)
+            .is_ok_and(|rel| !has_hidden_segment(rel.as_os_str().as_bytes()))
+    })
 }
 
 fn is_contained_path(canonical_root: &Path, root: &Path, path: &Path) -> bool {
     path.canonicalize()
-        .is_ok_and(|real| is_under(&real, canonical_root, root))
+        .is_ok_and(|real| is_allowed_under(&real, canonical_root, root))
 }
 
 /// Linux appends `" (deleted)"` to `/proc/self/fd/N` when a file's dentry is
@@ -208,8 +239,8 @@ fn base_name(path: &[u8]) -> &[u8] {
 fn is_missing(e: &io::Error) -> bool {
     matches!(
         e.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidFilename
+    ) || e.raw_os_error() == Some(36) // Linux ENAMETOOLONG
 }
 
 #[cfg(test)]
@@ -396,5 +427,83 @@ mod tests {
         }
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn dotfiles_are_hidden_except_top_level_well_known() {
+        let site = Site::new("dotfiles");
+        fs::create_dir_all(site.0.join(".git")).unwrap();
+        fs::write(site.0.join(".git/config"), "[core]\n").unwrap();
+        fs::write(site.0.join(".env"), "SECRET=1\n").unwrap();
+        fs::create_dir_all(site.0.join("sub/.well-known")).unwrap();
+        fs::write(site.0.join("sub/.htpasswd"), "user:hash\n").unwrap();
+        fs::write(site.0.join("sub/.well-known/info"), "nested\n").unwrap();
+        fs::create_dir_all(site.0.join(".well-known")).unwrap();
+        fs::write(site.0.join(".well-known/security.txt"), "Contact: sec\n").unwrap();
+        fs::write(site.0.join(".well-known/.secret"), "nope\n").unwrap();
+        // Symlink inside the root pointing to a hidden file must also fail closed.
+        symlink(site.0.join(".env"), site.0.join("public-link.txt")).unwrap();
+
+        for hidden in [
+            "/.git/config",
+            "/.git",
+            "/.git/",
+            "/.env",
+            "/.env/",
+            "/sub/.htpasswd",
+            "/sub/.well-known/info",
+            "/.well-known/.secret",
+            "/public-link.txt",
+        ] {
+            assert!(
+                matches!(resolve_with(&site, &[], hidden), Resolution::NotFound),
+                "expected NotFound for {hidden}"
+            );
+            assert!(
+                matches!(resolve_with(&site, TRY, hidden), Resolution::NotFound),
+                "expected NotFound with try_files for {hidden}"
+            );
+        }
+
+        // RFC 8615: top-level `/.well-known/...` remains accessible.
+        assert_eq!(
+            body(resolve_with(&site, &[], "/.well-known/security.txt")),
+            "Contact: sec\n"
+        );
+        assert_eq!(
+            body(resolve_with(&site, TRY, "/.well-known/security.txt")),
+            "Contact: sec\n"
+        );
+
+        // A site root itself located under a dot-directory still serves normal files.
+        let dot_parent = site.0.join(".hidden-root");
+        fs::create_dir_all(&dot_parent).unwrap();
+        fs::write(dot_parent.join("ok.txt"), "visible").unwrap();
+        fs::write(dot_parent.join(".env"), "secret").unwrap();
+        let index = vec!["index.html".to_owned()];
+        let opts = Options {
+            root: &dot_parent,
+            try_files: &[],
+            index: &index,
+        };
+        assert_eq!(body(resolve(&opts, b"/ok.txt").unwrap()), "visible");
+        assert!(matches!(
+            resolve(&opts, b"/.env").unwrap(),
+            Resolution::NotFound
+        ));
+    }
+
+    #[test]
+    fn overlong_path_segment_maps_to_not_found_not_error() {
+        let site = Site::new("nametoolong");
+        let long = format!("/{}", "a".repeat(300));
+        assert!(matches!(
+            resolve_with(&site, &[], &long),
+            Resolution::NotFound
+        ));
+        assert!(matches!(
+            resolve_with(&site, TRY, &long),
+            Resolution::NotFound
+        ));
     }
 }

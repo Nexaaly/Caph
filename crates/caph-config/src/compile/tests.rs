@@ -182,6 +182,44 @@ fn shadowed_routes_are_warned_about() {
 }
 
 #[test]
+fn shadowed_rate_limits_are_warned_about() {
+    // Specific rules before broader/catch-all produce no warnings.
+    let ok = config(
+        "http://a.com {\n  rateLimit /api/login 5/m\n  rateLimit /api/* 60/m\n  rateLimit 300/m\n  reply ok\n}\n",
+    )
+    .unwrap();
+    assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+
+    // Catch-all before path-scoped and duplicate matchers both warn.
+    let c = config(
+        "http://a.com {\n  rateLimit /api/* 60/m\n  rateLimit /api/login 5/m\n  rateLimit /api/* 30/m\n  rateLimit 300/m\n  rateLimit /other 10/s\n  rateLimit 100/m\n}\n",
+    )
+    .unwrap();
+    let lines: Vec<usize> = c.warnings.iter().map(|w| w.pos.line).collect();
+    assert_eq!(lines, [3, 4, 6, 7], "{:?}", c.warnings);
+    assert!(
+        c.warnings[0].message.contains("line 2"),
+        "{}",
+        c.warnings[0]
+    );
+    assert!(
+        c.warnings[1].message.contains("line 2"),
+        "{}",
+        c.warnings[1]
+    );
+    assert!(
+        c.warnings[2].message.contains("line 5"),
+        "{}",
+        c.warnings[2]
+    );
+    assert!(
+        c.warnings[3].message.contains("line 5"),
+        "{}",
+        c.warnings[3]
+    );
+}
+
+#[test]
 fn ip_address_sites_warn_that_they_listen_everywhere() {
     let c = config("http://127.0.0.1:8080 {\n  respond ok\n}\n").unwrap();
     assert_eq!(c.warnings.len(), 1);
@@ -212,8 +250,10 @@ fn helpful_errors() {
     assert!(config("a.com/path {\n}\n").is_err());
     assert!(config("a*.com {\n}\n").is_err());
     assert!(config("ftp://a.com {\n}\n").is_err());
-    let e = config("http://a.com {\n  proxy unix:/run/app.sock\n}\n").unwrap_err();
-    assert!(e.message.contains("not supported yet"), "{e}");
+    let ok = config("http://a.com {\n  reverseProxy unix:/run/app.sock\n}\n").unwrap();
+    assert!(matches!(&ok.sites[0].routes[0].handler, Handler::Proxy(_)));
+    let e = config("http://a.com {\n  proxy https+unix:/run/app.sock\n}\n").unwrap_err();
+    assert!(e.message.contains("TLS is not supported"), "{e}");
     assert_eq!((e.pos.line, e.pos.col), (2, 9));
 }
 

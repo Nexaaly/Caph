@@ -241,6 +241,10 @@ struct Pipe {
     read_done: bool,
     need_flush: bool,
     shut_down: bool,
+    /// True when the latest `poll_copy` returned `Pending` specifically while
+    /// blocked on `poll_write`, `poll_flush`, or `poll_shutdown` (never when
+    /// idle in `poll_read` or yielding on the per-poll byte/step budget).
+    write_stalled: bool,
     total: u64,
 }
 
@@ -253,6 +257,7 @@ impl Pipe {
             read_done: false,
             need_flush: false,
             shut_down: false,
+            write_stalled: false,
             total: 0,
         }
     }
@@ -269,6 +274,7 @@ impl Pipe {
         R: AsyncRead + ?Sized,
         W: AsyncWrite + ?Sized,
     {
+        self.write_stalled = false;
         let mut moved = 0usize;
         let mut steps = 0usize;
         loop {
@@ -276,8 +282,16 @@ impl Pipe {
                 // Resume a buffered write flush (such as TlsStream ciphertext)
                 // before blocking on the next read.
                 if self.need_flush {
-                    ready!(to.as_mut().poll_flush(cx))?;
-                    self.need_flush = false;
+                    match to.as_mut().poll_flush(cx) {
+                        Poll::Ready(res) => {
+                            res?;
+                            self.need_flush = false;
+                        }
+                        Poll::Pending => {
+                            self.write_stalled = true;
+                            return Poll::Pending;
+                        }
+                    }
                 }
                 if moved >= MAX_COPY_PER_POLL || steps >= MAX_COPY_STEPS {
                     cx.waker().wake_by_ref();
@@ -308,7 +322,13 @@ impl Pipe {
                     return Poll::Pending;
                 }
                 steps += 1;
-                let n = ready!(to.as_mut().poll_write(cx, &self.buf[self.start..self.end]))?;
+                let n = match to.as_mut().poll_write(cx, &self.buf[self.start..self.end]) {
+                    Poll::Ready(res) => res?,
+                    Poll::Pending => {
+                        self.write_stalled = true;
+                        return Poll::Pending;
+                    }
+                };
                 if n == 0 {
                     return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
                 }
@@ -319,15 +339,31 @@ impl Pipe {
             }
             if self.read_done {
                 if !self.shut_down {
-                    ready!(to.as_mut().poll_shutdown(cx))?;
-                    self.shut_down = true;
-                    self.need_flush = false;
+                    match to.as_mut().poll_shutdown(cx) {
+                        Poll::Ready(res) => {
+                            res?;
+                            self.shut_down = true;
+                            self.need_flush = false;
+                        }
+                        Poll::Pending => {
+                            self.write_stalled = true;
+                            return Poll::Pending;
+                        }
+                    }
                 }
                 return Poll::Ready(Ok(()));
             }
             if self.need_flush {
-                ready!(to.as_mut().poll_flush(cx))?;
-                self.need_flush = false;
+                match to.as_mut().poll_flush(cx) {
+                    Poll::Ready(res) => {
+                        res?;
+                        self.need_flush = false;
+                    }
+                    Poll::Pending => {
+                        self.write_stalled = true;
+                        return Poll::Pending;
+                    }
+                }
             }
         }
     }
@@ -343,7 +379,14 @@ pub struct Bidirectional {
 }
 
 /// Copies both directions until each has ended, or until neither side moves a
-/// byte for `idle`, preserving transferred byte counts on idle timeout too.
+/// byte for `idle` or either side remains write-stalled (blocked in
+/// `poll_write`/`poll_flush`/`poll_shutdown` with zero write progress) for
+/// `idle`, preserving transferred byte counts on timeout too.
+///
+/// Traffic in one direction resets the shared idle deadline, but never masks a
+/// permanently stalled writer on the opposite direction's socket (asymmetric
+/// `win=0` slow-read attack). Quiet or unidirectional tunnels with nothing
+/// buffered to write are never marked write-stalled.
 ///
 /// A direction ends on its own: at EOF (the other side is shut down, so the
 /// half-close propagates), when its source fails (treated like EOF), or when
@@ -360,13 +403,34 @@ where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
+    copy_bidirectional_until_idle_with_write_timeout(a, b, idle, idle).await
+}
+
+/// Like [`copy_bidirectional_until_idle`], with an independent `write_timeout`
+/// bounding how long either direction may remain actively write-stalled
+/// (blocked on `poll_write`, `poll_flush`, or `poll_shutdown` with buffered
+/// data and no write progress) while leaving quiet idle periods governed by
+/// `idle`.
+pub async fn copy_bidirectional_until_idle_with_write_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle: Duration,
+    write_timeout: Duration,
+) -> Bidirectional
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let write_limit = write_timeout.min(idle);
     let mut a_to_b = Pipe::new();
     let mut b_to_a = Pipe::new();
     let mut a_done = false;
     let mut b_done = false;
     let mut last_activity = tokio::time::Instant::now();
-    // One pinned timer reused across the tunnel lifetime; reset lazily only
-    // when it fires instead of churning the timer wheel on every chunk.
+    let mut a_to_b_stall: Option<tokio::time::Instant> = None;
+    let mut b_to_a_stall: Option<tokio::time::Instant> = None;
+    // One pinned timer reused across the tunnel lifetime; reset lazily when it
+    // fires or when an active write stall produces an earlier deadline.
     let mut deadline = pin!(tokio::time::sleep(idle));
     poll_fn(|cx| {
         let before = (a_to_b.total, b_to_a.total);
@@ -374,11 +438,13 @@ where
             && let Poll::Ready(_ended) = a_to_b.poll_copy(cx, Pin::new(&mut *a), Pin::new(&mut *b))
         {
             a_done = true;
+            a_to_b_stall = None;
         }
         if !b_done
             && let Poll::Ready(_ended) = b_to_a.poll_copy(cx, Pin::new(&mut *b), Pin::new(&mut *a))
         {
             b_done = true;
+            b_to_a_stall = None;
         }
         if a_done && b_done {
             return Poll::Ready(Bidirectional {
@@ -387,26 +453,63 @@ where
                 timed_out: false,
             });
         }
-        if (a_to_b.total, b_to_a.total) != before {
-            last_activity = tokio::time::Instant::now();
+        let a_moved = a_to_b.total != before.0;
+        let b_moved = b_to_a.total != before.1;
+        let need_now = a_moved
+            || b_moved
+            || (!a_done && a_to_b.write_stalled && a_to_b_stall.is_none())
+            || (!b_done && b_to_a.write_stalled && b_to_a_stall.is_none());
+        let mut cached_now = need_now.then(tokio::time::Instant::now);
+        if a_moved || b_moved {
+            last_activity = *cached_now.get_or_insert_with(tokio::time::Instant::now);
         }
-        if deadline.as_mut().poll(cx).is_ready()
-            && let Some(target) = last_activity.checked_add(idle)
-        {
-            if tokio::time::Instant::now() >= target {
-                return Poll::Ready(Bidirectional {
-                    a_to_b: a_to_b.total,
-                    b_to_a: b_to_a.total,
-                    timed_out: true,
-                });
+        // Track each direction's active write stall independently so reverse
+        // traffic never resets a stuck writer's deadline.
+        if !a_done {
+            if !a_to_b.write_stalled {
+                a_to_b_stall = None;
+            } else if a_moved || a_to_b_stall.is_none() {
+                a_to_b_stall = Some(*cached_now.get_or_insert_with(tokio::time::Instant::now));
             }
-            deadline.as_mut().reset(target);
+        }
+        if !b_done {
+            if !b_to_a.write_stalled {
+                b_to_a_stall = None;
+            } else if b_moved || b_to_a_stall.is_none() {
+                b_to_a_stall = Some(*cached_now.get_or_insert_with(tokio::time::Instant::now));
+            }
+        }
+
+        let earliest = [
+            last_activity.checked_add(idle),
+            a_to_b_stall.and_then(|at| at.checked_add(write_limit)),
+            b_to_a_stall.and_then(|at| at.checked_add(write_limit)),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        if let Some(target) = earliest {
+            if target < deadline.as_ref().deadline() {
+                deadline.as_mut().reset(target);
+            }
             if deadline.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Bidirectional {
-                    a_to_b: a_to_b.total,
-                    b_to_a: b_to_a.total,
-                    timed_out: true,
-                });
+                let now = *cached_now.get_or_insert_with(tokio::time::Instant::now);
+                if now >= target {
+                    return Poll::Ready(Bidirectional {
+                        a_to_b: a_to_b.total,
+                        b_to_a: b_to_a.total,
+                        timed_out: true,
+                    });
+                }
+                deadline.as_mut().reset(target);
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Bidirectional {
+                        a_to_b: a_to_b.total,
+                        b_to_a: b_to_a.total,
+                        timed_out: true,
+                    });
+                }
             }
         }
         Poll::Pending
@@ -837,6 +940,168 @@ mod tests {
                     b_to_a: 7,
                     timed_out: true,
                 }
+            );
+        });
+    }
+
+    /// Wraps a readable socket whose `poll_write` or `poll_flush` stalls
+    /// forever (simulating TCP `win=0` or a TLS ciphertext write stall).
+    struct StalledWriter {
+        rx: TcpStream,
+        stall_on_flush: bool,
+    }
+
+    impl AsyncRead for StalledWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.rx).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.stall_on_flush {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stall_on_flush {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn copy_bidirectional_asymmetric_write_stall_times_out_despite_reverse_traffic() {
+        for stall_on_flush in [false, true] {
+            block_on(async move {
+                let (mut a_peer, a_rx) = pair().await;
+                let (mut b_side, mut b_peer) = pair().await;
+                let mut a_side = StalledWriter {
+                    rx: a_rx,
+                    stall_on_flush,
+                };
+                let started = tokio::time::Instant::now();
+                let relay = tokio::spawn(async move {
+                    copy_bidirectional_until_idle(
+                        &mut a_side,
+                        &mut b_side,
+                        Duration::from_millis(120),
+                    )
+                    .await
+                });
+
+                // Feed data from `b` toward stalled `a` so `b_to_a` hits write stall.
+                write_all(&mut b_peer, b"response-data").await.unwrap();
+
+                // Continuously send reverse traffic `a -> b` every 30ms (far
+                // inside `idle = 120ms`). Previously this kept the tunnel alive
+                // forever; it must now time out at ~120ms.
+                let sender = tokio::spawn(async move {
+                    let mut drain = Vec::new();
+                    for _ in 0..20 {
+                        if write_all(&mut a_peer, b"k").await.is_err() {
+                            break;
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(20),
+                            read_buf(&mut b_peer, &mut drain),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                });
+
+                let done = relay.await.unwrap();
+                let elapsed = started.elapsed();
+                sender.abort();
+                assert!(
+                    done.timed_out,
+                    "stall_on_flush={stall_on_flush} must time out despite reverse traffic"
+                );
+                assert!(
+                    done.a_to_b > 0,
+                    "reverse traffic must have flowed during the write stall"
+                );
+                assert!(
+                    elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(600),
+                    "expected ~120ms write-stall timeout, got {elapsed:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn copy_bidirectional_with_shorter_write_timeout_preserves_quiet_websocket() {
+        block_on(async {
+            // 1. Quiet bidirectional tunnel stays alive past `write_timeout` (80ms)
+            //    as long as nothing is write-stalled, and still ends on `idle` (250ms).
+            let (mut c1, mut s1) = pair().await;
+            let (mut c2, mut s2) = pair().await;
+            let relay = tokio::spawn(async move {
+                copy_bidirectional_until_idle_with_write_timeout(
+                    &mut s1,
+                    &mut c2,
+                    Duration::from_millis(250),
+                    Duration::from_millis(80),
+                )
+                .await
+            });
+            // Stay silent for 140ms (> write_timeout = 80ms, < idle = 250ms),
+            // then send one unidirectional message (b remains silent in poll_read).
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            write_all(&mut c1, b"quiet-ok").await.unwrap();
+            let mut got = Vec::new();
+            while got.len() < 8 {
+                assert!(read_buf(&mut s2, &mut got).await.unwrap() > 0);
+            }
+            assert_eq!(got, b"quiet-ok");
+            drop(c1);
+            drop(s2);
+            let done = relay.await.unwrap();
+            assert!(!done.timed_out, "quiet WebSocket must not false-positive");
+            assert_eq!(done.a_to_b, 8);
+
+            // 2. Stalled writer fires at `write_timeout` (80ms), NOT `idle` (5s).
+            let (_a_peer, a_rx) = pair().await;
+            let (mut b_side, mut b_peer) = pair().await;
+            let mut a_side = StalledWriter {
+                rx: a_rx,
+                stall_on_flush: false,
+            };
+            let started = tokio::time::Instant::now();
+            let relay = tokio::spawn(async move {
+                copy_bidirectional_until_idle_with_write_timeout(
+                    &mut a_side,
+                    &mut b_side,
+                    Duration::from_secs(5),
+                    Duration::from_millis(80),
+                )
+                .await
+            });
+            write_all(&mut b_peer, b"blocked").await.unwrap();
+            let done = relay.await.unwrap();
+            assert!(done.timed_out);
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "must expire at write_timeout (80ms), not idle (5s): {:?}",
+                started.elapsed()
             );
         });
     }

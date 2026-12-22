@@ -52,8 +52,10 @@ use crate::{
 };
 
 /// Request headers kept on the stack during borrowed cache lookups so hits
-/// with up to 64 headers allocate nothing on the proxy side.
-const INLINE_HEADERS: usize = 64;
+/// Header pairs kept on the stack when building a borrowed cache lookup
+/// request. Sized above 64 so a 64-header request plus regenerated forwarding
+/// headers allocates nothing on the proxy side.
+const INLINE_HEADERS: usize = 72;
 
 /// Maximum bytes per downstream write when serving a cached compressed body.
 const COMPRESSED_CHUNK: usize = 256 * 1024;
@@ -82,49 +84,137 @@ fn has_method_override(head: &caph_http::h1::RequestHead) -> bool {
     })
 }
 
+/// Collects rendered `header_up` fields into a contiguous scratch buffer so
+/// `caph_cache::Request` sees the exact headers sent upstream (RFC 9111 §4.1).
+struct RuleSink<'a> {
+    bytes: &'a mut Vec<u8>,
+    spans: &'a mut Vec<(usize, usize, usize)>,
+}
+
+impl FieldSink for RuleSink<'_> {
+    fn field(&mut self, name: &[u8], value: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(name);
+        let mid = self.bytes.len();
+        self.bytes.extend_from_slice(value);
+        let end = self.bytes.len();
+        self.spans.push((start, mid, end));
+    }
+}
+
 /// Runs `f` with a borrowed `caph_cache::Request` view of `d.head()`, keeping
 /// up to [`INLINE_HEADERS`] pairs on the stack and never crossing an `.await`.
-/// Strips hop-by-hop, `Proxy`/underscore, and untrusted client-claim fields so
-/// `Vary` evaluation matches the headers the upstream actually receives.
+/// Strips hop-by-hop, `Proxy`/underscore, and untrusted client-claim fields,
+/// injects Caph's regenerated `X-Forwarded-*` values, and applies `header_up`
+/// rules so `Vary` evaluation matches the exact headers the upstream receives
+/// (RFC 9111 section 4.1).
+fn push_borrowed_header<'a>(
+    inline: &mut [(&'a [u8], &'a [u8]); INLINE_HEADERS],
+    len: &mut usize,
+    overflow: &mut Option<Vec<(&'a [u8], &'a [u8])>>,
+    pair: (&'a [u8], &'a [u8]),
+) {
+    if let Some(vec) = overflow.as_mut() {
+        vec.push(pair);
+    } else if *len < INLINE_HEADERS {
+        inline[*len] = pair;
+        *len += 1;
+    } else {
+        let mut vec = Vec::with_capacity(INLINE_HEADERS * 2);
+        vec.extend_from_slice(inline);
+        vec.push(pair);
+        *overflow = Some(vec);
+    }
+}
+
 fn with_borrowed_request<D: Downstream, R>(
     d: &D,
+    spec: &ProxySpec,
     request: &Request<'_>,
     now: SystemTime,
     f: impl FnOnce(&caph_cache::Request<'_>) -> R,
 ) -> R {
+    let mut xff_buf = Vec::new();
+    let (xff, xfp, xfh) = crate::headers::effective_forwarding(
+        d.head().headers(),
+        |name| d.head().is_hop_by_hop(name),
+        request.trusted,
+        d.info().remote.as_bytes(),
+        d.info().scheme().as_bytes(),
+        request.host_header,
+        &mut xff_buf,
+    );
     let mut inline: [(&[u8], &[u8]); INLINE_HEADERS] = [(b"", b""); INLINE_HEADERS];
     let mut len = 0usize;
     let mut overflow: Option<Vec<(&[u8], &[u8])>> = None;
+    let rules = Rules::new(&spec.header_up, &[]);
+    let has_rules = !spec.header_up.is_empty();
+    let mut present = 0u64;
     for (name, v) in d.head().headers() {
-        if crate::headers::is_stripped_client_header(
-            name,
-            request.trusted,
-            d.head().is_hop_by_hop(name),
-        ) {
+        let hop = d.head().is_hop_by_hop(name);
+        if crate::headers::is_stripped_client_header(name, request.trusted, hop)
+            || crate::headers::is_regenerated_forwarding(name)
+            || (has_rules && rules.overrides(name))
+        {
             continue;
         }
-        if let Some(vec) = overflow.as_mut() {
-            vec.push((name, v));
-        } else if len < INLINE_HEADERS {
-            inline[len] = (name, v);
-            len += 1;
-        } else {
-            let mut vec = Vec::with_capacity(INLINE_HEADERS * 2);
-            vec.extend_from_slice(&inline);
-            vec.push((name, v));
-            overflow = Some(vec);
+        if has_rules {
+            rules.mark_present(name, &mut present);
+        }
+        push_borrowed_header(&mut inline, &mut len, &mut overflow, (name, v));
+    }
+    for (name, value) in [
+        (&b"x-forwarded-for"[..], xff),
+        (&b"x-forwarded-proto"[..], xfp),
+        (&b"x-forwarded-host"[..], xfh),
+    ] {
+        if !has_rules || !rules.overrides(name) {
+            if has_rules {
+                rules.mark_present(name, &mut present);
+            }
+            push_borrowed_header(&mut inline, &mut len, &mut overflow, (name, value));
         }
     }
-    let headers = match &overflow {
+    let mut rule_bytes = Vec::new();
+    let mut rule_spans = Vec::new();
+    if has_rules {
+        let mut sink = RuleSink {
+            bytes: &mut rule_bytes,
+            spans: &mut rule_spans,
+        };
+        rules.write(&mut sink, request.vars, &mut String::new(), present);
+    }
+    // Re-bind with lifetime spanning `rule_bytes` if rules added any fields.
+    if rule_spans.is_empty() {
+        let headers = match &overflow {
+            Some(vec) => vec.as_slice(),
+            None => &inline[..len],
+        };
+        let req = caph_cache::Request {
+            method: d.head().method(),
+            scheme: d.info().scheme().as_bytes(),
+            authority: request.host_header,
+            target: request.target.as_bytes(),
+            headers,
+            now,
+        };
+        return f(&req);
+    }
+    let base = match &overflow {
         Some(vec) => vec.as_slice(),
         None => &inline[..len],
     };
+    let mut combined = Vec::with_capacity(base.len() + rule_spans.len());
+    combined.extend_from_slice(base);
+    for &(start, mid, end) in &rule_spans {
+        combined.push((&rule_bytes[start..mid], &rule_bytes[mid..end]));
+    }
     let req = caph_cache::Request {
         method: d.head().method(),
         scheme: d.info().scheme().as_bytes(),
         authority: request.host_header,
         target: request.target.as_bytes(),
-        headers,
+        headers: &combined,
         now,
     };
     f(&req)
@@ -148,7 +238,7 @@ pub(crate) async fn proxy<D: Downstream>(
     // contacting the origin; unsafe methods (POST, PUT, DELETE) still enter
     // `Hooks` below for RFC 9111 section 4.4 invalidation.
     if cacheable_method && (d.head().framing() != Framing::None || has_method_override(d.head())) {
-        if with_borrowed_request(d, request, SystemTime::UNIX_EPOCH, |req| {
+        if with_borrowed_request(d, spec, request, SystemTime::UNIX_EPOCH, |req| {
             caph_cache::requests_only_if_cached(req.headers)
         }) {
             return only_if_cached(d, request).await;
@@ -156,7 +246,7 @@ pub(crate) async fn proxy<D: Downstream>(
         return forward::exchange(d, spec, runtime, request, None).await;
     }
     let mut now = SystemTime::now();
-    let mut lookup = with_borrowed_request(d, request, now, |req| cache.lookup(req));
+    let mut lookup = with_borrowed_request(d, spec, request, now, |req| cache.lookup(req));
     if let Lookup::Wait(mut wait) = lookup {
         // Bounded like waiting for the upstream's own head; afterwards the
         // request is forwarded on its own, without storing.
@@ -165,7 +255,7 @@ pub(crate) async fn proxy<D: Downstream>(
             // Re-evaluate freshness against the post-wait clock (RFC 9111
             // section 4.2.3) and tag hits as collapsed (RFC 9211 section 2.6).
             now = now.checked_add(started.elapsed()).unwrap_or(now);
-            with_borrowed_request(d, request, now, |req| {
+            with_borrowed_request(d, spec, request, now, |req| {
                 let mut next = cache.lookup(req);
                 if let Lookup::Hit(served) = &mut next {
                     served.status = Status::Collapsed;
@@ -186,7 +276,7 @@ pub(crate) async fn proxy<D: Downstream>(
             // hands the refresh to a background task; the others were
             // beaten to it and only answer.
             let swr_served =
-                with_borrowed_request(d, request, now, |req| stale.while_revalidating(req));
+                with_borrowed_request(d, spec, request, now, |req| stale.while_revalidating(req));
             if let Some(mut served) = swr_served {
                 // Nothing was forwarded for this client: a hit, whose
                 // negative ttl says it is stale (RFC 9211 section 2.2).
@@ -204,39 +294,71 @@ pub(crate) async fn proxy<D: Downstream>(
     };
 
     // Slow path (miss, synchronous revalidation, bypass/unsafe method): copy
-    // method and fields into one pooled buffer so `Hooks` can keep reading
-    // them while `forward::exchange` borrows `d` mutably.
+    // method and effective upstream-visible fields (including regenerated
+    // X-Forwarded-* and header_up rules) into one pooled buffer so `Hooks`
+    // matches what the upstream actually receives (RFC 9111 section 4.1).
     let mut bytes = Scratch::take();
     bytes.clear();
     bytes.extend_from_slice(d.head().method());
     let method_end = bytes.len();
-    let mut header_count = 0usize;
+    let rules = Rules::new(&spec.header_up, &[]);
+    let has_rules = !spec.header_up.is_empty();
+    let mut present = 0u64;
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
     for (name, v) in d.head().headers() {
-        if crate::headers::is_stripped_client_header(
-            name,
-            request.trusted,
-            d.head().is_hop_by_hop(name),
-        ) {
+        let hop = d.head().is_hop_by_hop(name);
+        if crate::headers::is_stripped_client_header(name, request.trusted, hop)
+            || crate::headers::is_regenerated_forwarding(name)
+            || (has_rules && rules.overrides(name))
+        {
             continue;
         }
-        header_count += 1;
+        if has_rules {
+            rules.mark_present(name, &mut present);
+        }
+        let start = bytes.len();
         bytes.extend_from_slice(name);
+        let mid = bytes.len();
         bytes.extend_from_slice(v);
+        spans.push((start, mid, bytes.len()));
     }
-    let mut fields = Vec::with_capacity(header_count);
-    let mut at = method_end;
-    for (name, v) in d.head().headers() {
-        if crate::headers::is_stripped_client_header(
-            name,
-            request.trusted,
-            d.head().is_hop_by_hop(name),
-        ) {
-            continue;
+    let mut xff_buf = Vec::new();
+    let (xff, xfp, xfh) = crate::headers::effective_forwarding(
+        d.head().headers(),
+        |name| d.head().is_hop_by_hop(name),
+        request.trusted,
+        d.info().remote.as_bytes(),
+        d.info().scheme().as_bytes(),
+        request.host_header,
+        &mut xff_buf,
+    );
+    for (name, value) in [
+        (&b"x-forwarded-for"[..], xff),
+        (&b"x-forwarded-proto"[..], xfp),
+        (&b"x-forwarded-host"[..], xfh),
+    ] {
+        if !has_rules || !rules.overrides(name) {
+            if has_rules {
+                rules.mark_present(name, &mut present);
+            }
+            let start = bytes.len();
+            bytes.extend_from_slice(name);
+            let mid = bytes.len();
+            bytes.extend_from_slice(value);
+            spans.push((start, mid, bytes.len()));
         }
-        let (name_end, value_end) = (at + name.len(), at + name.len() + v.len());
-        fields.push((&bytes[at..name_end], &bytes[name_end..value_end]));
-        at = value_end;
     }
+    if has_rules {
+        let mut sink = RuleSink {
+            bytes: &mut bytes,
+            spans: &mut spans,
+        };
+        rules.write(&mut sink, request.vars, &mut String::new(), present);
+    }
+    let fields: Vec<(&[u8], &[u8])> = spans
+        .iter()
+        .map(|&(start, mid, end)| (&bytes[start..mid], &bytes[mid..end]))
+        .collect();
     let req = caph_cache::Request {
         method: &bytes[..method_end],
         scheme: d.info().scheme().as_bytes(),
@@ -731,11 +853,13 @@ async fn serve_inner<D: Downstream>(
         BodyLength::Known(body_length)
     };
     let keep_client = keep_alive && (length != BodyLength::Unknown || d.can_stream());
-    // A HEAD answer states the length a GET would get.
+    // A HEAD answer states the length a GET would get; 204 and 304 must omit
+    // Content-Length (RFC 9110 section 8.6), and comma lists are canonicalized.
     let mut length_text = Text::default();
+    let mut cl_buf = [0u8; 20];
     let bodiless_length = match entry.headers.get(b"content-length") {
-        _ if !head_request || status == 304 => None,
-        Some(stored) => Some(stored),
+        _ if !head_request || status == 304 || status == 204 => None,
+        Some(stored) => forward::canonical_content_length(stored, &mut cl_buf),
         None => {
             length_text.number(body_length);
             Some(length_text.as_bytes())
@@ -1375,6 +1499,7 @@ mod tests {
                 site_rules: &[],
                 trusted: false,
                 body_idle: Duration::from_secs(5),
+                min_body_rate: None,
                 keep_alive: true,
                 encode: None,
                 cache: Some(&cache),
@@ -1560,6 +1685,7 @@ mod tests {
                 site_rules: &[],
                 trusted: false,
                 body_idle: Duration::from_secs(5),
+                min_body_rate: None,
                 keep_alive: true,
                 encode: Some(&enc),
                 cache: Some(cache),

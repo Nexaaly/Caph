@@ -52,7 +52,7 @@ fn main() -> ExitCode {
     let command = match cli::parse(std::env::args().skip(1)) {
         Ok(command) => command,
         Err(message) => {
-            eprintln!("caph: {message}\n\n{}", cli::USAGE);
+            commands::stderr_line(format_args!("caph: {message}\n\n{}", cli::USAGE));
             return ExitCode::from(2);
         }
     };
@@ -63,30 +63,63 @@ fn main() -> ExitCode {
             let inherited = match handover::receive() {
                 Ok(inherited) => inherited,
                 Err(e) => {
-                    eprintln!("invalid handover: {e}");
+                    commands::stderr_line(format_args!("invalid handover: {e}"));
                     return ExitCode::FAILURE;
                 }
             };
             match caph_config::load_file(&path) {
                 Ok(config) => serve(config, Some(path), inherited),
                 Err(e) => {
-                    eprintln!("{e}");
+                    commands::stderr_line(format_args!("{e}"));
                     ExitCode::from(2)
                 }
             }
         }
         Command::Proxy { from, to } => {
-            let source = format!("{from} {{\n    reverseProxy {}\n}}\n", to.join(", "));
+            let source = proxy_caphfile(&from, &to);
             match caph_config::load_str("command line", &source, &|_| None) {
                 Ok(config) => serve(config, None, None),
                 Err(e) => {
-                    eprintln!("{e}");
+                    commands::stderr_line(format_args!("{e}"));
                     ExitCode::from(2)
                 }
             }
         }
         other => commands::run(other),
     }
+}
+
+/// Formats the one-liner `caph reverseProxy` command into a Caphfile,
+/// quoting targets that contain whitespace or Caphfile syntax characters so
+/// paths like `unix:/run/my app.sock` compile cleanly without syntax injection.
+fn proxy_caphfile(from: &str, to: &[String]) -> String {
+    let targets: Vec<String> = to.iter().map(|t| quote_proxy_target(t)).collect();
+    format!("{from} {{\n    reverseProxy {}\n}}\n", targets.join(", "))
+}
+
+fn quote_proxy_target(text: &str) -> String {
+    let plain = !text.is_empty()
+        && !text.starts_with('/')
+        && !text.starts_with('*')
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '{' | '}' | '#'));
+    if plain {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn serve(
@@ -98,7 +131,9 @@ fn serve(
     // huge pages on THP=always hosts, defeating reclaim after a burst.
     // Set the per-process policy before the logger and worker threads start.
     if let Err(e) = caph_sys::disable_transparent_huge_pages() {
-        eprintln!("caph: could not disable transparent huge pages: {e}");
+        commands::stderr_line(format_args!(
+            "caph: could not disable transparent huge pages: {e}"
+        ));
     }
     // Start the optional sampler thread only after `handover::receive()` has
     // finished mutating the process environment on a single thread.
@@ -618,5 +653,67 @@ mod tests {
             .await;
             assert_eq!(event, Some(LoopEvent::Shutdown));
         });
+    }
+
+    #[test]
+    fn proxy_caphfile_supports_unix_quoted_paths_comma_and_repeated_targets() {
+        use caph_config::{Handler, Transport, UpstreamAddr};
+
+        let load = |to: &[&str]| {
+            let to: Vec<String> = to.iter().map(|s| (*s).to_owned()).collect();
+            let source = proxy_caphfile(":8080", &to);
+            caph_config::load_str("command line", &source, &|_| None)
+        };
+
+        let upstreams = |to: &[&str]| {
+            let config = load(to).unwrap();
+            assert_eq!(config.sites.len(), 1);
+            assert_eq!(config.sites[0].routes.len(), 1);
+            let Handler::Proxy(spec) = &config.sites[0].routes[0].handler else {
+                panic!("expected proxy route");
+            };
+            let list = spec.upstreams.clone();
+            Shared::new(config).unwrap();
+            list
+        };
+
+        assert_eq!(
+            upstreams(&["unix:/run/app.sock"]),
+            [UpstreamAddr::unix("/run/app.sock")]
+        );
+        assert_eq!(
+            upstreams(&["unix:/run/my app.sock"]),
+            [UpstreamAddr::unix("/run/my app.sock")]
+        );
+        assert_eq!(
+            upstreams(&["unix:/run/a.sock", "unix:/run/b.sock"]),
+            [
+                UpstreamAddr::unix("/run/a.sock"),
+                UpstreamAddr::unix("/run/b.sock"),
+            ]
+        );
+        assert_eq!(
+            upstreams(&["unix:/run/a.sock,unix:/run/b.sock"]),
+            [
+                UpstreamAddr::unix("/run/a.sock"),
+                UpstreamAddr::unix("/run/b.sock"),
+            ]
+        );
+        assert_eq!(
+            upstreams(&["unix:/run/my app.sock", "unix:/run/b.sock"]),
+            [
+                UpstreamAddr::unix("/run/my app.sock"),
+                UpstreamAddr::unix("/run/b.sock"),
+            ]
+        );
+        let mut h2c = UpstreamAddr::unix("/run/grpc.sock");
+        h2c.transport = Transport::Http2;
+        assert_eq!(upstreams(&["h2c+unix:/run/grpc.sock"]), [h2c]);
+
+        // Syntax characters cannot inject extra directives or path matchers.
+        assert!(load(&["unix:/run/app.sock\nrespond 200"]).is_err());
+        assert!(load(&["/not-a-matcher"]).is_err());
+        let brace = upstreams(&["unix:/run/app{1}.sock"]);
+        assert_eq!(brace, [UpstreamAddr::unix("/run/app{1}.sock")]);
     }
 }

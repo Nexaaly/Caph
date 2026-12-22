@@ -49,13 +49,28 @@ impl<'a> Local<'a> {
     }
 }
 
-/// Writes a complete local response. Returns the body bytes sent.
+/// Writes a complete local response using the default [`WRITE_TIMEOUT`] bound
+/// (for early error/reject callers without a loaded config). Returns the body
+/// bytes sent.
 pub async fn send<D: Downstream>(
     d: &mut D,
     local: &Local<'_>,
     site_rules: &[HeaderOp],
     vars: &RequestVars<'_>,
     keep_alive: bool,
+) -> io::Result<u64> {
+    send_with_timeout(d, local, site_rules, vars, keep_alive, WRITE_TIMEOUT).await
+}
+
+/// Writes a complete local response with a per-write `idle` timeout (typically
+/// `timeouts.body_idle`). Returns the body bytes sent.
+pub async fn send_with_timeout<D: Downstream>(
+    d: &mut D,
+    local: &Local<'_>,
+    site_rules: &[HeaderOp],
+    vars: &RequestVars<'_>,
+    keep_alive: bool,
+    idle: Duration,
 ) -> io::Result<u64> {
     // RFC 9110 section 8.6: 204 and 304 must never carry Content-Length or a body.
     // RFC 9110 section 15.3.6: 205 must never carry a body and reports length 0.
@@ -186,7 +201,7 @@ pub async fn send<D: Downstream>(
     };
     let send_body = !head_only && !no_content_status && !reset_content_status && !body.is_empty();
     timeout(
-        WRITE_TIMEOUT,
+        idle,
         d.start(
             &ResponseStart {
                 status: local.status,
@@ -209,10 +224,10 @@ pub async fn send<D: Downstream>(
             (64 * 1024).min(body.len())
         };
         for chunk in body.chunks(chunk_size) {
-            timeout(WRITE_TIMEOUT, d.data(chunk)).await??;
+            timeout(idle, d.data(chunk)).await??;
         }
     }
-    timeout(WRITE_TIMEOUT, d.end(b"")).await??;
+    timeout(idle, d.end(b"")).await??;
     Ok(if send_body { body.len() as u64 } else { 0 })
 }
 
@@ -547,6 +562,190 @@ mod tests {
             // Already weak ETag stays unchanged.
             assert_eq!(weaken_etag(b"W/\"already\""), b"W/\"already\"");
             assert_eq!(weaken_etag(b"\"abc\""), b"W/\"abc\"");
+        });
+    }
+
+    #[test]
+    fn send_chunks_bodies_by_protocol_and_size() {
+        run_async(async {
+            // H1 <= 64 KiB sends in a single chunk.
+            let payload_64k = vec![b'A'; 64 * 1024];
+            let mut h1_small =
+                CaptureDownstream::new(b"GET /s HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let sent = send_with_timeout(
+                &mut h1_small,
+                &Local {
+                    status: 200,
+                    body: &payload_64k,
+                    content_type: Some(b"application/octet-stream"),
+                    raw_body: true,
+                    ..Local::default()
+                },
+                &[],
+                &test_vars(),
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, payload_64k.len() as u64);
+            assert_eq!(h1_small.chunks, vec![64 * 1024]);
+            assert_eq!(h1_small.body, payload_64k);
+            assert!(h1_small.ended);
+
+            // H1 > 64 KiB splits into 32 KiB chunks (`H1_LARGE_CHUNK`).
+            let payload_70k: Vec<u8> = (0..(70 * 1024)).map(|i| (i % 251) as u8).collect();
+            let mut h1_large =
+                CaptureDownstream::new(b"GET /l HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let sent = send_with_timeout(
+                &mut h1_large,
+                &Local {
+                    status: 200,
+                    body: &payload_70k,
+                    content_type: Some(b"application/octet-stream"),
+                    raw_body: true,
+                    ..Local::default()
+                },
+                &[],
+                &test_vars(),
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, payload_70k.len() as u64);
+            assert_eq!(h1_large.chunks, vec![32 * 1024, 32 * 1024, 6 * 1024]);
+            assert_eq!(h1_large.body, payload_70k);
+            assert!(h1_large.ended);
+
+            // H2 and H3 split large bodies into 64 KiB chunks.
+            let payload_150k: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 241) as u8).collect();
+            for proto in [Protocol::Http2, Protocol::Http3] {
+                let mut d = CaptureDownstream::new(b"GET /m HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                d.protocol = proto;
+                let sent = send_with_timeout(
+                    &mut d,
+                    &Local {
+                        status: 200,
+                        body: &payload_150k,
+                        content_type: Some(b"application/octet-stream"),
+                        raw_body: true,
+                        ..Local::default()
+                    },
+                    &[],
+                    &test_vars(),
+                    true,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                assert_eq!(sent, payload_150k.len() as u64);
+                assert_eq!(
+                    d.chunks,
+                    vec![64 * 1024, 64 * 1024, 22 * 1024],
+                    "chunking mismatch for {proto:?}"
+                );
+                assert_eq!(d.body, payload_150k);
+                assert!(d.ended);
+            }
+        });
+    }
+
+    #[test]
+    fn send_with_timeout_enforces_configured_idle_timeout() {
+        struct StalledDataDownstream {
+            head: RequestHead,
+            info: ConnInfo,
+        }
+        impl BodySource for StalledDataDownstream {
+            fn try_next(&mut self) -> Result<Next<'_>, BodyFailure> {
+                Ok(Next::End)
+            }
+            async fn fill(&mut self, _idle: Duration) -> Result<(), BodyFailure> {
+                Ok(())
+            }
+            fn trailers(&self) -> &[u8] {
+                b""
+            }
+        }
+        impl BodySink for StalledDataDownstream {
+            async fn data(&mut self, _bytes: &[u8]) -> io::Result<()> {
+                std::future::pending::<io::Result<()>>().await
+            }
+            async fn end(&mut self, _trailers: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Downstream for StalledDataDownstream {
+            type Body = NoBody;
+            fn detach_body(&mut self) -> Option<Self::Body> {
+                None
+            }
+            fn head(&self) -> &RequestHead {
+                &self.head
+            }
+            fn info(&self) -> &ConnInfo {
+                &self.info
+            }
+            fn protocol(&self) -> Protocol {
+                Protocol::Http11
+            }
+            async fn continue_100(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            async fn discard_body(&mut self) -> bool {
+                true
+            }
+            async fn interim(
+                &mut self,
+                _status: u16,
+                _fields: crate::downstream::Fields<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+            async fn start(
+                &mut self,
+                _response: &ResponseStart<'_>,
+                _fields: crate::downstream::Fields<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        run_async(async {
+            let mut head = RequestHead::new();
+            head.parse(
+                b"GET /stall HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                &Limits::default(),
+            )
+            .unwrap();
+            let mut d = StalledDataDownstream {
+                head,
+                info: ConnInfo::new("127.0.0.1:4321".parse().unwrap(), 8080, false, None),
+            };
+            let started = std::time::Instant::now();
+            let err = send_with_timeout(
+                &mut d,
+                &Local {
+                    status: 200,
+                    body: b"stalled-body",
+                    content_type: Some(b"text/plain"),
+                    raw_body: true,
+                    ..Local::default()
+                },
+                &[],
+                &test_vars(),
+                true,
+                Duration::from_millis(60),
+            )
+            .await
+            .expect_err("stalled data write must time out");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "expected ~60ms idle timeout, not 10s WRITE_TIMEOUT: {:?}",
+                started.elapsed()
+            );
         });
     }
 }

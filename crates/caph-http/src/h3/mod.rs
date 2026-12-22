@@ -15,7 +15,10 @@ pub mod frame;
 pub mod server;
 
 pub use fast::{FastH3Method, FastH3Request, validate_fast_h3_request};
-pub use frame::{encode_data_frame_prefix, encode_headers_frame_prefix, write_stateless_response};
+pub use frame::{
+    encode_data_frame_prefix, encode_headers_frame_prefix, write_stateless_headers,
+    write_stateless_response,
+};
 pub use server::{Action, Config, Connection, Event};
 
 /// Section 8.1 error codes.

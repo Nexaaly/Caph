@@ -483,14 +483,14 @@ pub(crate) fn encode_h2_module_headers(
     );
 }
 
-/// Encodes a complete HTTP/3 `HEADERS` + optional `DATA` frame sequence for a
-/// module response into `out` with zero heap allocation (when `out` has
-/// capacity), returning the RFC 9114 section 4.2.2 decoded field-section size.
-pub(crate) fn encode_h3_module_response(
+/// Encodes ONLY the HTTP/3 `HEADERS` frame for a module response into `out`
+/// with zero heap allocation (when `out` has capacity) and without touching
+/// `resp.body`, returning the RFC 9114 section 4.2.2 decoded field-section size.
+pub(crate) fn encode_h3_module_headers(
     out: &mut Vec<u8>,
     status: u16,
     resp: &ModuleResponse,
-    head_only: bool,
+    body_len: usize,
     site_headers: &[HeaderOp],
 ) -> usize {
     let (pass_ct, present) = prepare_static_module_headers(resp, site_headers);
@@ -503,24 +503,58 @@ pub(crate) fn encode_h3_module_response(
         })
         .map(|(name, value)| (name.as_slice(), value.as_slice()));
     let site_extra = crate::headers::iter_static_site_rules(site_headers, present);
-    caph_http::h3::write_stateless_response(
+    caph_http::h3::write_stateless_headers(
         out,
         status,
         pass_ct,
-        &resp.body,
-        head_only,
+        body_len,
         mod_extra.chain(site_extra),
     )
 }
 
 /// Extracts a readable message from a caught panic payload for anomaly reports.
-pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(s) = payload.downcast_ref::<&str>() {
         s
     } else if let Some(s) = payload.downcast_ref::<String>() {
         s.as_str()
     } else {
         "non-string panic payload"
+    }
+}
+
+/// Invokes [`Module::handle`] inside `catch_unwind` across all HTTP/1.1,
+/// HTTP/2, and HTTP/3 call sites so a panicking handler never tears down a
+/// connection task, HTTP/2 driver, or worker QUIC reactor.
+///
+/// On panic, records a `Blame::Ours` anomaly under `"module: handler panicked"`,
+/// drops the caught payload inside a nested `catch_unwind` (guarding against
+/// payloads whose `Drop` also panics), and returns `Err(())`. Callers must
+/// discard the tainted [`PooledModuleScratch`] and emit a `500` response.
+pub(crate) fn invoke_module(
+    module: &dyn Module,
+    req: &ModuleRequest<'_>,
+    resp: &mut ModuleResponse,
+    context: fmt::Arguments<'_>,
+    trace: Option<&caph_obs::trace::Trace>,
+) -> Result<(), ()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        module.handle(req, resp);
+    })) {
+        Ok(()) => Ok(()),
+        Err(payload) => {
+            let msg = panic_payload_message(&*payload);
+            caph_obs::trace::anomaly(
+                caph_obs::trace::Blame::Ours,
+                "module: handler panicked",
+                &format!("{context}: {msg}"),
+                trace,
+            );
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                drop(payload);
+            }));
+            Err(())
+        }
     }
 }
 
@@ -711,5 +745,48 @@ mod tests {
         let cloned = reg.clone();
         assert!(cloned.get("ping").is_some());
         assert!(cloned.get("missing").is_none());
+    }
+
+    #[test]
+    fn invoke_module_catches_panics_including_panicking_payload_destructors() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop-also-panicked");
+            }
+        }
+        struct DoublePanicMod;
+        impl Module for DoublePanicMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_body(b"tainted");
+                std::panic::panic_any(PanicOnDrop);
+            }
+        }
+        let req = ModuleRequest {
+            method: b"GET",
+            path: b"/boom",
+            query: b"",
+            headers: ModuleHeaders::Empty,
+            body: b"",
+            scheme: "http",
+            port: 8080,
+            remote: "127.0.0.1".parse().unwrap(),
+        };
+        let mut resp = ModuleResponse::new();
+        assert_eq!(
+            invoke_module(
+                &DoublePanicMod,
+                &req,
+                &mut resp,
+                format_args!("unit test"),
+                None,
+            ),
+            Err(())
+        );
+        assert!(
+            caph_obs::trace::anomalies()
+                .iter()
+                .any(|a| a.signature == "module: handler panicked")
+        );
     }
 }

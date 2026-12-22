@@ -106,6 +106,61 @@ pub fn write_headers(out: &mut Vec<u8>, field_section: &[u8]) {
     out.extend_from_slice(field_section);
 }
 
+/// Appends ONLY an HTTP/3 `HEADERS` frame carrying a stateless QPACK response
+/// (`:status`, optional `content-type`, `content-length`, `extra` headers with
+/// connection-specific fields stripped, and the thread-local 1-second cached
+/// `date`) directly into `out`.
+///
+/// Follows RFC 9110 section 8.6 (omitting `content-length` on `1xx`, `204`, and
+/// `304`) and section 15.3.6 (emitting `content-length: 0` on `205 Reset Content`).
+///
+/// Allocates nothing when `out` has sufficient capacity. Returns the RFC 9114
+/// section 4.2.2 decoded field-section size so callers can enforce
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` before encoding or copying any `DATA` body.
+pub fn write_stateless_headers<'f>(
+    out: &mut Vec<u8>,
+    status: u16,
+    content_type: Option<&[u8]>,
+    body_len: usize,
+    extra: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+) -> usize {
+    // 2 bytes covers the common < 64-byte stateless QPACK response block with
+    // zero shift; larger blocks shift once in place with zero allocation.
+    const PLACEHOLDER: usize = 2;
+    let base = out.len();
+    out.extend_from_slice(&[0; PLACEHOLDER]);
+    let payload_start = base + PLACEHOLDER;
+    // RFC 9110 section 8.6: 1xx, 204, and 304 omit Content-Length and body.
+    // RFC 9110 section 15.3.6: 205 suppresses any body and reports length 0.
+    let no_content = status < 200 || matches!(status, 204 | 304);
+    let effective_len = if no_content || status == 205 {
+        0
+    } else {
+        body_len
+    };
+    let content_length = (!no_content).then_some(effective_len);
+    let decoded_size = crate::qpack::encode_stateless_response_section(
+        status,
+        content_type,
+        content_length,
+        extra,
+        out,
+    );
+    let section_len = out.len() - payload_start;
+    let (hdr_buf, hdr_len) = encode_headers_frame_prefix(section_len);
+    let hdr = &hdr_buf[..hdr_len];
+    if hdr_len == PLACEHOLDER {
+        out[base..base + PLACEHOLDER].copy_from_slice(hdr);
+    } else {
+        let extra_bytes = hdr_len - PLACEHOLDER;
+        let end = out.len();
+        out.resize(end + extra_bytes, 0);
+        out.copy_within(payload_start..end, base + hdr_len);
+        out[base..base + hdr_len].copy_from_slice(hdr);
+    }
+    decoded_size
+}
+
 /// Appends a complete HTTP/3 `HEADERS` frame carrying a stateless QPACK
 /// response (`:status`, optional `content-type`, `content-length`, `extra`
 /// headers with connection-specific fields stripped, and the thread-local
@@ -129,44 +184,12 @@ pub fn write_stateless_response<'f>(
     head_only: bool,
     extra: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
 ) -> usize {
-    // 2 bytes covers the common < 64-byte stateless QPACK response block with
-    // zero shift; larger blocks shift once in place with zero allocation.
-    const PLACEHOLDER: usize = 2;
-    let base = out.len();
-    out.extend_from_slice(&[0; PLACEHOLDER]);
-    let payload_start = base + PLACEHOLDER;
-    // RFC 9110 section 8.6: 1xx, 204, and 304 omit Content-Length and body.
-    // RFC 9110 section 15.3.6: 205 suppresses any body and reports length 0.
-    let no_content = status < 200 || matches!(status, 204 | 304);
-    let effective_body: &[u8] = if no_content || status == 205 {
-        &[]
-    } else {
-        body
-    };
-    let content_length = (!no_content).then_some(effective_body.len());
-    let decoded_size = crate::qpack::encode_stateless_response_section(
-        status,
-        content_type,
-        content_length,
-        extra,
-        out,
-    );
-    let section_len = out.len() - payload_start;
-    let (hdr_buf, hdr_len) = encode_headers_frame_prefix(section_len);
-    let hdr = &hdr_buf[..hdr_len];
-    if hdr_len == PLACEHOLDER {
-        out[base..base + PLACEHOLDER].copy_from_slice(hdr);
-    } else {
-        let extra_bytes = hdr_len - PLACEHOLDER;
-        let end = out.len();
-        out.resize(end + extra_bytes, 0);
-        out.copy_within(payload_start..end, base + hdr_len);
-        out[base..base + hdr_len].copy_from_slice(hdr);
-    }
-    if !head_only && !effective_body.is_empty() {
-        let (data_buf, data_len) = encode_data_frame_prefix(effective_body.len());
+    let decoded_size = write_stateless_headers(out, status, content_type, body.len(), extra);
+    let suppress_body = status < 200 || matches!(status, 204 | 205 | 304);
+    if !head_only && !suppress_body && !body.is_empty() {
+        let (data_buf, data_len) = encode_data_frame_prefix(body.len());
         out.extend_from_slice(&data_buf[..data_len]);
-        out.extend_from_slice(effective_body);
+        out.extend_from_slice(body);
     }
     decoded_size
 }
@@ -601,6 +624,50 @@ mod tests {
             list.iter()
                 .any(|(n, v)| n == b"content-length" && v == b"0"),
             "205 must report content-length: 0"
+        );
+    }
+
+    #[test]
+    fn write_stateless_headers_emits_only_headers_frame_matching_response_prefix() {
+        use crate::{hpack::FieldList, qpack};
+
+        let mut hdr_only = Vec::with_capacity(256);
+        let cap = hdr_only.capacity();
+        let body = vec![b'x'; 512 * 1024];
+        let size = write_stateless_headers(
+            &mut hdr_only,
+            200,
+            Some(b"application/octet-stream"),
+            body.len(),
+            [(&b"x-test"[..], &b"headers-first"[..])],
+        );
+        assert_eq!(hdr_only.capacity(), cap, "headers-only must not allocate");
+        assert!(
+            hdr_only.len() < 256,
+            "headers-only must never copy the body"
+        );
+
+        let mut reader = FrameReader::default();
+        reader.push(&hdr_only);
+        let got = items(&mut reader);
+        assert!(reader.at_boundary());
+        assert_eq!(got.len(), 1);
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &got[0]
+        else {
+            panic!("expected single HEADERS frame");
+        };
+        let mut list = FieldList::default();
+        qpack::decode(payload, size, &mut list).expect("exact decoded size matches");
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"content-length" && v == b"524288")
+        );
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"x-test" && v == b"headers-first")
         );
     }
 }

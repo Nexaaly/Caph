@@ -27,7 +27,7 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
 
 ## CLI and shell setup
 
-`caph/src/main.rs` owns process/runtime setup and serving commands;
+`caph/src/lib.rs` owns process/runtime setup and serving commands (invoked by the thin `caph/src/main.rs` binary entrypoint);
 `commands.rs` owns one-shot config checks, admin requests and completion
 commands. `completion/` embeds the Bash script in the binary and installs
 it in the invoking user's data directory. It adds one managed loader block
@@ -160,8 +160,10 @@ at one shard.
    it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding re-encodes it keeping every octet the
    client encoded, except unreserved ones (RFC 3986 sections 2.2 and 6.2.2.2), so `%3B` is never turned
    into a parameter separator.
-4. The router picks the site by Host (exact, then wildcard). On TLS, a Host whose leaf certificate DER differs
-   from the certificate negotiated during the handshake (for both SNI and no SNI fallback connections) gets 421.
+4. The router picks the site by Host (exact, then wildcard). On TLS, a Host not covered by the certificate
+   negotiated during the handshake gets 421 (for both SNI and no SNI fallback connections, comparing the
+   connect time leaf DER directly or checking the live SNI/fallback leaf DER together with X.509 SAN coverage
+   on the connect time leaf across live rotations).
    Per visitor `rateLimit` (`ratelimit.rs`) runs right after
    `prepare_request` across HTTP/1.1, HTTP/2, and HTTP/3 (and runs again after any `rewrite` that moves
    the request onto a different rule). The router then walks the site's routes **in file order**; the first
@@ -368,13 +370,17 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   managed hosts); neither swap clobbers the other.
 - **In process modules (`module`) run safely on bounded scratch and at most once.** Custom binaries register
   handlers via `ModuleRegistry` and `caph::main_with_modules` (`caph-proxy/src/module.rs`, `caph/src/lib.rs`),
-  validated during `caph check`, startup, and reload (`runtime::validate_modules`). `Module::needs_headers`
-  defaults to `true`; handlers that opt out run inline on HTTP/1.1, HTTP/2, and HTTP/3 using a byte capped
-  thread local scratch pool (`MODULE_SCRATCH_POOL`). Inline `Module::handle` calls run inside `catch_unwind`
-  (dropping tainted scratch, recording a `Blame::Ours` anomaly, and answering `500` without tearing down the
-  connection or QUIC reactor), execute at most once (queueing already produced responses under flow control or
-  large payloads instead of re dispatching), sanitize status and headers, and suppress bodies on `204`, `304`,
-  and `205`.
+  validated during `caph check`, startup, and reload (`runtime::validate_modules`). HTTP/1.1 always passes
+  `ModuleHeaders::Head` inline regardless of `Module::needs_headers`, while `needs_headers` defaults to `true`
+  and gates the HTTP/2 and HTTP/3 inline fast paths (handlers returning `false` run inline with
+  `ModuleHeaders::Empty`, and handlers returning `true` fall through to `serve_request` with
+  `ModuleHeaders::Head`), all sharing a byte capped thread local scratch pool (`MODULE_SCRATCH_POOL`). Every
+  `Module::handle` call (HTTP/1.1 fast path, slow path, HTTP/2 inline, and HTTP/3 inline) runs through
+  `module::invoke_module` inside `catch_unwind` (discarding tainted scratch, recording a `Blame::Ours` anomaly,
+  safely dropping any caught panic payload inside a nested `catch_unwind`, and answering `500` with site
+  headers without tearing down the connection or QUIC reactor), executes at most once (queueing already
+  produced responses under flow control or large payloads with zero body copy on HTTP/3 instead of re
+  dispatching), sanitizes status and headers, and suppresses bodies on `204`, `304`, and `205`.
 - **An issued certificate is checked before it is stored or served**: it parses, names every requested
   identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are re-checked on
   load, and live under a per-CA directory so a staging certificate is never served in production.

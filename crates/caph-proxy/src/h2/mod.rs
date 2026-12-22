@@ -363,26 +363,29 @@ impl<S: Stream> Driver<S> {
                         port: info.port,
                         remote: info.peer,
                     };
-                    let handle_result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            matched.module.handle(&mod_req, &mut scratch_guard.resp);
-                        }));
-                    if let Err(payload) = handle_result {
+                    if module::invoke_module(
+                        matched.module.as_ref(),
+                        &mod_req,
+                        &mut scratch_guard.resp,
+                        format_args!("h2 stream {} from {}", req.stream_id, info.remote),
+                        None,
+                    )
+                    .is_err()
+                    {
                         scratch_guard.discard();
-                        let msg = module::panic_payload_message(&*payload);
-                        caph_obs::trace::anomaly(
-                            caph_obs::trace::Blame::Ours,
-                            "module: handler panicked",
-                            &format!("h2 stream {} from {}: {msg}", req.stream_id, info.remote),
-                            None,
-                        );
                         let err_body = b"500 Internal Server Error\n";
+                        let err_resp = crate::module::ModuleResponse {
+                            status: 500,
+                            content_type: Some(b"text/plain; charset=utf-8"),
+                            extra_headers: Vec::new(),
+                            body: Vec::new(),
+                        };
                         let mut err_hdr = Vec::with_capacity(64);
-                        caph_http::hpack::encode_stateless_response_block(
+                        module::encode_h2_module_headers(
                             500,
-                            Some(b"text/plain; charset=utf-8"),
+                            &err_resp,
                             Some(err_body.len()),
-                            std::iter::empty(),
+                            matched.site_headers,
                             &mut err_hdr,
                         );
                         let sent = if alt_svc.is_empty() {

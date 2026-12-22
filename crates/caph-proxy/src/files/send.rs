@@ -772,7 +772,15 @@ pub(super) async fn send_local<D: Downstream>(
     local: &Local<'_>,
     request: &FileRequest<'_>,
 ) -> io::Result<Outcome> {
-    let bytes_out = local::send(d, local, request.rules, request.vars, request.keep_alive).await?;
+    let bytes_out = local::send_with_timeout(
+        d,
+        local,
+        request.rules,
+        request.vars,
+        request.keep_alive,
+        request.idle,
+    )
+    .await?;
     Ok(Outcome {
         status: local.status,
         bytes_out,

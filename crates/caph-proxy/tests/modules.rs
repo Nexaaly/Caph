@@ -1950,6 +1950,7 @@ fn h2_inline_panic_isolation_and_tight_window_executes_module_once() {
             "{{\n  accessLog off\n}}\n\
              https://localhost:{port} {{\n\
                tls {} {}\n\
+               responseHeader X-Site \"h2-panic-ok\"\n\
                module /panic panic_mod\n\
                module /counted counted_4k\n\
                module /baseline2 sum\n\
@@ -1994,6 +1995,10 @@ fn h2_inline_panic_isolation_and_tight_window_executes_module_once() {
         let (hdrs_panic, _) = client.recv_stream(sid_panic).await;
         let map_panic = h2_header_map(&hdrs_panic);
         assert_eq!(map_panic.get(":status").map(String::as_str), Some("500"));
+        assert_eq!(
+            map_panic.get("x-site").map(String::as_str),
+            Some("h2-panic-ok")
+        );
         assert!(!map_panic.contains_key("x-tainted"));
 
         assert!(
@@ -2111,6 +2116,7 @@ fn h3_inline_panic_isolation_large_body_once_and_field_section_limit() {
             "{{\n  accessLog off\n}}\n\
              https://localhost:{port} {{\n\
                tls {} {}\n\
+               responseHeader X-Site \"h3-panic-ok\"\n\
                module /panic panic_mod\n\
                module /large counted_large\n\
                module /hdr counted_hdr\n\
@@ -2159,6 +2165,10 @@ fn h3_inline_panic_isolation_large_body_once_and_field_section_limit() {
         let mut client = UdpH3Client::connect(udp_addr, Arc::clone(&client_cfg), "localhost").await;
         let (hdrs_panic, _) = client.request("GET", &auth, "/panic", &[], None).await;
         assert_eq!(hdrs_panic.get(":status").map(String::as_str), Some("500"));
+        assert_eq!(
+            hdrs_panic.get("x-site").map(String::as_str),
+            Some("h3-panic-ok")
+        );
         assert!(!hdrs_panic.contains_key("x-tainted"));
 
         let (hdrs_ok, body_ok) = client
@@ -2202,6 +2212,15 @@ fn h3_inline_panic_isolation_large_body_once_and_field_section_limit() {
             hdr_calls.load(Ordering::SeqCst),
             1,
             "H3 oversized field section must reset stream without executing handle twice"
+        );
+        let large_reset_code = tiny_hdr_client
+            .request_expect_reset("GET", &auth, "/large")
+            .await;
+        assert_eq!(large_reset_code, caph_http::h3::code::INTERNAL_ERROR);
+        assert_eq!(
+            large_calls.load(Ordering::SeqCst),
+            2,
+            "H3 headers-first oversized field section on large body must reset cleanly once"
         );
 
         let _ = stop_tx.send(true);
@@ -2622,6 +2641,552 @@ fn reset_content_205_whitespace_ct_large_h1_and_local_compression_end_to_end() {
         assert_eq!(hdrs_h3_ct.get(":status").map(String::as_str), Some("200"));
         assert!(!hdrs_h3_ct.contains_key("content-type"));
         assert_eq!(body_h3_ct, b"ok");
+
+        listeners.stop_all();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 12. R1: Live cert rotation under open no-SNI fallback + 421 on module/files
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_cert_rotation_preserves_open_no_sni_fallback_and_enforces_421_on_module_and_files() {
+    block_on(async {
+        let dir = TempDir::new("no-sni-rot-421");
+        let files_root = dir.0.join("www");
+        std::fs::create_dir_all(files_root.join("files")).unwrap();
+        std::fs::write(files_root.join("files/hello.txt"), b"static-file-ok").unwrap();
+
+        let (cert_a, key_a, der_a_v1) =
+            write_cert_pair(&dir, "rot-ac", &["site-a.test", "site-c.test"]);
+        let (cert_b, key_b, der_b) = write_cert_pair(&dir, "rot-b", &["site-b.test"]);
+        assert_ne!(der_a_v1, der_b);
+
+        let tls_port = free_port();
+        let http_port = free_port();
+        let make_cfg = |include_site_d: bool| {
+            let mut cfg = format!(
+                "{{\n  httpPort {http_port}\n  accessLog off\n}}\n\
+                 https://site-a.test:{tls_port} {{\n\
+                   tls {} {} fallback\n\
+                   module /sum sum\n\
+                   serveFiles /files/* {}\n\
+                 }}\n\
+                 https://site-c.test:{tls_port} {{\n\
+                   tls {} {}\n\
+                   module /sum sum\n\
+                   serveFiles /files/* {}\n\
+                 }}\n\
+                 https://site-b.test:{tls_port} {{\n\
+                   tls {} {}\n\
+                   module /sum sum\n\
+                   serveFiles /files/* {}\n\
+                 }}\n",
+                cert_a.display(),
+                key_a.display(),
+                files_root.display(),
+                cert_a.display(),
+                key_a.display(),
+                files_root.display(),
+                cert_b.display(),
+                key_b.display(),
+                files_root.display(),
+            );
+            if include_site_d {
+                cfg.push_str(&format!(
+                    "https://site-d.test:{tls_port} {{\n\
+                       tls {} {}\n\
+                       module /sum sum\n\
+                       serveFiles /files/* {}\n\
+                     }}\n",
+                    cert_a.display(),
+                    key_a.display(),
+                    files_root.display(),
+                ));
+            }
+            cfg
+        };
+
+        let config = caph_config::load_str("Caphfile", &make_cfg(false), &|_| None).unwrap();
+        let shared = Shared::new_with_modules(config, standard_registry()).unwrap();
+        let mut listeners = Listeners::default();
+        listeners.reconcile(&shared).await.unwrap();
+        let watcher = tokio::spawn(watch_tls_files(Arc::clone(&shared), Heartbeat::detached()));
+        let addr: SocketAddr = ([127, 0, 0, 1], tls_port).into();
+
+        // Open keep-alive no-SNI H1, no-SNI H2, and SNI=site-a.test H2 connections BEFORE rotation.
+        let no_sni_h1_v1 = client_tls_config(&[&der_a_v1], &[b"http/1.1"], false);
+        let tcp_open = TcpStream::connect(addr).await.unwrap();
+        let mut h1_open = caph_tls::stream::connect(
+            tcp_open,
+            Arc::clone(&no_sni_h1_v1),
+            ServerName::try_from("site-a.test").unwrap(),
+        )
+        .await
+        .expect("no-SNI H1 handshake before rotation");
+        let mut h1_buf = Vec::new();
+
+        let no_sni_h2_v1 = client_tls_config(&[&der_a_v1], &[b"h2"], false);
+        let mut h2_no_sni_open = H2Client::connect(addr, no_sni_h2_v1, "site-a.test").await;
+
+        let sni_h2_v1 = client_tls_config(&[&der_a_v1], &[b"h2"], true);
+        let mut h2_sni_open = H2Client::connect(addr, sni_h2_v1, "site-a.test").await;
+
+        // Pre-rotation sanity: open H1 serves module & files for site-a and site-c.
+        for (host, path, want_body) in [
+            ("site-a.test", "/sum?a=1&b=2", b"{\"sum\":3}".as_slice()),
+            ("site-a.test", "/files/hello.txt", b"static-file-ok"),
+            ("site-c.test", "/files/hello.txt", b"static-file-ok"),
+        ] {
+            write_all(
+                &mut h1_open,
+                format!("GET {path} HTTP/1.1\r\nHost: {host}:{tls_port}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            flush(&mut h1_open).await.unwrap();
+            let (_, head, body) = read_h1_response(&mut h1_open, &mut h1_buf, false).await;
+            assert_eq!(head.status(), 200, "pre-rot H1 {host}{path}");
+            assert_eq!(body, want_body);
+        }
+
+        // Pre-rotation: distinct-cert site-b.test gets 421 on BOTH module and files routes!
+        for path in ["/sum?a=1&b=2", "/files/hello.txt"] {
+            let tcp_b = TcpStream::connect(addr).await.unwrap();
+            let mut tls_b = caph_tls::stream::connect(
+                tcp_b,
+                Arc::clone(&no_sni_h1_v1),
+                ServerName::try_from("site-a.test").unwrap(),
+            )
+            .await
+            .unwrap();
+            write_all(
+                &mut tls_b,
+                format!("GET {path} HTTP/1.1\r\nHost: site-b.test:{tls_port}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            flush(&mut tls_b).await.unwrap();
+            let mut bbuf = Vec::new();
+            let (_, head, _) = read_h1_response(&mut tls_b, &mut bbuf, false).await;
+            assert_eq!(head.status(), 421, "pre-rot H1 no-SNI site-b.test{path}");
+        }
+
+        // Atomically rotate cert_a on disk to v2 (covering site-a, site-c, AND new site-d).
+        let issued_v2 = selfsigned::generate(
+            &["site-a.test", "site-c.test", "site-d.test"],
+            Duration::from_secs(7200),
+            &[],
+        )
+        .unwrap();
+        let der_a_v2 = issued_v2.cert_der.clone();
+        assert_ne!(der_a_v1, der_a_v2);
+        let tmp_cert = dir.0.join("rot-ac-v2.cert.pem");
+        let tmp_key = dir.0.join("rot-ac-v2.key.pem");
+        std::fs::write(&tmp_cert, pem("CERTIFICATE", &issued_v2.cert_der)).unwrap();
+        std::fs::write(&tmp_key, pem("PRIVATE KEY", &issued_v2.key_pkcs8)).unwrap();
+        std::fs::rename(&tmp_cert, &cert_a).unwrap();
+        std::fs::rename(&tmp_key, &key_a).unwrap();
+
+        // Wait for watch_tls_files to publish der_a_v2 on the listener.
+        let cfg_v2_only = client_tls_config(&[&der_a_v2], &[b"http/1.1"], false);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut rotated = false;
+        while Instant::now() < deadline {
+            if let Ok(tcp) = TcpStream::connect(addr).await
+                && caph_tls::stream::connect(
+                    tcp,
+                    Arc::clone(&cfg_v2_only),
+                    ServerName::try_from("site-a.test").unwrap(),
+                )
+                .await
+                .is_ok()
+            {
+                rotated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(rotated, "watch_tls_files must publish rotated cert_a v2");
+
+        // Post-rotation on ALREADY OPEN keep-alive no-SNI H1 connection (connect_leaf == v1, live == v2):
+        // site-a.test and site-c.test MUST keep returning 200 on both module and files routes!
+        for (host, path, want_body) in [
+            ("site-a.test", "/sum?a=10&b=20", b"{\"sum\":30}".as_slice()),
+            ("site-a.test", "/files/hello.txt", b"static-file-ok"),
+            ("site-c.test", "/sum?a=20&b=30", b"{\"sum\":50}"),
+            ("site-c.test", "/files/hello.txt", b"static-file-ok"),
+        ] {
+            write_all(
+                &mut h1_open,
+                format!("GET {path} HTTP/1.1\r\nHost: {host}:{tls_port}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            flush(&mut h1_open).await.unwrap();
+            let (_, head, body) = read_h1_response(&mut h1_open, &mut h1_buf, false).await;
+            assert_eq!(
+                head.status(),
+                200,
+                "already-open no-SNI H1 keep-alive must not return false 421 after rotation for {host}{path}"
+            );
+            assert_eq!(body, want_body);
+        }
+        // Distinct-cert site-b.test STILL gets 421 on the already-open no-SNI H1 connection!
+        write_all(
+            &mut h1_open,
+            format!("GET /sum?a=1&b=2 HTTP/1.1\r\nHost: site-b.test:{tls_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        flush(&mut h1_open).await.unwrap();
+        let (_, head_421, _) = read_h1_response(&mut h1_open, &mut h1_buf, false).await;
+        assert_eq!(head_421.status(), 421);
+
+        // Post-rotation on ALREADY OPEN no-SNI H2 connection (connect_leaf == v1, live == v2):
+        for (host, path, want_status, want_body) in [
+            (
+                "site-a.test",
+                "/sum?a=4&b=5",
+                "200",
+                Some(b"{\"sum\":9}".as_slice()),
+            ),
+            (
+                "site-a.test",
+                "/files/hello.txt",
+                "200",
+                Some(b"static-file-ok".as_slice()),
+            ),
+            (
+                "site-c.test",
+                "/files/hello.txt",
+                "200",
+                Some(b"static-file-ok".as_slice()),
+            ),
+            ("site-b.test", "/sum?a=1&b=2", "421", None),
+            ("site-b.test", "/files/hello.txt", "421", None),
+        ] {
+            let sid = h2_no_sni_open
+                .send_request("GET", &format!("{host}:{tls_port}"), path, &[], None)
+                .await;
+            let (hdrs, body) = h2_no_sni_open.recv_stream(sid).await;
+            assert_eq!(
+                h2_header_map(&hdrs).get(":status").map(String::as_str),
+                Some(want_status),
+                "post-rot H2 no-SNI {host}{path}"
+            );
+            if let Some(expected) = want_body {
+                assert_eq!(body, expected);
+            }
+        }
+
+        // Post-rotation on ALREADY OPEN coalesced SNI=site-a.test H2 connection:
+        let sid_c = h2_sni_open
+            .send_request(
+                "GET",
+                &format!("site-c.test:{tls_port}"),
+                "/sum?a=6&b=7",
+                &[],
+                None,
+            )
+            .await;
+        let (hdrs_c, body_c) = h2_sni_open.recv_stream(sid_c).await;
+        assert_eq!(
+            h2_header_map(&hdrs_c).get(":status").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(body_c, br#"{"sum":13}"#);
+        let sid_b = h2_sni_open
+            .send_request(
+                "GET",
+                &format!("site-b.test:{tls_port}"),
+                "/files/hello.txt",
+                &[],
+                None,
+            )
+            .await;
+        let (hdrs_b, _) = h2_sni_open.recv_stream(sid_b).await;
+        assert_eq!(
+            h2_header_map(&hdrs_b).get(":status").map(String::as_str),
+            Some("421")
+        );
+
+        // Reload adding `site-d.test` sharing rotated cert_a (v2 covers site-d.test, v1 did NOT):
+        // already-open v1 connection MUST get 421 for site-d.test (frozen SAN check!),
+        // while a fresh v2 connection serves site-d.test with 200 and still gives site-b.test 421.
+        let reloaded = caph_config::load_str("Caphfile", &make_cfg(true), &|_| None).unwrap();
+        shared.reload(reloaded).unwrap();
+
+        let sid_d_old = h2_no_sni_open
+            .send_request(
+                "GET",
+                &format!("site-d.test:{tls_port}"),
+                "/sum?a=1&b=1",
+                &[],
+                None,
+            )
+            .await;
+        let (hdrs_d_old, _) = h2_no_sni_open.recv_stream(sid_d_old).await;
+        assert_eq!(
+            h2_header_map(&hdrs_d_old)
+                .get(":status")
+                .map(String::as_str),
+            Some("421"),
+            "open v1 connection whose frozen leaf lacks site-d.test SAN must return 421"
+        );
+
+        let no_sni_h2_v2 = client_tls_config(&[&der_a_v2], &[b"h2"], false);
+        let mut h2_no_sni_new = H2Client::connect(addr, no_sni_h2_v2, "site-a.test").await;
+        let sid_d_new = h2_no_sni_new
+            .send_request(
+                "GET",
+                &format!("site-d.test:{tls_port}"),
+                "/sum?a=1&b=1",
+                &[],
+                None,
+            )
+            .await;
+        let (hdrs_d_new, body_d_new) = h2_no_sni_new.recv_stream(sid_d_new).await;
+        assert_eq!(
+            h2_header_map(&hdrs_d_new)
+                .get(":status")
+                .map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(body_d_new, br#"{"sum":2}"#);
+        let sid_b_new = h2_no_sni_new
+            .send_request(
+                "GET",
+                &format!("site-b.test:{tls_port}"),
+                "/files/hello.txt",
+                &[],
+                None,
+            )
+            .await;
+        let (hdrs_b_new, _) = h2_no_sni_new.recv_stream(sid_b_new).await;
+        assert_eq!(
+            h2_header_map(&hdrs_b_new)
+                .get(":status")
+                .map(String::as_str),
+            Some("421")
+        );
+
+        shared.begin_shutdown();
+        tokio::time::timeout(Duration::from_secs(1), watcher)
+            .await
+            .expect("watch_tls_files exits on shutdown")
+            .unwrap();
+        listeners.stop_all();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 13. R2: H1 fast + slow path & H2 slow path panicking module isolation
+// ---------------------------------------------------------------------------
+
+struct PanicBodyModule;
+
+impl Module for PanicBodyModule {
+    fn accepts_body(&self) -> bool {
+        true
+    }
+
+    fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+        resp.set_status(200);
+        resp.set_content_type(b"text/plain");
+        resp.push_header(b"X-Tainted", b"must-never-leak");
+        resp.set_body(b"TAINTED_BODY");
+        panic!("boom-body-module");
+    }
+}
+
+#[test]
+fn h1_fast_and_slow_module_panic_returns_500_with_site_headers_and_preserves_keep_alive() {
+    block_on(async {
+        let dir = TempDir::new("h1-panic");
+        let (cert_path, key_path, cert_der) = write_cert_pair(&dir, "panic-h2", &["localhost"]);
+        let plain_port = free_port();
+        let tls_port = free_port();
+        let http_port = free_port();
+
+        let cfg_str = format!(
+            "{{\n  httpPort {http_port}\n  accessLog off\n}}\n\
+             http://localhost:{plain_port} {{\n\
+               responseHeader X-Site \"panic-safe\"\n\
+               module /panic panic_inline\n\
+               module /panic-body panic_body\n\
+               module /baseline2 sum\n\
+             }}\n\
+             https://localhost:{tls_port} {{\n\
+               tls {} {}\n\
+               responseHeader X-Site \"panic-safe\"\n\
+               module /panic-slow panic_body\n\
+               module /baseline2 sum\n\
+             }}\n",
+            cert_path.display(),
+            key_path.display(),
+        );
+        let mut reg = ModuleRegistry::new();
+        reg.register("panic_inline", Arc::new(PanicInlineModule));
+        reg.register("panic_body", Arc::new(PanicBodyModule));
+        reg.register("sum", Arc::new(SumModule));
+
+        let config = caph_config::load_str("Caphfile", &cfg_str, &|_| None).unwrap();
+        let shared = Shared::new_with_modules(config, reg).unwrap();
+        let mut listeners = Listeners::default();
+        listeners.reconcile(&shared).await.unwrap();
+
+        // One persistent H1 keep-alive connection exercising fast-path GET panic,
+        // fast-path POST body panic, fast-path HEAD panic, and slow-path panics.
+        let mut stream = TcpStream::connect(("127.0.0.1", plain_port)).await.unwrap();
+        let mut buf = Vec::new();
+
+        // 1. H1 fast path GET /panic -> 500 with site headers, no tainted leak, keep-alive intact.
+        write_all(
+            &mut stream,
+            format!("GET /panic HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head, body) = read_h1_response(&mut stream, &mut buf, false).await;
+        assert_eq!(head.status(), 500);
+        assert_eq!(head.header(b"x-site"), Some(&b"panic-safe"[..]));
+        assert_eq!(head.header(b"x-tainted"), None);
+        assert_eq!(body, b"500 Internal Server Error\n");
+
+        // Follow-up on SAME keep-alive connection proves clean scratch & framing.
+        write_all(
+            &mut stream,
+            format!("GET /baseline2?a=11&b=22 HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (raw_ok, head_ok, body_ok) = read_h1_response(&mut stream, &mut buf, false).await;
+        assert!(raw_ok.windows(6).any(|w| w == b"date: "));
+        assert_eq!(head_ok.status(), 200);
+        assert_eq!(head_ok.header(b"x-tainted"), None);
+        assert_eq!(body_ok, br#"{"sum":33}"#);
+
+        // 2. H1 fast path bodyful POST /panic-body -> 500 with site headers, keep-alive intact.
+        write_all(
+            &mut stream,
+            format!(
+                "POST /panic-body HTTP/1.1\r\nHost: localhost:{plain_port}\r\nContent-Length: 5\r\n\r\nhello"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_pb, body_pb) = read_h1_response(&mut stream, &mut buf, false).await;
+        assert_eq!(head_pb.status(), 500);
+        assert_eq!(head_pb.header(b"x-site"), Some(&b"panic-safe"[..]));
+        assert_eq!(head_pb.header(b"x-tainted"), None);
+        assert_eq!(body_pb, b"500 Internal Server Error\n");
+
+        // 3. H1 fast path HEAD /panic -> 500 with Content-Length and empty wire body.
+        write_all(
+            &mut stream,
+            format!("HEAD /panic HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_h, body_h) = read_h1_response(&mut stream, &mut buf, true).await;
+        assert_eq!(head_h.status(), 500);
+        assert_eq!(head_h.header(b"x-site"), Some(&b"panic-safe"[..]));
+        assert_eq!(head_h.content_length(), Some(26));
+        assert!(body_h.is_empty());
+
+        // 4. H1 slow path (`serve_module_slow` via non-canonical target `/x/../panic`):
+        write_all(
+            &mut stream,
+            format!("GET /x/../panic HTTP/1.1\r\nHost: localhost:{plain_port}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (raw_slow, head_slow, body_slow) = read_h1_response(&mut stream, &mut buf, false).await;
+        assert!(
+            raw_slow.windows(6).any(|w| w == b"Date: "),
+            "non-canonical target must hit serve_module_slow"
+        );
+        assert_eq!(head_slow.status(), 500);
+        assert_eq!(head_slow.header(b"x-site"), Some(&b"panic-safe"[..]));
+        assert_eq!(head_slow.header(b"x-tainted"), None);
+        assert_eq!(body_slow, b"500 Internal Server Error\n");
+
+        // 5. H1 slow path bodyful POST `/x/../panic-body`:
+        write_all(
+            &mut stream,
+            format!(
+                "POST /x/../panic-body HTTP/1.1\r\nHost: localhost:{plain_port}\r\nContent-Length: 4\r\n\r\ntest"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_spb, body_spb) = read_h1_response(&mut stream, &mut buf, false).await;
+        assert_eq!(head_spb.status(), 500);
+        assert_eq!(head_spb.header(b"x-site"), Some(&b"panic-safe"[..]));
+        assert_eq!(head_spb.header(b"x-tainted"), None);
+        assert_eq!(body_spb, b"500 Internal Server Error\n");
+
+        // 6. Final follow-up with Connection: close on SAME socket proves complete recovery.
+        write_all(
+            &mut stream,
+            format!(
+                "GET /baseline2?a=3&b=4 HTTP/1.1\r\nHost: localhost:{plain_port}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_, head_end, body_end) = read_h1_response(&mut stream, &mut buf, false).await;
+        assert_eq!(head_end.status(), 200);
+        assert_eq!(head_end.header(b"x-tainted"), None);
+        assert_eq!(body_end, br#"{"sum":7}"#);
+
+        // 7. H2 slow path (`needs_headers() == true` panicking module hits `serve_module_slow`):
+        let tls_addr: SocketAddr = ([127, 0, 0, 1], tls_port).into();
+        let auth = format!("localhost:{tls_port}");
+        let mut h2 = H2Client::connect(
+            tls_addr,
+            client_tls_config(&[&cert_der], &[b"h2"], true),
+            "localhost",
+        )
+        .await;
+        let sid_p = h2
+            .send_request(
+                "POST",
+                &auth,
+                "/panic-slow",
+                &[(b"content-length", b"3")],
+                Some(b"abc"),
+            )
+            .await;
+        let (hdrs_p, body_p) = h2.recv_stream(sid_p).await;
+        let map_p = h2_header_map(&hdrs_p);
+        assert_eq!(map_p.get(":status").map(String::as_str), Some("500"));
+        assert_eq!(map_p.get("x-site").map(String::as_str), Some("panic-safe"));
+        assert!(!map_p.contains_key("x-tainted"));
+        assert_eq!(body_p, b"500 Internal Server Error\n");
+
+        let sid_ok = h2
+            .send_request("GET", &auth, "/baseline2?a=5&b=6", &[], None)
+            .await;
+        let (hdrs_ok, body_ok) = h2.recv_stream(sid_ok).await;
+        assert_eq!(
+            h2_header_map(&hdrs_ok).get(":status").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(body_ok, br#"{"sum":11}"#);
+
+        assert!(
+            caph_obs::trace::anomalies()
+                .iter()
+                .any(|a| a.signature == "module: handler panicked"),
+            "panicking H1/slow module must record Blame::Ours anomaly"
+        );
 
         listeners.stop_all();
     });

@@ -1063,9 +1063,12 @@ fn prepare_request<D: Downstream>(
     };
     // RFC 9110 section 7.4: a TLS connection may only carry requests its
     // negotiated certificate covers. Enforce this for BOTH SNI and no-SNI
-    // fallback connections by comparing leaf certificate DER bytes against the
-    // requested `Host`'s certificate on this port (which also allows coalescing
-    // across sites sharing the same PEM file without false 421s).
+    // fallback connections against the leaf certificate DER captured at
+    // connect time, while remaining compatible with live on-disk cert rotation
+    // underneath open keep-alive connections: accept if the connect-time leaf
+    // equals the live leaf for `host`, OR if the live cert for the connection's
+    // SNI/fallback matches the live leaf for `host` AND the frozen connect-time
+    // leaf covers `host` by X.509 SAN.
     if client.info().tls {
         let sni_matches = client
             .info()
@@ -1073,28 +1076,28 @@ fn prepare_request<D: Downstream>(
             .as_deref()
             .is_some_and(|sni| sni.eq_ignore_ascii_case(&host));
         if !sni_matches {
-            let certs = shared.certs_for_port(client.info().port);
-            let host_cert = certs.lookup(&host);
-            let host_leaf = host_cert
-                .as_ref()
+            let served = shared.certs_for_port(client.info().port).served();
+            let live_host_leaf = served
+                .get(&host)
                 .and_then(|k| k.cert.first())
                 .map(|c| c.as_ref());
-            let fallback_conn_cert;
-            let conn_leaf: Option<&[u8]> = match client.info().leaf_cert_der.as_deref() {
-                Some(der) => Some(der),
-                None => {
-                    fallback_conn_cert = match client.info().sni.as_deref() {
-                        Some(sni) => certs.lookup(sni),
-                        None => certs.served().default_cert().cloned(),
-                    };
-                    fallback_conn_cert
-                        .as_ref()
-                        .and_then(|k| k.cert.first())
-                        .map(|c| c.as_ref())
+            let live_conn_leaf = match client.info().sni.as_deref() {
+                Some(sni) => served.get(sni),
+                None => served.default_cert(),
+            }
+            .and_then(|k| k.cert.first())
+            .map(|c| c.as_ref());
+            let allowed = match (client.info().leaf_cert_der.as_deref(), live_host_leaf) {
+                (Some(connect_leaf), Some(host_leaf)) => {
+                    connect_leaf == host_leaf
+                        || (live_conn_leaf == Some(host_leaf)
+                            && caph_tls::x509::parse(connect_leaf)
+                                .is_ok_and(|info| info.covers(&host)))
                 }
+                (None, Some(host_leaf)) => live_conn_leaf == Some(host_leaf),
+                (_, None) => false,
             };
-            let same_certificate = matches!((conn_leaf, host_leaf), (Some(a), Some(b)) if a == b);
-            if !same_certificate {
+            if !allowed {
                 return Err(EarlyResponse::Error(421, false));
             }
         }
@@ -1575,12 +1578,13 @@ async fn serve_h1_fast_module<S: Stream>(
                 scheme: client.info.scheme(),
                 remote_host: "",
             };
-            let _ = local::send(
+            let _ = local::send_with_timeout(
                 client,
                 &Local::error(status, None),
                 matched.site_headers,
                 &vars,
                 false,
+                timeouts.body_idle,
             )
             .await;
             return Ok(false);
@@ -1607,7 +1611,34 @@ async fn serve_h1_fast_module<S: Stream>(
         port: client.info.port,
         remote: client.info.peer,
     };
-    matched.module.handle(&req, &mut scratch.resp);
+    if module::invoke_module(
+        matched.module.as_ref(),
+        &req,
+        &mut scratch.resp,
+        format_args!("h1 fast from {}", client.info.remote),
+        None,
+    )
+    .is_err()
+    {
+        scratch_guard.discard();
+        let vars = RequestVars {
+            path: "/",
+            query: None,
+            host: "",
+            scheme: client.info.scheme(),
+            remote_host: "",
+        };
+        local::send_with_timeout(
+            client,
+            &Local::error(500, None),
+            matched.site_headers,
+            &vars,
+            matched.keep_alive,
+            timeouts.body_idle,
+        )
+        .await?;
+        return Ok(matched.keep_alive);
+    }
     // Release request body bytes right after `Module::handle` so uploads are
     // not held across a potentially slow response write.
     scratch.req_body.clear();
@@ -1676,12 +1707,13 @@ async fn serve_module_slow<D: Downstream>(
                 BodyReadError::Malformed => 400,
             };
             let vars = req.vars(scheme);
-            let bytes_out = local::send(
+            let bytes_out = local::send_with_timeout(
                 client,
                 &Local::error(status, None),
                 &site.response_headers,
                 &vars,
                 false,
+                timeouts.body_idle,
             )
             .await?;
             return Ok(Outcome {
@@ -1707,7 +1739,37 @@ async fn serve_module_slow<D: Downstream>(
         port: client.info().port,
         remote: client.info().peer,
     };
-    module.handle(&mod_req, &mut scratch.resp);
+    if module::invoke_module(
+        module.as_ref(),
+        &mod_req,
+        &mut scratch.resp,
+        format_args!(
+            "{} from {}",
+            client.protocol().as_str(),
+            client.info().remote
+        ),
+        None,
+    )
+    .is_err()
+    {
+        scratch_guard.discard();
+        let vars = req.vars(scheme);
+        let bytes_out = local::send_with_timeout(
+            client,
+            &Local::error(500, None),
+            &site.response_headers,
+            &vars,
+            keep_alive,
+            timeouts.body_idle,
+        )
+        .await?;
+        return Ok(Outcome {
+            status: 500,
+            bytes_out,
+            keep_alive,
+            upstream: None,
+        });
+    }
     scratch.req_body.clear();
     if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
         scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
@@ -1732,7 +1794,15 @@ async fn serve_module_slow<D: Downstream>(
         raw_body: true,
         ..Local::default()
     };
-    let bytes_out = local::send(client, &local, &site.response_headers, &vars, keep_alive).await?;
+    let bytes_out = local::send_with_timeout(
+        client,
+        &local,
+        &site.response_headers,
+        &vars,
+        keep_alive,
+        timeouts.body_idle,
+    )
+    .await?;
     Ok(Outcome {
         status,
         bytes_out,
@@ -1748,6 +1818,7 @@ pub async fn serve_request<D: Downstream>(
     client: &mut D,
 ) -> io::Result<Outcome> {
     let config = &runtime.config;
+    let body_idle = config.global.timeouts.body_idle;
     let keep_alive = client.head().keep_alive() && !shared.is_shutting_down();
     let scheme = client.info().scheme();
     let empty_vars = || RequestVars {
@@ -1762,7 +1833,15 @@ pub async fn serve_request<D: Downstream>(
         Ok(ready) => ready,
         Err(EarlyResponse::Error(status, ka)) => {
             let vars = empty_vars();
-            return respond_local(client, &Local::error(status, None), &[], &vars, ka).await;
+            return respond_local(
+                client,
+                &Local::error(status, None),
+                &[],
+                &vars,
+                ka,
+                body_idle,
+            )
+            .await;
         }
         Err(EarlyResponse::OptionsOk) => {
             let vars = empty_vars();
@@ -1775,6 +1854,7 @@ pub async fn serve_request<D: Downstream>(
                 &[],
                 &vars,
                 keep_alive,
+                body_idle,
             )
             .await;
         }
@@ -1785,7 +1865,7 @@ pub async fn serve_request<D: Downstream>(
                 body: key_authorization.as_bytes(),
                 ..Local::default()
             };
-            return respond_local(client, &local, &[], &vars, keep_alive).await;
+            return respond_local(client, &local, &[], &vars, keep_alive, body_idle).await;
         }
     };
 
@@ -1810,6 +1890,7 @@ pub async fn serve_request<D: Downstream>(
             scheme,
             keep_alive,
             retry_after_secs,
+            body_idle,
         ))
         .await;
     }
@@ -1849,6 +1930,7 @@ pub async fn serve_request<D: Downstream>(
                         &site.response_headers,
                         &vars,
                         false,
+                        body_idle,
                     )
                     .await;
                 }
@@ -1873,6 +1955,7 @@ pub async fn serve_request<D: Downstream>(
                         scheme,
                         keep_alive,
                         retry_after_secs,
+                        body_idle,
                     ))
                     .await;
                 }
@@ -1894,6 +1977,7 @@ pub async fn serve_request<D: Downstream>(
                         &site.response_headers,
                         &vars,
                         false,
+                        body_idle,
                     )
                     .await;
                 }
@@ -1907,7 +1991,7 @@ pub async fn serve_request<D: Downstream>(
                     vars: &vars,
                     site_rules: &site.response_headers,
                     trusted,
-                    body_idle: config.global.timeouts.body_idle,
+                    body_idle,
                     min_body_rate: config.global.timeouts.min_body_rate,
                     keep_alive,
                     encode: site.encode.as_ref(),
@@ -1934,7 +2018,15 @@ pub async fn serve_request<D: Downstream>(
                     headers: &[(b"Allow", allow)],
                     ..Local::error(405, None)
                 };
-                return respond_local(client, &local, &site.response_headers, &vars, false).await;
+                return respond_local(
+                    client,
+                    &local,
+                    &site.response_headers,
+                    &vars,
+                    false,
+                    body_idle,
+                )
+                .await;
             }
             Handler::Respond { status, body } => {
                 let vars = req.vars(scheme);
@@ -1952,8 +2044,15 @@ pub async fn serve_request<D: Downstream>(
                     encode: site.encode.as_ref(),
                     ..Local::default()
                 };
-                return respond_local(client, &local, &site.response_headers, &vars, keep_alive)
-                    .await;
+                return respond_local(
+                    client,
+                    &local,
+                    &site.response_headers,
+                    &vars,
+                    keep_alive,
+                    body_idle,
+                )
+                .await;
             }
             Handler::Files(spec) => {
                 let keep_alive = keep_alive && client.discard_body().await;
@@ -1966,7 +2065,7 @@ pub async fn serve_request<D: Downstream>(
                     rules: &site.response_headers,
                     vars: &vars,
                     keep_alive,
-                    idle: config.global.timeouts.body_idle,
+                    idle: body_idle,
                     encode: site.encode.as_ref(),
                     cache_key: Some(files::FileCacheKey {
                         instance: runtime.instance,
@@ -1986,8 +2085,15 @@ pub async fn serve_request<D: Downstream>(
                     location: Some(&location),
                     ..Local::default()
                 };
-                return respond_local(client, &local, &site.response_headers, &vars, keep_alive)
-                    .await;
+                return respond_local(
+                    client,
+                    &local,
+                    &site.response_headers,
+                    &vars,
+                    keep_alive,
+                    body_idle,
+                )
+                .await;
             }
             Handler::Module(_) => {
                 let module = runtime
@@ -2013,6 +2119,7 @@ pub async fn serve_request<D: Downstream>(
         &site.response_headers,
         &vars,
         keep_alive,
+        body_idle,
     )
     .await
 }
@@ -2130,6 +2237,7 @@ async fn reject_rate_limited<D: Downstream>(
     scheme: &'static str,
     keep_alive: bool,
     retry_after_secs: u64,
+    idle: Duration,
 ) -> io::Result<Outcome> {
     let mut retry_buf = [0u8; 20];
     let retry_after = ratelimit::format_u64(retry_after_secs.max(1), &mut retry_buf);
@@ -2139,7 +2247,7 @@ async fn reject_rate_limited<D: Downstream>(
         ..Local::error(429, None)
     };
     let vars = req.vars(scheme);
-    respond_local(client, &local, site_headers, &vars, keep_alive).await
+    respond_local(client, &local, site_headers, &vars, keep_alive, idle).await
 }
 
 /// Sends a response we generate, first draining a small request body so the
@@ -2150,9 +2258,10 @@ async fn respond_local<D: Downstream>(
     rules: &[caph_config::HeaderOp],
     vars: &RequestVars<'_>,
     keep_alive: bool,
+    idle: Duration,
 ) -> io::Result<Outcome> {
     let keep_alive = keep_alive && client.discard_body().await;
-    let bytes_out = local::send(client, local, rules, vars, keep_alive).await?;
+    let bytes_out = local::send_with_timeout(client, local, rules, vars, keep_alive, idle).await?;
     Ok(Outcome {
         status: local.status,
         bytes_out,

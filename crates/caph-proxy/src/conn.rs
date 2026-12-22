@@ -3,7 +3,6 @@
 //! [`Downstream`] implementation handlers use to answer it.
 
 use std::{
-    net::Ipv6Addr,
     os::fd::{AsRawFd, RawFd},
     pin::Pin,
     time::{Duration, Instant},
@@ -31,6 +30,11 @@ use crate::{
 
 /// Anything a connection can run over: plain TCP or TLS.
 pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
+    /// Whether `poll_flush` can buffer bytes that need flushing on the wire.
+    /// `TcpStream::poll_flush` is a no-op in Tokio, so plain TCP skips the
+    /// watched flush wrapper completely.
+    const NEEDS_FLUSH: bool = true;
+
     /// The plain TCP socket underneath, when bytes written to the stream go
     /// to it unchanged (so they may be spliced there); `None` for TLS.
     fn as_tcp(&self) -> Option<&tokio::net::TcpStream> {
@@ -45,6 +49,8 @@ pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
 }
 
 impl Stream for tokio::net::TcpStream {
+    const NEEDS_FLUSH: bool = false;
+
     fn as_tcp(&self) -> Option<&tokio::net::TcpStream> {
         Some(self)
     }
@@ -214,13 +220,20 @@ impl<S: Stream> Client<S> {
         self.aborted_slow = true;
     }
 
+    #[inline]
     fn check_slow(&mut self, res: std::io::Result<()>) -> std::io::Result<()> {
-        if let Err(ref e) = res
-            && is_slow_write_error(e)
-        {
-            self.aborted_slow = true;
+        if let Err(ref e) = res {
+            self.mark_slow_if(e);
         }
         res
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_slow_if(&mut self, e: &std::io::Error) {
+        if is_slow_write_error(e) {
+            self.aborted_slow = true;
+        }
     }
 
     fn trim_out(&mut self) {
@@ -483,14 +496,17 @@ impl<S: Stream> BodySink for Client<S> {
             )
             .await;
             self.check_slow(res)?;
-            let res = flush_watched_with_sleep(
-                &mut self.stream,
-                &mut self.write_watch,
-                self.write_idle,
-                &mut self.stall_sleep,
-            )
-            .await;
-            return self.check_slow(res);
+            if S::NEEDS_FLUSH {
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                return self.check_slow(res);
+            }
+            return Ok(());
         }
         self.write_pending_head().await?;
         if bytes.is_empty() {
@@ -522,14 +538,17 @@ impl<S: Stream> BodySink for Client<S> {
             }
         };
         self.check_slow(res)?;
-        let res = flush_watched_with_sleep(
-            &mut self.stream,
-            &mut self.write_watch,
-            self.write_idle,
-            &mut self.stall_sleep,
-        )
-        .await;
-        self.check_slow(res)
+        if S::NEEDS_FLUSH {
+            let res = flush_watched_with_sleep(
+                &mut self.stream,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            return self.check_slow(res);
+        }
+        Ok(())
     }
 
     async fn end(&mut self, trailers: &[u8]) -> std::io::Result<()> {
@@ -551,14 +570,17 @@ impl<S: Stream> BodySink for Client<S> {
             .await;
             self.check_slow(res)?;
         }
-        let res = flush_watched_with_sleep(
-            &mut self.stream,
-            &mut self.write_watch,
-            self.write_idle,
-            &mut self.stall_sleep,
-        )
-        .await;
-        self.check_slow(res)
+        if S::NEEDS_FLUSH {
+            let res = flush_watched_with_sleep(
+                &mut self.stream,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            return self.check_slow(res);
+        }
+        Ok(())
     }
 }
 
@@ -599,16 +621,18 @@ impl<S: Stream> Downstream for Client<S> {
             )
             .await;
             self.check_slow(res)?;
-            // RFC 9110 section 10.1.1: flush 100 Continue before waiting for
-            // the client's body so buffered streams (TLS) send it on the wire.
-            let res = flush_watched_with_sleep(
-                &mut self.stream,
-                &mut self.write_watch,
-                self.write_idle,
-                &mut self.stall_sleep,
-            )
-            .await;
-            self.check_slow(res)?;
+            if S::NEEDS_FLUSH {
+                // RFC 9110 section 10.1.1: flush 100 Continue before waiting for
+                // the client's body so buffered streams (TLS) send it on the wire.
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                self.check_slow(res)?;
+            }
         }
         Ok(())
     }
@@ -634,16 +658,19 @@ impl<S: Stream> Downstream for Client<S> {
         )
         .await;
         self.check_slow(res)?;
-        // RFC 8297 / 9110 section 15.2: interim responses must flush to the
-        // client before the proxy waits for the final upstream response head.
-        let res = flush_watched_with_sleep(
-            &mut self.stream,
-            &mut self.write_watch,
-            self.write_idle,
-            &mut self.stall_sleep,
-        )
-        .await;
-        self.check_slow(res)
+        if S::NEEDS_FLUSH {
+            // RFC 8297 / 9110 section 15.2: interim responses must flush to the
+            // client before the proxy waits for the final upstream response head.
+            let res = flush_watched_with_sleep(
+                &mut self.stream,
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            return self.check_slow(res);
+        }
+        Ok(())
     }
 
     async fn start(
@@ -685,14 +712,16 @@ impl<S: Stream> Downstream for Client<S> {
         self.head_pending = true;
         if response.flush {
             self.write_pending_head().await?;
-            let res = flush_watched_with_sleep(
-                &mut self.stream,
-                &mut self.write_watch,
-                self.write_idle,
-                &mut self.stall_sleep,
-            )
-            .await;
-            self.check_slow(res)?;
+            if S::NEEDS_FLUSH {
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                self.check_slow(res)?;
+            }
         }
         Ok(())
     }
@@ -834,42 +863,10 @@ fn parse_strict_port(digits: &[u8]) -> Option<u16> {
 }
 
 /// Strict `Host` / authority syntax check (RFC 9110 section 7.2, RFC 3986
-/// section 3.2): rejects empty DNS labels (leading `.`, consecutive `..`,
-/// multiple trailing `.`), leading-zero ports (`:00443`), port `0`, invalid
-/// IPv6 literals, and disallowed host characters.
+/// section 3.2): delegates to the single-pass `caph_http::h1::head::valid_host`.
+#[inline]
 pub(crate) fn valid_authority(authority: &[u8]) -> bool {
-    let Some((host, port)) = split_authority(authority) else {
-        return false;
-    };
-    if let Some(digits) = port
-        && parse_strict_port(digits).is_none()
-    {
-        return false;
-    }
-    if host.starts_with(b"[") {
-        let inner = &host[1..host.len() - 1];
-        return std::str::from_utf8(inner)
-            .ok()
-            .and_then(|s| s.parse::<Ipv6Addr>().ok())
-            .is_some();
-    }
-    // At most one optional trailing dot (DNS root label).
-    let stripped = host.strip_suffix(b".").unwrap_or(host);
-    if stripped.is_empty()
-        || stripped.len() > 253
-        || stripped.starts_with(b".")
-        || stripped.ends_with(b".")
-        || stripped.windows(2).any(|w| w == b"..")
-    {
-        return false;
-    }
-    stripped.split(|&b| b == b'.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    caph_http::h1::head::valid_host(authority)
 }
 
 /// Explicit valid port on `authority`, if one was sent.

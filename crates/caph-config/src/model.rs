@@ -110,7 +110,11 @@ impl AlertFormat {
 
 impl Global {
     /// Whether `peer` is a trusted proxy (`trusted_proxies`).
+    #[inline]
     pub fn trusts(&self, peer: IpAddr) -> bool {
+        if self.trusted_proxies.is_empty() {
+            return false;
+        }
         self.trusted_proxies.iter().any(|net| net.contains(peer))
     }
 }

@@ -906,10 +906,11 @@ pub fn same_authority(a: &[u8], b: &[u8], scheme: Option<&[u8]>) -> bool {
 /// invalid IPv6 literals, port `0`, and leading-zero ports (`:00443`); anything
 /// ambiguous could confuse routing or cache keys.
 pub fn valid_host(host: &[u8]) -> bool {
-    if host.is_empty() || host.len() > 255 {
+    let len = host.len();
+    if len == 0 || len > 255 {
         return false;
     }
-    let (name, port) = if host[0] == b'[' {
+    if host[0] == b'[' {
         let Some(close) = host.iter().position(|&b| b == b']') else {
             return false;
         };
@@ -921,51 +922,64 @@ pub fn valid_host(host: &[u8]) -> bool {
         {
             return false;
         }
-        (&host[..=close], &host[close + 1..])
-    } else {
-        match host.iter().position(|&b| b == b':') {
-            Some(colon) => (&host[..colon], &host[colon..]),
-            None => (host, &host[host.len()..]),
-        }
-    };
-    if name.is_empty() {
-        return false;
+        return valid_optional_port(&host[close + 1..]);
     }
-    if name[0] != b'[' {
-        // Allow at most one trailing DNS root dot (e.g. `example.com.`), then
-        // require every DNS label to be non-empty and <= 63 bytes (RFC 1035
-        // section 2.3.4). Rejects `.`, `..`, `.example.com`, `example..com`,
-        // and `example.com..`.
-        let trimmed = name.strip_suffix(b".").unwrap_or(name);
-        if trimmed.is_empty()
-            || !trimmed.split(|&b| b == b'.').all(|label| {
-                !label.is_empty()
-                    && label.len() <= 63
-                    && label
-                        .iter()
-                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-        {
+    // Single-pass DNS host + optional `:port` check (RFC 9110 section 7.2,
+    // RFC 1035 section 2.3.4): allows at most one trailing DNS root dot,
+    // requires every label to be 1..=63 bytes of ASCII alphanumeric / `-` / `_`,
+    // total host (without optional trailing dot) <= 253 bytes.
+    let mut i = 0usize;
+    let mut label_len = 0usize;
+    while i < len {
+        let b = host[i];
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            label_len += 1;
+            if label_len > 63 {
+                return false;
+            }
+            i += 1;
+        } else if b == b'.' {
+            if label_len == 0 {
+                return false;
+            }
+            label_len = 0;
+            i += 1;
+        } else if b == b':' {
+            break;
+        } else {
             return false;
         }
     }
-    match port {
-        [] => true,
-        [b':', digits @ ..] => {
-            !digits.is_empty()
-                && digits.len() <= 5
-                // Reject `:0` and leading-zero ports such as `:080` or `:00443`
-                // so authority normalization and port comparison stay canonical.
-                && digits[0] != b'0'
-                && digits.iter().all(u8::is_ascii_digit)
-                && (1..=u32::from(u16::MAX)).contains(
-                    &digits
-                        .iter()
-                        .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0')),
-                )
-        }
-        _ => false,
+    // `i` is the byte length of the host part before `:port` (or end).
+    if i == 0 {
+        return false;
     }
+    // Host length excluding an optional single trailing dot must be 1..=253.
+    let host_len = if label_len == 0 { i - 1 } else { i };
+    if host_len == 0 || host_len > 253 {
+        return false;
+    }
+    valid_optional_port(&host[i..])
+}
+
+#[inline]
+fn valid_optional_port(port: &[u8]) -> bool {
+    if port.is_empty() {
+        return true;
+    }
+    let digits = &port[1..];
+    // Reject `:`, `:0`, `:00443`, non-digits, and ports > 65535.
+    if port[0] != b':' || digits.is_empty() || digits.len() > 5 || digits[0] == b'0' {
+        return false;
+    }
+    let mut val = 0u32;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        val = val * 10 + u32::from(b - b'0');
+    }
+    val >= 1 && val <= u32::from(u16::MAX)
 }
 
 #[cfg(test)]

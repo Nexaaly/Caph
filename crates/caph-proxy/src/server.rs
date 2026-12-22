@@ -889,7 +889,7 @@ fn prepare_request<D: Downstream>(
     config: &caph_config::Config,
     client: &D,
     keep_alive: bool,
-) -> Result<(usize, RequestBuf), EarlyResponse> {
+) -> Result<(usize, RequestBuf, bool), EarlyResponse> {
     if client.head().method() == b"CONNECT" {
         // A reverse proxy never tunnels arbitrary destinations.
         return Err(EarlyResponse::Error(405, false));
@@ -922,6 +922,8 @@ fn prepare_request<D: Downstream>(
     // RFC 9112 section 3.2.2 / RFC 9110 section 7.2: validate authority syntax
     // strictly (no `..`, multi-dot, or leading-zero ports), and fail closed
     // when an HTTP/1.1 absolute-form target disagrees with the Host header.
+    // HTTP/1.0 and HTTP/1.1 `Host` headers are already validated by
+    // `RequestHead::parse` via the same `valid_host` check.
     let raw_host = match target.authority() {
         Some(authority) => {
             let auth = authority.as_bytes();
@@ -937,7 +939,13 @@ fn prepare_request<D: Downstream>(
         }
         None => {
             let hdr = client.head().host().unwrap_or_default();
-            if !hdr.is_empty() && !valid_authority(hdr) {
+            if !hdr.is_empty()
+                && !matches!(
+                    client.protocol(),
+                    crate::downstream::Protocol::Http10 | crate::downstream::Protocol::Http11
+                )
+                && !valid_authority(hdr)
+            {
                 return Err(EarlyResponse::Error(400, false));
             }
             hdr
@@ -976,7 +984,7 @@ fn prepare_request<D: Downstream>(
         }
     }
     let req = RequestBuf::from_request(raw_host, &host, &client.info().remote, &target);
-    Ok((site_index, req))
+    Ok((site_index, req, trusted))
 }
 
 /// Routes one request and runs its handler, whatever protocol it came on.
@@ -996,7 +1004,7 @@ pub async fn serve_request<D: Downstream>(
         remote_host: "",
     };
 
-    let (site_index, mut req) = match prepare_request(shared, config, client, keep_alive) {
+    let (site_index, mut req, trusted) = match prepare_request(shared, config, client, keep_alive) {
         Ok(ready) => ready,
         Err(EarlyResponse::Error(status, ka)) => {
             let vars = empty_vars();
@@ -1028,7 +1036,6 @@ pub async fn serve_request<D: Downstream>(
     };
 
     let site = &config.sites[site_index];
-    let trusted = config.global.trusts(client.info().peer);
     let mut charged_rules = ChargedRules::default();
 
     if !site.rate_limits.is_empty()

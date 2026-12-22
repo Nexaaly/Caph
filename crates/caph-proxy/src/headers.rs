@@ -295,9 +295,35 @@ pub fn write_upstream_request<'h, S: RequestSink>(
     let mut present = 0;
     // A `header_up Host` rule's value is written with the rules below.
     write_unless_overridden(out, rules, b"Host", request.host, &mut present);
-    for (name, value) in client_headers.clone() {
-        if is_hop_by_hop(name)
-            || never_forwarded(name)
+    let mut forwarded_for = Vec::new();
+    let (xff, xfp, xfh) = if request.trusted {
+        effective_forwarding(
+            client_headers.clone(),
+            &is_hop_by_hop,
+            true,
+            request.client_ip.as_bytes(),
+            request.scheme.as_bytes(),
+            request.host,
+            &mut forwarded_for,
+        )
+    } else {
+        (
+            request.client_ip.as_bytes(),
+            request.scheme.as_bytes(),
+            request.host,
+        )
+    };
+    let mut via = Vec::new();
+    for (name, value) in client_headers {
+        if is_hop_by_hop(name) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(b"via") {
+            via.extend_from_slice(value);
+            via.extend_from_slice(b", ");
+            continue;
+        }
+        if never_forwarded(name)
             || REGENERATED_UP.iter().any(|r| name.eq_ignore_ascii_case(r))
             || (!request.trusted && CLIENT_CLAIMS.iter().any(|c| name.eq_ignore_ascii_case(c)))
             || (request.websocket_key.is_some() && name.eq_ignore_ascii_case(b"sec-websocket-key"))
@@ -313,27 +339,10 @@ pub fn write_upstream_request<'h, S: RequestSink>(
 
     // X-Forwarded-*: share one helper with cache Vary evaluation and respect
     // `is_hop_by_hop` consistently across both paths.
-    let mut forwarded_for = Vec::new();
-    let (xff, xfp, xfh) = effective_forwarding(
-        client_headers.clone(),
-        &is_hop_by_hop,
-        request.trusted,
-        request.client_ip.as_bytes(),
-        request.scheme.as_bytes(),
-        request.host,
-        &mut forwarded_for,
-    );
     write_unless_overridden(out, rules, b"X-Forwarded-For", xff, &mut present);
     write_unless_overridden(out, rules, b"X-Forwarded-Proto", xfp, &mut present);
     write_unless_overridden(out, rules, b"X-Forwarded-Host", xfh, &mut present);
 
-    let mut via = Vec::new();
-    for (name, value) in client_headers {
-        if !is_hop_by_hop(name) && name.eq_ignore_ascii_case(b"via") {
-            via.extend_from_slice(value);
-            via.extend_from_slice(b", ");
-        }
-    }
     rules.mark_present(b"Via", &mut present);
     if via.is_empty() {
         out.field(b"Via", VIA);

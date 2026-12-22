@@ -242,6 +242,9 @@ impl H3Conn {
                 self.claimed = true;
                 self.claim_share(server, runtime, now);
             }
+            if !self.quic.is_closing() && self.quic.is_established() && self.info.is_none() {
+                let _ = self.ensure_info(server);
+            }
             if !self.quic.is_closing() && self.quic.is_established() && self.control.is_none() {
                 self.open_control();
             }
@@ -506,14 +509,16 @@ impl H3Conn {
         }
     }
 
-    fn ensure_info(&mut self) -> Arc<ConnInfo> {
+    fn ensure_info(&mut self, server: &Server) -> Arc<ConnInfo> {
         if let Some(info) = &self.info {
             return Arc::clone(info);
         }
         let sni = self.quic.server_name().map(str::to_owned);
+        let leaf_cert_der = server.certs_for_port(self.port).leaf_der(sni.as_deref());
         let info = Arc::new(
             ConnInfo::new(self.quic.remote(), self.port, true, sni)
-                .with_local_port(self.local_port),
+                .with_local_port(self.local_port)
+                .with_leaf_cert_der(leaf_cert_der),
         );
         self.info = Some(Arc::clone(&info));
         info
@@ -572,7 +577,7 @@ impl H3Conn {
             && !runtime.config.global.access_log
             && !self.quic.is_closing();
         if fast_allowed {
-            let _ = self.ensure_info();
+            let _ = self.ensure_info(server);
         }
 
         for &id in ready_streams.iter() {
@@ -601,6 +606,7 @@ impl H3Conn {
                             let peer_max = self.h3.peer_max_field_section();
                             let info = self.info.as_ref().expect("ensured above");
                             let quic = &mut self.quic;
+                            let outgoing = &mut self.outgoing;
                             let pending_bidi = &mut self.pending_bidi;
                             self.h3.recv_at_with_fast_path(
                                 id,
@@ -610,6 +616,7 @@ impl H3Conn {
                                 |stream_id, req| {
                                     try_serve_h3_fast(
                                         quic,
+                                        outgoing,
                                         pending_bidi,
                                         runtime,
                                         info,
@@ -668,7 +675,7 @@ impl H3Conn {
                             finished: false,
                         },
                     );
-                    let info = self.ensure_info();
+                    let info = self.ensure_info(server);
                     let task = MuxStream::new_tagged(
                         Protocol::Http3,
                         stream,
@@ -779,6 +786,23 @@ impl H3Conn {
         any
     }
 
+    fn reject_oversized_field_section(&mut self, stream: u64, now: Instant) {
+        self.quic.trace_mut().record_at(
+            now,
+            "h3 response exceeded peer_max_field_section stream={a}",
+            stream,
+            0,
+        );
+        let streams = self.quic.streams();
+        streams.reset(stream, code::INTERNAL_ERROR);
+        streams.stop(stream, code::INTERNAL_ERROR);
+        self.outgoing.remove(&stream);
+        self.pending_bidi.remove(&stream);
+        if let Some(request) = self.requests.get_mut(&stream) {
+            request.shared.reset(code::INTERNAL_ERROR);
+        }
+    }
+
     pub(super) fn apply(&mut self, command: Command, now: Instant) {
         match command {
             Command::Response {
@@ -787,6 +811,14 @@ impl H3Conn {
                 fields,
                 end,
             } => {
+                // RFC 9114 section 4.2.2: never emit a field section exceeding
+                // the peer's advertised SETTINGS_MAX_FIELD_SECTION_SIZE.
+                if let Some(max) = self.h3.peer_max_field_section()
+                    && h3s::response_field_section_size(status, fields.iter()) as u64 > max
+                {
+                    self.reject_oversized_field_section(stream, now);
+                    return;
+                }
                 let mut data = Vec::with_capacity(256);
                 h3s::encode_response_lower(status, fields.iter(), &mut data);
                 self.queue(stream, PayloadChunk::from_raw(data), 0, end);
@@ -796,6 +828,12 @@ impl H3Conn {
                 status,
                 fields,
             } => {
+                if let Some(max) = self.h3.peer_max_field_section()
+                    && h3s::response_field_section_size(status, fields.iter()) as u64 > max
+                {
+                    self.reject_oversized_field_section(stream, now);
+                    return;
+                }
                 let mut data = Vec::with_capacity(128);
                 h3s::encode_response_lower(status, fields.iter(), &mut data);
                 self.queue(stream, PayloadChunk::from_raw(data), 0, false);
@@ -812,6 +850,12 @@ impl H3Conn {
                 let data = if trailers.is_empty() {
                     PayloadChunk::default()
                 } else {
+                    if let Some(max) = self.h3.peer_max_field_section()
+                        && h3s::trailers_field_section_size(trailers.iter()) as u64 > max
+                    {
+                        self.reject_oversized_field_section(stream, now);
+                        return;
+                    }
                     let mut buf = Vec::with_capacity(128);
                     h3s::encode_trailers_lower(trailers.iter(), &mut buf);
                     PayloadChunk::from_raw(buf)
@@ -984,15 +1028,79 @@ impl H3Conn {
     }
 }
 
+/// Queues already-encoded HTTP/3 wire chunks onto `outgoing` with `fin = true`
+/// and initializes `pending_bidi` so `flush_outgoing` drains them under QUIC
+/// flow control without ever re-dispatching the request.
+fn queue_h3_inline_chunks(
+    streams: &mut caph_quic::streams::Streams,
+    outgoing: &mut HashMap<u64, Outgoing>,
+    pending_bidi: &mut HashMap<u64, PendingBidi>,
+    stream_id: u64,
+    head: Vec<u8>,
+    body: Option<Vec<u8>>,
+) {
+    if streams.send_room(stream_id, SEND_BUFFER).is_none() {
+        return;
+    }
+    let out = outgoing.entry(stream_id).or_default();
+    if !head.is_empty() {
+        out.chunks.push_back((PayloadChunk::from_raw(head), 0));
+    }
+    if let Some(body) = body
+        && !body.is_empty()
+    {
+        out.chunks.push_back((PayloadChunk::from_raw(body), 0));
+    }
+    out.fin = true;
+    let buffered = streams.send_buffered(stream_id).unwrap_or(0);
+    let entry = pending_bidi.entry(stream_id).or_default();
+    entry.buffered = buffered;
+}
+
+/// Writes an inline HTTP/3 response whose total length is already known to be
+/// `<= SEND_BUFFER` in a single `streams.write` attempt, falling back directly
+/// to `outgoing` if `write` returns `false` (never retrying `streams.write`).
+fn write_or_queue_h3_inline(
+    quic: &mut Connection,
+    outgoing: &mut HashMap<u64, Outgoing>,
+    pending_bidi: &mut HashMap<u64, PendingBidi>,
+    stream_id: u64,
+    wire: &mut Vec<u8>,
+) {
+    let streams = quic.streams();
+    if streams.write(stream_id, wire) {
+        streams.finish(stream_id);
+        let buffered = streams.send_buffered(stream_id).unwrap_or(wire.len());
+        pending_bidi.insert(
+            stream_id,
+            PendingBidi {
+                buffered,
+                fin_sent: true,
+            },
+        );
+        return;
+    }
+    queue_h3_inline_chunks(
+        streams,
+        outgoing,
+        pending_bidi,
+        stream_id,
+        std::mem::take(wire),
+        None,
+    );
+}
+
 /// Attempts to answer an RFC 9114 validated `GET`/`HEAD` request inline inside
-/// the worker reactor using `server::try_fast_static`, stateless QPACK
-/// `PrebuiltHeads`, and zero-copy `Connection::write_shared`.
+/// the worker reactor using `server::try_fast_static` (static files) or
+/// `server::try_fast_module` (`Handler::Module`), stateless QPACK, and direct
+/// QUIC stream writes.
 ///
 /// Returns `true` when answered inline, or `false` on any miss/gate so
 /// `recv_at_with_fast_path` emits the normal `Event::Request`.
 #[allow(clippy::too_many_arguments)]
 fn try_serve_h3_fast(
     quic: &mut Connection,
+    outgoing: &mut HashMap<u64, Outgoing>,
     pending_bidi: &mut HashMap<u64, PendingBidi>,
     runtime: &Runtime,
     info: &ConnInfo,
@@ -1004,93 +1112,227 @@ fn try_serve_h3_fast(
     if quic.is_closing() {
         return false;
     }
-    let Some(mut hit) = crate::server::try_fast_static(
-        runtime,
-        info,
-        req.path,
-        req.authority,
-        req.method.is_head(),
-        true,
-        req.accept_encoding,
-        now,
-    ) else {
-        return false;
-    };
-    if peer_max_field_section
-        .is_some_and(|max| hit.h3_field_section_size() as u64 + DATE_FIELD_SECTION_SIZE > max)
+    if !req.has_query()
+        && let Some(mut hit) = crate::server::try_fast_static(
+            runtime,
+            info,
+            req.raw_target,
+            req.authority,
+            req.method.is_head(),
+            true,
+            req.accept_encoding,
+            now,
+        )
     {
-        return false;
+        if peer_max_field_section
+            .is_some_and(|max| hit.h3_field_section_size() as u64 + DATE_FIELD_SECTION_SIZE > max)
+        {
+            return false;
+        }
+
+        let body = (!req.method.is_head())
+            .then(|| hit.body.take())
+            .flatten()
+            .filter(|b| !b.is_empty());
+        let (date_buf, date_len) = caph_http::qpack::http_date_qpack_field();
+        let h3_head = hit.h3_head();
+        let field_section_len = caph_http::qpack::STATELESS_PREFIX.len() + h3_head.len() + date_len;
+        let (hdr_prefix, hdr_prefix_len) =
+            caph_http::h3::encode_headers_frame_prefix(field_section_len);
+        let headers_frame_len = hdr_prefix_len + field_section_len;
+
+        let (data_prefix, data_prefix_len) = match &body {
+            Some(b) => caph_http::h3::encode_data_frame_prefix(b.len()),
+            None => ([0u8; 10], 0),
+        };
+        let prefix_total = headers_frame_len + data_prefix_len;
+
+        let mut stack_buf = [0u8; 512];
+        let mut heap_buf = Vec::new();
+        let prefix: &[u8] = if prefix_total <= stack_buf.len() {
+            let mut pos = 0;
+            stack_buf[pos..pos + hdr_prefix_len].copy_from_slice(&hdr_prefix[..hdr_prefix_len]);
+            pos += hdr_prefix_len;
+            stack_buf[pos..pos + 2].copy_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+            pos += 2;
+            stack_buf[pos..pos + h3_head.len()].copy_from_slice(h3_head);
+            pos += h3_head.len();
+            stack_buf[pos..pos + date_len].copy_from_slice(&date_buf[..date_len]);
+            pos += date_len;
+            if data_prefix_len > 0 {
+                stack_buf[pos..pos + data_prefix_len]
+                    .copy_from_slice(&data_prefix[..data_prefix_len]);
+                pos += data_prefix_len;
+            }
+            debug_assert_eq!(pos, prefix_total);
+            &stack_buf[..pos]
+        } else {
+            heap_buf.reserve_exact(prefix_total);
+            heap_buf.extend_from_slice(&hdr_prefix[..hdr_prefix_len]);
+            heap_buf.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+            heap_buf.extend_from_slice(h3_head);
+            heap_buf.extend_from_slice(&date_buf[..date_len]);
+            if data_prefix_len > 0 {
+                heap_buf.extend_from_slice(&data_prefix[..data_prefix_len]);
+            }
+            &heap_buf
+        };
+
+        let written = match body {
+            Some(body) => match quic.write_shared(stream_id, prefix, body, true) {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            None => {
+                let streams = quic.streams();
+                if !streams.write(stream_id, prefix) {
+                    return false;
+                }
+                streams.finish(stream_id);
+                prefix.len()
+            }
+        };
+
+        pending_bidi.insert(
+            stream_id,
+            PendingBidi {
+                buffered: written,
+                fin_sent: true,
+            },
+        );
+        return true;
     }
 
-    let body = (!req.method.is_head())
-        .then(|| hit.body.take())
-        .flatten()
-        .filter(|b| !b.is_empty());
-    let (date_buf, date_len) = caph_http::qpack::http_date_qpack_field();
-    let h3_head = hit.h3_head();
-    let field_section_len = caph_http::qpack::STATELESS_PREFIX.len() + h3_head.len() + date_len;
-    let (hdr_prefix, hdr_prefix_len) =
-        caph_http::h3::encode_headers_frame_prefix(field_section_len);
-    let headers_frame_len = hdr_prefix_len + field_section_len;
-
-    let (data_prefix, data_prefix_len) = match &body {
-        Some(b) => caph_http::h3::encode_data_frame_prefix(b.len()),
-        None => ([0u8; 10], 0),
+    let Some(matched) = crate::server::try_fast_module(runtime, info, req.path, req.authority)
+    else {
+        return false;
     };
-    let prefix_total = headers_frame_len + data_prefix_len;
-
-    let mut stack_buf = [0u8; 512];
-    let mut heap_buf = Vec::new();
-    let prefix: &[u8] = if prefix_total <= stack_buf.len() {
-        let mut pos = 0;
-        stack_buf[pos..pos + hdr_prefix_len].copy_from_slice(&hdr_prefix[..hdr_prefix_len]);
-        pos += hdr_prefix_len;
-        stack_buf[pos..pos + 2].copy_from_slice(&caph_http::qpack::STATELESS_PREFIX);
-        pos += 2;
-        stack_buf[pos..pos + h3_head.len()].copy_from_slice(h3_head);
-        pos += h3_head.len();
-        stack_buf[pos..pos + date_len].copy_from_slice(&date_buf[..date_len]);
-        pos += date_len;
-        if data_prefix_len > 0 {
-            stack_buf[pos..pos + data_prefix_len].copy_from_slice(&data_prefix[..data_prefix_len]);
-            pos += data_prefix_len;
-        }
-        debug_assert_eq!(pos, prefix_total);
-        &stack_buf[..pos]
-    } else {
-        heap_buf.reserve_exact(prefix_total);
-        heap_buf.extend_from_slice(&hdr_prefix[..hdr_prefix_len]);
-        heap_buf.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
-        heap_buf.extend_from_slice(h3_head);
-        heap_buf.extend_from_slice(&date_buf[..date_len]);
-        if data_prefix_len > 0 {
-            heap_buf.extend_from_slice(&data_prefix[..data_prefix_len]);
-        }
-        &heap_buf
+    if matched.module.needs_headers() {
+        return false;
+    }
+    let mut scratch_guard = crate::module::PooledModuleScratch::take();
+    scratch_guard.resp.reset();
+    let mod_req = crate::module::ModuleRequest {
+        method: req.method_bytes(),
+        path: req.path,
+        query: req.query,
+        headers: crate::module::ModuleHeaders::Empty,
+        body: &[],
+        scheme: info.scheme(),
+        port: info.port,
+        remote: info.peer,
     };
-
-    let written = match body {
-        Some(body) => match quic.write_shared(stream_id, prefix, body, true) {
-            Ok(n) => n,
-            Err(_) => return false,
-        },
-        None => {
+    if crate::module::invoke_module(
+        matched.module.as_ref(),
+        &mod_req,
+        &mut scratch_guard.resp,
+        format_args!("h3 stream {stream_id} from {}", info.remote),
+        Some(quic.trace()),
+    )
+    .is_err()
+    {
+        scratch_guard.discard();
+        let err_body = b"500 Internal Server Error\n";
+        let err_resp = crate::module::ModuleResponse {
+            status: 500,
+            content_type: Some(b"text/plain; charset=utf-8"),
+            extra_headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let mut err_wire = Vec::with_capacity(128);
+        let err_size = crate::module::encode_h3_module_headers(
+            &mut err_wire,
+            500,
+            &err_resp,
+            err_body.len(),
+            matched.site_headers,
+        );
+        if peer_max_field_section.is_some_and(|max| err_size as u64 > max) {
             let streams = quic.streams();
-            if !streams.write(stream_id, prefix) {
-                return false;
+            streams.reset(stream_id, code::INTERNAL_ERROR);
+            streams.stop(stream_id, code::INTERNAL_ERROR);
+        } else {
+            if !req.method.is_head() {
+                let (data_buf, data_len) = caph_http::h3::encode_data_frame_prefix(err_body.len());
+                err_wire.extend_from_slice(&data_buf[..data_len]);
+                err_wire.extend_from_slice(err_body);
             }
-            streams.finish(stream_id);
-            prefix.len()
+            if err_wire.len() <= SEND_BUFFER {
+                write_or_queue_h3_inline(quic, outgoing, pending_bidi, stream_id, &mut err_wire);
+            } else {
+                queue_h3_inline_chunks(
+                    quic.streams(),
+                    outgoing,
+                    pending_bidi,
+                    stream_id,
+                    err_wire,
+                    None,
+                );
+            }
         }
-    };
-
-    pending_bidi.insert(
-        stream_id,
-        PendingBidi {
-            buffered: written,
-            fin_sent: true,
-        },
+        return true;
+    }
+    let scratch = &mut *scratch_guard;
+    let status = crate::module::sanitize_status(scratch.resp.status);
+    // Encode ONLY the H3 `HEADERS` frame first so `SETTINGS_MAX_FIELD_SECTION_SIZE`
+    // rejects oversized header sections before touching `resp.body`, and oversized
+    // bodies (> SEND_BUFFER) queue zero-copy without being copied into `scratch.wire`.
+    scratch.wire.clear();
+    let field_section_size = crate::module::encode_h3_module_headers(
+        &mut scratch.wire,
+        status,
+        &scratch.resp,
+        scratch.resp.body.len(),
+        matched.site_headers,
     );
+    if peer_max_field_section.is_some_and(|max| field_section_size as u64 > max) {
+        let streams = quic.streams();
+        streams.reset(stream_id, code::INTERNAL_ERROR);
+        streams.stop(stream_id, code::INTERNAL_ERROR);
+        return true;
+    }
+    // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
+    let suppress_body = req.method.is_head() || matches!(status, 204 | 205 | 304);
+    let body_len = if suppress_body {
+        0
+    } else {
+        scratch.resp.body.len()
+    };
+    let (data_buf, data_prefix_len) = if body_len > 0 {
+        caph_http::h3::encode_data_frame_prefix(body_len)
+    } else {
+        ([0u8; 10], 0)
+    };
+    let total_len = scratch
+        .wire
+        .len()
+        .saturating_add(data_prefix_len)
+        .saturating_add(body_len);
+    if total_len <= SEND_BUFFER {
+        if body_len > 0 {
+            scratch.wire.extend_from_slice(&data_buf[..data_prefix_len]);
+            scratch.wire.extend_from_slice(&scratch.resp.body);
+        }
+        write_or_queue_h3_inline(quic, outgoing, pending_bidi, stream_id, &mut scratch.wire);
+    } else {
+        // Never copy an oversize body into `scratch.wire` and never return `false`
+        // after `Module::handle` ran: queue `HEADERS` + `DATA` prefix followed by
+        // the owned body `Vec` via `mem::take` so `flush_outgoing` drains them
+        // with zero body copy and `Module::handle` executes at most once.
+        if body_len > 0 {
+            scratch.wire.extend_from_slice(&data_buf[..data_prefix_len]);
+        }
+        let head = std::mem::take(&mut scratch.wire);
+        let body = (body_len > 0).then(|| std::mem::take(&mut scratch.resp.body));
+        queue_h3_inline_chunks(
+            quic.streams(),
+            outgoing,
+            pending_bidi,
+            stream_id,
+            head,
+            body,
+        );
+    }
     true
 }
 

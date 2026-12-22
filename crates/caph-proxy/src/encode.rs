@@ -81,7 +81,7 @@ pub fn decide(
     let no_transform = response
         .cache_control
         .is_some_and(|c| contains_token(c, b"no-transform"));
-    let full_body = response.status >= 200 && !matches!(response.status, 204 | 206);
+    let full_body = response.status >= 200 && !matches!(response.status, 204..=206);
     let long_enough = response.length.is_none_or(|n| n >= settings.minimum_length);
     if !already_encoded
         && !no_transform

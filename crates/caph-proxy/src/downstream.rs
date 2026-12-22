@@ -48,6 +48,10 @@ pub struct ConnInfo {
     pub tls: bool,
     /// The TLS SNI name, for the certificate check in routing.
     pub sni: Option<String>,
+    /// Negotiated leaf certificate DER bytes captured when the TLS handshake
+    /// completed (both SNI and no-SNI fallback connections), used to enforce
+    /// RFC 9110 section 7.4 (`421 Misdirected Request`).
+    pub leaf_cert_der: Option<Arc<[u8]>>,
     /// An `Alt-Svc` value advertising HTTP/3 on this port (RFC 7838), for
     /// responses over TCP when a QUIC listener shares the port.
     pub alt_svc: Option<Arc<str>>,
@@ -86,12 +90,18 @@ impl ConnInfo {
             local_port: port,
             tls,
             sni,
+            leaf_cert_der: None,
             alt_svc: None,
         }
     }
 
     pub fn with_local_port(mut self, local_port: u16) -> ConnInfo {
         self.local_port = local_port;
+        self
+    }
+
+    pub fn with_leaf_cert_der(mut self, leaf_cert_der: Option<Arc<[u8]>>) -> ConnInfo {
+        self.leaf_cert_der = leaf_cert_der;
         self
     }
 

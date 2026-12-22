@@ -19,7 +19,10 @@ mod stateless;
 
 pub use decoder::{Decoder, FieldList};
 pub use encoder::Encoder;
-pub use stateless::{encode_stateless_field, encode_stateless_status, http_date_hpack_field};
+pub use stateless::{
+    encode_stateless_field, encode_stateless_response_block, encode_stateless_status,
+    http_date_hpack_field,
+};
 pub use tables::STATIC;
 
 /// Integers above this are refused: no field or table size is that large,

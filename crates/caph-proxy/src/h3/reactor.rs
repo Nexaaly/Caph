@@ -152,7 +152,7 @@ impl<S: BatchSend> Reactor<S> {
         let timeouts = runtime.config.global.timeouts;
         // RFC 9000 section 10.1: QUIC `max_idle_timeout` stays bounded by
         // global `timeouts.idle` so idle UDP sessions cannot pin state.
-        let mut cfg = conn::Config::new(Arc::clone(&server.quic_tls))
+        let mut cfg = conn::Config::new(server.quic_tls_for_port(port))
             .with_timeouts(timeouts.idle, timeouts.read_header);
         cfg.reset_key = (*port_shared.reset_key).clone();
         let config = Arc::new(cfg);
@@ -380,10 +380,10 @@ impl<S: BatchSend> Reactor<S> {
             self.generation = self.runtime.generation;
             self.caps = self.server.admission.caps(&self.runtime.config.global);
             let timeouts = self.runtime.config.global.timeouts;
-            self.config = Arc::new(
-                self.config
-                    .with_timeouts(timeouts.idle, timeouts.read_header),
-            );
+            let mut cfg = conn::Config::new(self.server.quic_tls_for_port(self.port))
+                .with_timeouts(timeouts.idle, timeouts.read_header);
+            cfg.reset_key = (*self.port_shared.reset_key).clone();
+            self.config = Arc::new(cfg);
         }
     }
 

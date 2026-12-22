@@ -6,6 +6,10 @@
 //!   receive window, so idle keep-alive sockets, quiet WebSockets, and paused
 //!   SSE streams are unaffected while Sockstress zero-window stalls terminate
 //!   in seconds instead of waiting for `tcp_retries2` (~15 minutes).
+//! - [`set_tcp_notsent_lowat`]: sets `TCP_NOTSENT_LOWAT` (`IPPROTO_TCP = 6`,
+//!   `TCP_NOTSENT_LOWAT = 25`; `tcp(7)`), capping unsent bytes queued in the
+//!   kernel write buffer so slow readers hit `EAGAIN` backpressure promptly
+//!   instead of inflating `sk_wmem` across tens of thousands of sockets.
 //! - [`set_linger_abort`]: sets `SO_LINGER` (`SOL_SOCKET = 1`, `SO_LINGER = 13`)
 //!   with `{ l_onoff: 1, l_linger: 0 }` (`socket(7)`), forcing a single TCP
 //!   `RST` and immediate kernel buffer/orphan reclamation on `close(2)`.
@@ -25,14 +29,22 @@ use std::{
 /// client sockets.
 pub const DEFAULT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default `TCP_NOTSENT_LOWAT` (32 KiB) applied to TCP listeners (inherited
+/// onto accepted client sockets by Linux) so slow readers stall after one small
+/// unsent window instead of inflating kernel `sk_wmem`.
+pub const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 32 * 1024;
+
 // Linux UAPI ABI constants, verified for x86_64 and aarch64:
 // - include/uapi/linux/in.h: IPPROTO_TCP = 6
-// - include/uapi/linux/tcp.h: TCP_USER_TIMEOUT = 18
+// - include/uapi/linux/tcp.h: TCP_USER_TIMEOUT = 18, TCP_NOTSENT_LOWAT = 25
 // - include/uapi/asm-generic/socket.h: SOL_SOCKET = 1, SO_LINGER = 13
+// - include/uapi/asm-generic/errno.h: ENOPROTOOPT = 92
 const IPPROTO_TCP: c_int = 6;
 const TCP_USER_TIMEOUT: c_int = 18;
+const TCP_NOTSENT_LOWAT: c_int = 25;
 const SOL_SOCKET: c_int = 1;
 const SO_LINGER: c_int = 13;
+const ENOPROTOOPT: i32 = 92;
 
 /// Linux `struct linger` (`bits/socket.h`, 8 bytes).
 #[repr(C)]
@@ -71,6 +83,36 @@ pub fn set_tcp_user_timeout(fd: RawFd, timeout: Duration) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// Sets `TCP_NOTSENT_LOWAT` on a listening or accepted TCP socket (`tcp(7)`).
+///
+/// Setting it on a listening socket causes Linux to inherit the threshold onto
+/// accepted connections. `ENOPROTOOPT` is ignored gracefully so older or
+/// restricted kernels without `TCP_NOTSENT_LOWAT` keep serving cleanly.
+pub fn set_tcp_notsent_lowat(fd: RawFd, bytes: u32) -> io::Result<()> {
+    // SAFETY: `bytes` is a valid initialized `u32` (Linux `unsigned int`) for
+    // the duration of the call, `len` matches its exact byte size, and
+    // `setsockopt` does not retain the pointer.
+    let rc = unsafe {
+        setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
+            (&bytes as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ENOPROTOOPT) {
+            Ok(())
+        } else {
+            Err(err)
+        }
     }
 }
 
@@ -149,6 +191,26 @@ mod tests {
         Ok(ms)
     }
 
+    fn get_tcp_notsent_lowat(fd: RawFd) -> io::Result<u32> {
+        let mut bytes = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `bytes` is writable and `len` is its exact byte size.
+        let rc = unsafe {
+            getsockopt(
+                fd,
+                IPPROTO_TCP,
+                TCP_NOTSENT_LOWAT,
+                (&mut bytes as *mut u32).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        assert_eq!(len as usize, std::mem::size_of::<u32>());
+        Ok(bytes)
+    }
+
     fn get_linger(fd: RawFd) -> io::Result<Linger> {
         let mut linger = Linger {
             l_onoff: 0,
@@ -201,6 +263,54 @@ mod tests {
         assert_eq!(get_tcp_user_timeout(accepted.as_raw_fd()).unwrap(), 0);
 
         assert!(set_tcp_user_timeout(-1, DEFAULT_TCP_USER_TIMEOUT).is_err());
+    }
+
+    #[test]
+    fn tcp_notsent_lowat_round_trips_and_inherits_on_accept() {
+        assert_eq!(IPPROTO_TCP, 6, "Linux IPPROTO_TCP");
+        assert_eq!(TCP_NOTSENT_LOWAT, 25, "Linux TCP_NOTSENT_LOWAT");
+        assert_eq!(ENOPROTOOPT, 92, "Linux ENOPROTOOPT");
+        assert_eq!(DEFAULT_TCP_NOTSENT_LOWAT, 32 * 1024);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        set_tcp_notsent_lowat(listener.as_raw_fd(), DEFAULT_TCP_NOTSENT_LOWAT).unwrap();
+        assert_eq!(
+            get_tcp_notsent_lowat(listener.as_raw_fd()).unwrap(),
+            DEFAULT_TCP_NOTSENT_LOWAT
+        );
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert_eq!(
+            get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),
+            DEFAULT_TCP_NOTSENT_LOWAT,
+            "accepted IPv4 TCP socket must inherit listener TCP_NOTSENT_LOWAT"
+        );
+
+        set_tcp_notsent_lowat(accepted.as_raw_fd(), 16 * 1024).unwrap();
+        assert_eq!(
+            get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),
+            16 * 1024
+        );
+
+        set_tcp_notsent_lowat(accepted.as_raw_fd(), u32::MAX).unwrap();
+        assert_eq!(
+            get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),
+            u32::MAX
+        );
+
+        if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
+            set_tcp_notsent_lowat(v6_listener.as_raw_fd(), DEFAULT_TCP_NOTSENT_LOWAT).unwrap();
+            let _v6_client = TcpStream::connect(v6_listener.local_addr().unwrap()).unwrap();
+            let (v6_accepted, _) = v6_listener.accept().unwrap();
+            assert_eq!(
+                get_tcp_notsent_lowat(v6_accepted.as_raw_fd()).unwrap(),
+                DEFAULT_TCP_NOTSENT_LOWAT,
+                "accepted IPv6 TCP socket must inherit listener TCP_NOTSENT_LOWAT"
+            );
+        }
+
+        assert!(set_tcp_notsent_lowat(-1, DEFAULT_TCP_NOTSENT_LOWAT).is_err());
     }
 
     #[test]

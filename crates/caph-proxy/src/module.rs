@@ -1,0 +1,794 @@
+//! In-process Rust request handler modules (`module [paths...] <name>`).
+//!
+//! Modules run synchronously inside worker threads on reusable per-thread
+//! buffers ([`ModuleResponse`] / [`PooledModuleScratch`]) so common HTTP/1.1,
+//! HTTP/2, and HTTP/3 requests answer inline with zero per-request heap
+//! allocations while still enforcing Caph's full framing, header-safety,
+//! slow-attack, and routing guarantees.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fmt,
+    net::IpAddr,
+    ops::{Deref, DerefMut},
+    sync::Arc,
+};
+
+use caph_config::{HeaderAction, HeaderOp};
+use caph_http::h1::RequestHead;
+
+/// Maximum retained buffer capacity inside a recycled [`ModuleResponse`] or
+/// worker scratch buffer (256 KiB). Buffers grown past this threshold shrink
+/// back to this bound on reset so large transient payloads never pin RSS.
+pub const MAX_RETAINED_CAPACITY: usize = 256 * 1024;
+
+/// Maximum recycled `extra_headers` vector capacity kept across requests.
+const MAX_RETAINED_HEADERS: usize = 64;
+
+/// Maximum idle scratch buffers cached per worker thread.
+const SCRATCH_POOL_PER_THREAD: usize = 8;
+
+/// Maximum total retained heap bytes across all pooled scratch buffers on one
+/// worker thread (2 MiB).
+const MAX_POOL_BYTES_PER_THREAD: usize = 2 * 1024 * 1024;
+
+/// Initial capacity of recycled body/wire scratch buffers.
+const SCRATCH_INIT_CAP: usize = 512;
+
+/// Zero-allocation borrow of incoming request headers passed to a [`Module`].
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ModuleHeaders<'a> {
+    /// Borrowed directly from Caph's parsed HTTP/1.x [`RequestHead`] (also used
+    /// on the HTTP/2 and HTTP/3 slow path when `needs_headers()` is `true` or
+    /// when a request has a body).
+    Head(&'a RequestHead),
+    /// Borrowed from an explicit slice of `(name, value)` pairs.
+    Slice(&'a [(&'a [u8], &'a [u8])]),
+    /// Empty header view used by HTTP/2 and HTTP/3 inline fast paths when
+    /// [`Module::needs_headers`] returns `false`.
+    #[default]
+    Empty,
+}
+
+enum HeaderIterInner<A, B> {
+    Head(A),
+    Slice(B),
+    Empty,
+}
+
+impl<'a, A, B> Iterator for HeaderIterInner<A, B>
+where
+    A: Iterator<Item = (&'a [u8], &'a [u8])>,
+    B: Iterator<Item = (&'a [u8], &'a [u8])>,
+{
+    type Item = (&'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            HeaderIterInner::Head(it) => it.next(),
+            HeaderIterInner::Slice(it) => it.next(),
+            HeaderIterInner::Empty => None,
+        }
+    }
+}
+
+impl<'a> ModuleHeaders<'a> {
+    /// Iterates every `(name, value)` header pair without allocating.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        match *self {
+            ModuleHeaders::Head(head) => HeaderIterInner::Head(head.headers()),
+            ModuleHeaders::Slice(slice) => HeaderIterInner::Slice(slice.iter().copied()),
+            ModuleHeaders::Empty => HeaderIterInner::Empty,
+        }
+    }
+
+    /// Returns the first header matching `name` (ASCII case-insensitive), if any.
+    #[inline]
+    pub fn get(&self, name: &[u8]) -> Option<&'a [u8]> {
+        match *self {
+            ModuleHeaders::Head(head) => head.header(name),
+            ModuleHeaders::Slice(slice) => slice
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| *v),
+            ModuleHeaders::Empty => None,
+        }
+    }
+}
+
+/// Borrowed view of an HTTP request handed to [`Module::handle`].
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleRequest<'a> {
+    pub method: &'a [u8],
+    pub path: &'a [u8],
+    pub query: &'a [u8],
+    pub headers: ModuleHeaders<'a>,
+    pub body: &'a [u8],
+    pub scheme: &'static str,
+    pub port: u16,
+    pub remote: IpAddr,
+}
+
+/// Reusable worker-local response buffer populated by [`Module::handle`].
+#[derive(Clone, Debug)]
+pub struct ModuleResponse {
+    pub status: u16,
+    pub content_type: Option<&'static [u8]>,
+    pub extra_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+impl Default for ModuleResponse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModuleResponse {
+    pub fn new() -> Self {
+        Self {
+            status: 200,
+            content_type: None,
+            extra_headers: Vec::new(),
+            body: Vec::with_capacity(SCRATCH_INIT_CAP),
+        }
+    }
+
+    /// Clears the response for the next request, keeping allocated capacity up
+    /// to [`MAX_RETAINED_CAPACITY`] (256 KiB) and shrinking if over.
+    pub fn reset(&mut self) {
+        self.status = 200;
+        self.content_type = None;
+        self.extra_headers.clear();
+        if self.extra_headers.capacity() > MAX_RETAINED_HEADERS {
+            self.extra_headers.shrink_to(MAX_RETAINED_HEADERS);
+        }
+        self.body.clear();
+        if self.body.capacity() > MAX_RETAINED_CAPACITY {
+            self.body.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+    }
+
+    #[inline]
+    pub fn set_status(&mut self, status: u16) {
+        self.status = status;
+    }
+
+    #[inline]
+    pub fn set_content_type(&mut self, content_type: &'static [u8]) {
+        self.content_type = Some(content_type);
+    }
+
+    #[inline]
+    pub fn push_header(&mut self, name: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
+        let name = name.as_ref();
+        let value = value.as_ref();
+        if is_valid_module_header(name, value) {
+            self.extra_headers.push((name.to_vec(), value.to_vec()));
+        }
+    }
+
+    #[inline]
+    pub fn set_body(&mut self, body: impl AsRef<[u8]>) {
+        self.body.clear();
+        self.body.extend_from_slice(body.as_ref());
+    }
+
+    #[inline]
+    pub fn body_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.body
+    }
+}
+
+/// An in-process request handler registered in [`ModuleRegistry`] and selected
+/// via `module [paths...] <name>` in a Caphfile.
+pub trait Module: Send + Sync + 'static {
+    /// Whether this module reads request bodies. When `false`, request bodies
+    /// are drained (or declined on large uploads) and `req.body` is empty.
+    fn accepts_body(&self) -> bool {
+        false
+    }
+
+    /// Maximum request body bytes accepted before Caph answers `413`.
+    fn max_body_bytes(&self) -> usize {
+        64 * 1024
+    }
+
+    /// Whether this module inspects `req.headers`. Defaults to `true` so
+    /// handlers always receive incoming request headers on HTTP/1.1, HTTP/2,
+    /// and HTTP/3 unless they explicitly opt out by returning `false` (which
+    /// unlocks the zero-allocation HTTP/2 and HTTP/3 inline fast paths with
+    /// [`ModuleHeaders::Empty`]).
+    fn needs_headers(&self) -> bool {
+        true
+    }
+
+    /// Handles one request, writing status, optional headers, and body into `resp`.
+    fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse);
+}
+
+/// Named registry of [`Module`] implementations bound into [`crate::Shared`].
+#[derive(Clone, Default)]
+pub struct ModuleRegistry {
+    modules: HashMap<String, Arc<dyn Module>>,
+}
+
+impl fmt::Debug for ModuleRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut names: Vec<&str> = self.modules.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        f.debug_struct("ModuleRegistry")
+            .field("modules", &names)
+            .finish()
+    }
+}
+
+impl ModuleRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, name: impl Into<String>, module: Arc<dyn Module>) {
+        self.modules.insert(name.into(), module);
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Module>> {
+        self.modules.get(name).cloned()
+    }
+}
+
+/// Worker-pooled reusable scratch buffers for module execution and response
+/// serialization across HTTP/1.1, HTTP/2, and HTTP/3.
+pub(crate) struct ModuleScratch {
+    pub(crate) resp: ModuleResponse,
+    pub(crate) req_body: Vec<u8>,
+    pub(crate) wire: Vec<u8>,
+    pub(crate) wire_headers: Vec<u8>,
+}
+
+impl ModuleScratch {
+    fn new() -> Self {
+        Self {
+            resp: ModuleResponse::new(),
+            req_body: Vec::new(),
+            wire: Vec::with_capacity(SCRATCH_INIT_CAP),
+            wire_headers: Vec::with_capacity(256),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.resp.reset();
+        self.req_body.clear();
+        if self.req_body.capacity() > MAX_RETAINED_CAPACITY {
+            self.req_body.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+        self.wire.clear();
+        if self.wire.capacity() > MAX_RETAINED_CAPACITY {
+            self.wire.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+        self.wire_headers.clear();
+        if self.wire_headers.capacity() > MAX_RETAINED_CAPACITY {
+            self.wire_headers.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.resp
+            .body
+            .capacity()
+            .saturating_add(
+                self.resp
+                    .extra_headers
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>()),
+            )
+            .saturating_add(self.req_body.capacity())
+            .saturating_add(self.wire.capacity())
+            .saturating_add(self.wire_headers.capacity())
+    }
+}
+
+struct ScratchPool {
+    entries: Vec<ModuleScratch>,
+    bytes: usize,
+}
+
+impl ScratchPool {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+}
+
+thread_local! {
+    static MODULE_SCRATCH_POOL: RefCell<ScratchPool> = const { RefCell::new(ScratchPool::new()) };
+}
+
+/// RAII handle to a [`ModuleScratch`] borrowed from the current worker thread's
+/// pool. `Send` so HTTP/1.1 async tasks can hold it across `.await` points
+/// (reading request bodies and writing responses) without holding a `RefCell`
+/// borrow across yields.
+pub(crate) struct PooledModuleScratch {
+    inner: Option<ModuleScratch>,
+}
+
+impl PooledModuleScratch {
+    #[inline]
+    pub(crate) fn take() -> Self {
+        let scratch = MODULE_SCRATCH_POOL
+            .with(|pool| {
+                let mut pool = pool.borrow_mut();
+                let entry = pool.entries.pop()?;
+                pool.bytes = pool.bytes.saturating_sub(entry.retained_bytes());
+                Some(entry)
+            })
+            .unwrap_or_else(ModuleScratch::new);
+        Self {
+            inner: Some(scratch),
+        }
+    }
+
+    /// Drops this scratch buffer immediately without returning it to
+    /// [`MODULE_SCRATCH_POOL`], used after catching a handler panic so tainted
+    /// buffers are never recycled.
+    #[inline]
+    pub(crate) fn discard(mut self) {
+        let _ = self.inner.take();
+    }
+}
+
+impl Deref for PooledModuleScratch {
+    type Target = ModuleScratch;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().expect("scratch alive until drop")
+    }
+}
+
+impl DerefMut for PooledModuleScratch {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner.as_mut().expect("scratch alive until drop")
+    }
+}
+
+impl Drop for PooledModuleScratch {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.inner.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        #[cfg(feature = "idle-profile")]
+        if std::env::var_os("CAPH_PROFILE_NO_POOL").is_some() {
+            return;
+        }
+        scratch.reset();
+        let bytes = scratch.retained_bytes();
+        let _ = MODULE_SCRATCH_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.entries.len() < SCRATCH_POOL_PER_THREAD
+                && pool.bytes.saturating_add(bytes) <= MAX_POOL_BYTES_PER_THREAD
+            {
+                pool.bytes = pool.bytes.saturating_add(bytes);
+                pool.entries.push(scratch);
+            }
+        });
+    }
+}
+
+/// Normalizes a module's status code to a valid final HTTP status (`200..=599`).
+#[inline]
+pub(crate) fn sanitize_status(status: u16) -> u16 {
+    if (200..=599).contains(&status) {
+        status
+    } else {
+        500
+    }
+}
+
+/// Validates and trims a module `content_type` value (non-empty after OWS
+/// trimming, valid RFC 9110 field-vchar, no CR/LF/NUL/controls).
+#[inline]
+pub(crate) fn valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [u8]> {
+    ct.map(crate::headers::trim_ows)
+        .filter(|v| !v.is_empty() && v.iter().all(|&b| caph_http::h1::head::is_field_vchar(b)))
+}
+
+/// Returns `true` when `(name, value)` is a valid RFC 9110 response header
+/// field that a module is permitted to emit (token name, valid field-vchar
+/// value without CR/LF/NUL/controls, and never a framing, hop-by-hop, or
+/// single-value transport/media field owned by Caph or [`ModuleResponse::set_content_type`]).
+#[inline]
+pub(crate) fn is_valid_module_header(name: &[u8], value: &[u8]) -> bool {
+    if name.is_empty()
+        || !name.iter().all(|&b| caph_http::h1::head::is_tchar(b))
+        || !value
+            .iter()
+            .all(|&b| caph_http::h1::head::is_field_vchar(b))
+    {
+        return false;
+    }
+    !crate::headers::is_h2_connection_specific(name)
+        && !name.eq_ignore_ascii_case(b"content-length")
+        && !name.eq_ignore_ascii_case(b"date")
+        && !name.eq_ignore_ascii_case(b"content-type")
+}
+
+/// Computes effective `content_type` and `Default` (`?Name`) presence bitmask
+/// across `Date`, `Content-Type`, and validated module `extra_headers` against
+/// static `site_headers`.
+fn prepare_static_module_headers(
+    resp: &ModuleResponse,
+    site_headers: &[HeaderOp],
+) -> (Option<&'static [u8]>, u64) {
+    let ct = valid_content_type(resp.content_type);
+    if site_headers.is_empty() {
+        return (ct, 0);
+    }
+    let ct_overridden = ct.is_some()
+        && site_headers.iter().any(|op| {
+            matches!(op.action, HeaderAction::Set | HeaderAction::Remove)
+                && op.name.eq_ignore_ascii_case("content-type")
+        });
+    let pass_ct = if ct_overridden { None } else { ct };
+    let mut present: u64 = 0;
+    crate::headers::mark_default_present(site_headers, b"date", &mut present);
+    if pass_ct.is_some() {
+        crate::headers::mark_default_present(site_headers, b"content-type", &mut present);
+    }
+    for (name, value) in &resp.extra_headers {
+        if is_valid_module_header(name, value)
+            && !crate::headers::site_overrides(site_headers, name)
+        {
+            crate::headers::mark_default_present(site_headers, name, &mut present);
+        }
+    }
+    (pass_ct, present)
+}
+
+/// Encodes a module's HTTP/2 stateless HPACK response header block into `out`
+/// with zero heap allocation (when `out` has capacity), applying validated
+/// `extra_headers` and static `site_headers`.
+pub(crate) fn encode_h2_module_headers(
+    status: u16,
+    resp: &ModuleResponse,
+    content_length: Option<usize>,
+    site_headers: &[HeaderOp],
+    out: &mut Vec<u8>,
+) {
+    let (pass_ct, present) = prepare_static_module_headers(resp, site_headers);
+    let mod_extra = resp
+        .extra_headers
+        .iter()
+        .filter(|(name, value)| {
+            is_valid_module_header(name, value)
+                && (site_headers.is_empty() || !crate::headers::site_overrides(site_headers, name))
+        })
+        .map(|(name, value)| (name.as_slice(), value.as_slice()));
+    let site_extra = crate::headers::iter_static_site_rules(site_headers, present);
+    caph_http::hpack::encode_stateless_response_block(
+        status,
+        pass_ct,
+        content_length,
+        mod_extra.chain(site_extra),
+        out,
+    );
+}
+
+/// Encodes ONLY the HTTP/3 `HEADERS` frame for a module response into `out`
+/// with zero heap allocation (when `out` has capacity) and without touching
+/// `resp.body`, returning the RFC 9114 section 4.2.2 decoded field-section size.
+pub(crate) fn encode_h3_module_headers(
+    out: &mut Vec<u8>,
+    status: u16,
+    resp: &ModuleResponse,
+    body_len: usize,
+    site_headers: &[HeaderOp],
+) -> usize {
+    let (pass_ct, present) = prepare_static_module_headers(resp, site_headers);
+    let mod_extra = resp
+        .extra_headers
+        .iter()
+        .filter(|(name, value)| {
+            is_valid_module_header(name, value)
+                && (site_headers.is_empty() || !crate::headers::site_overrides(site_headers, name))
+        })
+        .map(|(name, value)| (name.as_slice(), value.as_slice()));
+    let site_extra = crate::headers::iter_static_site_rules(site_headers, present);
+    caph_http::h3::write_stateless_headers(
+        out,
+        status,
+        pass_ct,
+        body_len,
+        mod_extra.chain(site_extra),
+    )
+}
+
+/// Extracts a readable message from a caught panic payload for anomaly reports.
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+/// Invokes [`Module::handle`] inside `catch_unwind` across all HTTP/1.1,
+/// HTTP/2, and HTTP/3 call sites so a panicking handler never tears down a
+/// connection task, HTTP/2 driver, or worker QUIC reactor.
+///
+/// On panic, records a `Blame::Ours` anomaly under `"module: handler panicked"`,
+/// drops the caught payload inside a nested `catch_unwind` (guarding against
+/// payloads whose `Drop` also panics), and returns `Err(())`. Callers must
+/// discard the tainted [`PooledModuleScratch`] and emit a `500` response.
+pub(crate) fn invoke_module(
+    module: &dyn Module,
+    req: &ModuleRequest<'_>,
+    resp: &mut ModuleResponse,
+    context: fmt::Arguments<'_>,
+    trace: Option<&caph_obs::trace::Trace>,
+) -> Result<(), ()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        module.handle(req, resp);
+    })) {
+        Ok(()) => Ok(()),
+        Err(payload) => {
+            let msg = panic_payload_message(&*payload);
+            caph_obs::trace::anomaly(
+                caph_obs::trace::Blame::Ours,
+                "module: handler panicked",
+                &format!("{context}: {msg}"),
+                trace,
+            );
+            if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                drop(payload);
+            })) {
+                std::mem::forget(nested);
+            }
+            Err(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use caph_http::h1::{Limits, RequestHead};
+
+    use super::*;
+
+    #[test]
+    fn module_headers_borrows_head_slice_and_empty_without_alloc() {
+        let mut head = RequestHead::new();
+        head.parse(
+            b"GET /x HTTP/1.1\r\nHost: a.test\r\nX-One: alpha\r\nX-Two: beta\r\n\r\n",
+            &Limits::default(),
+        )
+        .unwrap();
+        let h = ModuleHeaders::Head(&head);
+        assert_eq!(h.get(b"x-one"), Some(&b"alpha"[..]));
+        assert_eq!(h.get(b"X-TWO"), Some(&b"beta"[..]));
+        assert_eq!(h.get(b"missing"), None);
+        let pairs: Vec<(&[u8], &[u8])> = h.iter().collect();
+        assert_eq!(
+            pairs,
+            [
+                (&b"Host"[..], &b"a.test"[..]),
+                (b"X-One", b"alpha"),
+                (b"X-Two", b"beta"),
+            ]
+        );
+
+        let raw: [(&[u8], &[u8]); 2] = [(b"X-A", b"1"), (b"X-B", b"2")];
+        let s = ModuleHeaders::Slice(&raw);
+        assert_eq!(s.get(b"x-a"), Some(&b"1"[..]));
+        assert_eq!(s.get(b"x-c"), None);
+        assert_eq!(s.iter().collect::<Vec<_>>(), raw);
+
+        let e = ModuleHeaders::Empty;
+        assert_eq!(e.get(b"host"), None);
+        assert!(e.iter().next().is_none());
+    }
+
+    #[test]
+    fn module_response_reset_retains_capacity_up_to_256k_and_shrinks_over() {
+        let mut resp = ModuleResponse::new();
+        resp.set_status(201);
+        resp.set_content_type(b"application/json");
+        resp.push_header(b"X-Test", b"ok");
+        resp.set_body(b"small");
+        let small_cap = resp.body.capacity();
+        resp.reset();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.content_type, None);
+        assert!(resp.extra_headers.is_empty());
+        assert!(resp.body.is_empty());
+        assert_eq!(resp.body.capacity(), small_cap);
+
+        resp.body_mut()
+            .resize(MAX_RETAINED_CAPACITY + 64 * 1024, b'x');
+        assert!(resp.body.capacity() > MAX_RETAINED_CAPACITY);
+        resp.reset();
+        assert!(resp.body.is_empty());
+        assert!(resp.body.capacity() <= MAX_RETAINED_CAPACITY);
+    }
+
+    #[test]
+    fn module_header_validation_rejects_crlf_invalid_bytes_and_framing_overrides() {
+        assert!(is_valid_module_header(b"X-Custom", b"hello world"));
+        assert!(!is_valid_module_header(b"", b"val"));
+        assert!(!is_valid_module_header(b"Bad Name", b"val"));
+        assert!(!is_valid_module_header(b":status", b"200"));
+        assert!(!is_valid_module_header(b"X-Inject", b"a\r\nEvil: 1"));
+        assert!(!is_valid_module_header(b"X-Inject", b"a\nb"));
+        assert!(!is_valid_module_header(b"X-Inject", b"a\0b"));
+        assert!(!is_valid_module_header(b"Content-Length", b"0"));
+        assert!(!is_valid_module_header(
+            b"Date",
+            b"Tue, 22 Dec 2026 00:00:00 GMT"
+        ));
+        assert!(!is_valid_module_header(b"Content-Type", b"text/html"));
+        assert!(!is_valid_module_header(b"Transfer-Encoding", b"chunked"));
+        assert!(!is_valid_module_header(b"Connection", b"close"));
+        assert!(!is_valid_module_header(b"Keep-Alive", b"timeout=5"));
+        assert!(!is_valid_module_header(b"Upgrade", b"h2c"));
+        assert!(!is_valid_module_header(b"TE", b"trailers"));
+
+        // push_header must also drop Date and Content-Type (and unsafe headers).
+        let mut resp = ModuleResponse::new();
+        resp.push_header(b"Date", b"Tue, 22 Dec 2026 00:00:00 GMT");
+        resp.push_header(b"Content-Type", b"text/html");
+        resp.push_header(b"X-Ok", b"yes");
+        assert_eq!(
+            resp.extra_headers,
+            vec![(b"X-Ok".to_vec(), b"yes".to_vec())]
+        );
+
+        assert_eq!(
+            valid_content_type(Some(b"application/json")),
+            Some(&b"application/json"[..])
+        );
+        assert_eq!(
+            valid_content_type(Some(b"  text/plain \t")),
+            Some(&b"text/plain"[..])
+        );
+        assert_eq!(valid_content_type(Some(b"   \t  ")), None);
+        assert_eq!(valid_content_type(Some(b"text/plain\r\nX: 1")), None);
+        assert_eq!(valid_content_type(Some(b"")), None);
+        assert_eq!(sanitize_status(200), 200);
+        assert_eq!(sanitize_status(404), 404);
+        assert_eq!(sanitize_status(100), 500);
+        assert_eq!(sanitize_status(999), 500);
+    }
+
+    #[test]
+    fn scratch_pool_enforces_entry_and_byte_caps_and_discard_skips_pool() {
+        // Clear any leftover pool entries on this thread first.
+        MODULE_SCRATCH_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            p.entries.clear();
+            p.bytes = 0;
+        });
+
+        // Default `needs_headers` is safe (`true`).
+        struct DefaultMod;
+        impl Module for DefaultMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
+        }
+        assert!(DefaultMod.needs_headers());
+
+        // `discard()` drops the scratch without returning it to the pool.
+        let mut tainted = PooledModuleScratch::take();
+        tainted.resp.body.extend_from_slice(b"poison");
+        tainted.discard();
+        MODULE_SCRATCH_POOL.with(|p| {
+            assert_eq!(p.borrow().entries.len(), 0);
+            assert_eq!(p.borrow().bytes, 0);
+        });
+
+        // Entry cap: 12 concurrent small buffers only retain SCRATCH_POOL_PER_THREAD (8).
+        let guards: Vec<PooledModuleScratch> =
+            (0..12).map(|_| PooledModuleScratch::take()).collect();
+        drop(guards);
+        MODULE_SCRATCH_POOL.with(|p| {
+            assert_eq!(p.borrow().entries.len(), SCRATCH_POOL_PER_THREAD);
+            assert!(p.borrow().bytes <= MAX_POOL_BYTES_PER_THREAD);
+        });
+
+        // Byte cap: large buffers (~1 MiB retained each after reset) cap at <= 2 MiB.
+        MODULE_SCRATCH_POOL.with(|p| {
+            let mut p = p.borrow_mut();
+            p.entries.clear();
+            p.bytes = 0;
+        });
+        let mut big_guards: Vec<PooledModuleScratch> =
+            (0..6).map(|_| PooledModuleScratch::take()).collect();
+        for g in &mut big_guards {
+            g.resp.body.resize(MAX_RETAINED_CAPACITY, b'a');
+            g.req_body.resize(MAX_RETAINED_CAPACITY, b'b');
+            g.wire.resize(MAX_RETAINED_CAPACITY, b'c');
+            g.wire_headers.resize(MAX_RETAINED_CAPACITY, b'd');
+        }
+        drop(big_guards);
+        MODULE_SCRATCH_POOL.with(|p| {
+            let pool = p.borrow();
+            assert!(
+                pool.bytes <= MAX_POOL_BYTES_PER_THREAD,
+                "pooled bytes {} exceeded cap {}",
+                pool.bytes,
+                MAX_POOL_BYTES_PER_THREAD
+            );
+            assert!(
+                pool.entries.len() < 6,
+                "byte cap must prevent caching all 6 large entries"
+            );
+        });
+    }
+
+    #[test]
+    fn module_registry_registers_and_clones() {
+        struct Ping;
+        impl Module for Ping {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_body(b"pong");
+            }
+        }
+        let mut reg = ModuleRegistry::new();
+        reg.register("ping", Arc::new(Ping));
+        let cloned = reg.clone();
+        assert!(cloned.get("ping").is_some());
+        assert!(cloned.get("missing").is_none());
+    }
+
+    #[test]
+    fn invoke_module_catches_panics_including_panicking_payload_destructors() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("drop-also-panicked");
+            }
+        }
+        struct DoublePanicMod;
+        impl Module for DoublePanicMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_body(b"tainted");
+                std::panic::panic_any(PanicOnDrop);
+            }
+        }
+        let req = ModuleRequest {
+            method: b"GET",
+            path: b"/boom",
+            query: b"",
+            headers: ModuleHeaders::Empty,
+            body: b"",
+            scheme: "http",
+            port: 8080,
+            remote: "127.0.0.1".parse().unwrap(),
+        };
+        let mut resp = ModuleResponse::new();
+        assert_eq!(
+            invoke_module(
+                &DoublePanicMod,
+                &req,
+                &mut resp,
+                format_args!("unit test"),
+                None,
+            ),
+            Err(())
+        );
+        assert!(
+            caph_obs::trace::anomalies()
+                .iter()
+                .any(|a| a.signature == "module: handler panicked")
+        );
+    }
+}

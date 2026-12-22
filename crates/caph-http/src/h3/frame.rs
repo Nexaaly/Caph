@@ -106,6 +106,94 @@ pub fn write_headers(out: &mut Vec<u8>, field_section: &[u8]) {
     out.extend_from_slice(field_section);
 }
 
+/// Appends ONLY an HTTP/3 `HEADERS` frame carrying a stateless QPACK response
+/// (`:status`, optional `content-type`, `content-length`, `extra` headers with
+/// connection-specific fields stripped, and the thread-local 1-second cached
+/// `date`) directly into `out`.
+///
+/// Follows RFC 9110 section 8.6 (omitting `content-length` on `1xx`, `204`, and
+/// `304`) and section 15.3.6 (emitting `content-length: 0` on `205 Reset Content`).
+///
+/// Allocates nothing when `out` has sufficient capacity. Returns the RFC 9114
+/// section 4.2.2 decoded field-section size so callers can enforce
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` before encoding or copying any `DATA` body.
+pub fn write_stateless_headers<'f>(
+    out: &mut Vec<u8>,
+    status: u16,
+    content_type: Option<&[u8]>,
+    body_len: usize,
+    extra: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+) -> usize {
+    // 2 bytes covers the common < 64-byte stateless QPACK response block with
+    // zero shift; larger blocks shift once in place with zero allocation.
+    const PLACEHOLDER: usize = 2;
+    let base = out.len();
+    out.extend_from_slice(&[0; PLACEHOLDER]);
+    let payload_start = base + PLACEHOLDER;
+    // RFC 9110 section 8.6: 1xx, 204, and 304 omit Content-Length and body.
+    // RFC 9110 section 15.3.6: 205 suppresses any body and reports length 0.
+    let no_content = status < 200 || matches!(status, 204 | 304);
+    let effective_len = if no_content || status == 205 {
+        0
+    } else {
+        body_len
+    };
+    let content_length = (!no_content).then_some(effective_len);
+    let decoded_size = crate::qpack::encode_stateless_response_section(
+        status,
+        content_type,
+        content_length,
+        extra,
+        out,
+    );
+    let section_len = out.len() - payload_start;
+    let (hdr_buf, hdr_len) = encode_headers_frame_prefix(section_len);
+    let hdr = &hdr_buf[..hdr_len];
+    if hdr_len == PLACEHOLDER {
+        out[base..base + PLACEHOLDER].copy_from_slice(hdr);
+    } else {
+        let extra_bytes = hdr_len - PLACEHOLDER;
+        let end = out.len();
+        out.resize(end + extra_bytes, 0);
+        out.copy_within(payload_start..end, base + hdr_len);
+        out[base..base + hdr_len].copy_from_slice(hdr);
+    }
+    decoded_size
+}
+
+/// Appends a complete HTTP/3 `HEADERS` frame carrying a stateless QPACK
+/// response (`:status`, optional `content-type`, `content-length`, `extra`
+/// headers with connection-specific fields stripped, and the thread-local
+/// 1-second cached `date`) directly into `out`, followed by a `DATA` frame
+/// carrying `body` when `!head_only && !body.is_empty()` and `status` permits
+/// a message body (not `1xx`, `204`, `205`, or `304`).
+///
+/// Follows RFC 9110 section 8.6 (omitting `content-length` on `1xx`, `204`, and
+/// `304`) and section 15.3.6 (emitting `content-length: 0` with no body on
+/// `205 Reset Content`).
+///
+/// Allocates nothing when `out` has sufficient capacity. Returns the RFC 9114
+/// section 4.2.2 decoded field-section size of the written `HEADERS` frame so
+/// callers can enforce `SETTINGS_MAX_FIELD_SECTION_SIZE` (truncating `out`
+/// back to its starting length on overflow).
+pub fn write_stateless_response<'f>(
+    out: &mut Vec<u8>,
+    status: u16,
+    content_type: Option<&[u8]>,
+    body: &[u8],
+    head_only: bool,
+    extra: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+) -> usize {
+    let decoded_size = write_stateless_headers(out, status, content_type, body.len(), extra);
+    let suppress_body = status < 200 || matches!(status, 204 | 205 | 304);
+    if !head_only && !suppress_body && !body.is_empty() {
+        let (data_buf, data_len) = encode_data_frame_prefix(body.len());
+        out.extend_from_slice(&data_buf[..data_len]);
+        out.extend_from_slice(body);
+    }
+    decoded_size
+}
+
 pub fn write_settings(out: &mut Vec<u8>, settings: &[(u64, u64)]) {
     let mut payload = Vec::new();
     for &(id, value) in settings {
@@ -366,5 +454,220 @@ mod tests {
             ]
         );
         assert!(reader.at_boundary());
+    }
+
+    #[test]
+    fn write_stateless_response_round_trips_get_head_204_and_large_headers_without_alloc() {
+        use crate::{hpack::FieldList, qpack};
+
+        let mut out = Vec::with_capacity(512);
+        let cap = out.capacity();
+        let body = br#"{"sum":55}"#;
+        let size = write_stateless_response(
+            &mut out,
+            200,
+            Some(b"application/json"),
+            body,
+            false,
+            [(&b"x-handler"[..], &b"add"[..]), (b"connection", b"close")],
+        );
+        assert_eq!(out.capacity(), cap);
+
+        let mut reader = FrameReader::default();
+        reader.push(&out);
+        let got = items(&mut reader);
+        assert!(reader.at_boundary());
+        assert_eq!(got.len(), 2);
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &got[0]
+        else {
+            panic!("expected HEADERS frame");
+        };
+        let mut list = FieldList::default();
+        qpack::decode(payload, size, &mut list).expect("exact decoded size matches");
+        assert_eq!(
+            qpack::decode(payload, size - 1, &mut FieldList::default()),
+            Err(qpack::QpackError::TooLarge)
+        );
+        let fields: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(
+            fields[..4],
+            [
+                (&b":status"[..], &b"200"[..]),
+                (b"content-type", b"application/json"),
+                (b"content-length", b"10"),
+                (b"x-handler", b"add"),
+            ]
+        );
+        assert_eq!(fields[4].0, b"date");
+        assert_eq!(got[1], Item::Data(body.to_vec()));
+
+        // HEAD keeps Content-Length=10 and suppresses the DATA frame.
+        out.clear();
+        write_stateless_response(
+            &mut out,
+            200,
+            Some(b"application/json"),
+            body,
+            true,
+            std::iter::empty(),
+        );
+        assert_eq!(out.capacity(), cap);
+        let mut head_reader = FrameReader::default();
+        head_reader.push(&out);
+        let head_items = items(&mut head_reader);
+        assert_eq!(head_items.len(), 1, "HEAD must emit zero DATA frames");
+        assert!(head_reader.at_boundary());
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &head_items[0]
+        else {
+            panic!("expected HEADERS frame");
+        };
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        let head_fields: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(head_fields[2], (&b"content-length"[..], &b"10"[..]));
+
+        // Large header section (>= 64 bytes -> 3-byte frame prefix shift in place).
+        out.clear();
+        let big_val = vec![b'z'; 100];
+        write_stateless_response(
+            &mut out,
+            200,
+            Some(b"text/plain"),
+            b"ok",
+            false,
+            [(&b"x-big-header"[..], big_val.as_slice())],
+        );
+        assert_eq!(out.capacity(), cap);
+        let mut big_reader = FrameReader::default();
+        big_reader.push(&out);
+        let big_items = items(&mut big_reader);
+        assert_eq!(big_items.len(), 2);
+        assert!(big_reader.at_boundary());
+        assert_eq!(big_items[1], Item::Data(b"ok".to_vec()));
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &big_items[0]
+        else {
+            panic!("expected HEADERS");
+        };
+        assert!(payload.len() >= 64);
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"x-big-header" && v == big_val.as_slice())
+        );
+
+        // 204 suppresses both Content-Length and DATA even if non-empty body slice is passed.
+        out.clear();
+        write_stateless_response(&mut out, 204, None, b"ignored", false, std::iter::empty());
+        let mut r204 = FrameReader::default();
+        r204.push(&out);
+        let i204 = items(&mut r204);
+        assert_eq!(i204.len(), 1);
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &i204[0]
+        else {
+            panic!("expected HEADERS");
+        };
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        assert!(!list.iter().any(|(n, _)| n == b"content-length"));
+
+        // 304 suppresses both Content-Length and DATA (RFC 9110 section 8.6).
+        out.clear();
+        write_stateless_response(&mut out, 304, None, b"ignored", false, std::iter::empty());
+        let mut r304 = FrameReader::default();
+        r304.push(&out);
+        let i304 = items(&mut r304);
+        assert_eq!(i304.len(), 1, "304 must emit zero DATA frames");
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &i304[0]
+        else {
+            panic!("expected HEADERS");
+        };
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        assert!(!list.iter().any(|(n, _)| n == b"content-length"));
+
+        // 205 emits Content-Length: 0 and suppresses DATA even if body is passed (RFC 9110 section 15.3.6).
+        out.clear();
+        write_stateless_response(
+            &mut out,
+            205,
+            None,
+            b"must-be-suppressed",
+            false,
+            std::iter::empty(),
+        );
+        let mut r205 = FrameReader::default();
+        r205.push(&out);
+        let i205 = items(&mut r205);
+        assert_eq!(i205.len(), 1, "205 must emit zero DATA frames");
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &i205[0]
+        else {
+            panic!("expected HEADERS");
+        };
+        qpack::decode(payload, 64 * 1024, &mut list).unwrap();
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"content-length" && v == b"0"),
+            "205 must report content-length: 0"
+        );
+    }
+
+    #[test]
+    fn write_stateless_headers_emits_only_headers_frame_matching_response_prefix() {
+        use crate::{hpack::FieldList, qpack};
+
+        let mut hdr_only = Vec::with_capacity(256);
+        let cap = hdr_only.capacity();
+        let body = vec![b'x'; 512 * 1024];
+        let size = write_stateless_headers(
+            &mut hdr_only,
+            200,
+            Some(b"application/octet-stream"),
+            body.len(),
+            [(&b"x-test"[..], &b"headers-first"[..])],
+        );
+        assert_eq!(hdr_only.capacity(), cap, "headers-only must not allocate");
+        assert!(
+            hdr_only.len() < 256,
+            "headers-only must never copy the body"
+        );
+
+        let mut reader = FrameReader::default();
+        reader.push(&hdr_only);
+        let got = items(&mut reader);
+        assert!(reader.at_boundary());
+        assert_eq!(got.len(), 1);
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = &got[0]
+        else {
+            panic!("expected single HEADERS frame");
+        };
+        let mut list = FieldList::default();
+        qpack::decode(payload, size, &mut list).expect("exact decoded size matches");
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"content-length" && v == b"524288")
+        );
+        assert!(
+            list.iter()
+                .any(|(n, v)| n == b"x-test" && v == b"headers-first")
+        );
     }
 }

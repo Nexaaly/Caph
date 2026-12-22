@@ -411,8 +411,13 @@ impl Coding {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SiteTls {
-    /// `tls cert.pem key.pem`: a certificate managed outside Caph.
-    Files { cert: PathBuf, key: PathBuf },
+    /// `tls cert.pem key.pem [fallback]`: a certificate managed outside Caph.
+    Files {
+        cert: PathBuf,
+        key: PathBuf,
+        /// When true, also serve this certificate to TLS clients that omit SNI.
+        fallback: bool,
+    },
     /// No `tls` line: Caph obtains and renews certificates over ACME.
     Managed,
 }
@@ -441,6 +446,8 @@ pub enum Handler {
         status: u16,
     },
     Files(FilesSpec),
+    /// `module [paths...] <name>`: delegates matching requests to a named module handler.
+    Module(String),
 }
 
 /// `files [paths...] <root> [{ try ...  index ... }]`

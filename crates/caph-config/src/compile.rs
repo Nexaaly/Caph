@@ -2,6 +2,8 @@
 //! tables. Global options are compiled in `global.rs`, site directives in
 //! `directives.rs`.
 
+use std::collections::HashMap;
+
 use crate::{
     ConfigError, Pos, directives,
     global::compile_global,
@@ -20,6 +22,8 @@ pub fn compile(document: Document) -> Result<Config, ConfigError> {
     // The first automatic name, to point at when validation cannot work.
     let mut managed: Option<(String, Pos)> = None;
     let mut listeners: Vec<Listener> = Vec::new();
+    // Tracks the first site declaring `tls ... fallback` on each TLS port.
+    let mut fallback_by_port: HashMap<u16, (usize, String)> = HashMap::new();
     let mut warnings = Vec::new();
     for block in &document.sites {
         let index = sites.len();
@@ -100,6 +104,24 @@ pub fn compile(document: Document) -> Result<Config, ConfigError> {
                     &token.pos,
                     format!("port {} is used both with and without TLS", address.port),
                 ));
+            }
+            if address.tls && matches!(site.tls, Some(SiteTls::Files { fallback: true, .. })) {
+                match fallback_by_port.get(&address.port) {
+                    Some((existing_idx, existing_name)) if *existing_idx != index => {
+                        return Err(ConfigError::at(
+                            &token.pos,
+                            format!(
+                                "port {} already has a fallback TLS certificate (from site `{existing_name}`)",
+                                address.port
+                            ),
+                        )
+                        .with_hint("mark at most one site per TLS port with `tls ... fallback`"));
+                    }
+                    None => {
+                        fallback_by_port.insert(address.port, (index, site.name.clone()));
+                    }
+                    Some(_) => {}
+                }
             }
             let taken = match address.host {
                 HostPattern::Any => listener.hosts.any.replace(index).is_some(),

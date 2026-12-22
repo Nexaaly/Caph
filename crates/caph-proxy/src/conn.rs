@@ -2508,4 +2508,97 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn send_static_head_and_body_64k_single_write_and_300k_32k_watched_chunks() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. 64 KiB body goes out in ONE single vectored write (head + full 64 KiB).
+            let body_64k = vec![b'A'; 64 * 1024];
+            let head_64k = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n";
+            let mut c64 = Client::new(ScriptedVectoredStream::<false>::new([]), test_info());
+            let sent = c64
+                .send_static_head_and_body(
+                    &[head_64k],
+                    &body_64k,
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    crate::files::h1_static_chunk_size(body_64k.len()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, body_64k.len() as u64);
+            assert_eq!(c64.stream.vectored_calls, 1);
+            assert_eq!(c64.stream.written.len(), head_64k.len() + body_64k.len());
+
+            // 2. 300 KiB body (vendor.js): head + first 32 KiB go out together vectored,
+            // then subsequent 32 KiB chunks go through watched writes; stalling on
+            // chunk 2 triggers RateWatch and sets `aborted_slow`.
+            let body_300k = vec![b'V'; 300 * 1024];
+            let head_300k = b"HTTP/1.1 200 OK\r\nContent-Length: 307200\r\n\r\n";
+            let mut c300 = Client::new(
+                ScriptedVectoredStream::<false>::new([
+                    VectoredStep::Take(usize::MAX),
+                    VectoredStep::StallForever,
+                ]),
+                test_info(),
+            );
+            c300.configure_write_watch(&ServerTimeouts {
+                read_header: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                body_idle: Duration::from_millis(200),
+                grace: Duration::from_secs(1),
+                min_body_rate: Some(4096),
+            });
+            let started = Instant::now();
+            let err = c300
+                .send_static_head_and_body(
+                    &[head_300k],
+                    &body_300k,
+                    false,
+                    true,
+                    Duration::from_millis(200),
+                    crate::files::h1_static_chunk_size(body_300k.len()),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(crate::slow::is_slow_write_error(&err));
+            assert!(c300.was_aborted_slow());
+            assert!(c300.is_closed());
+            assert!(c300.stream.saw_multi_slice);
+            assert_eq!(c300.stream.max_slices_seen, 2);
+            assert_eq!(
+                c300.stream.written.len(),
+                head_300k.len() + crate::files::H1_LARGE_CHUNK,
+                "only head + first 32 KiB chunk should have been written before chunk 2 stalled"
+            );
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            // 3. Fast 300 KiB write completes in 10 watched writes (head+32 KiB + 8*32 KiB + 12 KiB).
+            let mut c300_fast = Client::new(ScriptedVectoredStream::<false>::new([]), test_info());
+            let sent = c300_fast
+                .send_static_head_and_body(
+                    &[head_300k],
+                    &body_300k,
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    crate::files::h1_static_chunk_size(body_300k.len()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent, body_300k.len() as u64);
+            assert_eq!(c300_fast.stream.vectored_calls, 10);
+            assert!(c300_fast.stream.saw_multi_slice);
+            assert_eq!(
+                c300_fast.stream.written.len(),
+                head_300k.len() + body_300k.len()
+            );
+        });
+    }
 }

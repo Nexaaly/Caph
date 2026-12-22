@@ -19,6 +19,12 @@ const MAX_CHUNK_EXT: usize = 256;
 /// amplification while allowing streaming chunk signatures indefinitely.
 const MAX_CHUNK_EXT_CREDIT: usize = 1024;
 const EXT_CREDIT_DIVISOR: usize = 16;
+/// Initial and maximum budget for consecutive tiny chunks (`< TINY_CHUNK_MIN_BYTES`).
+/// Each tiny chunk spends 1 unit; every chunk of at least `TINY_CHUNK_MIN_BYTES`
+/// refills `value / TINY_CHUNK_MIN_BYTES` units up to this cap, stopping
+/// tiny chunk CPU floods while letting normal and interactive streams run indefinitely.
+const MAX_TINY_CHUNK_CREDIT: u32 = 1024;
+const TINY_CHUNK_MIN_BYTES: u64 = 64;
 /// Largest trailer section accepted (including line endings).
 const MAX_TRAILERS: usize = 16 * 1024;
 /// Maximum number of trailer fields accepted per chunked message.
@@ -124,6 +130,8 @@ pub struct Decoder {
     /// Decoded payload bytes modulo [`EXT_CREDIT_DIVISOR`] toward the next
     /// chunk-extension credit unit.
     ext_payload_rem: u8,
+    /// Remaining budget for consecutive tiny chunks (`< TINY_CHUNK_MIN_BYTES`).
+    tiny_chunk_credit: u32,
 }
 
 impl Decoder {
@@ -146,6 +154,7 @@ impl Decoder {
             trailer_fields: 0,
             ext_credit: MAX_CHUNK_EXT_CREDIT,
             ext_payload_rem: 0,
+            tiny_chunk_credit: MAX_TINY_CHUNK_CREDIT,
         }
     }
 
@@ -236,6 +245,20 @@ impl Decoder {
                     self.state = if value == 0 {
                         State::TrailerStart
                     } else {
+                        if value < TINY_CHUNK_MIN_BYTES {
+                            let Some(left) = self.tiny_chunk_credit.checked_sub(1) else {
+                                return Err(BodyError::Malformed("excessive tiny chunks"));
+                            };
+                            self.tiny_chunk_credit = left;
+                        } else {
+                            let refill = (value / TINY_CHUNK_MIN_BYTES)
+                                .min(u64::from(MAX_TINY_CHUNK_CREDIT))
+                                as u32;
+                            self.tiny_chunk_credit = self
+                                .tiny_chunk_credit
+                                .saturating_add(refill)
+                                .min(MAX_TINY_CHUNK_CREDIT);
+                        }
                         State::Data(value)
                     };
                 }
@@ -581,6 +604,44 @@ mod tests {
         stream.extend_from_slice(b"0\r\n\r\n");
         let (out, _, _) = decode_all(Framing::Chunked, &stream, 256).unwrap();
         assert_eq!(out.len(), 24 * 4096);
+    }
+
+    #[test]
+    fn caps_tiny_chunk_flood_without_blocking_normal_chunked_streams() {
+        // Exact budget of 1-byte chunks succeeds.
+        let mut allowed = Vec::new();
+        for _ in 0..MAX_TINY_CHUNK_CREDIT {
+            allowed.extend_from_slice(b"1\r\nA\r\n");
+        }
+        allowed.extend_from_slice(b"0\r\n\r\n");
+        let (out, _, _) = decode_all(Framing::Chunked, &allowed, 128).unwrap();
+        assert_eq!(out.len(), MAX_TINY_CHUNK_CREDIT as usize);
+
+        // One more 1-byte chunk exceeds the budget and fails closed immediately.
+        let mut flood = Vec::new();
+        for _ in 0..=MAX_TINY_CHUNK_CREDIT {
+            flood.extend_from_slice(b"1\r\nA\r\n");
+        }
+        flood.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(
+            decode_all(Framing::Chunked, &flood, 128).unwrap_err(),
+            BodyError::Malformed("excessive tiny chunks")
+        );
+
+        // Normal >= 64-byte chunks refill credit and stream well past the cap.
+        let payload = [b'x'; TINY_CHUNK_MIN_BYTES as usize];
+        let mut normal = Vec::new();
+        for _ in 0..(MAX_TINY_CHUNK_CREDIT + 512) {
+            normal.extend_from_slice(format!("{:x}\r\n", payload.len()).as_bytes());
+            normal.extend_from_slice(&payload);
+            normal.extend_from_slice(b"\r\n");
+        }
+        normal.extend_from_slice(b"0\r\n\r\n");
+        let (out, _, _) = decode_all(Framing::Chunked, &normal, 256).unwrap();
+        assert_eq!(
+            out.len(),
+            (MAX_TINY_CHUNK_CREDIT as usize + 512) * payload.len()
+        );
     }
 
     #[test]

@@ -482,5 +482,89 @@ pub(crate) fn write_static_response_fields(
     );
 }
 
+/// True when `site_rules` contains a `Set` or `Remove` rule for `name`.
+#[inline]
+pub(crate) fn site_overrides(site_rules: &[HeaderOp], name: &[u8]) -> bool {
+    site_rules.iter().any(|op| {
+        matches!(op.action, HeaderAction::Set | HeaderAction::Remove)
+            && name.eq_ignore_ascii_case(op.name.as_bytes())
+    })
+}
+
+/// Marks any `?Name` (`Default`) rules in `site_rules` matching `name` as
+/// already present in the response so [`iter_static_site_rules`] skips them.
+#[inline]
+pub(crate) fn mark_default_present(site_rules: &[HeaderOp], name: &[u8], present: &mut u64) {
+    for (i, op) in site_rules.iter().enumerate().take(64) {
+        if op.action == HeaderAction::Default && name.eq_ignore_ascii_case(op.name.as_bytes()) {
+            *present |= 1 << i;
+        }
+    }
+}
+
+/// Iterates the effective literal `(name, value)` fields added by static
+/// `site_rules` (`is_static_response_rules(site_rules)`) given the `?Name`
+/// `present` bitmask, with zero heap allocation.
+pub(crate) fn iter_static_site_rules(
+    site_rules: &[HeaderOp],
+    present: u64,
+) -> impl Iterator<Item = (&[u8], &[u8])> {
+    site_rules.iter().enumerate().filter_map(move |(i, op)| {
+        let same = |other: &HeaderOp| other.name.eq_ignore_ascii_case(&op.name);
+        let skip = match op.action {
+            HeaderAction::Remove => true,
+            HeaderAction::Set => site_rules[i + 1..]
+                .iter()
+                .filter(|o| same(o))
+                .any(|later| matches!(later.action, HeaderAction::Set | HeaderAction::Remove)),
+            HeaderAction::Add => false,
+            HeaderAction::Default => {
+                i >= 64
+                    || (present & (1 << i)) != 0
+                    || site_rules
+                        .iter()
+                        .filter(|o| same(o))
+                        .any(|other| other.action != HeaderAction::Default)
+                    || site_rules[i + 1..].iter().any(same)
+            }
+        };
+        if skip {
+            return None;
+        }
+        op.value
+            .as_literal()
+            .map(|literal| (op.name.as_bytes(), literal.as_bytes()))
+    })
+}
+
+/// Applies static-only `site_rules` (`is_static_response_rules(site_rules)`)
+/// over `base_fields` with zero heap allocations, treating `Date` as already
+/// present so `?Date` rules never duplicate the cached date line.
+pub(crate) fn apply_static_response_rules<'a>(
+    base_fields: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    site_rules: &'a [HeaderOp],
+    mut emit: impl FnMut(&[u8], &[u8]),
+) {
+    debug_assert!(is_static_response_rules(site_rules));
+    if site_rules.is_empty() {
+        for (name, value) in base_fields {
+            emit(name, value);
+        }
+        return;
+    }
+    let mut present: u64 = 0;
+    mark_default_present(site_rules, b"date", &mut present);
+    for (name, value) in base_fields {
+        if site_overrides(site_rules, name) {
+            continue;
+        }
+        mark_default_present(site_rules, name, &mut present);
+        emit(name, value);
+    }
+    for (name, value) in iter_static_site_rules(site_rules, present) {
+        emit(name, value);
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -27,7 +27,7 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
 
 ## CLI and shell setup
 
-`caph/src/main.rs` owns process/runtime setup and serving commands;
+`caph/src/lib.rs` owns process/runtime setup and serving commands (invoked by the thin `caph/src/main.rs` binary entrypoint);
 `commands.rs` owns one-shot config checks, admin requests and completion
 commands. `completion/` embeds the Bash script in the binary and installs
 it in the invoking user's data directory. It adds one managed loader block
@@ -160,12 +160,15 @@ at one shard.
    it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding re-encodes it keeping every octet the
    client encoded, except unreserved ones (RFC 3986 sections 2.2 and 6.2.2.2), so `%3B` is never turned
    into a parameter separator.
-4. The router picks the site by Host (exact, then wildcard). On TLS, a Host whose certificate differs from
-   the one the SNI negotiated gets 421. Per visitor `rateLimit` (`ratelimit.rs`) runs right after
+4. The router picks the site by Host (exact, then wildcard). On TLS, a Host not covered by the certificate
+   negotiated during the handshake gets 421 (for both SNI and no SNI fallback connections, comparing the
+   connect time leaf DER directly or checking the live SNI/fallback leaf DER together with X.509 SAN coverage
+   on the connect time leaf across live rotations).
+   Per visitor `rateLimit` (`ratelimit.rs`) runs right after
    `prepare_request` across HTTP/1.1, HTTP/2, and HTTP/3 (and runs again after any `rewrite` that moves
    the request onto a different rule). The router then walks the site's routes **in file order**; the first
    matching route's handler runs. Handlers: `proxy`, `files` (`caph-proxy/src/files/`, deciding with
-   `caph-files`), `respond`, `rewrite`, `redirect`, `header`. `encode` is a site setting applied as each of
+   `caph-files`), `module` (`caph-proxy/src/module.rs`), `respond`, `rewrite`, `redirect`, `header`. `encode` is a site setting applied as each of
    those writes its response (`caph-proxy/src/encode.rs`, compressing with `caph-codec`). The walk lives in
    `serve_request` in `server.rs`.
 5. `proxy`: `caph-proxy/src/acquire.rs` chooses an upstream with the configured balancer (`balance.rs`,
@@ -352,12 +355,32 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   activation and their QUIC connections end when the old process exits. Clients must reconnect or use TCP.
   A timeout or child exit before the ready byte keeps the old process in charge (`caph/src/handover.rs`,
   `caph-proxy/src/listeners.rs`).
-- **Certificates load before a config is accepted.** `Shared::reload` reads every `tls` file first and
-  swaps the `CertStore` only if all of them load and match their keys; the one `rustls::ServerConfig`
-  lives for the whole process, so session tickets survive reloads.
+- **Certificates load before a config is accepted and stay strictly scoped per port.** `Shared::reload` reads
+  every `tls` file first and swaps certificates only if all of them load and match their keys. Each TLS
+  listener port owns an isolated `PortTls` entry (`runtime.rs`) with its own `CertStore`, TCP and QUIC
+  `rustls::ServerConfig`, and persistent per port `Ticketer`, so file certs, `fallback` defaults, and TLS
+  session tickets never leak across ports while session resumption survives reloads on the same port.
+  Supervised `watch_tls_files` polls on disk file stamps every second, checks post read stamp stability before
+  publishing, applies exponential backoff with keyed operator alerts on persistent failures, and propagates
+  blocking panics to the supervisor. `watchdog.rs` and `status.rs` scan every per port store so distinct certs
+  for the same hostname never miss expiry alerts.
 - **TLS EOF without close_notify is an error** (`UnexpectedEof`), never a clean end of a body.
-- **Certificates have two sources.** `CertStore` layers `tls` files (replaced per reload) over managed ACME
-  certificates (replaced by `caph-acme/src/manager.rs` when one is issued); neither swap clobbers the other.
+- **Certificates have two sources.** Each `CertStore` layers `tls` files (replaced per reload or file rotation)
+  over managed ACME certificates (propagated from `caph-acme/src/manager.rs` strictly to ports naming those
+  managed hosts); neither swap clobbers the other.
+- **In process modules (`module`) run safely on bounded scratch and at most once.** Custom binaries register
+  handlers via `ModuleRegistry` and `caph::main_with_modules` (`caph-proxy/src/module.rs`, `caph/src/lib.rs`),
+  validated during `caph check`, startup, and reload (`runtime::validate_modules`). HTTP/1.1 always passes
+  `ModuleHeaders::Head` inline regardless of `Module::needs_headers`, while `needs_headers` defaults to `true`
+  and gates the HTTP/2 and HTTP/3 inline fast paths (handlers returning `false` run inline with
+  `ModuleHeaders::Empty`, and handlers returning `true` fall through to `serve_request` with
+  `ModuleHeaders::Head`), all sharing a byte capped thread local scratch pool (`MODULE_SCRATCH_POOL`). Every
+  `Module::handle` call (HTTP/1.1 fast path, slow path, HTTP/2 inline, and HTTP/3 inline) runs through
+  `module::invoke_module` inside `catch_unwind` (discarding tainted scratch, recording a `Blame::Ours` anomaly,
+  safely dropping any caught panic payload inside a nested `catch_unwind`, and answering `500` with site
+  headers without tearing down the connection or QUIC reactor), executes at most once (queueing already
+  produced responses under flow control or large payloads with zero body copy on HTTP/3 instead of re
+  dispatching), sanitizes status and headers, and suppresses bodies on `204`, `304`, and `205`.
 - **An issued certificate is checked before it is stored or served**: it parses, names every requested
   identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are re-checked on
   load, and live under a per-CA directory so a staging certificate is never served in production.
@@ -493,7 +516,7 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   on x86-64 (16 bytes on aarch64); `caph-sys` follows the kernel ABI per architecture.
 - Upstream host names are resolved by a background task; the request path never calls the resolver.
 - Long-lived tasks (accept loops, QUIC endpoints, the ACME manager, the `acme_dns` listener and readiness
-  probe, upstream refresh, allocator reclaim, the admin socket, the watchdog) run under `supervise`: a panic restarts them with backoff on the same bound socket or
+  probe, `watch_tls_files`, upstream refresh, allocator reclaim, the admin socket, the watchdog) run under `supervise`: a panic restarts them with backoff on the same bound socket or
   shared state, each beats a heartbeat, and the watchdog marks silent ones stuck and stops feeding
   systemd's watchdog. Per-connection tasks are plain spawns: one bad request only loses itself.
 - One ACME task (`Manager::run`) issues and renews certificates one unit at a time, and between

@@ -1181,6 +1181,46 @@ pub fn encode_response_lower<'f>(
     });
 }
 
+/// Computes the RFC 9114 section 4.2.2 uncompressed field-section size of a
+/// response encoded by [`encode_response_lower`] so callers can enforce the
+/// peer's `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+pub fn response_field_section_size<'f>(
+    status: u16,
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+) -> usize {
+    let mut status_buf = [0u8; 5];
+    let status_bytes = format_status(status, &mut status_buf);
+    let mut size = b":status".len() + status_bytes.len() + 32;
+    for (name, value) in fields {
+        if connection_specific_lower(name) {
+            continue;
+        }
+        size = size
+            .saturating_add(name.len())
+            .saturating_add(crate::h1::head::trim_ows(value).len())
+            .saturating_add(32);
+    }
+    size
+}
+
+/// Computes the RFC 9114 section 4.2.2 uncompressed field-section size of
+/// trailers encoded by [`encode_trailers_lower`].
+pub fn trailers_field_section_size<'f>(
+    fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+) -> usize {
+    let mut size = 0usize;
+    for (name, value) in fields {
+        if connection_specific_lower(name) {
+            continue;
+        }
+        size = size
+            .saturating_add(name.len())
+            .saturating_add(crate::h1::head::trim_ows(value).len())
+            .saturating_add(32);
+    }
+    size
+}
+
 /// A trailing HEADERS frame (no pseudo-header fields).
 pub fn encode_trailers<'f>(
     fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,

@@ -249,6 +249,21 @@ fn canonical_origin(raw: &[u8]) -> Option<(&str, usize)> {
     Some((text, path_len))
 }
 
+/// Lookup table for RFC 3986 section 3.4 `query` bytes excluding
+/// percent-encoding (`%`). Every `true` entry is 7-bit visible ASCII (`unreserved
+/// / sub-delims / ":" / "@" / "/" / "?"`) that passes through `parse_target_ref`
+/// unchanged as part of a canonical origin-form query.
+const CANONICAL_QUERY_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        table[b] = CANONICAL_PCHAR[b] || matches!(c, b';' | b'/' | b'?');
+        b += 1;
+    }
+    table
+};
+
 /// Returns `true` when `raw` is already a canonical queryless ASCII
 /// origin-form path (starts with `/`, no `?`, `#`, `%`, `;`, `\`, `//`, `/.`,
 /// spaces, controls, or non-ASCII bytes) without ever allocating or falling
@@ -256,6 +271,58 @@ fn canonical_origin(raw: &[u8]) -> Option<(&str, usize)> {
 #[inline]
 pub fn is_canonical_origin_no_query(raw: &[u8]) -> bool {
     matches!(canonical_origin(raw), Some((text, path_len)) if path_len == text.len())
+}
+
+/// Splits an already-canonical ASCII origin-form request target (`path` or
+/// `path?query`) into `(path, query)` with zero heap allocation.
+///
+/// - If `raw` contains `?`, `path = &raw[..q]` and `query = &raw[q + 1..]`;
+///   otherwise `path = raw` and `query = b""`.
+/// - `path` must satisfy [`is_canonical_origin_no_query`] (starts with `/`, no
+///   `//`, `/.`, `%`, `;`, `\`, `#`, spaces, controls, or non-ASCII bytes).
+/// - `query` must consist solely of RFC 3986 section 3.4 query characters
+///   without percent-encoding (`A-Za-z0-9-._~!$&'()*+,;=:@/?`), so any
+///   percent-encoded or non-standard query falls safely back to
+///   [`parse_target_ref`].
+///
+/// Every target accepted here is a strict subset of what [`parse_target_ref`]
+/// accepts unchanged as [`ParsedTarget::Canonical`].
+#[inline]
+pub fn split_canonical_origin(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    if raw.first() != Some(&b'/') {
+        return None;
+    }
+    let mut prev_slash = true;
+    let mut path_len = raw.len();
+    for (i, &b) in raw.iter().enumerate().skip(1) {
+        if b == b'?' {
+            path_len = i;
+            break;
+        }
+        if b == b'/' {
+            if prev_slash {
+                return None;
+            }
+            prev_slash = true;
+        } else if b == b'.' && prev_slash {
+            return None;
+        } else if CANONICAL_PCHAR[usize::from(b)] {
+            prev_slash = false;
+        } else {
+            return None;
+        }
+    }
+    let path = &raw[..path_len];
+    let query = if path_len < raw.len() {
+        let q = &raw[path_len + 1..];
+        if !q.iter().all(|&b| CANONICAL_QUERY_BYTE[usize::from(b)]) {
+            return None;
+        }
+        q
+    } else {
+        b""
+    };
+    Some((path, query))
 }
 
 /// Parses a request target, borrowing directly from `raw` with zero heap
@@ -837,6 +904,159 @@ mod tests {
             assert_eq!(fwd.as_ptr(), raw.as_ptr());
             if let Some(q) = parsed.query() {
                 assert!(range.contains(&(q.as_ptr() as usize)));
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_query_table_matches_rfc_3986_query_without_percent() {
+        for b in 0u8..=255 {
+            let expected = is_pchar(b) || matches!(b, b'/' | b'?');
+            assert_eq!(
+                CANONICAL_QUERY_BYTE[usize::from(b)],
+                expected,
+                "mismatch for byte 0x{b:02x}"
+            );
+            if expected {
+                assert!((0x21..=0x7e).contains(&b));
+                assert!(!matches!(b, b'%' | b'#' | b'\\' | b' '));
+            }
+        }
+    }
+
+    #[test]
+    fn split_canonical_origin_valid_and_security_edge_cases() {
+        let valid: &[(&[u8], &[u8], &[u8])] = &[
+            (b"/", b"/", b""),
+            (b"/?", b"/", b""),
+            (b"/add?a=13&b=42", b"/add", b"a=13&b=42"),
+            (b"/json?m=3", b"/json", b"m=3"),
+            (b"/a/b?", b"/a/b", b""),
+            (
+                b"/a/b?k=v;x=1&y=a/b?c:@-._~!$'()*+,=",
+                b"/a/b",
+                b"k=v;x=1&y=a/b?c:@-._~!$'()*+,=",
+            ),
+            (b"/v1.2/file.tar.gz", b"/v1.2/file.tar.gz", b""),
+            (b"/a/b..", b"/a/b..", b""),
+        ];
+        for &(raw, expect_path, expect_query) in valid {
+            let (path, query) = split_canonical_origin(raw)
+                .unwrap_or_else(|| panic!("expected Some for {:?}", String::from_utf8_lossy(raw)));
+            assert_eq!(path, expect_path);
+            assert_eq!(query, expect_query);
+            assert!(is_canonical_origin_no_query(path));
+
+            // Strict subset invariant: parse_target_ref accepts unchanged as Canonical.
+            let parsed = parse_target_ref(raw).expect("parse_target_ref must accept");
+            assert!(parsed.is_canonical());
+            assert_eq!(parsed.form(), TargetForm::Origin);
+            assert_eq!(parsed.path(), path);
+            assert_eq!(parsed.route_path(), path);
+            assert_eq!(parsed.encoded_path().as_bytes(), path);
+            assert_eq!(parsed.query().unwrap_or("").as_bytes(), query);
+
+            // Zero-copy pointer check: path (and non-empty query) borrow directly from `raw`.
+            let start = raw.as_ptr() as usize;
+            let end = start + raw.len();
+            assert_eq!(path.as_ptr() as usize, start);
+            if !query.is_empty() {
+                assert!((start..end).contains(&(query.as_ptr() as usize)));
+            }
+        }
+
+        let rejected: &[&[u8]] = &[
+            b"",
+            b"?",
+            b"?a=1",
+            b"*",
+            b"relative/path",
+            b"http://example.com/a",
+            // Path traversal / dot segments / empty segments / params / pct-encoding
+            b"/.",
+            b"/..",
+            b"/a/.",
+            b"/a/..",
+            b"/a/.hidden",
+            b"/a/../b?x=1",
+            b"/a//b",
+            b"//",
+            b"/a//b?x=1",
+            b"/a;p=1",
+            b"/a;p=1?x=1",
+            b"/%2e",
+            b"/%2f",
+            b"/a%20b?x=1",
+            b"/a\\b",
+            b"/a#frag",
+            b"/a b",
+            b"/a\x00b",
+            b"/a\r\nb",
+            b"/a\x7fb",
+            b"/caf\xc3\xa9",
+            // Disallowed query bytes (percent-encoding, fragment, space, controls, backslash, brackets, non-ASCII)
+            b"/a?x=%20",
+            b"/a?x=%2F",
+            b"/a?x=1#frag",
+            b"/a?#",
+            b"/a?x=1 2",
+            b"/a?x=1\t2",
+            b"/a?x=1\x002",
+            b"/a?x=1\r\n2",
+            b"/a?x=1\x7f2",
+            b"/a?x=a\\b",
+            b"/a?x=[1]",
+            b"/a?x=\"q\"",
+            b"/a?x={1}",
+            b"/a?x=\xc3\xa9",
+        ];
+        for &raw in rejected {
+            assert_eq!(
+                split_canonical_origin(raw),
+                None,
+                "expected None for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
+    fn split_canonical_origin_is_strict_subset_of_parse_target_ref_exhaustively() {
+        const ALPHABET: &[u8] = b"/.a;%?#\\2e ";
+        let mut buf = Vec::with_capacity(5);
+        buf.push(b'/');
+        fn check(raw: &[u8]) {
+            if let Some((path, query)) = split_canonical_origin(raw) {
+                assert!(is_canonical_origin_no_query(path));
+                let parsed = parse_target_ref(raw).expect("canonical split must parse");
+                assert!(
+                    parsed.is_canonical(),
+                    "must hit canonical fast path: {raw:?}"
+                );
+                assert_eq!(parsed.path(), path);
+                assert_eq!(parsed.query().unwrap_or("").as_bytes(), query);
+                let slow = parse_target_slow(raw).expect("slow path must agree");
+                assert_eq!(slow.form, TargetForm::Origin);
+                assert_eq!(slow.path, path);
+                assert_eq!(slow.route_path, path);
+                assert_eq!(slow.encoded_path.as_bytes(), path);
+                assert_eq!(slow.query.as_deref().unwrap_or("").as_bytes(), query);
+            }
+        }
+        check(&buf);
+        for &b1 in ALPHABET {
+            buf.truncate(1);
+            buf.push(b1);
+            check(&buf);
+            for &b2 in ALPHABET {
+                buf.truncate(2);
+                buf.push(b2);
+                check(&buf);
+                for &b3 in ALPHABET {
+                    buf.truncate(3);
+                    buf.push(b3);
+                    check(&buf);
+                }
             }
         }
     }

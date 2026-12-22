@@ -457,32 +457,45 @@ fn h3_fast_path_bails_on_access_log_rate_limit_and_peer_max_field_section() {
         h.pump().await;
         assert!(h.conn().quic.is_established());
         // Advertise tiny MAX_FIELD_SECTION_SIZE = 100 B (smaller than static response headers).
+        // Both inline fast path and slow path (`H3Conn::apply`) MUST refuse to
+        // emit oversized HEADERS frames and reset the stream with INTERNAL_ERROR.
         h.client
             .send_stream(2, &h3_control_settings_with_max(100), false);
         h.pump().await;
 
-        let _ = request_stream(
-            &mut h,
-            0,
-            &[
-                (":method", "GET"),
-                (":scheme", "https"),
-                (":authority", "h3.test"),
-                (":path", "/a.txt"),
-            ],
-        )
-        .await;
-        let _ = request_stream(
-            &mut h,
-            4,
-            &[
-                (":method", "GET"),
-                (":scheme", "https"),
-                (":authority", "h3.test"),
-                (":path", "/a.txt"),
-            ],
-        )
-        .await;
+        let req0 = h3_headers(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "h3.test"),
+            (":path", "/a.txt"),
+        ]);
+        h.client.send_stream(0, &req0, true);
+        let req4 = h3_headers(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "h3.test"),
+            (":path", "/a.txt"),
+        ]);
+        h.client.send_stream(4, &req4, true);
+        for _ in 0..80 {
+            h.pump().await;
+            if h.client.resets.iter().any(|&(s, _)| s == 0)
+                && h.client.resets.iter().any(|&(s, _)| s == 4)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(
+            h.client.resets.contains(&(0, code::INTERNAL_ERROR))
+                && h.client.resets.contains(&(4, code::INTERNAL_ERROR)),
+            "tiny peer_max_field_section must reset streams instead of sending oversized headers: {:?}",
+            h.client.resets
+        );
+        assert!(
+            !h.client.streams.contains_key(&0) && !h.client.streams.contains_key(&4),
+            "no oversized HEADERS bytes may be transmitted"
+        );
         assert!(
             h.conn()
                 .quic

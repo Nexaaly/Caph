@@ -1875,3 +1875,533 @@ fn inline_fast_path_rejects_all_malformed_and_bypasses_ineligible_requests() {
     }
     assert_eq!(client.conn.active_streams(), 0);
 }
+
+#[test]
+fn fast_h2_query_splitting_and_zero_arc_inline_responder() {
+    use crate::hpack::encode_stateless_response_block;
+
+    let mut client = Client::new();
+    client.output();
+
+    let send_fast =
+        |client: &mut Client,
+         stream: u32,
+         fields: &[(&str, &str)],
+         on_fast: &mut dyn FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>)| {
+            let block = client.block(fields);
+            let flags = frame::END_HEADERS | frame::END_STREAM;
+            let mut bytes = Vec::new();
+            frame::write_header(&mut bytes, block.len(), frame::HEADERS, flags, stream);
+            bytes.extend_from_slice(&block);
+            let used = client.conn.recv_with_fast_path(&bytes, client.now, on_fast);
+            assert_eq!(used, bytes.len());
+        };
+
+    let mut hdr_buf = Vec::with_capacity(256);
+
+    // 1. Canonical query GET answered zero-Arc inline via FastH2Responder::send_preencoded_inline.
+    let body = br#"{"sum":55}"#;
+    let mut direct_bytes = 0usize;
+    let mut saw_parts = None;
+    send_fast(
+        &mut client,
+        1,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "api.test"),
+            (":path", "/add?a=13&b=42"),
+        ],
+        &mut |req, resp| {
+            saw_parts = Some((
+                req.raw_target.to_vec(),
+                req.path.to_vec(),
+                req.query.to_vec(),
+                req.has_query(),
+                req.is_head(),
+            ));
+            hdr_buf.clear();
+            encode_stateless_response_block(
+                200,
+                Some(b"application/json"),
+                Some(body.len()),
+                std::iter::empty(),
+                &mut hdr_buf,
+            );
+            assert!(resp.send_preencoded_inline(&[&hdr_buf], body));
+            assert!(!resp.send_preencoded_inline(&[&hdr_buf], body));
+            direct_bytes = resp.direct_data_bytes();
+        },
+    );
+    assert_eq!(
+        saw_parts,
+        Some((
+            b"/add?a=13&b=42".to_vec(),
+            b"/add".to_vec(),
+            b"a=13&b=42".to_vec(),
+            true,
+            false,
+        ))
+    );
+    assert_eq!(direct_bytes, body.len());
+    assert!(client.events().is_empty());
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(!frames[0].header.has(frame::END_STREAM));
+    let decoded = client.fields(&frames[0].payload);
+    assert_eq!(decoded[0], (":status".into(), "200".into()));
+    assert_eq!(
+        decoded[1],
+        ("content-type".into(), "application/json".into())
+    );
+    assert_eq!(decoded[2], ("content-length".into(), "10".into()));
+    assert_eq!(decoded[3].0, "date");
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert!(frames[1].header.has(frame::END_STREAM));
+    assert_eq!(frames[1].payload, body);
+
+    // 2. HEAD with empty trailing `?` suppresses body and emits END_STREAM on HEADERS.
+    let mut head_direct = 999usize;
+    send_fast(
+        &mut client,
+        3,
+        &[
+            (":method", "HEAD"),
+            (":scheme", "https"),
+            (":authority", "api.test"),
+            (":path", "/json?"),
+        ],
+        &mut |req, resp| {
+            assert_eq!(req.raw_target, b"/json?");
+            assert_eq!(req.path, b"/json");
+            assert_eq!(req.query, b"");
+            assert!(req.has_query());
+            assert!(req.is_head());
+            assert!(resp.send_preencoded_inline(&[&hdr_buf], body));
+            head_direct = resp.direct_data_bytes();
+        },
+    );
+    assert_eq!(head_direct, 0);
+    assert!(client.events().is_empty());
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(frames[0].header.has(frame::END_STREAM));
+
+    // 3. Multi-frame body (> 16,384 bytes) via FastH2Responder::send_preencoded_inline.
+    let multi_body: Vec<u8> = (0..40_000usize).map(|i| ((i * 7) % 251) as u8).collect();
+    hdr_buf.clear();
+    encode_stateless_response_block(
+        200,
+        Some(b"application/octet-stream"),
+        Some(multi_body.len()),
+        std::iter::empty(),
+        &mut hdr_buf,
+    );
+    let mut multi_direct = 0usize;
+    send_fast(
+        &mut client,
+        5,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "api.test"),
+            (":path", "/blob?n=40000"),
+        ],
+        &mut |_req, resp| {
+            assert!(resp.send_preencoded_inline(&[&hdr_buf], &multi_body));
+            multi_direct = resp.direct_data_bytes();
+        },
+    );
+    assert_eq!(multi_direct, multi_body.len());
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(
+        frames.len(),
+        4,
+        "1 HEADERS + 3 DATA frames for 40,000 bytes"
+    );
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert_eq!(frames[1].payload.len(), 16_384);
+    assert!(!frames[1].header.has(frame::END_STREAM));
+    assert_eq!(frames[2].payload.len(), 16_384);
+    assert!(!frames[2].header.has(frame::END_STREAM));
+    assert_eq!(frames[3].payload.len(), 40_000 - 32_768);
+    assert!(frames[3].header.has(frame::END_STREAM));
+    let mut got_body = Vec::new();
+    for f in &frames[1..] {
+        got_body.extend_from_slice(&f.payload);
+    }
+    assert_eq!(got_body, multi_body);
+
+    // 4. Tight flow-control window declines inline send cleanly and falls back to Event::Request.
+    // Remaining connection send_window = 65_535 - 10 - 40_000 = 25_525; 30_000 must decline.
+    let too_big = vec![b'y'; 30_000];
+    let mut declined = false;
+    send_fast(
+        &mut client,
+        7,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "api.test"),
+            (":path", "/tight?size=30000"),
+        ],
+        &mut |_req, resp| {
+            assert!(!resp.send_preencoded_inline(&[&hdr_buf], &too_big));
+            assert!(!resp.is_handled());
+            declined = true;
+        },
+    );
+    assert!(declined);
+    assert!(
+        client.output().is_empty(),
+        "declined inline send writes zero bytes"
+    );
+    assert!(matches!(
+        client.events().as_slice(),
+        [Event::Request {
+            stream: 7,
+            end_stream: true,
+            ..
+        }]
+    ));
+    assert!(client.conn.send_response(7, 200, std::iter::empty(), true));
+    client.conn.app_done(7);
+    client.output();
+
+    // 5. Non-canonical paths/queries bypass fast path cleanly to Event::Request.
+    for (sid, target) in [(9u32, "/a//b"), (11, "/add?a=%20"), (13, "/a/b?x=[1]")] {
+        let mut invoked = false;
+        send_fast(
+            &mut client,
+            sid,
+            &[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "api.test"),
+                (":path", target),
+            ],
+            &mut |_, _| invoked = true,
+        );
+        assert!(
+            !invoked,
+            "non-canonical target {target} must bypass fast hook"
+        );
+        assert!(matches!(
+            client.events().as_slice(),
+            [Event::Request { stream, .. }] if *stream == sid
+        ));
+        assert!(
+            client
+                .conn
+                .send_response(sid, 200, std::iter::empty(), true)
+        );
+        client.conn.app_done(sid);
+        client.output();
+    }
+    assert_eq!(client.conn.active_streams(), 0);
+}
+
+#[test]
+fn connection_send_preencoded_inline_covers_bodies_windows_backpressure_and_rfc_state() {
+    use crate::hpack::{encode_stateless_field, encode_stateless_status};
+
+    let mut client = Client::new();
+    client.output();
+
+    let mut hdr = Vec::new();
+    encode_stateless_status(200, &mut hdr);
+    encode_stateless_field(b"content-type", b"application/json", false, &mut hdr);
+
+    // 1. Small body: writes HEADERS + DATA(END_STREAM), deducts both windows,
+    // closes cleanly on app_done, and rejects duplicate sends.
+    client.get(1);
+    client.events();
+    let payload = br#"{"ok":true}"#;
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(1, &[&hdr], payload, false),
+        Ok(Some(payload.len()))
+    );
+    // Already closed for sending -> StreamClosed.
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(1, &[&hdr], payload, false),
+        Err(ErrorCode::StreamClosed)
+    );
+    client.conn.app_done(1);
+    assert_eq!(client.conn.active_streams(), 0);
+    let frames = client.output();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert!(!frames[0].header.has(frame::END_STREAM));
+    assert_eq!(
+        client.fields(&frames[0].payload),
+        [
+            (":status".into(), "200".into()),
+            ("content-type".into(), "application/json".into()),
+        ]
+    );
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert!(frames[1].header.has(frame::END_STREAM));
+    assert_eq!(frames[1].payload, payload);
+    // Closed stream enforces RFC 9113 closed-stream rules on late DATA.
+    client.frame(frame::DATA, 0, 1, b"late");
+    assert_eq!(rst_code(&client.output(), 1), Some(ErrorCode::StreamClosed));
+
+    // 2. Already-responded open stream returns Err(ErrorCode::Protocol).
+    client.get(3);
+    client.events();
+    assert!(client.conn.send_preencoded_response(3, &[&hdr], false));
+    assert_eq!(
+        client.conn.send_preencoded_inline(3, &[&hdr], b"x", false),
+        Err(ErrorCode::Protocol)
+    );
+    assert!(client.conn.queue_end(3, std::iter::empty()));
+    client.conn.flush();
+    client.conn.app_done(3);
+    client.output();
+
+    // 3. Unknown / reset stream returns Err(ErrorCode::StreamClosed).
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(999, &[&hdr], b"x", false),
+        Err(ErrorCode::StreamClosed)
+    );
+
+    // 4. Empty body and HEAD succeed even with 0 peer stream window and
+    // preserve pending HPACK dynamic table size updates at byte 0.
+    // Populate dynamic table first so table resize actually shrinks it.
+    client.get(5);
+    client.events();
+    assert!(client.conn.send_response(
+        5,
+        200,
+        [(&b"x-dyn"[..], &b"populated"[..])].into_iter(),
+        true,
+    ));
+    client.conn.app_done(5);
+    let f5 = client.output();
+    let _ = client.fields(&f5[0].payload);
+
+    let mut settings_zero = Vec::new();
+    settings_zero.extend_from_slice(&setting::INITIAL_WINDOW_SIZE.to_be_bytes());
+    settings_zero.extend_from_slice(&0u32.to_be_bytes());
+    settings_zero.extend_from_slice(&setting::HEADER_TABLE_SIZE.to_be_bytes());
+    settings_zero.extend_from_slice(&256u32.to_be_bytes());
+    client.frame(frame::SETTINGS, 0, 0, &settings_zero);
+    client.output(); // SETTINGS ACK
+
+    // Stream 7: non-empty GET cannot fit in 0 stream window -> Ok(None), and
+    // MUST NOT flush or lose the pending table size update!
+    client.get(7);
+    client.events();
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(7, &[&hdr], b"abc", false),
+        Ok(None)
+    );
+    assert!(client.output().is_empty(), "Ok(None) must emit zero bytes");
+    // Stream 7 is untouched, so empty body (or HEAD) succeeds and flushes table update at byte 0!
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(7, &[&hdr], b"ignored-on-head", true),
+        Ok(Some(0))
+    );
+    client.conn.app_done(7);
+    let f7 = client.output();
+    assert_eq!(f7.len(), 1);
+    assert_eq!(f7[0].header.kind, frame::HEADERS);
+    assert!(f7[0].header.has(frame::END_STREAM));
+    assert_eq!(
+        f7[0].payload[0] & 0xe0,
+        0x20,
+        "table size update preserved and flushed"
+    );
+    let dec7 = client.fields(&f7[0].payload);
+    assert_eq!(dec7[0], (":status".into(), "200".into()));
+    assert_eq!(client.decoder.table().max(), 256);
+
+    // Stream 9: empty GET with 0 stream window -> Ok(Some(0)), HEADERS(END_STREAM).
+    client.get(9);
+    client.events();
+    assert_eq!(
+        client.conn.send_preencoded_inline(9, &[&hdr], b"", false),
+        Ok(Some(0))
+    );
+    client.conn.app_done(9);
+    let f9 = client.output();
+    assert_eq!(f9.len(), 1);
+    assert!(f9[0].header.has(frame::END_STREAM));
+
+    // 5. Restore large window and verify multi-frame body (> peer_max_frame)
+    // and stream vs connection window exhaustion fallback.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 1, 0, 0]); // initial window = 65,536
+    client.output();
+    client.frame(frame::WINDOW_UPDATE, 0, 0, &65_536u32.to_be_bytes());
+    client.output();
+
+    // Stream 11: 40,000-byte body splits cleanly into 3 DATA frames.
+    client.get(11);
+    client.events();
+    let multi: Vec<u8> = (0..40_000usize).map(|i| ((i * 19) % 251) as u8).collect();
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(11, &[&hdr], &multi, false),
+        Ok(Some(40_000))
+    );
+    client.conn.app_done(11);
+    let f11 = client.output();
+    assert_eq!(f11.len(), 4);
+    assert_eq!(f11[1].payload.len(), 16_384);
+    assert_eq!(f11[2].payload.len(), 16_384);
+    assert_eq!(f11[3].payload.len(), 7_232);
+    assert!(f11[3].header.has(frame::END_STREAM));
+    let mut reassembled = Vec::new();
+    for f in &f11[1..] {
+        reassembled.extend_from_slice(&f.payload);
+    }
+    assert_eq!(reassembled, multi);
+
+    // 6. Tight stream window fallback: set stream initial window to 100 bytes
+    // while connection window is still large (> 90,000), verify Ok(None) and
+    // clean fallback to send_preencoded_response + queue_data + queue_end.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 100]);
+    client.output();
+    client.get(13);
+    client.events();
+    let body_150 = vec![b'q'; 150];
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(13, &[&hdr], &body_150, false),
+        Ok(None)
+    );
+    assert!(client.output().is_empty());
+    // Seamless fallback on the exact same stream.
+    assert!(client.conn.send_preencoded_response(13, &[&hdr], false));
+    assert!(client.conn.queue_data(13, body_150.clone()));
+    assert!(client.conn.queue_end(13, std::iter::empty()));
+    client.conn.flush();
+    let f13_a = client.output();
+    assert_eq!(f13_a[1].payload.len(), 100);
+    client.frame(frame::WINDOW_UPDATE, 0, 13, &50u32.to_be_bytes());
+    client.conn.flush();
+    let f13_b = client.output();
+    assert_eq!(f13_b[0].payload.len(), 50);
+    assert!(f13_b[0].header.has(frame::END_STREAM));
+    client.conn.app_done(13);
+    assert_eq!(client.conn.active_streams(), 0);
+
+    // 7. Early response on stream with open request body (POST without END_STREAM)
+    // matches RFC 9113 section 8.1: app_done emits RST_STREAM(NO_ERROR).
+    let post_block = client.block(&post_fields());
+    client.frame(frame::HEADERS, frame::END_HEADERS, 15, &post_block);
+    client.events();
+    assert_eq!(
+        client
+            .conn
+            .send_preencoded_inline(15, &[&hdr], b"early", false),
+        Ok(Some(5))
+    );
+    client.conn.app_done(15);
+    assert_eq!(client.conn.active_streams(), 0);
+    let f15 = client.output();
+    assert_eq!(f15[0].header.kind, frame::HEADERS);
+    assert_eq!(f15[1].header.kind, frame::DATA);
+    assert!(f15[1].header.has(frame::END_STREAM));
+    assert_eq!(rst_code(&f15, 15), Some(ErrorCode::NoError));
+
+    // 8. OUTPUT_HIGH_WATER backpressure: fill connection output close to 256 KiB
+    // without draining, then verify send_preencoded_inline returns Ok(None)
+    // without exceeding OUTPUT_HIGH_WATER and resumes once output drains.
+    let mut bp = Client::new();
+    bp.output();
+    // Grant huge flow-control windows so only OUTPUT_HIGH_WATER limits us.
+    bp.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]); // 1 MiB stream window
+    bp.frame(frame::WINDOW_UPDATE, 0, 0, &(1024 * 1024u32).to_be_bytes());
+    bp.output();
+
+    let chunk_32k = vec![b'b'; 32 * 1024];
+    let mut hit_high_water = false;
+    let mut next_sid = 1u32;
+    for _ in 0..16 {
+        bp.get(next_sid);
+        bp.events();
+        match bp
+            .conn
+            .send_preencoded_inline(next_sid, &[&hdr], &chunk_32k, false)
+        {
+            Ok(Some(n)) => {
+                assert_eq!(n, chunk_32k.len());
+                assert!(
+                    bp.conn.output_slice().len() <= OUTPUT_HIGH_WATER,
+                    "output must never exceed OUTPUT_HIGH_WATER"
+                );
+                bp.conn.app_done(next_sid);
+            }
+            Ok(None) => {
+                hit_high_water = true;
+                assert!(
+                    !bp.conn.wants_read(),
+                    "declining above half OUTPUT_HIGH_WATER must pause intake"
+                );
+                // Drain output, then retry the exact same untouched stream!
+                bp.output();
+                assert!(bp.conn.wants_read());
+                assert_eq!(
+                    bp.conn
+                        .send_preencoded_inline(next_sid, &[&hdr], &chunk_32k, false),
+                    Ok(Some(chunk_32k.len()))
+                );
+                bp.conn.app_done(next_sid);
+                bp.output();
+                break;
+            }
+            Err(e) => panic!("unexpected error on stream {next_sid}: {e:?}"),
+        }
+        next_sid += 2;
+    }
+    assert!(hit_high_water, "must hit OUTPUT_HIGH_WATER within 512 KiB");
+    assert_eq!(bp.conn.active_streams(), 0);
+
+    // 9. Ready-queue parity: when another stream is already queued in `ready`,
+    // `send_preencoded_inline` declines (`Ok(None)`) for non-empty bodies so
+    // it never jumps ahead of queued streams.
+    let mut queued = Client::new();
+    queued.output();
+    queued.get(1);
+    queued.get(3);
+    queued.events();
+    assert!(queued.conn.send_preencoded_response(1, &[&hdr], false));
+    assert!(queued.conn.queue_data(1, vec![b'a'; 1024]));
+    assert!(queued.conn.queue_end(1, std::iter::empty()));
+    assert_eq!(
+        queued
+            .conn
+            .send_preencoded_inline(3, &[&hdr], b"jump", false),
+        Ok(None),
+        "must not bypass non-empty ready queue"
+    );
+    queued.conn.flush();
+    queued.conn.app_done(1);
+    assert_eq!(
+        queued
+            .conn
+            .send_preencoded_inline(3, &[&hdr], b"now-ok", false),
+        Ok(Some(6))
+    );
+    queued.conn.app_done(3);
+    queued.output();
+    assert_eq!(queued.conn.active_streams(), 0);
+}

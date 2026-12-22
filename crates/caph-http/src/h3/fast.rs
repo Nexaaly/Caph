@@ -42,13 +42,45 @@ impl FastH3Method {
 
 /// Borrowed view of a validated RFC 9114 `GET`/`HEAD` request with no body,
 /// sliced directly from a decoded QPACK [`FieldList`] with zero allocation.
+///
+/// `:path` is validated and split via [`crate::uri::split_canonical_origin`]
+/// into canonical origin-form [`Self::path`] and RFC 3986 [`Self::query`]
+/// slices without heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastH3Request<'a> {
     pub method: FastH3Method,
+    /// Full raw `:path` target (`path` or `path?query`), guaranteed canonical
+    /// ASCII origin-form via [`crate::uri::split_canonical_origin`].
+    pub raw_target: &'a [u8],
+    /// Canonical origin-form path component (without `?query`, starts with `/`).
     pub path: &'a [u8],
+    /// Canonical RFC 3986 query component after `?` (empty when absent or
+    /// trailing `?`).
+    pub query: &'a [u8],
     pub authority: &'a [u8],
     pub scheme: &'a [u8],
     pub accept_encoding: Option<&'a [u8]>,
+}
+
+impl<'a> FastH3Request<'a> {
+    /// True when the request method is `HEAD` (responses carry no body).
+    #[inline]
+    pub const fn is_head(&self) -> bool {
+        self.method.is_head()
+    }
+
+    /// Wire bytes of the request method (`b"GET"` or `b"HEAD"`).
+    #[inline]
+    pub const fn method_bytes(&self) -> &'static [u8] {
+        self.method.as_bytes()
+    }
+
+    /// True when the raw `:path` target contained a `?` query delimiter
+    /// (including an empty trailing `?`).
+    #[inline]
+    pub const fn has_query(&self) -> bool {
+        self.path.len() < self.raw_target.len()
+    }
 }
 
 pub(super) trait FastHook {
@@ -145,7 +177,7 @@ pub fn validate_fast_h3_request<'a>(fields: &'a FieldList) -> Option<FastH3Reque
     let mut method: Option<FastH3Method> = None;
     let mut scheme: Option<&'a [u8]> = None;
     let mut authority: Option<&'a [u8]> = None;
-    let mut path: Option<&'a [u8]> = None;
+    let mut target: Option<(&'a [u8], &'a [u8], &'a [u8])> = None;
     let mut host: Option<&'a [u8]> = None;
     let mut accept_encoding: Option<&'a [u8]> = None;
     let mut regular = false;
@@ -188,15 +220,12 @@ pub fn validate_fast_h3_request<'a>(fields: &'a FieldList) -> Option<FastH3Reque
                     }
                 }
                 b"path" => {
-                    // RFC 9114 section 4.3.1: non-empty origin-form `:path`.
-                    if value.is_empty()
-                        || value.len() > MAX_FAST_TARGET_BYTES
-                        || !value.starts_with(b"/")
-                        || !value.iter().all(|&b| (0x21..=0x7e).contains(&b))
-                    {
+                    // RFC 9114 section 4.3.1: non-empty canonical origin-form `:path`.
+                    if value.len() > MAX_FAST_TARGET_BYTES {
                         return None;
                     }
-                    if path.replace(value).is_some() {
+                    let (split_path, split_query) = crate::uri::split_canonical_origin(value)?;
+                    if target.replace((value, split_path, split_query)).is_some() {
                         return None;
                     }
                 }
@@ -273,7 +302,7 @@ pub fn validate_fast_h3_request<'a>(fields: &'a FieldList) -> Option<FastH3Reque
 
     let method = method?;
     let scheme = scheme?;
-    let path = path?;
+    let (raw_target, path, query) = target?;
     let authority = match (authority, host) {
         (Some(auth), Some(h)) => {
             if !crate::h1::head::same_authority(h, auth, Some(scheme)) {
@@ -293,7 +322,7 @@ pub fn validate_fast_h3_request<'a>(fields: &'a FieldList) -> Option<FastH3Reque
         .as_bytes()
         .len()
         .saturating_add(1)
-        .saturating_add(path.len())
+        .saturating_add(raw_target.len())
         .saturating_add(11)
         .saturating_add(8)
         .saturating_add(authority.len())
@@ -305,7 +334,9 @@ pub fn validate_fast_h3_request<'a>(fields: &'a FieldList) -> Option<FastH3Reque
 
     Some(FastH3Request {
         method,
+        raw_target,
         path,
+        query,
         authority,
         scheme,
         accept_encoding,
@@ -895,6 +926,76 @@ mod tests {
                 ],
                 false,
             ),
+            (
+                "canonical query string accepted and split",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/add?a=13&b=42"),
+                ],
+                true,
+            ),
+            (
+                "empty trailing query accepted",
+                &[
+                    (b":method", b"HEAD"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/json?"),
+                ],
+                true,
+            ),
+            (
+                "dot segment traversal path bails to slow path",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/a/../b?x=1"),
+                ],
+                false,
+            ),
+            (
+                "percent encoded path bails to slow path",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/a%20b"),
+                ],
+                false,
+            ),
+            (
+                "percent encoded query bails to slow path",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/add?a=%31"),
+                ],
+                false,
+            ),
+            (
+                "fragment in query bails to slow path",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/add?a=1#frag"),
+                ],
+                false,
+            ),
+            (
+                "double slash path bails to slow path",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/a//b"),
+                ],
+                false,
+            ),
         ];
 
         let mut scratch = Vec::new();
@@ -906,9 +1007,18 @@ mod tests {
                 let slow = to_http1(&list, true, true, &mut scratch).unwrap_or_else(|e| {
                     panic!("to_http1 rejected fast-accepted case {label}: {e:?}")
                 });
-                assert_eq!(slow.head.method(), req.method.as_bytes(), "{label}");
-                assert_eq!(slow.head.target(), req.path, "{label}");
+                assert_eq!(slow.head.method(), req.method_bytes(), "{label}");
+                assert_eq!(slow.head.target(), req.raw_target, "{label}");
                 assert_eq!(slow.head.host(), Some(req.authority), "{label}");
+                let parsed = crate::uri::parse_target_ref(slow.head.target()).expect("canonical");
+                assert!(parsed.is_canonical(), "{label}");
+                assert_eq!(parsed.path(), req.path, "{label}");
+                assert_eq!(
+                    parsed.query().unwrap_or("").as_bytes(),
+                    req.query,
+                    "{label}"
+                );
+                assert_eq!(parsed.query().is_some(), req.has_query(), "{label}");
                 assert!(
                     matches!(slow.head.framing(), Framing::None | Framing::Length(0)),
                     "{label}"
@@ -995,12 +1105,36 @@ mod tests {
         qpack::decode_into(&encoded, 64 * 1024, &mut list).unwrap();
         let req = validate_fast_h3_request(&list).expect("valid HEAD");
         assert_eq!(req.method, FastH3Method::Head);
+        assert!(req.is_head());
         assert!(req.method.is_head());
-        assert_eq!(req.method.as_bytes(), b"HEAD");
+        assert_eq!(req.method_bytes(), b"HEAD");
         assert_eq!(req.scheme, b"https");
         assert_eq!(req.authority, b"static.example.test");
+        assert_eq!(req.raw_target, b"/assets/app.js");
         assert_eq!(req.path, b"/assets/app.js");
+        assert_eq!(req.query, b"");
+        assert!(!req.has_query());
         assert_eq!(req.accept_encoding, Some(&b"gzip, deflate, br"[..]));
+
+        // Query-carrying request splits zero-copy through QPACK decode.
+        let mut q_encoded = Vec::new();
+        qpack::encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":scheme", b"https"),
+                (b":authority", b"api.example.test"),
+                (b":path", b"/add?a=13&b=42"),
+            ],
+            &mut q_encoded,
+        );
+        qpack::decode_into(&q_encoded, 64 * 1024, &mut list).unwrap();
+        let q_req = validate_fast_h3_request(&list).expect("valid query GET");
+        assert_eq!(q_req.method, FastH3Method::Get);
+        assert!(!q_req.is_head());
+        assert_eq!(q_req.raw_target, b"/add?a=13&b=42");
+        assert_eq!(q_req.path, b"/add");
+        assert_eq!(q_req.query, b"a=13&b=42");
+        assert!(q_req.has_query());
     }
 
     fn h3_headers_frame(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
@@ -1204,5 +1338,62 @@ mod tests {
                 code: code::NO_ERROR,
             })
         );
+
+        // 9. Query-string GET enters fast path with split path + query;
+        // non-canonical query (`%20`) bypasses cleanly to Event::Request.
+        let query_frame = h3_headers_frame(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"cdn.test"),
+            (b":path", b"/add?a=13&b=42"),
+        ]);
+        let mut saw_query = None;
+        conn.recv_at_with_fast_path(24, &query_frame, true, now, |sid, req| {
+            saw_query = Some((
+                sid,
+                req.raw_target.to_vec(),
+                req.path.to_vec(),
+                req.query.to_vec(),
+                req.has_query(),
+            ));
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            saw_query,
+            Some((
+                24,
+                b"/add?a=13&b=42".to_vec(),
+                b"/add".to_vec(),
+                b"a=13&b=42".to_vec(),
+                true,
+            ))
+        );
+        assert!(conn.poll_event().is_none());
+
+        let pct_query_frame = h3_headers_frame(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"cdn.test"),
+            (b":path", b"/add?a=%20"),
+        ]);
+        let mut pct_called = false;
+        conn.recv_at_with_fast_path(28, &pct_query_frame, true, now, |_, _| {
+            pct_called = true;
+            true
+        })
+        .unwrap();
+        assert!(
+            !pct_called,
+            "percent-encoded query must fall back to slow path"
+        );
+        assert!(matches!(
+            conn.poll_event(),
+            Some(Event::Request {
+                stream: 28,
+                end_stream: true,
+                ..
+            })
+        ));
     }
 }

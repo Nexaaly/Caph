@@ -49,6 +49,9 @@ fn dual_stack(port: u16, reuse_port: bool) -> io::Result<TcpSocket> {
     // RFC 5482: inherit TCP_USER_TIMEOUT onto accepted sockets before userspace
     // wakes so zero-window Sockstress peers cannot leave ~15 minute kernel orphans.
     caph_sys::set_tcp_user_timeout(socket.as_raw_fd(), caph_sys::DEFAULT_TCP_USER_TIMEOUT)?;
+    // Cap unsent kernel write-queue bytes per accepted socket so slow readers
+    // hit backpressure promptly instead of inflating sk_wmem across thousands of sockets.
+    caph_sys::set_tcp_notsent_lowat(socket.as_raw_fd(), caph_sys::DEFAULT_TCP_NOTSENT_LOWAT)?;
     socket.bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
     Ok(socket)
 }
@@ -510,6 +513,14 @@ impl Listeners {
                 for (index, fd) in slots.into_iter().enumerate() {
                     let _runtime = workers.handles().nth(index).expect("worker index").enter();
                     let socket = std::net::TcpListener::from(fd.expect("validated socket set"));
+                    let _ = caph_sys::set_tcp_user_timeout(
+                        socket.as_raw_fd(),
+                        caph_sys::DEFAULT_TCP_USER_TIMEOUT,
+                    );
+                    let _ = caph_sys::set_tcp_notsent_lowat(
+                        socket.as_raw_fd(),
+                        caph_sys::DEFAULT_TCP_NOTSENT_LOWAT,
+                    );
                     socket.set_nonblocking(true)?;
                     sockets.push(Arc::new(TcpListener::from_std(socket)?));
                 }

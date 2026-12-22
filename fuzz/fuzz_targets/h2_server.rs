@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
                     req.stream_id,
                     (
                         req.method.as_bytes(),
-                        req.path.to_vec(),
+                        req.raw_target.to_vec(),
                         req.authority.to_vec(),
                     ),
                 );

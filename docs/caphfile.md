@@ -320,11 +320,18 @@ the root; any before it are path patterns.
   against disk after 1 second under a bounded 250 ms revalidation lease, serving
   stale hits for at most 2 seconds while a revalidation is in progress and
   invalidating fail closed on deletions, redirects, concurrent edits, or disk
-  errors. Concurrent edits detected by a post read `fstat` mismatch retry up to
-  3 times before failing closed without caching stale metadata. Larger files
-  stream straight from disk, and cached HTTP/1.1 bodies over 256 KiB enforce
-  the idle timeout per 256 KiB chunk. In flight responses and streaming reads
-  hold memory outside the cached residency target until they finish.
+  errors. Because strong `ETag` values incorporate local file identity (`dev`,
+  `ino`, `len`, `mtime`, `ctime`), redeploys, metadata changes, or separate
+  hosts produce distinct tags even for identical bytes; on older kernels with
+  coarse timestamp ticks, rapid equal length in place overwrites inside one
+  tick can share timestamps. Concurrent edits detected by a post read `fstat`
+  mismatch during buffered reads (up to 512 KiB for direct files and sidecars,
+  and up to 1 MiB for buffered dynamic compression) retry up to 3 times before
+  failing closed without caching stale metadata. Larger streamed files and cold
+  `206` range slices stream straight from disk after metadata selection, and
+  cached HTTP/1.1 bodies over 256 KiB enforce the idle timeout per 256 KiB
+  chunk. In flight responses and streaming reads hold memory outside the cached
+  residency target until they finish.
 
 ### reply
 

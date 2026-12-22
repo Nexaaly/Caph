@@ -233,18 +233,8 @@ pub(super) async fn send_loaded<D: Downstream>(
                             .await
                             .map_err(io::Error::other)?
                     }
-                    OwnedBody::File(file) => {
-                        let len = loaded.base_id.len as usize;
-                        tokio::task::spawn_blocking(move || {
-                            let mut data = Vec::new();
-                            read_range_into(&file, 0, len, &mut data)?;
-                            Ok::<_, io::Error>(encode::compress(coding, &data))
-                        })
-                        .await
-                        .map_err(io::Error::other)??
-                    }
                     OwnedBody::Empty if loaded.base_id.len == 0 => encode::compress(coding, &[]),
-                    OwnedBody::Empty => {
+                    OwnedBody::File(_) | OwnedBody::Empty => {
                         return Err(io::Error::other(
                             "file body unavailable for announced length",
                         ));

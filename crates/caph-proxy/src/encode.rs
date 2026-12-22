@@ -15,7 +15,7 @@
 //! `"...-<coding>"`; a 304 to a client that accepts one of the codings
 //! varies too. These are Caddy 2.10's rules (`encode.go`), checked by
 //! `tools/caddy_equivalence.py`. Files always vary, as Caddy's
-//! `file_server` does; see `files.rs`.
+//! `file_server` does; see `files/`.
 
 use caph_codec::{
     brotli::BrotliEncoder, gzip::GzipEncoder, zlib::ZlibEncoder, zstd, zstd::ZstdEncoder,

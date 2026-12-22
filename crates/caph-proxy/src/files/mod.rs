@@ -12,15 +12,22 @@
 //! (1 second) with a bounded 250 ms revalidation lease and a hard 2 second
 //! stale serving cap ([`MAX_STALE_AGE`]).
 //!
-//! Strong entity tags derive from the full 128 bit `FileIdentity` fingerprint
-//! (base plus sidecar for packed variants) so equal length, same second, or
-//! timestamp preserved replacements never reuse a strong ETag. Post read
-//! `fstat` mismatches retry up to [`MAX_STABLE_READ_ATTEMPTS`] times and
-//! otherwise fail closed without publishing stale metadata. Completion ordering
-//! across updates, deletions, redirects, rewritten fallbacks, and disk errors
-//! is enforced via global monotonic observation sequences and bounded
-//! tombstones so delayed completions never resurrect invalidated entries and
-//! delayed errors never wipe newer snapshots.
+//! Strong entity tags derive from the full local 128 bit `FileIdentity`
+//! (`dev`, `ino`, `len`, `mtime`, `ctime`; base plus sidecar for packed
+//! variants), so redeploys, metadata changes, or separate hosts produce
+//! distinct entity tags even for identical bytes. On older kernels with coarse
+//! timestamp ticks, rapid equal length in place overwrites inside one tick can
+//! share timestamps. Buffered reads up to [`MAX_CACHED_FILE`] (512 KiB) and
+//! buffered dynamic compression reads up to [`BUFFER_COMPRESS_LIMIT`] (1 MiB)
+//! verify post read `fstat` with up to [`MAX_STABLE_READ_ATTEMPTS`] retries
+//! and otherwise fail closed without publishing stale metadata; larger
+//! streamed files and cold `206` range slices stream straight from disk after
+//! metadata selection. Completion ordering across updates, evictions,
+//! deletions, redirects, rewritten fallbacks, and disk errors is enforced via
+//! global monotonic observation sequences and fixed size hashed tombstones
+//! (`MAX_TOMBSTONES = 256` plus a rising floor) so delayed completions never
+//! resurrect removed or invalidated entries and delayed errors never wipe
+//! newer snapshots.
 
 mod cache;
 mod resolve;

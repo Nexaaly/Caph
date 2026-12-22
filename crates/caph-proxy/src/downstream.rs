@@ -1,6 +1,6 @@
 //! The client side of one exchange, independent of the wire protocol.
 //!
-//! Handlers (`forward.rs`, `files.rs`, `local.rs`) and routing (`server.rs`)
+//! Handlers (`forward.rs`, `files/`, `local.rs`) and routing (`server.rs`)
 //! talk to a [`Downstream`]: they read the request head and body from it and
 //! write the response through it. HTTP/1.x (`conn.rs::Client`) implements it
 //! over a byte stream; HTTP/2 and HTTP/3 streams implement it over frames.

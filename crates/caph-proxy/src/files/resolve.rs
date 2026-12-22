@@ -10,8 +10,8 @@ use caph_files::{
 };
 
 use super::{
-    MAX_CACHED_FILE, MAX_STABLE_READ_ATTEMPTS, OwnedBody, cache::ExistingHint, next_obs_seq,
-    sidecar_slot,
+    BUFFER_COMPRESS_LIMIT, MAX_CACHED_FILE, MAX_STABLE_READ_ATTEMPTS, OwnedBody,
+    cache::ExistingHint, next_obs_seq, sidecar_slot,
 };
 use crate::encode;
 
@@ -230,20 +230,23 @@ pub(super) enum BodyLoad {
 /// Loads `file` into an [`OwnedBody`] on the blocking thread, reusing a
 /// verified `hint_bytes` snapshot when unchanged, skipping disk reads when
 /// `!need_body`, returning [`BodyLoad::Changed`] whenever post-read `fstat`
-/// differs from `pre_id`, and converting fresh buffers directly to `Arc<[u8]>`
-/// off the async worker thread.
+/// differs from `pre_id`, and converting fresh buffers up to `max_buffer`
+/// directly to `Arc<[u8]>` off the async worker thread. Cache residency remains
+/// gated strictly on `pre_id.len <= MAX_CACHED_FILE`.
 pub(super) fn load_body(
     file: std::fs::File,
     pre_id: FileIdentity,
     hint_bytes: Option<Arc<[u8]>>,
     need_body: bool,
+    max_buffer: u64,
 ) -> io::Result<BodyLoad> {
+    let cacheable = pre_id.len <= MAX_CACHED_FILE;
     if let Some(bytes) = hint_bytes
         && bytes.len() as u64 == pre_id.len
     {
         return Ok(BodyLoad::Loaded {
             body: OwnedBody::Memory(bytes),
-            cacheable: true,
+            cacheable,
         });
     }
     if !need_body {
@@ -258,7 +261,7 @@ pub(super) fn load_body(
             cacheable: true,
         });
     }
-    if pre_id.len <= MAX_CACHED_FILE {
+    if pre_id.len <= max_buffer {
         let mut buf = Vec::with_capacity(pre_id.len as usize);
         match read_range_into(&file, 0, pre_id.len as usize, &mut buf) {
             Ok(()) => {}
@@ -271,7 +274,7 @@ pub(super) fn load_body(
         }
         return Ok(BodyLoad::Loaded {
             body: OwnedBody::Memory(Arc::<[u8]>::from(buf)),
-            cacheable: true,
+            cacheable,
         });
     }
     Ok(BodyLoad::Loaded {
@@ -439,11 +442,16 @@ where
             (*hint_sc_id == sc_id && bytes.len() as u64 == sc_id.len).then(|| Arc::clone(bytes))
         });
         before_read(attempt);
-        let (sc_body, sc_cacheable) =
-            match load_body(sc_open.file, sc_id, hint_sc_bytes, need_body)? {
-                BodyLoad::Loaded { body, cacheable } => (body, cacheable),
-                BodyLoad::Changed => return Ok(None),
-            };
+        let (sc_body, sc_cacheable) = match load_body(
+            sc_open.file,
+            sc_id,
+            hint_sc_bytes,
+            need_body,
+            MAX_CACHED_FILE,
+        )? {
+            BodyLoad::Loaded { body, cacheable } => (body, cacheable),
+            BodyLoad::Changed => return Ok(None),
+        };
         let done_seq = next_obs_seq();
         let etag = sc_validators.etag();
         let last_modified = sc_validators.last_modified();
@@ -493,11 +501,19 @@ where
     if let Some(coding) = decision.coding {
         let need_body = !head_only && matches!(decision.outcome, FileOutcome::Full);
         before_read(attempt);
-        let (base_body, base_cacheable) =
-            match load_body(base.file, base_id, hint_base_bytes, need_body)? {
-                BodyLoad::Loaded { body, cacheable } => (body, cacheable),
-                BodyLoad::Changed => return Ok(None),
-            };
+        // Buffered dynamic compression reads up to BUFFER_COMPRESS_LIMIT under
+        // the same post-read fstat retry loop while keeping cache residency
+        // gated strictly at MAX_CACHED_FILE.
+        let (base_body, base_cacheable) = match load_body(
+            base.file,
+            base_id,
+            hint_base_bytes,
+            need_body,
+            BUFFER_COMPRESS_LIMIT,
+        )? {
+            BodyLoad::Loaded { body, cacheable } => (body, cacheable),
+            BodyLoad::Changed => return Ok(None),
+        };
         let done_seq = next_obs_seq();
         let etag = decision.validators.etag();
         let last_modified = decision.validators.last_modified();
@@ -535,7 +551,13 @@ where
         }
         FileOutcome::Full => {
             before_read(attempt);
-            match load_body(base.file, base_id, hint_base_bytes, !head_only)? {
+            match load_body(
+                base.file,
+                base_id,
+                hint_base_bytes,
+                !head_only,
+                MAX_CACHED_FILE,
+            )? {
                 BodyLoad::Loaded { body, cacheable } => (body, cacheable),
                 BodyLoad::Changed => return Ok(None),
             }
@@ -544,7 +566,7 @@ where
         | FileOutcome::NotModified
         | FileOutcome::PreconditionFailed
         | FileOutcome::RangeNotSatisfiable => {
-            match load_body(base.file, base_id, hint_base_bytes, false)? {
+            match load_body(base.file, base_id, hint_base_bytes, false, MAX_CACHED_FILE)? {
                 BodyLoad::Loaded { body, cacheable } => (body, cacheable),
                 BodyLoad::Changed => return Ok(None),
             }

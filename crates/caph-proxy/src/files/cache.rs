@@ -41,6 +41,77 @@ pub(super) fn worker_cache_budget() -> usize {
     (TOTAL_CACHE_BUDGET / workers).clamp(MIN_WORKER_CACHE_BUDGET, MAX_WORKER_CACHE_BUDGET)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct TombstoneKey {
+    key: FileCacheKey,
+    path_hash: u128,
+}
+
+impl TombstoneKey {
+    fn new(key: FileCacheKey, path: &[u8]) -> TombstoneKey {
+        TombstoneKey {
+            key,
+            path_hash: hash_path_128(path),
+        }
+    }
+}
+
+/// Deterministic 128-bit SipHash-2-4 digest of a request path so invalidation
+/// and eviction tombstones occupy fixed memory with zero heap path storage.
+fn hash_path_128(path: &[u8]) -> u128 {
+    let hi = siphash24(0x6361_7068_746f_6d62, 0x3132_3862_6974_6869, path);
+    let lo = siphash24(0x6361_7068_746f_6d62, 0x3132_3862_6974_6c6f, path);
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+fn siphash24(k0: u64, k1: u64, data: &[u8]) -> u64 {
+    #[inline]
+    fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+        *v0 = v0.wrapping_add(*v1);
+        *v1 = v1.rotate_left(13);
+        *v1 ^= *v0;
+        *v0 = v0.rotate_left(32);
+        *v2 = v2.wrapping_add(*v3);
+        *v3 = v3.rotate_left(16);
+        *v3 ^= *v2;
+        *v0 = v0.wrapping_add(*v3);
+        *v3 = v3.rotate_left(21);
+        *v3 ^= *v0;
+        *v2 = v2.wrapping_add(*v1);
+        *v1 = v1.rotate_left(17);
+        *v1 ^= *v2;
+        *v2 = v2.rotate_left(32);
+    }
+
+    let mut v0 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &chunk in chunks {
+        let m = u64::from_le_bytes(chunk);
+        v3 ^= m;
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= m;
+    }
+    let mut b = ((data.len() as u64) & 0xff) << 56;
+    for (i, &byte) in rem.iter().enumerate() {
+        b |= (byte as u64) << (i * 8);
+    }
+    v3 ^= b;
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    for _ in 0..4 {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^ v1 ^ v2 ^ v3
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CacheSlotKey {
     pub(super) key: FileCacheKey,
@@ -300,7 +371,7 @@ pub(super) struct FileCache {
     pub(super) clock: u64,
     pub(super) next_token: u64,
     pub(super) entries: HashMap<CacheSlotKey, CachedEntry>,
-    pub(super) tombstones: HashMap<CacheSlotKey, u64>,
+    pub(super) tombstones: HashMap<TombstoneKey, u64>,
     pub(super) tombstone_floor: u64,
 }
 
@@ -367,17 +438,20 @@ impl FileCache {
     }
 
     fn tombstone_for(&self, key: FileCacheKey, path: &[u8]) -> u64 {
-        let lookup = LookupKey(key, path);
+        let tkey = TombstoneKey::new(key, path);
         self.tombstones
-            .get(&lookup as &dyn SlotKeyRef)
+            .get(&tkey)
             .copied()
             .unwrap_or(0)
             .max(self.tombstone_floor)
     }
 
     fn record_tombstone(&mut self, key: FileCacheKey, path: &[u8], seq: u64) {
-        let lookup = LookupKey(key, path);
-        if let Some(existing) = self.tombstones.get_mut(&lookup as &dyn SlotKeyRef) {
+        if seq <= self.tombstone_floor {
+            return;
+        }
+        let tkey = TombstoneKey::new(key, path);
+        if let Some(existing) = self.tombstones.get_mut(&tkey) {
             *existing = (*existing).max(seq);
             return;
         }
@@ -386,19 +460,17 @@ impl FileCache {
                 .tombstones
                 .iter()
                 .min_by_key(|(_, s)| **s)
-                .map(|(k, s)| (k.clone(), *s));
-            if let Some((victim_key, evicted_seq)) = victim {
+                .map(|(&k, &s)| (k, s));
+            if let Some((victim_key, min_seq)) = victim {
+                if seq <= min_seq {
+                    self.tombstone_floor = self.tombstone_floor.max(seq);
+                    return;
+                }
                 self.tombstones.remove(&victim_key);
-                self.tombstone_floor = self.tombstone_floor.max(evicted_seq);
+                self.tombstone_floor = self.tombstone_floor.max(min_seq);
             }
         }
-        self.tombstones.insert(
-            CacheSlotKey {
-                key,
-                path: Box::from(path),
-            },
-            seq,
-        );
+        self.tombstones.insert(tkey, seq);
     }
 
     fn acquire_inflight(
@@ -434,6 +506,7 @@ impl FileCache {
         let lookup = LookupKey(key, path);
         if let Some(removed) = self.entries.remove(&lookup as &dyn SlotKeyRef) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
+            self.record_tombstone(key, path, removed.start_seq);
             self.maybe_shrink();
         }
     }
@@ -488,6 +561,7 @@ impl FileCache {
             };
             if let Some(removed) = self.entries.remove(&slot) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
+                self.record_tombstone(slot.key, &slot.path, removed.start_seq);
                 evicted_any = true;
             }
         }

@@ -7,7 +7,7 @@
 //! - [`mime`]: content types by extension.
 //!
 //! Serving the bytes (streaming, HEAD, header rules) lives in
-//! `caph-proxy/src/files.rs`; this crate decides *what* to serve.
+//! `caph-proxy/src/files/`; this crate decides *what* to serve.
 
 pub mod conditional;
 pub mod mime;

@@ -385,18 +385,23 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   flight work from an older reload cannot wipe or overwrite newer state. Before `spawn_blocking`, requests
   clone the originating `Arc<Mutex<FileCache>>` into `RevalidateGuard` and completion paths so HTTP/3 async
   task migration always releases leases, publishes, and invalidates on the originating cache. Global
-  monotonic observation sequences and bounded invalidation tombstones (256 slots plus a raised floor) prevent
-  delayed completions from resurrecting deleted or errored entries and prevent delayed errors from wiping
-  newer snapshots. Cached bodies pass as owned `Arc<[u8]>` across `spawn_blocking` and through HTTP/2 and
+  monotonic observation sequences and fixed size hashed tombstones (256 slots plus a rising floor, zero heap
+  path storage) preserve observation order across invalidations, LRU evictions, and over budget removals so
+  delayed completions never resurrect removed or invalidated entries and delayed errors never wipe newer
+  snapshots. Cached bodies pass as owned `Arc<[u8]>` across `spawn_blocking` and through HTTP/2 and
   HTTP/3 (`BodySink::data_shared`), while HTTP/1.1 splits cached bodies above 256 KiB into per chunk idle
-  timeout writes. Post read `fstat` mismatches retry up to 3 times and otherwise invalidate fail closed
-  without publishing stale metadata. After 1 second, entries revalidate `FileIdentity` (`dev`, `ino`, `len`,
-  `mtime`, `ctime`) under a bounded 250 ms revalidation lease with a drop guard that releases the slot on
-  cancellation; stale hits serve for at most 2 seconds while revalidation runs, and disk errors remove the
-  cached entry fail closed. Base, dynamically compressed, and sidecar variants derive 128 bit strong entity
-  tags from full `FileIdentity` (`Validators::from_identity`, `Validators::for_identity_encoded`,
-  `Validators::for_sidecar_identity`, `evaluate_representation`), with `HEAD` and `GET` agreeing on dynamic
-  compression headers and validators.
+  timeout writes. Post read `fstat` mismatches on buffered reads (up to 512 KiB for direct files and
+  sidecars, and up to 1 MiB for buffered dynamic compression) retry up to 3 times and otherwise invalidate
+  fail closed without publishing stale metadata; larger streamed files and cold `206` range slices stream
+  straight from disk after metadata selection. After 1 second, entries revalidate `FileIdentity` (`dev`,
+  `ino`, `len`, `mtime`, `ctime`) under a bounded 250 ms revalidation lease with a drop guard that releases
+  the slot on cancellation; stale hits serve for at most 2 seconds while revalidation runs, and disk errors
+  remove the cached entry fail closed. Base, dynamically compressed, and sidecar variants derive 128 bit
+  strong entity tags from full local `FileIdentity` (`Validators::from_identity`,
+  `Validators::for_identity_encoded`, `Validators::for_sidecar_identity`, `evaluate_representation`), with
+  `HEAD` and `GET` agreeing on dynamic compression headers and validators; redeploys, metadata changes, or
+  separate hosts therefore produce distinct tags for identical bytes, and rapid equal length in place
+  overwrites within one coarse timestamp tick on older kernels can share timestamps.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the

@@ -18,8 +18,8 @@ use super::{
     CHUNK, FileCacheKey, FileRequest, MAX_TOMBSTONES, OwnedBody, REVALIDATE_INTERVAL,
     cache::{
         CacheHit, CacheLookup, CacheQuery, ENTRY_FIXED_OVERHEAD, FileCache, RevalidateGuard,
-        SidecarState, current_cache, invalidate_cache, lock_cache, lookup_cache_at, update_cache,
-        worker_cache_budget,
+        SidecarState, TombstoneKey, current_cache, invalidate_cache, lock_cache, lookup_cache_at,
+        update_cache, worker_cache_budget,
     },
     resolve::{
         BlockingResult, LoadedFile, OwnedConditions, ResolveInput, SelectedRep, read_range_into,
@@ -2444,19 +2444,274 @@ fn serve_request_and_files_serve_future_sizes_stay_bounded() {
     let h1_files = files_serve_size::<crate::conn::Client<tokio::net::TcpStream>>();
     let mux_files = files_serve_size::<crate::mux::MuxStream>();
     assert!(
-        h1_files <= 4096,
+        h1_files <= 3072,
         "files::serve<H1> future bloated: {h1_files} B"
     );
     assert!(
-        mux_files <= 4096,
+        mux_files <= 3072,
         "files::serve<Mux> future bloated: {mux_files} B"
     );
     assert!(
-        h1_req <= 8192,
+        h1_req <= 4096,
         "serve_request<H1> future bloated: {h1_req} B"
     );
     assert!(
-        mux_req <= 8192,
+        mux_req <= 4096,
         "serve_request<Mux> future bloated: {mux_req} B"
     );
+}
+
+#[test]
+fn lru_eviction_over_budget_removal_and_long_404_tombstones_preserve_order_with_fixed_memory() {
+    let dir = TempDir::new("evict-tombstone");
+    let v1_path = dir.write("v1.txt", b"OLD_V1");
+    let v2_path = dir.write("v2.txt", b"NEW_V2_PAYLOAD");
+    let filler_path = dir.write("filler.txt", b"FILLER_PAYLOAD");
+    let t0 = Instant::now();
+    let key = FileCacheKey {
+        instance: 60,
+        generation: 1,
+        site: 0,
+        route: 0,
+    };
+
+    // 1. V1 (start_seq=1) delayed -> V2 (start_seq=3) published -> LRU eviction
+    // drops V2 -> delayed V1 arrives and MUST be rejected (never resurrects!).
+    let v2_loaded = sample_loaded(&v2_path, b"NEW_V2_PAYLOAD", t0, 3, 4);
+    let one_entry_budget = ENTRY_FIXED_OVERHEAD + 160;
+    let cache = Mutex::new(FileCache::new(one_entry_budget));
+    update_cache(&cache, key, b"/target", &v2_loaded, &[], None);
+    assert_eq!(lock_cache(&cache).entries.len(), 1);
+
+    // Insert another entry so LRU pressure evicts `/target` (V2, start_seq=3).
+    let filler_loaded = sample_loaded(&filler_path, b"FILLER_PAYLOAD", t0, 5, 6);
+    update_cache(&cache, key, b"/other", &filler_loaded, &[], None);
+    {
+        let c = lock_cache(&cache);
+        assert_eq!(c.entries.len(), 1);
+        assert!(
+            c.entries.keys().all(|k| k.path.as_ref() == b"/other"),
+            "LRU must evict /target"
+        );
+    }
+
+    // Delayed V1 (start_seq=1) arrives after V2 was evicted -> MUST be rejected!
+    let v1_delayed = sample_loaded(&v1_path, b"OLD_V1", t0, 1, 2);
+    update_cache(&cache, key, b"/target", &v1_delayed, &[], None);
+    {
+        let c = lock_cache(&cache);
+        assert!(
+            c.entries.keys().all(|k| k.path.as_ref() != b"/target"),
+            "delayed V1 must not resurrect after V2 LRU eviction"
+        );
+    }
+
+    // Newer V3 (start_seq=7 > 3) on `/target` succeeds cleanly.
+    let v3_loaded = sample_loaded(&v2_path, b"NEW_V3_PAYLOAD", t0, 7, 8);
+    update_cache(&cache, key, b"/target", &v3_loaded, &[], None);
+    assert!(
+        lock_cache(&cache)
+            .entries
+            .keys()
+            .any(|k| k.path.as_ref() == b"/target"),
+        "fresh V3 after eviction watermark must succeed"
+    );
+
+    // 2. Over-budget `remove_entry()` preserves watermark so older V1 is rejected.
+    let tiny_cache = Mutex::new(FileCache::new(ENTRY_FIXED_OVERHEAD + 140));
+    let oversized_body = vec![b'X'; 512];
+    let oversized_path = dir.write("oversized.txt", &oversized_body);
+    let v2_over = sample_loaded(&oversized_path, &oversized_body, t0, 20, 21);
+    update_cache(&tiny_cache, key, b"/big", &v2_over, &[], None);
+    assert!(
+        lock_cache(&tiny_cache).entries.is_empty(),
+        "over-budget entry must be removed"
+    );
+    // Delayed smaller V1 (start_seq=10 < 20) would fit budget but MUST be rejected!
+    let v1_small = sample_loaded(&v1_path, b"V1", t0, 10, 11);
+    update_cache(&tiny_cache, key, b"/big", &v1_small, &[], None);
+    assert!(
+        lock_cache(&tiny_cache).entries.is_empty(),
+        "delayed V1 must not publish after over-budget V2 watermark"
+    );
+    // Newer small V3 (start_seq=25 > 20) publishes cleanly.
+    let v3_small = sample_loaded(&v1_path, b"V3", t0, 25, 26);
+    update_cache(&tiny_cache, key, b"/big", &v3_small, &[], None);
+    assert_eq!(lock_cache(&tiny_cache).entries.len(), 1);
+
+    // 3. Fixed-size hashed tombstones: 300 distinct 8 KiB 404 paths stay capped at
+    // MAX_TOMBSTONES with zero heap path storage in `tombstones`.
+    assert!(
+        std::mem::size_of::<TombstoneKey>() <= 64,
+        "TombstoneKey must stay fixed-size without heap path storage"
+    );
+    let flood_cache = Mutex::new(FileCache::new(worker_cache_budget()));
+    for i in 0..300usize {
+        let mut long_path = format!("/404-{i}-").into_bytes();
+        long_path.resize(8192, b'a');
+        invalidate_cache(&flood_cache, key, &long_path, 100 + i as u64, None);
+    }
+    let fc = lock_cache(&flood_cache);
+    assert_eq!(fc.tombstones.len(), MAX_TOMBSTONES);
+    assert_eq!(fc.tombstone_floor, 100 + (300 - MAX_TOMBSTONES - 1) as u64);
+}
+
+#[test]
+fn buffered_dynamic_compression_512k_to_1m_retries_or_fails_closed_without_caching_raw_body() {
+    block_on(async {
+        let _reset = CacheResetGuard::new();
+        let dir = TempDir::new("dyn-buf-600k");
+        // 600 KiB: strictly above MAX_CACHED_FILE (512 KiB) and below BUFFER_COMPRESS_LIMIT (1 MiB).
+        let v1_bytes = b"alpha-beta-gamma-v1-".repeat(30_720); // 614,400 B (600 KiB)
+        let v2_bytes = b"delta-omega-sigma-v2".repeat(31_000); // 620,000 B (~605 KiB)
+        let file_path = dir.write("bundle.js", &v1_bytes);
+
+        let spec = FilesSpec {
+            root: dir.path.clone(),
+            try_files: Vec::new(),
+            index: Vec::new(),
+        };
+        let enc = Encode {
+            codings: vec![Coding::Gzip],
+            minimum_length: 64,
+        };
+        let owned_cond = OwnedConditions {
+            method: Box::from(&b"GET"[..]),
+            if_match: None,
+            if_none_match: None,
+            if_modified_since: None,
+            if_unmodified_since: None,
+            range: None,
+            if_range: None,
+        };
+        let key = FileCacheKey {
+            instance: 61,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let cache = current_cache();
+
+        // (a) Single concurrent mutation on attempt 0 -> retries on attempt 1 ->
+        // verified OwnedBody::Memory, NOT cached as raw body (> 512 KiB), and
+        // serves consistent compressed bytes + fresh ETag.
+        let edit_path = file_path.clone();
+        let v2_clone = v2_bytes.clone();
+        let mut attempts = 0usize;
+        let outcome = resolve_and_maybe_read_with_hook(
+            &ResolveInput {
+                spec: &spec,
+                path: b"/bundle.js",
+                sidecar_cands: &[],
+                conditions: &owned_cond,
+                accept_encoding: Some(b"gzip"),
+                encode: Some(&enc),
+                can_stream: true,
+                hint: None,
+            },
+            |attempt| {
+                attempts += 1;
+                if attempt == 0 {
+                    std::fs::write(&edit_path, &v2_clone).unwrap();
+                }
+            },
+        );
+        assert_eq!(attempts, 2, "600 KiB buffered dynamic read must retry once");
+        let BlockingResult::File(loaded) = outcome.result.unwrap() else {
+            panic!("expected File");
+        };
+        assert_eq!(loaded.base_id.len, v2_bytes.len() as u64);
+        assert!(
+            !loaded.base_cacheable,
+            "600 KiB raw body (> MAX_CACHED_FILE) must NOT be marked cacheable"
+        );
+        match &loaded.base_body {
+            OwnedBody::Memory(raw) => assert_eq!(raw.as_ref(), v2_bytes.as_slice()),
+            _ => panic!("expected verified OwnedBody::Memory for buffered dynamic compression"),
+        }
+        let expected_etag = match &loaded.rep {
+            SelectedRep::Dynamic { coding, etag, .. } => {
+                assert_eq!(*coding, Coding::Gzip);
+                etag.clone()
+            }
+            _ => panic!("expected SelectedRep::Dynamic"),
+        };
+
+        update_cache(&cache, key, b"/bundle.js", &loaded, &[], None);
+        {
+            let c = lock_cache(&cache);
+            assert_eq!(c.entries.len(), 1);
+            let entry = c.entries.values().next().unwrap();
+            assert!(
+                entry.identity.is_none(),
+                "600 KiB raw body must never be stored in FileCache"
+            );
+        }
+
+        let vars = RequestVars {
+            path: "/bundle.js",
+            query: None,
+            host: "app.test",
+            scheme: "https",
+            remote_host: "127.0.0.1",
+        };
+        let req = FileRequest {
+            spec: &spec,
+            path: b"/bundle.js",
+            encoded: "/bundle.js",
+            query: None,
+            rules: &[],
+            vars: &vars,
+            keep_alive: true,
+            idle: Duration::from_secs(5),
+            encode: Some(&enc),
+            cache_key: Some(key),
+        };
+        let mut d = CaptureDownstream::new(
+            b"GET /bundle.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: gzip\r\n\r\n",
+        );
+        let out = send_loaded(&mut d, &req, false, *loaded).await.unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(d.header("content-encoding"), Some("gzip"));
+        assert_eq!(d.header("etag"), Some(expected_etag.as_str()));
+        assert_eq!(
+            d.inner.body,
+            encode::compress(Coding::Gzip, &v2_bytes),
+            "compressed output must match verified post-retry V2 bytes"
+        );
+
+        // (b) Persistent concurrent mutation on every attempt fails closed
+        // without publishing obsolete metadata into cache.
+        let edit_path2 = file_path.clone();
+        let mut persistent = 0usize;
+        let fail = resolve_and_maybe_read_with_hook(
+            &ResolveInput {
+                spec: &spec,
+                path: b"/bundle.js",
+                sidecar_cands: &[],
+                conditions: &owned_cond,
+                accept_encoding: Some(b"gzip"),
+                encode: Some(&enc),
+                can_stream: true,
+                hint: None,
+            },
+            |attempt| {
+                persistent += 1;
+                let mut mutated = v2_bytes.clone();
+                mutated.extend(std::iter::repeat_n(b'Z', attempt + 17));
+                std::fs::write(&edit_path2, &mutated).unwrap();
+            },
+        );
+        assert_eq!(persistent, 3);
+        let err = fail
+            .result
+            .err()
+            .expect("persistent 600 KiB mutation must fail closed");
+        assert!(err.to_string().contains("file modified concurrently"));
+        invalidate_cache(&cache, key, b"/bundle.js", fail.done_seq, None);
+        assert!(
+            lock_cache(&cache).entries.is_empty(),
+            "persistent 600 KiB mutation must invalidate cache and never publish stale metadata"
+        );
+    });
 }

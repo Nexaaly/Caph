@@ -162,7 +162,7 @@ at one shard.
    the one the SNI negotiated gets 421. Per visitor `rateLimit` (`ratelimit.rs`) runs right after
    `prepare_request` across HTTP/1.1, HTTP/2, and HTTP/3 (and runs again after any `rewrite` that moves
    the request onto a different rule). The router then walks the site's routes **in file order**; the first
-   matching route's handler runs. Handlers: `proxy`, `files` (`caph-proxy/src/files.rs`, deciding with
+   matching route's handler runs. Handlers: `proxy`, `files` (`caph-proxy/src/files/`, deciding with
    `caph-files`), `respond`, `rewrite`, `redirect`, `header`. `encode` is a site setting applied as each of
    those writes its response (`caph-proxy/src/encode.rs`, compressing with `caph-codec`). The walk lives in
    `serve_request` in `server.rs`.
@@ -374,19 +374,29 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   escape it. Any dotfile or hidden directory segment (such as `.git`, `.env`, `.htpasswd`) in either the
   request path or the resolved path returns `404`, except the top level `/.well-known/` directory
   (RFC 8615); `ENAMETOOLONG` also maps to `404` (`caph-files/src/resolve.rs`).
-- **The per worker static file cache is bounded, fail closed, and variant accurate.** `caph-proxy/src/files.rs`
-  fills a thread local cache lazily for direct small files and ready packed sidecars up to 512 KiB under a
-  bounded payload and key residency target, skipping fallback `try` rewrites (`tryFiles`) so arbitrary
-  fallback paths cannot flood the table and skipping stale sidecars older than the base file
-  (`caph-files/src/resolve.rs`). Entries are keyed by `FileCacheKey` (server instance, config generation,
-  site, and route); generation updates are strictly monotonic and never roll backwards, so stale in flight
-  work from an older reload cannot wipe or overwrite newer state. Cached bodies pass as owned `Arc<[u8]>`
-  across `spawn_blocking` and through HTTP/2 and HTTP/3 (`BodySink::data_shared`), so mid flight eviction
-  never loses a promised response body. After 1 second, entries revalidate `FileIdentity` (`dev`, `ino`,
-  `len`, `mtime`, `ctime`) under a single flight lease with a drop guard that releases the slot on
+- **The per thread static file cache is bounded, fail closed, and variant accurate.** `caph-proxy/src/files/`
+  (`mod.rs`, `cache.rs`, `resolve.rs`, `send.rs`) keeps a thread local `Arc<Mutex<FileCache>>` filled lazily
+  for direct small files and ready packed sidecars up to 512 KiB in a flat `HashMap` with inline plus heap
+  memory accounting and sparse capacity shrinking. Fallback `try` rewrites (`tryFiles`) are never cached so
+  arbitrary fallback paths cannot flood the table, and `ELOOP`, `ENXIO`, non regular, empty, or stale
+  sidecars older than the base file fall back cleanly (`caph-files/src/resolve.rs`). Entries are keyed by
+  `FileCacheKey` (server instance, config generation, site, and route) plus path; each thread clears its
+  cache lazily on the next lookup after a config reload, while monotonic generation checks ensure stale in
+  flight work from an older reload cannot wipe or overwrite newer state. Before `spawn_blocking`, requests
+  clone the originating `Arc<Mutex<FileCache>>` into `RevalidateGuard` and completion paths so HTTP/3 async
+  task migration always releases leases, publishes, and invalidates on the originating cache. Global
+  monotonic observation sequences and bounded invalidation tombstones (256 slots plus a raised floor) prevent
+  delayed completions from resurrecting deleted or errored entries and prevent delayed errors from wiping
+  newer snapshots. Cached bodies pass as owned `Arc<[u8]>` across `spawn_blocking` and through HTTP/2 and
+  HTTP/3 (`BodySink::data_shared`), while HTTP/1.1 splits cached bodies above 256 KiB into per chunk idle
+  timeout writes. Post read `fstat` mismatches retry up to 3 times and otherwise invalidate fail closed
+  without publishing stale metadata. After 1 second, entries revalidate `FileIdentity` (`dev`, `ino`, `len`,
+  `mtime`, `ctime`) under a bounded 250 ms revalidation lease with a drop guard that releases the slot on
   cancellation; stale hits serve for at most 2 seconds while revalidation runs, and disk errors remove the
-  cached entry fail closed. Sidecars use representation specific validators (`Validators::for_sidecar`,
-  `evaluate_representation`) bound to both the base file and the sidecar.
+  cached entry fail closed. Base, dynamically compressed, and sidecar variants derive 128 bit strong entity
+  tags from full `FileIdentity` (`Validators::from_identity`, `Validators::for_identity_encoded`,
+  `Validators::for_sidecar_identity`, `evaluate_representation`), with `HEAD` and `GET` agreeing on dynamic
+  compression headers and validators.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the

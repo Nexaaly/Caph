@@ -157,6 +157,9 @@ pub struct Shared {
     current: RwLock<Arc<Runtime>>,
     instance: u64,
     generation: AtomicU64,
+    /// Serializes concurrent [`Shared::reload`] transactions so published
+    /// generations are strictly unique and monotonically increasing.
+    reload_lock: Mutex<()>,
     pub upstreams: Arc<Registry>,
     /// Active health checks; the binary runs [`Checks::run`].
     pub checks: Arc<Checks>,
@@ -236,6 +239,7 @@ impl Shared {
             current: RwLock::new(runtime),
             instance,
             generation: AtomicU64::new(1),
+            reload_lock: Mutex::new(()),
             upstreams,
             checks,
             caches,
@@ -268,12 +272,13 @@ impl Shared {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Swaps in a new, already validated config. In-flight requests finish on
-    /// their snapshot; keep-alive connections switch on their next request.
+    /// Swaps in a new, already validated config. In flight requests finish on
+    /// their snapshot; keep alive connections switch on their next request.
     /// Upstream pools survive for addresses still in use. Certificates are
     /// loaded first, so a missing or mismatched key rejects the whole reload
     /// and the running config keeps serving.
     pub fn reload(&self, config: Config) -> Result<u64, String> {
+        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (certs, certificate_warnings) = load_certificates(&config)?;
         let upstream_tls = load_upstream_tls(&config)?;
         caph_obs::log::set_access_log(config.global.access_log);
@@ -296,10 +301,11 @@ impl Shared {
         );
         self.certs.replace_files(certs);
         // Publish the new generation and wake reload watchers while holding
-        // `current.write()` so (1) woken watchers like `dns::run` always read
-        // the new runtime once the lock drops, and (2) old-generation cache
-        // hooks already observe `reloads > old_gen` before any new-generation
-        // request can start on a reused cache.
+        // `current.write()` (and `reload_lock`) so (1) published generations
+        // are strictly unique and monotonic, (2) woken watchers like `dns::run`
+        // always read the new runtime once the lock drops, and (3) old
+        // generation cache hooks already observe `reloads > old_gen` before any
+        // new generation request can start on a reused cache.
         {
             let mut live = self.current.write().unwrap_or_else(|p| p.into_inner());
             self.generation.store(generation, Ordering::Release);
@@ -584,7 +590,19 @@ fn build(
 
 #[cfg(test)]
 mod tests {
-    use super::shard_count;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::{Shared, shard_count};
+
+    fn minimal_config(body: &str) -> caph_config::Config {
+        let src = format!(
+            "{{\n  access_log off\n}}\nhttp://localhost:8080 {{\n  respond \"{body}\"\n}}\n"
+        );
+        caph_config::load_str("Caphfile", &src, &|_| None).unwrap()
+    }
 
     #[test]
     fn cache_shard_count_handles_extreme_entry_limits_without_overflow() {
@@ -594,5 +612,99 @@ mod tests {
         assert_eq!(shard_count(u64::MAX, 1 << 62), 1);
         assert_eq!(shard_count(u64::MAX, u64::MAX), 1);
         assert_eq!(shard_count(0, 0), 1);
+    }
+
+    #[test]
+    fn concurrent_reloads_assign_unique_monotonic_generations() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 16;
+        const TOTAL: u64 = (THREADS * PER_THREAD) as u64;
+
+        let shared = Shared::new(minimal_config("init")).unwrap();
+        let initial = shared.generation();
+        assert_eq!(initial, 1);
+
+        let barrier = Arc::new(Barrier::new(THREADS + 1));
+        let done = Arc::new(AtomicBool::new(false));
+
+        // Concurrent reader verifies observed atomic generation and current
+        // runtime generation never roll back while reloads race.
+        let reader_shared = Arc::clone(&shared);
+        let reader_barrier = Arc::clone(&barrier);
+        let reader_done = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            reader_barrier.wait();
+            let mut max_atomic = 0u64;
+            let mut max_runtime = 0u64;
+            while !reader_done.load(Ordering::Acquire) {
+                let g = reader_shared.generation();
+                assert!(g >= max_atomic, "generation regressed: {g} < {max_atomic}");
+                max_atomic = g;
+
+                let live_gen = reader_shared.current().generation;
+                assert!(
+                    live_gen >= max_runtime,
+                    "current runtime generation regressed: {live_gen} < {max_runtime}"
+                );
+                assert!(
+                    live_gen >= g,
+                    "current runtime generation {live_gen} lagged behind atomic generation {g}"
+                );
+                max_runtime = live_gen;
+            }
+        });
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let s = Arc::clone(&shared);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut seen = Vec::with_capacity(PER_THREAD);
+                for iter in 0..PER_THREAD {
+                    let g = s.reload(minimal_config(&format!("t{tid}-{iter}"))).unwrap();
+                    if let Some(&prev) = seen.last() {
+                        assert!(
+                            g > prev,
+                            "thread {tid} observed non monotonic generation {g} after {prev}"
+                        );
+                    }
+                    seen.push(g);
+                }
+                seen
+            }));
+        }
+
+        let mut all_generations = Vec::with_capacity(TOTAL as usize);
+        for handle in handles {
+            all_generations.extend(handle.join().unwrap());
+        }
+        done.store(true, Ordering::Release);
+        reader.join().unwrap();
+
+        all_generations.sort_unstable();
+        let expected: Vec<u64> = ((initial + 1)..=(initial + TOTAL)).collect();
+        assert_eq!(
+            all_generations, expected,
+            "concurrent reloads must produce strictly unique contiguous generations"
+        );
+        assert_eq!(shared.generation(), initial + TOTAL);
+        assert_eq!(shared.current().generation, initial + TOTAL);
+        assert_eq!(*shared.reloads().borrow(), initial + TOTAL);
+
+        // A failed reload (missing TLS cert) leaves generation unchanged and
+        // releases reload_lock so subsequent reloads still succeed.
+        let bad = caph_config::load_str(
+            "Caphfile",
+            "https://example.test:8443 {\n  tls /nonexistent/cert.pem /nonexistent/key.pem\n  respond \"no\"\n}\n",
+            &|_| None,
+        )
+        .unwrap();
+        assert!(shared.reload(bad).is_err());
+        assert_eq!(shared.generation(), initial + TOTAL);
+        assert_eq!(
+            shared.reload(minimal_config("after-err")).unwrap(),
+            initial + TOTAL + 1
+        );
     }
 }

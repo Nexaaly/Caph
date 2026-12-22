@@ -27,6 +27,12 @@ use std::{
 /// Linux `O_NONBLOCK` so opening a FIFO or blocking device node under the site
 /// root never stalls a Tokio blocking thread before `meta.is_file()` rejects it.
 const O_NONBLOCK: i32 = 0o4000;
+/// Linux `ENXIO` (e.g. opening a Unix domain socket or detached device node).
+const ENXIO: i32 = 6;
+/// Linux `ENAMETOOLONG`.
+const ENAMETOOLONG: i32 = 36;
+/// Linux `ELOOP` (symbolic link loop).
+const ELOOP: i32 = 40;
 
 pub struct Options<'a> {
     pub root: &'a Path,
@@ -226,13 +232,13 @@ pub fn resolve_with_sidecar(
     };
 
     let mut sidecar = None;
-    if !sidecar_exts.is_empty() && !is_precompressed_extension(&base.path) {
+    if base.len > 0 && !sidecar_exts.is_empty() && !is_precompressed_extension(&base.path) {
         for (idx, ext) in sidecar_exts.iter().enumerate() {
             if let Some(open) = open_sidecar_under(&root, options.root, &base.path, ext)? {
-                // Skip stale sidecars strictly older than the base file so
-                // editing `index.html` without rebuilding `index.html.br`
-                // never serves outdated compressed content.
-                if open.modified < base.modified {
+                // Skip empty or stale sidecars: a 0 byte compressed stream is
+                // never valid for a nonempty base file, and a sidecar strictly
+                // older than base may hold outdated content.
+                if open.len == 0 || open.modified < base.modified {
                     continue;
                 }
                 sidecar = Some((idx, open));
@@ -248,8 +254,12 @@ pub fn resolve_with_sidecar(
 }
 
 /// Opens a precompressed sidecar `<file_path>.<extension>` under `root`,
-/// enforcing the same symlink containment, regular-file, and dotfile checks
+/// enforcing the same symlink containment, regular file, and dotfile checks
 /// as [`resolve`].
+///
+/// Unusable sidecars (missing files, symlink loops, sockets/devices,
+/// directories/FIFOs, permission denied, or 0 byte files) return `Ok(None)`
+/// so a bad sidecar never breaks serving a valid base file.
 pub fn open_sidecar(
     root: &Path,
     file_path: &Path,
@@ -275,7 +285,12 @@ fn open_sidecar_under(
     candidate.push(file_path.as_os_str());
     candidate.push(".");
     candidate.push(extension);
-    open_contained(canonical_root, root, Path::new(&candidate))
+    match open_contained(canonical_root, root, Path::new(&candidate)) {
+        Ok(Some(open)) if open.len > 0 => Ok(Some(open)),
+        Ok(_) => Ok(None),
+        Err(e) if is_unusable_sidecar_error(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Opens `path` if it is a regular file whose real location is under the root.
@@ -398,7 +413,11 @@ fn is_missing(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidFilename
-    ) || e.raw_os_error() == Some(36) // Linux ENAMETOOLONG
+    ) || e.raw_os_error() == Some(ENAMETOOLONG)
+}
+
+fn is_unusable_sidecar_error(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(ELOOP | ENXIO))
 }
 
 #[cfg(test)]
@@ -940,5 +959,140 @@ mod tests {
                 "expected rewritten=true on try_files fallback {path:?}"
             );
         }
+    }
+
+    #[test]
+    fn bad_sidecars_loop_socket_dir_and_zero_byte_fall_back_cleanly() {
+        use std::os::unix::net::UnixListener;
+
+        let site = Site::new("bad-sidecars");
+        let index = vec!["index.html".to_owned()];
+        let opts = Options {
+            root: &site.0,
+            try_files: &[],
+            index: &index,
+        };
+
+        // 1. Looping symlink `app.js.br -> app.js.br` (ELOOP) next to valid
+        // `app.js` and `app.js.gz` must not error; falls back to `.gz` or base.
+        let app_js = site.0.join("app.js");
+        fs::write(&app_js, "console.log('ok');").unwrap();
+        symlink("app.js.br", site.0.join("app.js.br")).unwrap();
+        fs::write(site.0.join("app.js.gz"), "GOOD_GZ").unwrap();
+
+        assert!(
+            open_sidecar(&site.0, &app_js, "br").unwrap().is_none(),
+            "ELOOP sidecar must map to Ok(None)"
+        );
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &["br"]).unwrap()
+        else {
+            panic!("expected base file");
+        };
+        assert!(sidecar.is_none(), "ELOOP .br falls back to base");
+
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &["br", "gz"]).unwrap()
+        else {
+            panic!("expected base file");
+        };
+        let (idx, mut sc) = sidecar.expect("falls through ELOOP .br to .gz");
+        assert_eq!(idx, 1);
+        let mut buf = String::new();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "GOOD_GZ");
+
+        // 2. Unix socket (ENXIO), FIFO (!is_file, nonblocking), and directory
+        // (!is_file) sidecars map cleanly to Ok(None).
+        let sock_js = site.0.join("sock.js");
+        fs::write(&sock_js, "console.log('sock');").unwrap();
+        let _listener = UnixListener::bind(site.0.join("sock.js.br")).unwrap();
+        fs::create_dir(site.0.join("sock.js.zst")).unwrap();
+        fs::write(site.0.join("sock.js.gz"), "SOCK_GZ").unwrap();
+
+        assert!(
+            open_sidecar(&site.0, &sock_js, "br").unwrap().is_none(),
+            "ENXIO socket sidecar must map to Ok(None)"
+        );
+        assert!(
+            open_sidecar(&site.0, &sock_js, "zst").unwrap().is_none(),
+            "directory sidecar must map to Ok(None)"
+        );
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/sock.js", &["br", "zst", "gz"]).unwrap()
+        else {
+            panic!("expected base file");
+        };
+        let (idx, mut sc) = sidecar.expect("falls through socket and dir to .gz");
+        assert_eq!(idx, 2);
+        buf.clear();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "SOCK_GZ");
+
+        let fifo_js = site.0.join("fifo.js");
+        fs::write(&fifo_js, "console.log('fifo');").unwrap();
+        let fifo_br = site.0.join("fifo.js.br");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo_br)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(site.0.join("fifo.js.gz"), "FIFO_GZ").unwrap();
+        assert!(
+            open_sidecar(&site.0, &fifo_js, "br").unwrap().is_none(),
+            "FIFO sidecar must map to Ok(None) without blocking"
+        );
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/fifo.js", &["br", "gz"]).unwrap()
+        else {
+            panic!("expected base file");
+        };
+        let (idx, mut sc) = sidecar.expect("falls through FIFO to .gz");
+        assert_eq!(idx, 1);
+        buf.clear();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "FIFO_GZ");
+
+        // 3. Zero byte `zero.js.br` next to nonempty `zero.js` is skipped in
+        // favor of `.gz` (or base when only `.br` is requested).
+        let zero_js = site.0.join("zero.js");
+        fs::write(&zero_js, "console.log('nonempty');").unwrap();
+        fs::write(site.0.join("zero.js.br"), b"").unwrap();
+        fs::write(site.0.join("zero.js.gz"), "ZERO_FALLBACK_GZ").unwrap();
+
+        assert!(
+            open_sidecar(&site.0, &zero_js, "br").unwrap().is_none(),
+            "0 byte sidecar must map to Ok(None)"
+        );
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/zero.js", &["br"]).unwrap()
+        else {
+            panic!("expected base file");
+        };
+        assert!(sidecar.is_none(), "0 byte .br falls back to base");
+
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/zero.js", &["br", "gz"]).unwrap()
+        else {
+            panic!("expected base file");
+        };
+        let (idx, mut sc) = sidecar.expect("falls through 0 byte .br to .gz");
+        assert_eq!(idx, 1);
+        buf.clear();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "ZERO_FALLBACK_GZ");
+
+        // 4. Zero byte base `empty.txt` with nonempty `empty.txt.gz` skips sidecars.
+        fs::write(site.0.join("empty.txt"), b"").unwrap();
+        fs::write(site.0.join("empty.txt.gz"), "GZIP_OF_EMPTY").unwrap();
+        let ResolvedWithSidecar::File { base, sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/empty.txt", &["gz"]).unwrap()
+        else {
+            panic!("expected empty base file");
+        };
+        assert_eq!(base.len, 0);
+        assert!(sidecar.is_none(), "0 byte base must skip sidecars");
     }
 }

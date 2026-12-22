@@ -234,8 +234,14 @@ pub struct SentPacket {
     /// Bytes on the wire, QUIC header and AEAD tag included.
     pub size: u64,
     pub ack_eliciting: bool,
-    /// Counts toward bytes in flight: ack-eliciting or padded.
+    /// Counts toward bytes in flight: ack-eliciting or padded (including
+    /// RFC 9000 section 14.4 PMTU probes).
     pub in_flight: bool,
+    /// True for standalone RFC 8899 DPLPMTUD probes: reserves `bytes_in_flight`
+    /// and pacer tokens on send and releases them once on ACK, loss, or
+    /// independent probe timeout, without arming PTO or triggering congestion
+    /// window reduction on loss (RFC 9000 section 14.4).
+    pub pmtu_probe: bool,
     pub frames: SentFrames,
 }
 
@@ -302,7 +308,7 @@ struct SpaceState {
 
 impl SpaceState {
     fn forget(&mut self, packet: &SentPacket) {
-        if packet.ack_eliciting && packet.in_flight {
+        if packet.ack_eliciting && packet.in_flight && !packet.pmtu_probe {
             self.ack_eliciting_in_flight -= 1;
         }
     }
@@ -353,21 +359,25 @@ impl Recovery {
         self.spaces[space.index()].ack_eliciting_in_flight > 0
     }
 
-    /// Whether `space` has any unacknowledged in-flight packet larger than
-    /// `min_size` bytes (used by RFC 8899 section 4.3 PMTU blackhole detection).
+    /// Whether `space` has any unacknowledged non-probe in-flight packet larger
+    /// than `min_size` bytes (used by RFC 8899 section 4.3 PMTU blackhole detection).
     pub fn has_large_in_flight(&self, space: Space, min_size: u64) -> bool {
         self.spaces[space.index()]
             .sent
             .values()
-            .any(|p| p.in_flight && p.size > min_size)
+            .any(|p| p.in_flight && !p.pmtu_probe && p.size > min_size)
     }
 
-    /// Removes a timed-out standalone `in_flight: false` PMTU probe from
-    /// recovery tracking without triggering congestion control.
+    /// Removes a timed-out standalone PMTU probe from recovery tracking,
+    /// releasing its `bytes_in_flight` exactly once without triggering a
+    /// congestion control reaction (RFC 9000 section 14.4).
     pub fn forget_packet(&mut self, space: Space, pn: u64) {
         let state = &mut self.spaces[space.index()];
         if let Some(pkt) = state.sent.remove(&pn) {
             state.forget(&pkt);
+            if pkt.in_flight {
+                self.cc.on_lost(pkt.size);
+            }
         }
     }
 
@@ -376,7 +386,7 @@ impl Recovery {
         let state = &mut self.spaces[space.index()];
         state.largest_sent = Some(packet.pn);
         if packet.in_flight {
-            if packet.ack_eliciting {
+            if packet.ack_eliciting && !packet.pmtu_probe {
                 state.last_ack_eliciting = Some(packet.time_sent);
                 state.ack_eliciting_in_flight += 1;
             }
@@ -483,7 +493,11 @@ impl Recovery {
         let mut last_loss = None;
         for packet in lost.iter().filter(|p| p.in_flight) {
             self.cc.on_lost(packet.size);
-            last_loss = last_loss.max(Some(packet.time_sent));
+            // RFC 9000 section 14.4: PMTU probe loss releases bytes in flight
+            // without triggering a congestion event.
+            if !packet.pmtu_probe {
+                last_loss = last_loss.max(Some(packet.time_sent));
+            }
         }
         if let Some(sent) = last_loss {
             self.cc.on_congestion_event(sent, now);
@@ -493,9 +507,13 @@ impl Recovery {
         };
         let duration = (self.rtt.pto_base() + self.max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD;
         // Runs of consecutive packet numbers are packets none of which was
-        // acknowledged; every packet we send is tracked, so a gap means an ACK.
+        // acknowledged; an ACK (or an expired PMTU probe retired via
+        // `forget_packet`, which is conservative) breaks a run.
         let mut run: Option<(u64, Option<Instant>, Option<Instant>)> = None;
-        for packet in lost.iter().filter(|p| p.time_sent > first_sample) {
+        for packet in lost
+            .iter()
+            .filter(|p| !p.pmtu_probe && p.time_sent > first_sample)
+        {
             let (start, end) = match run {
                 Some((last_pn, start, end)) if packet.pn == last_pn + 1 => (start, end),
                 _ => (None, None),
@@ -590,7 +608,7 @@ impl Recovery {
         self.spaces[space.index()]
             .sent
             .values()
-            .filter(|p| p.ack_eliciting)
+            .filter(|p| p.ack_eliciting && !p.pmtu_probe)
             .take(packets)
             .flat_map(|p| {
                 p.frames
@@ -643,6 +661,7 @@ mod tests {
             size: 1200,
             ack_eliciting: true,
             in_flight: true,
+            pmtu_probe: false,
             frames: SentFrames::from_frame(SentFrame::Ping),
         }
     }

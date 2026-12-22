@@ -471,7 +471,8 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   so no request wakes another thread. A preliminary plain bind precedes the reuseport group best effort,
   so a port another process already listens on fails loudly instead of being shared. Control work (ACME,
   admin socket, watchdog, upstream refresh) runs on the main multi thread runtime.
-- Active connections each have a task. After each response a plain HTTP/1.x keep-alive connection
+- Active TCP connections each have a task (HTTP/3 connections instead run inside each worker's single task
+  QUIC reactor, spawning tasks only for slow path request streams). After each response a plain HTTP/1.x keep alive connection
   stays active for a quiet window that follows its rhythm (`server.rs::quiet_window`): 10 ms for a new
   connection or a pipelined head, three times its last pause for pauses up to 1 s, so a steady client never
   pays a park and a wake per request; a slower one parks at once. The window only sheds the task: bytes

@@ -90,6 +90,10 @@ pub(super) struct MockSocketState {
     pub(super) next_send_err: Option<i32>,
     /// If `Some(errno)`, every slot with `segment_size > 0` fails with `errno`.
     pub(super) fail_gso_errno: Option<i32>,
+    /// If `Some(errno)`, every plain (`segment_size == 0`) slot fails with `errno`.
+    pub(super) fail_plain_errno: Option<i32>,
+    /// Record of errnos injected on GSO slots (for proving GSO fired before plain fallback).
+    pub(super) gso_errors: Vec<i32>,
     /// Optional cap on how many slots one `try_send_batch` call accepts.
     pub(super) max_send_per_call: Option<usize>,
     pub(super) send_wakers: Vec<Waker>,
@@ -186,6 +190,15 @@ impl BatchSend for MockBatchSocket {
         for slot in &slots[..limit] {
             if slot.segment_size > 0
                 && let Some(errno) = st.fail_gso_errno
+            {
+                if accepted > 0 {
+                    return Poll::Ready(Ok(accepted));
+                }
+                st.gso_errors.push(errno);
+                return Poll::Ready(Err(io::Error::from_raw_os_error(errno)));
+            }
+            if slot.segment_size == 0
+                && let Some(errno) = st.fail_plain_errno
             {
                 if accepted > 0 {
                     return Poll::Ready(Ok(accepted));

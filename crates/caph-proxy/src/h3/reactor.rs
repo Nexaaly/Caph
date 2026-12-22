@@ -287,7 +287,12 @@ impl<S: BatchSend> Reactor<S> {
                     }
                     progress = true;
                 }
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Ok(_)) => {
+                    // `recvmmsg_batch` returns `Ok(0)` only if every datagram
+                    // in a readable batch was skipped for an unreadable peer
+                    // address; keep polling until `WouldBlock` re-arms readiness.
+                    progress = true;
+                }
                 Poll::Ready(Err(_)) => {
                     // ICMP errors surface on some systems; keep running.
                     progress = true;

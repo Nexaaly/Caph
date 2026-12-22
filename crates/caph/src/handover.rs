@@ -279,15 +279,20 @@ pub fn receive() -> Result<Option<Received>, String> {
         val
     });
     // Also scrub any trailing `CAPH_HANDOVER_V1_<k>` variables if decoding
-    // stopped early on a malformed header or missing chunk.
-    for (key, _) in std::env::vars() {
+    // stopped early on a malformed header or missing chunk. Use `vars_os()`
+    // and inspect keys only so unrelated non-UTF-8 environment entries never
+    // panic server startup.
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
         if key == ENV
             || key
                 .strip_prefix(ENV)
                 .and_then(|s| s.strip_prefix('_'))
                 .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         {
-            to_remove.push(key);
+            to_remove.push(key.to_owned());
         }
     }
     for key in to_remove {

@@ -314,9 +314,12 @@ impl Connection {
                     time_sent: now,
                     size: size as u64,
                     ack_eliciting: true,
-                    // RFC 9000 section 14.4: PMTU probe loss does not trigger
-                    // congestion control.
-                    in_flight: false,
+                    // RFC 9000 section 14.4: PMTU probes count toward bytes in
+                    // flight and pacer tokens, while `pmtu_probe: true` keeps
+                    // probe loss from triggering congestion control and uses
+                    // `probe_deadline` instead of arming PTO.
+                    in_flight: true,
+                    pmtu_probe: true,
                     frames: SentFrames::from_frame(SentFrame::Ping),
                 },
             );
@@ -661,6 +664,7 @@ impl Connection {
                 size,
                 ack_eliciting: p.eliciting,
                 in_flight: p.eliciting || p.padded,
+                pmtu_probe: false,
                 frames: p.frames,
             },
         );

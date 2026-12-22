@@ -243,7 +243,9 @@ fn gso_einval_and_eperm_split_single_burst_without_disabling_gso_and_emsgsize_cl
         assert_eq!(sock.take_sent(), vec![(to, seg1), (to, seg2)]);
     }
 
-    // 2. Linux 6.1 path: EINVAL on GSO -> plain split hits EMSGSIZE -> clamps ONLY that conn.
+    // 2. Linux 6.1 path: GSO send genuinely hits EINVAL first, splits into
+    //    plain datagrams, plain send hits EMSGSIZE -> clamps ONLY that conn
+    //    while keeping GSO enabled globally.
     {
         let gso_flag = Arc::new(AtomicBool::new(true));
         let mut tx = TxQueue::with_gso_override(Some(Arc::clone(&gso_flag)));
@@ -251,7 +253,7 @@ fn gso_einval_and_eperm_split_single_burst_without_disabling_gso_and_emsgsize_cl
         {
             let mut st = sock.state.lock().unwrap();
             st.fail_gso_errno = Some(EINVAL);
-            st.next_send_err = Some(EMSGSIZE);
+            st.fail_plain_errno = Some(EMSGSIZE);
         }
         let (idx, buf) = tx.alloc_buf().unwrap();
         buf[..2904].fill(0xcc);
@@ -270,9 +272,14 @@ fn gso_einval_and_eperm_split_single_burst_without_disabling_gso_and_emsgsize_cl
         assert!(outcome.sent_any);
         assert!(tx.is_empty());
         assert_eq!(
+            sock.state.lock().unwrap().gso_errors,
+            vec![EINVAL],
+            "GSO attempt must have failed with EINVAL before falling back to plain split"
+        );
+        assert_eq!(
             clamped,
             vec![42],
-            "EMSGSIZE after EINVAL split must clamp owning conn"
+            "EMSGSIZE on plain split chunk after EINVAL must clamp owning conn"
         );
         assert!(
             gso_flag.load(Ordering::Relaxed),
@@ -379,6 +386,60 @@ fn unvalidated_migration_with_32_ack_ranges_and_190b_ping_does_not_spin_worker()
             wakes.0.load(Ordering::SeqCst) <= 4,
             "no spin wakes after ACK cleared: {}",
             wakes.0.load(Ordering::SeqCst)
+        );
+    });
+}
+
+#[test]
+fn overdue_timer_after_zero_packet_drive_backs_off_without_spinning() {
+    run_rt(async {
+        let mut h = Harness::new("", MockBatchSocket::new(false));
+        h.establish_h3().await;
+        let _ = h.socket.take_sent();
+
+        // Install an overdue deadline (`<= now`) that `on_timeout` and `drive`
+        // cannot clear while producing ZERO outbound packets (`!produced_tx`),
+        // with the socket unblocked (`!tx_blocked`) and TX queue non-full
+        // (`tx_queue.has_room()`). Without the `!produced_tx` guard in
+        // `Reactor::drive_dirty`, `poll` would spin 8 ticks and immediately
+        // self-wake (`immediate_wakes > 0`) at 100% CPU.
+        let past = Instant::now() - Duration::from_millis(10);
+        h.conn_mut().shutdown_deadline = Some(past);
+        h.reactor.mark_dirty(0);
+
+        let (wakes, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(h.reactor.poll(&mut cx), Poll::Pending);
+
+        assert!(!h.reactor.tx_blocked, "socket is NOT blocked");
+        assert!(h.reactor.tx_queue.has_room(), "TX queue is NOT full");
+        assert!(
+            h.socket.take_sent().is_empty(),
+            "drive must have produced 0 packets"
+        );
+        assert!(
+            h.conn()
+                .next_deadline()
+                .is_some_and(|d| d <= Instant::now()),
+            "overdue deadline must still be due"
+        );
+        assert!(
+            h.conn()
+                .scheduled_deadline
+                .is_some_and(|d| d > Instant::now()),
+            "scheduled_deadline must be backed off into the future by BLOCKED_TIMER_RETRY"
+        );
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "reactor must NOT self-wake immediately on an unsendable overdue timer"
+        );
+
+        // Verify the short ~5 ms fallback timer still wakes once cleanly.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(
+            wakes.0.load(Ordering::SeqCst) >= 1,
+            "fallback timer waker must still fire after ~5 ms"
         );
     });
 }

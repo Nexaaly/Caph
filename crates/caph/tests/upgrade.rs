@@ -705,3 +705,157 @@ fn tls_and_http3_v2_handover_double_upgrade_and_failed_upgrade_recovery() {
         assert_eq!(curl_http3_get(tls_port, &cert, "/hello"), "h3-ok\n3");
     }
 }
+
+#[test]
+fn non_utf8_env_var_does_not_panic_startup_or_chunked_handover() {
+    use std::{
+        ffi::OsStr,
+        os::{
+            fd::AsRawFd,
+            unix::{ffi::OsStrExt, net::UnixListener, process::CommandExt},
+        },
+    };
+
+    let bad_val = OsStr::from_bytes(b"bad\xff\xfeutf8");
+    let bad_key = OsStr::from_bytes(b"NON_UTF8_KEY_\xff");
+
+    // 1. Ordinary `caph run` startup with unrelated non-UTF-8 env key & value
+    //    and NO handover manifest must start and serve without panicking.
+    let dir1 = std::env::temp_dir().join(format!(
+        "caph-nonutf8-plain-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    fs::create_dir_all(&dir1).unwrap();
+    let port1 = free_port();
+    let config1 = dir1.join("Caphfile");
+    fs::write(
+        &config1,
+        format!(
+            "{{\n  admin {}/admin.sock\n}}\nhttp://localhost:{port1} {{\n  respond \"ok\"\n}}\n",
+            dir1.display()
+        ),
+    )
+    .unwrap();
+    let old1 = Command::new(BINARY)
+        .arg("run")
+        .arg("--config")
+        .arg(&config1)
+        .env("UNRELATED_NON_UTF8", bad_val)
+        .env(bad_key, bad_val)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let server1 = Server {
+        dir: dir1,
+        config: config1,
+        port: port1,
+        old: old1,
+        replacement: None,
+    };
+    server1.wait_status();
+    let mut stream = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+    assert!(request(&mut stream).unwrap());
+    drop(server1);
+
+    // 2. Startup with a valid 2-chunk V2 handover manifest AND unrelated
+    //    non-UTF-8 env vars must decode both chunks cleanly, signal ready,
+    //    activate, and serve over the inherited socket.
+    let dir2 = std::env::temp_dir().join(format!(
+        "caph-nonutf8-chunked-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    fs::create_dir_all(&dir2).unwrap();
+    let port2 = free_port();
+    let config2 = dir2.join("Caphfile");
+    let admin_path = dir2.join("admin.sock");
+    fs::write(
+        &config2,
+        format!(
+            "{{\n  admin {}\n}}\nhttp://localhost:{port2} {{\n  respond \"ok\"\n}}\n",
+            admin_path.display()
+        ),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tcp_std = rt.block_on(async {
+        caph_proxy::listeners::bind(port2)
+            .unwrap()
+            .into_std()
+            .unwrap()
+    });
+    let admin_listener = UnixListener::bind(&admin_path).unwrap();
+    let (ready_read, ready_write) = caph_sys::handover_pipe().unwrap();
+    let (activate_read, activate_write) = caph_sys::handover_pipe().unwrap();
+    let fds = vec![
+        admin_listener.as_raw_fd(),
+        ready_write.as_raw_fd(),
+        activate_read.as_raw_fd(),
+        tcp_std.as_raw_fd(),
+    ];
+    let chunk0 = format!(
+        "2|chunks=2|1|{}|{}|{}",
+        admin_listener.as_raw_fd(),
+        ready_write.as_raw_fd(),
+        activate_read.as_raw_fd()
+    );
+    let chunk1 = format!("t0,{port2},{}", tcp_std.as_raw_fd());
+
+    let mut cmd = Command::new(BINARY);
+    cmd.arg("run")
+        .arg("--config")
+        .arg(&config2)
+        .env("CAPH_HANDOVER_V1", chunk0)
+        .env("CAPH_HANDOVER_V1_1", chunk1)
+        .env("UNRELATED_NON_UTF8", bad_val)
+        .env(bad_key, bad_val)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: runs post-fork / pre-exec and only clears FD_CLOEXEC via fcntl on
+    // our preallocated descriptor list in the child process.
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &fds {
+                caph_sys::inherit_fd(fd)?;
+            }
+            Ok(())
+        });
+    }
+    let child2 = cmd.spawn().unwrap();
+    drop(ready_write);
+    drop(activate_read);
+    drop(tcp_std);
+    drop(admin_listener);
+    let server2 = Server {
+        dir: dir2,
+        config: config2,
+        port: port2,
+        old: child2,
+        replacement: None,
+    };
+
+    let mut ready_file = fs::File::from(ready_read);
+    let mut activate_file = fs::File::from(activate_write);
+    let mut byte = [0u8; 1];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match ready_file.read(&mut byte) {
+            Ok(1) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("child did not signal ready on chunked handover: {other:?}"),
+        }
+    }
+    assert_eq!(byte[0], b'R');
+    activate_file.write_all(b"A").unwrap();
+
+    server2.wait_status();
+    let mut stream2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+    assert!(request(&mut stream2).unwrap());
+}

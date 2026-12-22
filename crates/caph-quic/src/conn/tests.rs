@@ -1641,3 +1641,126 @@ fn shortened_ack_fits_tight_anti_amplification_budget_with_32_ranges() {
         "shortened ACK must clear pending ACK deadline"
     );
 }
+
+#[test]
+fn pmtu_probe_reserves_cwnd_and_releases_on_timeout_without_reducing_cwnd() {
+    let remote: SocketAddr = "127.0.0.1:50029".parse().unwrap();
+    let (server_config, client_config) = configs();
+    let mut client = Client::new(client_config);
+    let mut now = Instant::now();
+    let local = cid::generate();
+    let mut server =
+        Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+    let mut buf = Vec::new();
+    for _ in 0..32 {
+        let mut moved = false;
+        while let Some(mut d) = client.datagram() {
+            server.handle_datagram(remote, &mut d, now);
+            moved = true;
+        }
+        if server.state() == State::Established && server.pmtu != super::PmtuState::Waiting {
+            break;
+        }
+        while server.poll_transmit(now, &mut buf).is_some() {
+            client.receive(buf.clone());
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+        now += Duration::from_millis(1);
+    }
+    assert!(matches!(
+        server.pmtu,
+        super::PmtuState::Probing {
+            sent: 0,
+            in_flight_pn: None,
+            ..
+        }
+    ));
+
+    // Open a stream and queue application data.
+    client.outgoing.push((0, b"go".to_vec(), true));
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    assert_eq!(server.streams().accept_bidi(), Some(0));
+    server.streams().write(0, &[0x77; 16 * 1024]);
+    server.streams().finish(0);
+
+    // Exhaust cwnd down to just barely enough for one 1452 B PMTU probe
+    // (leaving < MIN_DATAGRAM_SIZE remaining after the probe!).
+    let cwnd_before = server.recovery.cc.window();
+    let already_in_flight = server.recovery.cc.in_flight();
+    let fill = cwnd_before.saturating_sub(already_in_flight + PMTU_TARGET_V4 as u64 + 100);
+    server.recovery.cc.on_sent(fill);
+    let avail_before = server.recovery.cc.available();
+    assert!(avail_before >= PMTU_TARGET_V4 as u64);
+    assert!(avail_before - (PMTU_TARGET_V4 as u64) < MIN_DATAGRAM_SIZE as u64);
+
+    // 1. Emitting the PMTU probe MUST reserve its 1452 bytes in `bytes_in_flight`,
+    //    preventing queued application data from overshooting `cwnd`.
+    assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+    assert_eq!(buf.len(), PMTU_TARGET_V4);
+    assert_eq!(
+        server.recovery.cc.in_flight(),
+        already_in_flight + fill + PMTU_TARGET_V4 as u64,
+        "RFC 9000 §14.4: PMTU probe must reserve bytes_in_flight"
+    );
+    assert!(
+        server.recovery.cc.available() < MIN_DATAGRAM_SIZE as u64,
+        "remaining cwnd after probe must block application data overshoot"
+    );
+    assert_eq!(
+        server.poll_transmit(now, &mut buf),
+        None,
+        "queued application data must wait until probe bytes leave flight"
+    );
+
+    // 2. When the probe's independent deadline expires (dropped probe), its
+    //    1452 bytes release EXACTLY ONCE without reducing `cwnd`.
+    let super::PmtuState::Probing {
+        in_flight_pn: Some(probe_pn),
+        probe_deadline: Some(probe_deadline),
+        ..
+    } = server.pmtu
+    else {
+        panic!("expected in-flight probe with deadline: {:?}", server.pmtu);
+    };
+    assert!(
+        server.poll_timeout().is_some_and(|t| t <= probe_deadline),
+        "poll_timeout must fire at or before probe_deadline"
+    );
+    now = probe_deadline;
+    server.handle_timeout(now);
+    assert_eq!(
+        server.recovery.cc.window(),
+        cwnd_before,
+        "RFC 9000 §14.4: PMTU probe timeout must NOT reduce cwnd"
+    );
+    assert_eq!(
+        server.recovery.cc.in_flight(),
+        already_in_flight + fill,
+        "probe timeout must release exact probe bytes_in_flight once"
+    );
+    // Double-release guard: calling `forget_packet` / `on_pmtu_probe_lost` again is a no-op.
+    server
+        .recovery
+        .forget_packet(crate::recovery::Space::Data, probe_pn);
+    assert_eq!(
+        server.recovery.cc.in_flight(),
+        already_in_flight + fill,
+        "expired probe bytes must never double-release"
+    );
+
+    // 3. Free the synthetic filler and exhaust probe #2 so application data
+    //    proceeds cleanly once window space is available.
+    server.recovery.cc.on_lost(fill);
+    assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+    assert_eq!(buf.len(), PMTU_TARGET_V4, "retry probe #2");
+    assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+    assert!(
+        buf.len() <= MIN_DATAGRAM_SIZE,
+        "queued app data transmits cleanly"
+    );
+}

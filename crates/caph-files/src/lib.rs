@@ -1,7 +1,8 @@
 //! Static files for the `files` directive, on std only.
 //!
 //! - [`resolve`]: request path to an open file: `try` candidates, index files,
-//!   Caddy's canonical-URI redirects, and symlink containment under the root.
+//!   Caddy's canonical-URI redirects, precompressed sidecars, and symlink
+//!   containment under the root.
 //! - [`conditional`]: validators, the RFC 9110 precondition order, byte ranges.
 //! - [`mime`]: content types by extension.
 //!

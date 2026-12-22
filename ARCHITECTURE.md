@@ -374,6 +374,19 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   escape it. Any dotfile or hidden directory segment (such as `.git`, `.env`, `.htpasswd`) in either the
   request path or the resolved path returns `404`, except the top level `/.well-known/` directory
   (RFC 8615); `ENAMETOOLONG` also maps to `404` (`caph-files/src/resolve.rs`).
+- **The per worker static file cache is bounded, fail closed, and variant accurate.** `caph-proxy/src/files.rs`
+  fills a thread local cache lazily for direct small files and ready packed sidecars up to 512 KiB under a
+  bounded payload and key residency target, skipping fallback `try` rewrites (`tryFiles`) so arbitrary
+  fallback paths cannot flood the table and skipping stale sidecars older than the base file
+  (`caph-files/src/resolve.rs`). Entries are keyed by `FileCacheKey` (server instance, config generation,
+  site, and route); generation updates are strictly monotonic and never roll backwards, so stale in flight
+  work from an older reload cannot wipe or overwrite newer state. Cached bodies pass as owned `Arc<[u8]>`
+  across `spawn_blocking` and through HTTP/2 and HTTP/3 (`BodySink::data_shared`), so mid flight eviction
+  never loses a promised response body. After 1 second, entries revalidate `FileIdentity` (`dev`, `ino`,
+  `len`, `mtime`, `ctime`) under a single flight lease with a drop guard that releases the slot on
+  cancellation; stale hits serve for at most 2 seconds while revalidation runs, and disk errors remove the
+  cached entry fail closed. Sidecars use representation specific validators (`Validators::for_sidecar`,
+  `evaluate_representation`) bound to both the base file and the sidecar.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the

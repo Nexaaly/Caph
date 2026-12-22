@@ -572,4 +572,191 @@ mod tests {
         assert!(saw_end);
         assert_eq!(body, &shared[100..]);
     }
+
+    #[test]
+    fn queue_data_shared_flow_control_window_update_interleaving_and_mid_body_reset() {
+        use std::collections::HashMap;
+
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        for &(id, path) in &[(1u32, "/s1"), (3, "/s3"), (5, "/s5")] {
+            let mut req_block = Vec::new();
+            client_enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", path.as_bytes()),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init, id, &req_block, true, 16_384);
+        }
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        conn.advance_output(conn.output_slice().len());
+        while conn.poll_event().is_some() {}
+
+        // Three large shared responses, each exceeding the initial 65,535-byte
+        // HTTP/2 flow-control window.
+        let shared1: Arc<[u8]> = Arc::from(
+            (0..90_000usize)
+                .map(|i| ((i.wrapping_mul(13) + 1) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let shared3: Arc<[u8]> = Arc::from(
+            (0..80_000usize)
+                .map(|i| ((i.wrapping_mul(29) + 3) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let shared5: Arc<[u8]> = Arc::from(
+            (0..75_000usize)
+                .map(|i| ((i.wrapping_mul(41) + 7) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+
+        for id in [1u32, 3, 5] {
+            assert!(conn.send_response(id, 200, std::iter::empty(), false));
+        }
+        assert!(conn.queue_data_shared(1, Arc::clone(&shared1), 123));
+        assert!(conn.queue_data_shared(3, Arc::clone(&shared3), 0));
+        assert!(conn.queue_data_shared(5, Arc::clone(&shared5), 50));
+        for id in [1u32, 3, 5] {
+            assert!(conn.queue_end(id, std::iter::empty()));
+        }
+
+        let mut bodies: HashMap<u32, Vec<u8>> = HashMap::new();
+        let mut ended: HashMap<u32, bool> = HashMap::new();
+        let mut drained: HashMap<u32, usize> = HashMap::new();
+        let mut frame_order: Vec<u32> = Vec::new();
+        let mut saw_reset3 = false;
+
+        let drain_step = |conn: &mut Connection,
+                          bodies: &mut HashMap<u32, Vec<u8>>,
+                          ended: &mut HashMap<u32, bool>,
+                          drained: &mut HashMap<u32, usize>,
+                          frame_order: &mut Vec<u32>,
+                          saw_reset3: &mut bool| {
+            conn.flush();
+            let wire = conn.output_slice().to_vec();
+            conn.advance_output(wire.len());
+            let mut rest = wire.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                if hdr.kind == frame::DATA {
+                    frame_order.push(hdr.stream);
+                    bodies
+                        .entry(hdr.stream)
+                        .or_default()
+                        .extend_from_slice(payload);
+                    if hdr.has(frame::END_STREAM) {
+                        ended.insert(hdr.stream, true);
+                    }
+                }
+            }
+            assert!(rest.is_empty());
+            while let Some(ev) = conn.poll_event() {
+                match ev {
+                    Event::Drained { stream, bytes } => {
+                        *drained.entry(stream).or_insert(0) += bytes;
+                    }
+                    Event::Reset { stream: 3, .. } => *saw_reset3 = true,
+                    _ => {}
+                }
+            }
+        };
+
+        // Phase 1: Flush until initial 65,535-byte connection window is exhausted.
+        for _ in 0..8 {
+            drain_step(
+                &mut conn,
+                &mut bodies,
+                &mut ended,
+                &mut drained,
+                &mut frame_order,
+                &mut saw_reset3,
+            );
+        }
+        let phase1_total: usize = bodies.values().map(Vec::len).sum();
+        assert_eq!(
+            phase1_total, 65_535,
+            "must stop cleanly at initial 65,535-byte flow-control window"
+        );
+        assert!(ended.is_empty(), "no stream may end before full body fits");
+        assert!(
+            frame_order.windows(2).any(|w| w[0] != w[1]),
+            "streams must interleave by QUANTUM: {frame_order:?}"
+        );
+        for (&s, body) in &bodies {
+            assert_eq!(drained.get(&s).copied().unwrap_or(0), body.len());
+        }
+
+        // Phase 2: Peer resets stream 3 mid-body.
+        let s3_before_reset = bodies.get(&3).map_or(0, Vec::len);
+        assert!(s3_before_reset > 0 && s3_before_reset < shared3.len());
+        let mut rst = Vec::new();
+        frame::rst_stream(&mut rst, 3, ErrorCode::Cancel);
+        assert_eq!(conn.recv(&rst, Instant::now()), rst.len());
+        drain_step(
+            &mut conn,
+            &mut bodies,
+            &mut ended,
+            &mut drained,
+            &mut frame_order,
+            &mut saw_reset3,
+        );
+        assert!(saw_reset3, "must report Reset event for stream 3");
+        assert!(
+            !conn.queue_data_shared(3, Arc::clone(&shared3), 0),
+            "reset stream must reject further shared data"
+        );
+        conn.app_done(3);
+
+        // Phase 3: Feed incremental WINDOW_UPDATEs for connection + streams 1 & 5
+        // and verify seamless resumption to completion with zero bytes on stream 3.
+        for &(conn_inc, s1_inc, s5_inc) in &[
+            (40_000u32, 32_768u32, 32_768u32),
+            (65_536, 40_000, 40_000),
+            (131_072, 65_536, 65_536),
+        ] {
+            let mut updates = Vec::new();
+            frame::window_update(&mut updates, 0, conn_inc);
+            frame::window_update(&mut updates, 1, s1_inc);
+            frame::window_update(&mut updates, 5, s5_inc);
+            assert_eq!(conn.recv(&updates, Instant::now()), updates.len());
+            for _ in 0..16 {
+                drain_step(
+                    &mut conn,
+                    &mut bodies,
+                    &mut ended,
+                    &mut drained,
+                    &mut frame_order,
+                    &mut saw_reset3,
+                );
+            }
+        }
+
+        assert!(conn.failure().is_none());
+        assert_eq!(ended.get(&1), Some(&true));
+        assert_eq!(ended.get(&5), Some(&true));
+        assert_ne!(ended.get(&3), Some(&true));
+        assert_eq!(
+            bodies.get(&3).map_or(0, Vec::len),
+            s3_before_reset,
+            "reset stream 3 must emit zero further DATA frames"
+        );
+        assert_eq!(bodies.get(&1).unwrap().as_slice(), &shared1[123..]);
+        assert_eq!(bodies.get(&5).unwrap().as_slice(), &shared5[50..]);
+        assert_eq!(drained.get(&1).copied(), Some(shared1.len() - 123));
+        assert_eq!(drained.get(&5).copied(), Some(shared5.len() - 50));
+
+        conn.app_done(1);
+        conn.app_done(5);
+        assert_eq!(conn.active_streams(), 0);
+    }
 }

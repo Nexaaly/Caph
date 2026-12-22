@@ -381,23 +381,60 @@ mod tests {
     }
 
     #[test]
-    fn http_date_bytes_matches_http_date_and_now_is_valid() {
-        for secs in [
-            0i64,
-            784_111_777,
-            1_709_164_800,
-            1_790_000_000,
-            2_524_607_999,
-        ] {
-            let expected = http_date(at(secs as u64));
+    fn http_date_bytes_known_vectors_and_now_is_valid() {
+        // Independent IMF-fixdate vectors (RFC 9110 section 5.6.7), verified
+        // against Gregorian calendar rules: Unix epoch, leap day 2024-02-29,
+        // leap century 2000-02-29, non-leap century 2100-03-01, and midnight
+        // 23:59:59 -> 00:00:00 rollovers.
+        let vectors: &[(i64, &[u8; 29])] = &[
+            (0, b"Thu, 01 Jan 1970 00:00:00 GMT"),
+            (784_111_777, b"Sun, 06 Nov 1994 08:49:37 GMT"),
+            // Leap century 2000 (divisible by 400): Feb 28 -> Feb 29 -> Mar 01.
+            (951_782_399, b"Mon, 28 Feb 2000 23:59:59 GMT"),
+            (951_782_400, b"Tue, 29 Feb 2000 00:00:00 GMT"),
+            (951_868_799, b"Tue, 29 Feb 2000 23:59:59 GMT"),
+            (951_868_800, b"Wed, 01 Mar 2000 00:00:00 GMT"),
+            // Leap day 2024-02-29 and midnight rollovers.
+            (1_709_164_799, b"Wed, 28 Feb 2024 23:59:59 GMT"),
+            (1_709_164_800, b"Thu, 29 Feb 2024 00:00:00 GMT"),
+            (1_709_210_096, b"Thu, 29 Feb 2024 12:34:56 GMT"),
+            (1_709_251_199, b"Thu, 29 Feb 2024 23:59:59 GMT"),
+            (1_709_251_200, b"Fri, 01 Mar 2024 00:00:00 GMT"),
+            // Non-leap century 2100 (divisible by 100, not 400): Feb 28 -> Mar 01.
+            (4_107_542_399, b"Sun, 28 Feb 2100 23:59:59 GMT"),
+            (4_107_542_400, b"Mon, 01 Mar 2100 00:00:00 GMT"),
+            (253_402_300_799, b"Fri, 31 Dec 9999 23:59:59 GMT"),
+        ];
+        for &(secs, expected) in vectors {
             let got = http_date_bytes(secs);
-            assert_eq!(got.as_slice(), expected.as_bytes(), "secs={secs}");
+            assert_eq!(
+                &got,
+                expected,
+                "secs={secs}: got {:?}",
+                std::str::from_utf8(&got)
+            );
+            assert_eq!(got.as_slice(), http_date(at(secs as u64)).as_bytes());
+            assert_eq!(
+                parse_http_date(std::str::from_utf8(&got).unwrap()),
+                Some(at(secs as u64)),
+                "round-trip secs={secs}"
+            );
         }
+
+        let before = unix_seconds(SystemTime::now());
         let now_bytes = http_date_now();
-        let now_str = std::str::from_utf8(&now_bytes).unwrap();
-        assert!(parse_http_date(now_str).is_some(), "{now_str}");
-        // Second call in the same second hits the thread-local cache cleanly.
         let again = http_date_now();
-        assert!(parse_http_date(std::str::from_utf8(&again).unwrap()).is_some());
+        let after = unix_seconds(SystemTime::now());
+
+        for sample in [now_bytes, again] {
+            let text = std::str::from_utf8(&sample).unwrap();
+            let parsed = parse_http_date(text).expect("valid IMF-fixdate");
+            let parsed_secs = unix_seconds(parsed);
+            assert!(
+                (before..=after).contains(&parsed_secs),
+                "http_date_now() {text} outside [{before}, {after}]"
+            );
+            assert_eq!(sample, http_date_bytes(parsed_secs));
+        }
     }
 }

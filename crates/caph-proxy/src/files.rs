@@ -7,9 +7,9 @@
 //! site's `responseHeader` lines apply to files too. Files are opened under
 //! `caph-files` containment (blocking symlink escapes and hidden dotfiles),
 //! cached lazily per worker thread with zero cross-core atomics on hits, and
-//! revalidated on `(dev, ino, len, mtime)` after [`REVALIDATE_INTERVAL`] so
-//! atomic deploys and sidecar updates become visible within a second. A client
-//! that stops reading for longer than `idle` is dropped.
+//! revalidated on `(dev, ino, len, mtime, ctime)` after [`REVALIDATE_INTERVAL`]
+//! so atomic deploys and sidecar updates become visible within a second. A
+//! client that stops reading for longer than `idle` is dropped.
 
 use std::{
     cell::RefCell,
@@ -43,27 +43,40 @@ const BUFFER_COMPRESS_LIMIT: u64 = 1024 * 1024;
 /// Largest file body (uncompressed or precompressed sidecar) kept in the
 /// per-worker file cache; larger files stream directly from disk.
 const MAX_CACHED_FILE: u64 = 512 * 1024;
-/// How often a cached file or sidecar revalidates `(dev, ino, len, mtime)`
+/// How often a cached file or sidecar revalidates `(dev, ino, len, mtime, ctime)`
 /// against disk.
 const REVALIDATE_INTERVAL: Duration = Duration::from_secs(1);
+/// Hard cap on how stale an entry may remain while another task revalidates it;
+/// once older than this, requests wait on fresh disk resolution instead of
+/// serving stale bytes indefinitely.
+const MAX_STALE_AGE: Duration = Duration::from_secs(2);
 /// Cancel-safe single-flight lease while one task revalidates a stale entry
-/// on disk so concurrent hits on the same worker never stampede `spawn_blocking`.
+/// on disk so concurrent hits on the same worker do not stampede `spawn_blocking`.
 const REVALIDATE_INFLIGHT_WINDOW: Duration = Duration::from_millis(250);
 /// Maximum distinct paths kept in one worker's file cache.
 const MAX_CACHE_ENTRIES: usize = 1024;
+/// Fixed per-entry metadata overhead (map slot, struct fields, Arcs, validator
+/// strings) charged against the per-worker memory budget alongside path and
+/// body bytes.
+const ENTRY_OVERHEAD: usize = 256;
 /// Total soft memory target divided across workers (clamped per worker).
 const TOTAL_CACHE_BUDGET: usize = 128 * 1024 * 1024;
-const MIN_WORKER_CACHE_BUDGET: usize = 4 * 1024 * 1024;
+const MIN_WORKER_CACHE_BUDGET: usize = 2 * 1024 * 1024;
 const MAX_WORKER_CACHE_BUDGET: usize = 16 * 1024 * 1024;
+/// Smaller per-thread budget for non-worker threads (such as main runtime
+/// threads driving HTTP/3 or test threads).
+const MAIN_THREAD_CACHE_BUDGET: usize = 2 * 1024 * 1024;
 
 /// Default preference order for ready packed sidecars when a site has no
 /// `compress` directive (or for sidecar codings not explicitly listed).
 const SIDECAR_DEFAULT: [Coding; 3] = [Coding::Zstd, Coding::Br, Coding::Gzip];
 
-/// Identifies a `serveFiles` route within a loaded config generation, scoping
-/// the per-worker static file cache so reloads never serve stale roots.
+/// Identifies a `serveFiles` route within a loaded config generation of a
+/// specific [`Shared`](crate::runtime::Shared) instance, scoping the per-worker
+/// static file cache so reloads and distinct server instances never collide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileCacheKey {
+    pub instance: u64,
     pub generation: u64,
     pub site: usize,
     pub route: usize,
@@ -131,18 +144,28 @@ fn negotiate_sidecars(
 }
 
 fn worker_cache_budget() -> usize {
-    static BUDGET: OnceLock<usize> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
-        (TOTAL_CACHE_BUDGET / workers).clamp(MIN_WORKER_CACHE_BUDGET, MAX_WORKER_CACHE_BUDGET)
-    })
+    if crate::workers::current().is_none() {
+        return MAIN_THREAD_CACHE_BUDGET;
+    }
+    static PARALLELISM: OnceLock<usize> = OnceLock::new();
+    let workers =
+        *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+    (TOTAL_CACHE_BUDGET / workers).clamp(MIN_WORKER_CACHE_BUDGET, MAX_WORKER_CACHE_BUDGET)
+}
+
+/// Owned body source guaranteed to survive cache eviction, replacement, or
+/// config reloads across every `.await` point.
+enum OwnedBody {
+    Memory(Arc<[u8]>),
+    File(Arc<std::fs::File>),
+    Empty,
 }
 
 /// Shared immutable representation kept inside one worker's thread-local cache.
 /// Using `Arc` keeps `files::serve` `Send` while remaining exclusive to the
 /// owning worker thread (zero cross-core cache-line bouncing).
 struct CachedPayload {
-    bytes: Arc<[u8]>,
+    bytes: Option<Arc<[u8]>>,
     etag: Arc<str>,
     last_modified: Arc<str>,
     content_type: &'static str,
@@ -152,36 +175,48 @@ struct CachedPayload {
 struct CachedSidecar {
     id: FileIdentity,
     checked_at: Instant,
-    bytes: Arc<[u8]>,
+    /// `Some` when cached in memory (`<= MAX_CACHED_FILE` and fetched by `GET`);
+    /// `None` for metadata-only entries (cold `HEAD`/`304`, or `> MAX_CACHED_FILE`).
+    bytes: Option<Arc<[u8]>>,
+    validators: Validators,
     etag: Arc<str>,
+    last_modified: Arc<str>,
 }
 
 enum SidecarState {
     Unknown,
     Missing(Instant),
-    Cached(CachedSidecar),
-    TooLarge(Instant),
+    Present(CachedSidecar),
 }
 
 impl SidecarState {
     fn byte_len(&self) -> usize {
         match self {
-            SidecarState::Cached(sc) => sc.bytes.len(),
-            _ => 0,
+            SidecarState::Present(sc) => sc.bytes.as_ref().map_or(0, |b| b.len()),
+            SidecarState::Unknown | SidecarState::Missing(_) => 0,
         }
     }
 
-    fn cached_identity(&self) -> Option<FileIdentity> {
+    fn cached_bytes(&self) -> Option<(FileIdentity, Arc<[u8]>)> {
         match self {
-            SidecarState::Cached(sc) => Some(sc.id),
-            SidecarState::Unknown | SidecarState::Missing(_) | SidecarState::TooLarge(_) => None,
+            SidecarState::Present(sc) => sc.bytes.as_ref().map(|b| (sc.id, Arc::clone(b))),
+            SidecarState::Unknown | SidecarState::Missing(_) => None,
+        }
+    }
+
+    fn checked_at(&self) -> Option<Instant> {
+        match self {
+            SidecarState::Present(sc) => Some(sc.checked_at),
+            SidecarState::Missing(at) => Some(*at),
+            SidecarState::Unknown => None,
         }
     }
 }
 
 struct CachedEntry {
     base_checked_at: Instant,
-    revalidating_until: Option<Instant>,
+    /// Active single-flight revalidation lease `(token, lease_expiry)`.
+    inflight: Option<(u64, Instant)>,
     base_id: FileIdentity,
     already_compressed: bool,
     content_type: &'static str,
@@ -199,6 +234,7 @@ impl CachedEntry {
         now: Instant,
         base_id: FileIdentity,
         base_path: &std::path::Path,
+        path_len: usize,
         last_used: u64,
     ) -> CachedEntry {
         let validators = Validators::new(base_id.len, base_id.modified);
@@ -208,7 +244,7 @@ impl CachedEntry {
         let already_compressed = is_precompressed_extension(base_path);
         CachedEntry {
             base_checked_at: now,
-            revalidating_until: None,
+            inflight: None,
             base_id,
             already_compressed,
             content_type,
@@ -221,21 +257,21 @@ impl CachedEntry {
                 SidecarState::Unknown,
                 SidecarState::Unknown,
             ],
-            bytes_used: 0,
+            bytes_used: path_len.saturating_add(ENTRY_OVERHEAD),
             last_used,
         }
     }
 
-    fn clear_variants(&mut self) -> usize {
-        let freed = self.bytes_used;
-        self.identity = None;
-        self.sidecars = [
-            SidecarState::Unknown,
-            SidecarState::Unknown,
-            SidecarState::Unknown,
-        ];
-        self.bytes_used = 0;
-        freed
+    fn to_hint(&self) -> Box<ExistingHint> {
+        Box::new(ExistingHint {
+            base_id: self.base_id,
+            base_bytes: self.identity.as_ref().map(Arc::clone),
+            sidecars: [
+                self.sidecars[0].cached_bytes(),
+                self.sidecars[1].cached_bytes(),
+                self.sidecars[2].cached_bytes(),
+            ],
+        })
     }
 
     fn set_identity(&mut self, bytes: Arc<[u8]>) -> isize {
@@ -257,11 +293,6 @@ impl CachedEntry {
 
 type RouteCache = HashMap<Box<[u8]>, CachedEntry>;
 
-struct CachedPair {
-    base: Option<Arc<[u8]>>,
-    sidecar: Option<Arc<[u8]>>,
-}
-
 struct CacheQuery<'a> {
     key: FileCacheKey,
     path: &'a [u8],
@@ -273,36 +304,87 @@ struct CacheQuery<'a> {
     sidecar_cands: &'a [Coding],
 }
 
+/// RAII lease for one in-flight disk revalidation. Dropping it on cancellation
+/// or error clears `entry.inflight` immediately ONLY when its token still owns
+/// the lease.
+struct RevalidateGuard {
+    key: FileCacheKey,
+    path: Box<[u8]>,
+    token: u64,
+    active: bool,
+}
+
+impl RevalidateGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for RevalidateGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // `try_with`: during thread teardown TLS may already be destroyed.
+        let _ = FILE_CACHE.try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if let Some(map) = cache.route_map_existing(self.key)
+                && let Some(entry) = map.get_mut(self.path.as_ref())
+                && entry.inflight.is_some_and(|(t, _)| t == self.token)
+            {
+                entry.inflight = None;
+            }
+        });
+    }
+}
+
 struct FileCache {
+    instance: u64,
     generation: u64,
     budget: usize,
     revalidate: Duration,
+    max_stale_age: Duration,
     total_bytes: usize,
     total_entries: usize,
     clock: u64,
+    next_token: u64,
     routes: Vec<(FileCacheKey, RouteCache)>,
 }
 
 impl FileCache {
     fn new(budget: usize) -> FileCache {
         FileCache {
+            instance: 0,
             generation: 0,
             budget,
             revalidate: REVALIDATE_INTERVAL,
+            max_stale_age: MAX_STALE_AGE,
             total_bytes: 0,
             total_entries: 0,
             clock: 0,
+            next_token: 0,
             routes: Vec::new(),
         }
     }
 
-    fn sync_generation(&mut self, generation: u64) {
-        if self.generation != generation {
+    /// Synchronizes cache state to `(instance, generation)`.
+    ///
+    /// Returns `false` when `instance` matches and `generation < self.generation`
+    /// so an in-flight request from an older reload generation can never roll
+    /// back or wipe a newer generation's cache. Switching to a different
+    /// `instance` or a newer `generation` clears cached routes cleanly.
+    fn sync_generation(&mut self, instance: u64, generation: u64) -> bool {
+        if self.instance == instance && generation < self.generation {
+            return false;
+        }
+        if self.instance != instance || generation > self.generation {
             self.routes.clear();
             self.total_bytes = 0;
             self.total_entries = 0;
+            self.instance = instance;
             self.generation = generation;
         }
+        true
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -310,54 +392,113 @@ impl FileCache {
         self.clock
     }
 
-    fn route_map(&mut self, key: FileCacheKey) -> Option<&mut RouteCache> {
-        self.sync_generation(key.generation);
+    fn alloc_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        self.next_token
+    }
+
+    /// Looks up an existing route map ONLY if the cache is already on
+    /// `(key.instance, key.generation)`, never clearing or switching state.
+    fn route_map_existing(&mut self, key: FileCacheKey) -> Option<&mut RouteCache> {
+        if self.instance != key.instance || self.generation != key.generation {
+            return None;
+        }
         self.routes
             .iter_mut()
             .find(|(k, _)| *k == key)
             .map(|(_, m)| m)
     }
 
-    fn route_map_or_insert(&mut self, key: FileCacheKey) -> &mut RouteCache {
-        self.sync_generation(key.generation);
+    fn route_map(&mut self, key: FileCacheKey) -> Option<&mut RouteCache> {
+        if !self.sync_generation(key.instance, key.generation) {
+            return None;
+        }
+        self.routes
+            .iter_mut()
+            .find(|(k, _)| *k == key)
+            .map(|(_, m)| m)
+    }
+
+    fn route_map_or_insert(&mut self, key: FileCacheKey) -> Option<&mut RouteCache> {
+        if !self.sync_generation(key.instance, key.generation) {
+            return None;
+        }
         if let Some(pos) = self.routes.iter().position(|(k, _)| *k == key) {
-            return &mut self.routes[pos].1;
+            return Some(&mut self.routes[pos].1);
         }
         self.routes.push((key, HashMap::new()));
-        &mut self.routes.last_mut().expect("just pushed").1
+        Some(&mut self.routes.last_mut().expect("just pushed").1)
+    }
+
+    fn acquire_inflight(
+        &mut self,
+        key: FileCacheKey,
+        path: &[u8],
+        now: Instant,
+    ) -> Option<RevalidateGuard> {
+        let token = self.alloc_token();
+        let map = self.route_map_existing(key)?;
+        let entry = map.get_mut(path)?;
+        if entry.inflight.is_some_and(|(_, until)| now < until) {
+            return None;
+        }
+        entry.inflight = Some((token, now + REVALIDATE_INFLIGHT_WINDOW));
+        Some(RevalidateGuard {
+            key,
+            path: Box::from(path),
+            token,
+            active: true,
+        })
     }
 
     fn remove(&mut self, key: FileCacheKey, path: &[u8]) {
-        self.sync_generation(key.generation);
-        if let Some((_, map)) = self.routes.iter_mut().find(|(k, _)| *k == key)
-            && let Some(removed) = map.remove(path)
-        {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
-            self.total_entries = self.total_entries.saturating_sub(1);
+        if !self.sync_generation(key.instance, key.generation) {
+            return;
+        }
+        if let Some(pos) = self.routes.iter().position(|(k, _)| *k == key) {
+            if let Some(removed) = self.routes[pos].1.remove(path) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
+                self.total_entries = self.total_entries.saturating_sub(1);
+            }
+            if self.routes[pos].1.is_empty() {
+                self.routes.swap_remove(pos);
+            }
         }
     }
 
     fn evict_if_needed(&mut self, keep_key: FileCacheKey, keep_path: &[u8]) {
         while self.total_bytes > self.budget || self.total_entries > MAX_CACHE_ENTRIES {
-            let mut victim: Option<(usize, Box<[u8]>, u64)> = None;
-            for (r_idx, (rk, map)) in self.routes.iter().enumerate() {
-                for (p, entry) in map {
-                    if *rk == keep_key && p.as_ref() == keep_path {
-                        continue;
-                    }
-                    if victim.as_ref().is_none_or(|v| entry.last_used < v.2) {
-                        victim = Some((r_idx, p.clone(), entry.last_used));
+            // Borrow `&[u8]` during the scan so only the final chosen victim
+            // path is cloned once.
+            let victim: Option<(usize, Box<[u8]>)> = {
+                let mut best: Option<(usize, &[u8], u64)> = None;
+                for (r_idx, (rk, map)) in self.routes.iter().enumerate() {
+                    for (p, entry) in map {
+                        if *rk == keep_key && p.as_ref() == keep_path {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, _, used)| entry.last_used < used) {
+                            best = Some((r_idx, p.as_ref(), entry.last_used));
+                        }
                     }
                 }
-            }
-            let Some((r_idx, path, _)) = victim else {
+                best.map(|(r_idx, p, _)| (r_idx, Box::<[u8]>::from(p)))
+            };
+            let Some((r_idx, path)) = victim else {
                 break;
             };
             if let Some(removed) = self.routes[r_idx].1.remove(path.as_ref()) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
                 self.total_entries = self.total_entries.saturating_sub(1);
             }
+            if self.routes[r_idx].1.is_empty() {
+                self.routes.swap_remove(r_idx);
+            }
         }
+        self.routes.retain(|(_, m)| !m.is_empty());
     }
 }
 
@@ -370,8 +511,13 @@ enum CacheHit {
     Full {
         payload: CachedPayload,
         coding: Option<Coding>,
-        /// For `HEAD` on a large (> MAX_CACHED_FILE) file without cached bytes.
+        /// Announced body length (including for `HEAD` without cached bytes).
         known_len: u64,
+    },
+    /// Fresh cached uncompressed body that needs on-the-fly compression.
+    DynamicFull {
+        payload: CachedPayload,
+        coding: Coding,
     },
     Partial {
         payload: CachedPayload,
@@ -389,212 +535,300 @@ enum CacheHit {
     },
 }
 
-/// Hint passed into `spawn_blocking` so revalidation skips re-reading bytes
-/// when `(dev, ino, len, mtime)` is unchanged.
-#[derive(Clone, Copy)]
-struct ExistingHint {
-    base_id: FileIdentity,
-    has_identity: bool,
-    sidecar_ids: [Option<FileIdentity>; 3],
+enum CacheLookup {
+    Hit(CacheHit),
+    Miss {
+        hint: Option<Box<ExistingHint>>,
+        guard: Option<RevalidateGuard>,
+    },
 }
 
-fn try_cache_hit(q: &CacheQuery<'_>) -> Option<CacheHit> {
+/// Owning snapshot passed into `spawn_blocking` so revalidation skips
+/// re-reading bytes when `(dev, ino, len, mtime, ctime)` is unchanged AND
+/// retains owned `Arc<[u8]>` bytes even if the cache evicts or replaces the
+/// entry mid-flight.
+#[derive(Clone)]
+struct ExistingHint {
+    base_id: FileIdentity,
+    base_bytes: Option<Arc<[u8]>>,
+    sidecars: [Option<(FileIdentity, Arc<[u8]>)>; 3],
+}
+
+fn lookup_cache(q: &CacheQuery<'_>) -> CacheLookup {
     let now = Instant::now();
     FILE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         let revalidate = cache.revalidate;
+        let max_stale_age = cache.max_stale_age;
         let tick = cache.next_tick();
-        let entry = cache.route_map(q.key)?.get_mut(q.path)?;
-        let inflight = entry.revalidating_until.is_some_and(|until| now < until);
-        if now.saturating_duration_since(entry.base_checked_at) >= revalidate && !inflight {
-            entry.revalidating_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
-            return None;
+        let Some(map) = cache.route_map(q.key) else {
+            return CacheLookup::Miss {
+                hint: None,
+                guard: None,
+            };
+        };
+        let Some(entry) = map.get_mut(q.path) else {
+            return CacheLookup::Miss {
+                hint: None,
+                guard: None,
+            };
+        };
+
+        let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until);
+        let base_age = now.saturating_duration_since(entry.base_checked_at);
+        if base_age >= max_stale_age || (base_age >= revalidate && !inflight_active) {
+            let hint = Some(entry.to_hint());
+            let guard = cache.acquire_inflight(q.key, q.path, now);
+            return CacheLookup::Miss { hint, guard };
         }
+
         entry.last_used = tick;
-        let outcome =
-            caph_files::conditional::evaluate(q.conditions, &entry.validators, entry.base_id.len);
+        let wants_range = caph_files::conditional::selects_range(
+            q.conditions,
+            &entry.validators,
+            entry.base_id.len,
+        );
+        // Compressed representations do not serve byte ranges (RFC 9110 §14.2);
+        // strip Range/If-Range before evaluating their validators so failed
+        // base If-Range or ignored ranges cannot accidentally turn into 206.
+        let no_range_conds = Conditions {
+            range: None,
+            if_range: None,
+            ..*q.conditions
+        };
+
+        // 1. Precompressed sidecar selection (RFC 9110 §8.8.3.3, §13.2.2).
+        if !entry.already_compressed && !wants_range {
+            for &coding in q.sidecar_cands {
+                let Some(slot) = sidecar_slot(coding) else {
+                    continue;
+                };
+                match &entry.sidecars[slot] {
+                    SidecarState::Present(sc) => {
+                        let sc_age = now.saturating_duration_since(sc.checked_at);
+                        if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                            let hint = Some(entry.to_hint());
+                            let guard = cache.acquire_inflight(q.key, q.path, now);
+                            return CacheLookup::Miss { hint, guard };
+                        }
+                        let outcome = caph_files::conditional::evaluate_representation(
+                            &no_range_conds,
+                            &sc.validators,
+                            sc.id.len,
+                        );
+                        return match outcome {
+                            FileOutcome::PreconditionFailed => {
+                                CacheLookup::Hit(CacheHit::PreconditionFailed)
+                            }
+                            FileOutcome::NotModified => CacheLookup::Hit(CacheHit::NotModified {
+                                etag: Arc::clone(&sc.etag),
+                                last_modified: Arc::clone(&sc.last_modified),
+                            }),
+                            FileOutcome::Full => {
+                                if q.head_only {
+                                    CacheLookup::Hit(CacheHit::Full {
+                                        payload: CachedPayload {
+                                            bytes: None,
+                                            etag: Arc::clone(&sc.etag),
+                                            last_modified: Arc::clone(&sc.last_modified),
+                                            content_type: entry.content_type,
+                                        },
+                                        coding: Some(coding),
+                                        known_len: sc.id.len,
+                                    })
+                                } else if sc.id.len == 0 {
+                                    CacheLookup::Hit(CacheHit::Full {
+                                        payload: CachedPayload {
+                                            bytes: Some(Arc::from([])),
+                                            etag: Arc::clone(&sc.etag),
+                                            last_modified: Arc::clone(&sc.last_modified),
+                                            content_type: entry.content_type,
+                                        },
+                                        coding: Some(coding),
+                                        known_len: 0,
+                                    })
+                                } else if let Some(bytes) = &sc.bytes
+                                    && bytes.len() as u64 == sc.id.len
+                                {
+                                    CacheLookup::Hit(CacheHit::Full {
+                                        payload: CachedPayload {
+                                            bytes: Some(Arc::clone(bytes)),
+                                            etag: Arc::clone(&sc.etag),
+                                            last_modified: Arc::clone(&sc.last_modified),
+                                            content_type: entry.content_type,
+                                        },
+                                        coding: Some(coding),
+                                        known_len: sc.id.len,
+                                    })
+                                } else {
+                                    let hint = Some(entry.to_hint());
+                                    CacheLookup::Miss { hint, guard: None }
+                                }
+                            }
+                            FileOutcome::Partial { .. } | FileOutcome::RangeNotSatisfiable => {
+                                let hint = Some(entry.to_hint());
+                                CacheLookup::Miss { hint, guard: None }
+                            }
+                        };
+                    }
+                    SidecarState::Missing(checked_at) => {
+                        let sc_age = now.saturating_duration_since(*checked_at);
+                        if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                            let hint = Some(entry.to_hint());
+                            let guard = cache.acquire_inflight(q.key, q.path, now);
+                            return CacheLookup::Miss { hint, guard };
+                        }
+                        continue;
+                    }
+                    SidecarState::Unknown => {
+                        let hint = Some(entry.to_hint());
+                        return CacheLookup::Miss { hint, guard: None };
+                    }
+                }
+            }
+        }
+
+        // 2. Dynamic on-the-fly compression (`encode` directive) when no sidecar matched.
+        if !wants_range {
+            let dyn_coding = encode::decide(
+                q.encode,
+                encode::RequestInfo {
+                    method: q.conditions.method,
+                    streams: q.can_stream,
+                    accept_encoding: q.accept_encoding,
+                },
+                encode::ResponseInfo {
+                    status: 200,
+                    content_type: Some(entry.content_type.as_bytes()),
+                    content_encoding: None,
+                    cache_control: None,
+                    length: Some(entry.base_id.len),
+                },
+            )
+            .coding();
+            if let Some(coding) = dyn_coding {
+                let enc_validators = Validators::for_encoded(
+                    entry.base_id.len,
+                    entry.base_id.modified,
+                    coding.token(),
+                );
+                let outcome = caph_files::conditional::evaluate_representation(
+                    &no_range_conds,
+                    &enc_validators,
+                    entry.base_id.len,
+                );
+                return match outcome {
+                    FileOutcome::PreconditionFailed => {
+                        CacheLookup::Hit(CacheHit::PreconditionFailed)
+                    }
+                    FileOutcome::NotModified => CacheLookup::Hit(CacheHit::NotModified {
+                        etag: Arc::from(enc_validators.etag()),
+                        last_modified: Arc::clone(&entry.last_modified),
+                    }),
+                    FileOutcome::Full => {
+                        if entry.base_id.len <= BUFFER_COMPRESS_LIMIT
+                            && let Some(bytes) = &entry.identity
+                            && bytes.len() as u64 == entry.base_id.len
+                        {
+                            CacheLookup::Hit(CacheHit::DynamicFull {
+                                payload: CachedPayload {
+                                    bytes: Some(Arc::clone(bytes)),
+                                    etag: Arc::from(enc_validators.etag()),
+                                    last_modified: Arc::clone(&entry.last_modified),
+                                    content_type: entry.content_type,
+                                },
+                                coding,
+                            })
+                        } else {
+                            let hint = Some(entry.to_hint());
+                            CacheLookup::Miss { hint, guard: None }
+                        }
+                    }
+                    FileOutcome::Partial { .. } | FileOutcome::RangeNotSatisfiable => {
+                        let hint = Some(entry.to_hint());
+                        CacheLookup::Miss { hint, guard: None }
+                    }
+                };
+            }
+        }
+
+        // 3. Identity representation (including byte ranges).
+        let outcome = caph_files::conditional::evaluate_representation(
+            q.conditions,
+            &entry.validators,
+            entry.base_id.len,
+        );
         match outcome {
-            FileOutcome::PreconditionFailed => Some(CacheHit::PreconditionFailed),
-            FileOutcome::RangeNotSatisfiable => Some(CacheHit::RangeNotSatisfiable {
+            FileOutcome::PreconditionFailed => CacheLookup::Hit(CacheHit::PreconditionFailed),
+            FileOutcome::RangeNotSatisfiable => CacheLookup::Hit(CacheHit::RangeNotSatisfiable {
                 total_len: entry.base_id.len,
             }),
+            FileOutcome::NotModified => CacheLookup::Hit(CacheHit::NotModified {
+                etag: Arc::clone(&entry.etag),
+                last_modified: Arc::clone(&entry.last_modified),
+            }),
             FileOutcome::Partial { start, end } => {
-                let bytes = Arc::clone(entry.identity.as_ref()?);
-                Some(CacheHit::Partial {
-                    payload: CachedPayload {
-                        bytes,
-                        etag: Arc::clone(&entry.etag),
-                        last_modified: Arc::clone(&entry.last_modified),
-                        content_type: entry.content_type,
-                    },
-                    start,
-                    end_exclusive: end + 1,
-                    total_len: entry.base_id.len,
-                })
-            }
-            FileOutcome::NotModified => {
-                // Determine ETag consistently with what a 200 would return.
-                if !entry.already_compressed && q.conditions.range.is_none() {
-                    for &coding in q.sidecar_cands {
-                        let slot = sidecar_slot(coding)?;
-                        match &entry.sidecars[slot] {
-                            SidecarState::Cached(sc)
-                                if inflight
-                                    || now.saturating_duration_since(sc.checked_at)
-                                        < revalidate =>
-                            {
-                                return Some(CacheHit::NotModified {
-                                    etag: Arc::clone(&sc.etag),
-                                    last_modified: Arc::clone(&entry.last_modified),
-                                });
-                            }
-                            SidecarState::TooLarge(checked_at)
-                                if inflight
-                                    || now.saturating_duration_since(*checked_at) < revalidate =>
-                            {
-                                let etag = encoded_etag_arc(&entry.etag, coding);
-                                return Some(CacheHit::NotModified {
-                                    etag,
-                                    last_modified: Arc::clone(&entry.last_modified),
-                                });
-                            }
-                            SidecarState::Missing(checked_at)
-                                if inflight
-                                    || now.saturating_duration_since(*checked_at) < revalidate =>
-                            {
-                                continue;
-                            }
-                            SidecarState::Cached(_)
-                            | SidecarState::TooLarge(_)
-                            | SidecarState::Missing(_) => {
-                                entry.revalidating_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
-                                return None;
-                            }
-                            SidecarState::Unknown => return None,
-                        }
-                    }
+                if let Some(bytes) = &entry.identity
+                    && bytes.len() as u64 == entry.base_id.len
+                {
+                    CacheLookup::Hit(CacheHit::Partial {
+                        payload: CachedPayload {
+                            bytes: Some(Arc::clone(bytes)),
+                            etag: Arc::clone(&entry.etag),
+                            last_modified: Arc::clone(&entry.last_modified),
+                            content_type: entry.content_type,
+                        },
+                        start,
+                        end_exclusive: end + 1,
+                        total_len: entry.base_id.len,
+                    })
+                } else {
+                    let hint = Some(entry.to_hint());
+                    CacheLookup::Miss { hint, guard: None }
                 }
-                let full = encode::decide(
-                    q.encode,
-                    encode::RequestInfo {
-                        method: q.conditions.method,
-                        streams: q.can_stream,
-                        accept_encoding: q.accept_encoding,
-                    },
-                    encode::ResponseInfo {
-                        status: 200,
-                        content_type: Some(entry.content_type.as_bytes()),
-                        content_encoding: None,
-                        cache_control: None,
-                        length: Some(entry.base_id.len),
-                    },
-                );
-                let etag = match full.coding() {
-                    Some(c) => encoded_etag_arc(&entry.etag, c),
-                    None => Arc::clone(&entry.etag),
-                };
-                Some(CacheHit::NotModified {
-                    etag,
-                    last_modified: Arc::clone(&entry.last_modified),
-                })
             }
             FileOutcome::Full => {
-                // Probe cached sidecar states when no Range header was present.
-                if !entry.already_compressed && q.conditions.range.is_none() {
-                    for &coding in q.sidecar_cands {
-                        let slot = sidecar_slot(coding)?;
-                        match &entry.sidecars[slot] {
-                            SidecarState::Cached(sc)
-                                if inflight
-                                    || now.saturating_duration_since(sc.checked_at)
-                                        < revalidate =>
-                            {
-                                return Some(CacheHit::Full {
-                                    payload: CachedPayload {
-                                        bytes: Arc::clone(&sc.bytes),
-                                        etag: Arc::clone(&sc.etag),
-                                        last_modified: Arc::clone(&entry.last_modified),
-                                        content_type: entry.content_type,
-                                    },
-                                    coding: Some(coding),
-                                    known_len: sc.id.len,
-                                });
-                            }
-                            SidecarState::Missing(checked_at)
-                                if inflight
-                                    || now.saturating_duration_since(*checked_at) < revalidate =>
-                            {
-                                continue;
-                            }
-                            SidecarState::Cached(_) | SidecarState::Missing(_) => {
-                                entry.revalidating_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
-                                return None;
-                            }
-                            // Unknown or TooLarge -> let blocking path handle.
-                            SidecarState::Unknown | SidecarState::TooLarge(_) => return None,
-                        }
-                    }
-                }
-                // No sidecar matched; check whether runtime compression applies.
-                let full = encode::decide(
-                    q.encode,
-                    encode::RequestInfo {
-                        method: q.conditions.method,
-                        streams: q.can_stream,
-                        accept_encoding: q.accept_encoding,
-                    },
-                    encode::ResponseInfo {
-                        status: 200,
-                        content_type: Some(entry.content_type.as_bytes()),
-                        content_encoding: None,
-                        cache_control: None,
-                        length: Some(entry.base_id.len),
-                    },
-                );
-                if full.coding().is_some() {
-                    return None;
-                }
                 if q.head_only {
-                    return Some(CacheHit::Full {
+                    CacheLookup::Hit(CacheHit::Full {
                         payload: CachedPayload {
-                            bytes: Arc::from([]),
+                            bytes: None,
                             etag: Arc::clone(&entry.etag),
                             last_modified: Arc::clone(&entry.last_modified),
                             content_type: entry.content_type,
                         },
                         coding: None,
                         known_len: entry.base_id.len,
-                    });
+                    })
+                } else if entry.base_id.len == 0 {
+                    CacheLookup::Hit(CacheHit::Full {
+                        payload: CachedPayload {
+                            bytes: Some(Arc::from([])),
+                            etag: Arc::clone(&entry.etag),
+                            last_modified: Arc::clone(&entry.last_modified),
+                            content_type: entry.content_type,
+                        },
+                        coding: None,
+                        known_len: 0,
+                    })
+                } else if let Some(bytes) = &entry.identity
+                    && bytes.len() as u64 == entry.base_id.len
+                {
+                    CacheLookup::Hit(CacheHit::Full {
+                        payload: CachedPayload {
+                            bytes: Some(Arc::clone(bytes)),
+                            etag: Arc::clone(&entry.etag),
+                            last_modified: Arc::clone(&entry.last_modified),
+                            content_type: entry.content_type,
+                        },
+                        coding: None,
+                        known_len: entry.base_id.len,
+                    })
+                } else {
+                    let hint = Some(entry.to_hint());
+                    CacheLookup::Miss { hint, guard: None }
                 }
-                let bytes = Arc::clone(entry.identity.as_ref()?);
-                Some(CacheHit::Full {
-                    payload: CachedPayload {
-                        bytes,
-                        etag: Arc::clone(&entry.etag),
-                        last_modified: Arc::clone(&entry.last_modified),
-                        content_type: entry.content_type,
-                    },
-                    coding: None,
-                    known_len: entry.base_id.len,
-                })
             }
         }
-    })
-}
-
-fn cache_hint(key: FileCacheKey, path: &[u8]) -> Option<ExistingHint> {
-    FILE_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        let entry = cache.route_map(key)?.get(path)?;
-        Some(ExistingHint {
-            base_id: entry.base_id,
-            has_identity: entry.identity.is_some(),
-            sidecar_ids: [
-                entry.sidecars[0].cached_identity(),
-                entry.sidecars[1].cached_identity(),
-                entry.sidecars[2].cached_identity(),
-            ],
-        })
     })
 }
 
@@ -604,9 +838,22 @@ fn cache_remove(key: FileCacheKey, path: &[u8]) {
     });
 }
 
-fn encoded_etag_arc(base_etag: &str, coding: Coding) -> Arc<str> {
-    let bytes = encode::encoded_etag(base_etag.as_bytes(), coding);
-    Arc::from(String::from_utf8(bytes).expect("ASCII ETag"))
+fn verify_body_source(body: &OwnedBody, total_len: u64, start: u64, end: u64) -> io::Result<()> {
+    let expected = end.saturating_sub(start);
+    if expected == 0 {
+        return Ok(());
+    }
+    match body {
+        OwnedBody::Memory(bytes)
+            if bytes.len() as u64 == total_len && start <= end && end <= total_len =>
+        {
+            Ok(())
+        }
+        OwnedBody::File(_) if start <= end && end <= total_len => Ok(()),
+        OwnedBody::Memory(_) | OwnedBody::File(_) | OwnedBody::Empty => Err(io::Error::other(
+            "file body unavailable for announced length",
+        )),
+    }
 }
 
 pub async fn serve<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io::Result<Outcome> {
@@ -641,7 +888,7 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
 
     // Fast path: check per-worker disk-following file cache before touching
     // any blocking thread or filesystem syscall.
-    if let Some(cache_key) = request.cache_key {
+    let (hint, guard) = if let Some(cache_key) = request.cache_key {
         let head = d.head();
         let header = |name: &[u8]| head.header(name).and_then(|v| std::str::from_utf8(v).ok());
         let conditions = Conditions {
@@ -653,7 +900,7 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
             range: header(b"range"),
             if_range: header(b"if-range"),
         };
-        if let Some(hit) = try_cache_hit(&CacheQuery {
+        match lookup_cache(&CacheQuery {
             key: cache_key,
             path: request.path,
             head_only,
@@ -663,36 +910,57 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
             encode: request.encode,
             sidecar_cands,
         }) {
-            return send_cache_hit(d, request, head_only, hit).await;
+            CacheLookup::Hit(hit) => return send_cache_hit(d, request, head_only, hit).await,
+            CacheLookup::Miss { hint, guard } => (hint, guard),
         }
-    }
+    } else {
+        (None, None)
+    };
 
-    let has_range = d.head().header(b"range").is_some();
-    let probe_count = if has_range { 0 } else { sidecar_n };
-    let probe_sidecars = sidecar_buf;
-    let hint = request.cache_key.and_then(|k| cache_hint(k, request.path));
+    Box::pin(serve_miss(
+        d,
+        request,
+        head_only,
+        sidecar_buf,
+        sidecar_n,
+        hint,
+        guard,
+    ))
+    .await
+}
 
+/// Cold cache-miss and revalidation path, boxed by [`serve_inner`] so its
+/// future state does not inflate the cache-hit hot path or `serve_request`.
+#[allow(clippy::too_many_arguments)]
+async fn serve_miss<D: Downstream>(
+    d: &mut D,
+    request: &FileRequest<'_>,
+    head_only: bool,
+    sidecar_buf: [Coding; Coding::ALL.len()],
+    sidecar_n: usize,
+    hint: Option<Box<ExistingHint>>,
+    mut guard: Option<RevalidateGuard>,
+) -> io::Result<Outcome> {
+    let owned_conditions = OwnedConditions::from_head(d.head());
+    let accept_encoding = request
+        .encode
+        .and_then(|_| d.head().header(b"accept-encoding").map(Box::<[u8]>::from));
+    let encode_cfg = request.encode.cloned();
+    let can_stream = d.can_stream();
     let spec = request.spec.clone();
     let path = request.path.to_vec();
-    let want_cache_fill = request.cache_key.is_some();
 
     let resolved = tokio::task::spawn_blocking(move || {
-        let mut exts = [""; Coding::ALL.len()];
-        let mut ext_n = 0usize;
-        for &c in &probe_sidecars[..probe_count] {
-            if let Some(ext) = c.sidecar_ext() {
-                exts[ext_n] = ext;
-                ext_n += 1;
-            }
-        }
-        resolve_and_maybe_read(
-            &spec,
-            &path,
-            &exts[..ext_n],
-            &probe_sidecars[..ext_n],
+        resolve_and_maybe_read(&ResolveInput {
+            spec: &spec,
+            path: &path,
+            sidecar_cands: &sidecar_buf[..sidecar_n],
+            conditions: &owned_conditions,
+            accept_encoding: accept_encoding.as_deref(),
+            encode: encode_cfg.as_ref(),
+            can_stream,
             hint,
-            want_cache_fill,
-        )
+        })
     })
     .await
     .map_err(io::Error::other)?;
@@ -703,11 +971,17 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
             if let Some(cache_key) = request.cache_key {
                 cache_remove(cache_key, request.path);
             }
+            if let Some(mut g) = guard.take() {
+                g.disarm();
+            }
             return send_local(d, &Local::error(404, None), request).await;
         }
         Ok(BlockingResult::AddSlash) => {
             if let Some(cache_key) = request.cache_key {
                 cache_remove(cache_key, request.path);
+            }
+            if let Some(mut g) = guard.take() {
+                g.disarm();
             }
             return redirect(d, request, &format!("{}/", request.encoded)).await;
         }
@@ -715,61 +989,50 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
             if let Some(cache_key) = request.cache_key {
                 cache_remove(cache_key, request.path);
             }
+            if let Some(mut g) = guard.take() {
+                g.disarm();
+            }
             let trimmed = request.encoded.strip_suffix('/').unwrap_or(request.encoded);
             return redirect(d, request, trimmed).await;
         }
         Err(e) => {
+            // Fail closed on filesystem/I/O errors: remove any cached entry so
+            // subsequent requests never keep serving stale 200 responses.
+            if let Some(cache_key) = request.cache_key {
+                cache_remove(cache_key, request.path);
+            }
+            if let Some(mut g) = guard.take() {
+                g.disarm();
+            }
             caph_obs::error!("files {}: {e}", request.spec.root.display());
             return send_local(d, &Local::error(500, None), request).await;
         }
     };
 
-    // Update the per-worker cache from the freshly revalidated filesystem state,
-    // also reclaiming previously cached bytes if unchanged on disk.
-    let CachedPair {
-        base: cached_base_bytes,
-        sidecar: cached_sidecar_bytes,
-    } = if let Some(cache_key) = request.cache_key {
+    if let Some(cache_key) = request.cache_key {
+        let guard_token = guard.as_ref().map(|g| g.token);
         update_cache(
             cache_key,
             request.path,
             &loaded,
-            &probe_sidecars[..probe_count],
-        )
-    } else {
-        CachedPair {
-            base: loaded.base_bytes.map(Arc::<[u8]>::from),
-            sidecar: loaded
-                .sidecar
-                .as_ref()
-                .and_then(|s| s.bytes.as_deref().map(Arc::<[u8]>::from)),
+            &sidecar_buf[..sidecar_n],
+            guard_token,
+        );
+        if let Some(mut g) = guard.take() {
+            g.disarm();
         }
-    };
+    }
 
-    let validators = Validators::new(loaded.base_id.len, loaded.base_id.modified);
-    let head = d.head();
-    let header = |name: &[u8]| head.header(name).and_then(|v| std::str::from_utf8(v).ok());
-    let conditions = Conditions {
-        method: head.method(),
-        if_match: header(b"if-match"),
-        if_none_match: header(b"if-none-match"),
-        if_modified_since: header(b"if-modified-since"),
-        if_unmodified_since: header(b"if-unmodified-since"),
-        range: header(b"range"),
-        if_range: header(b"if-range"),
-    };
-    let outcome = caph_files::conditional::evaluate(&conditions, &validators, loaded.base_id.len);
+    send_loaded(d, request, head_only, loaded).await
+}
 
-    let base_etag = validators.etag();
-    let last_modified = validators.last_modified();
-    let mut content_range = None;
-    let (status, range) = match outcome {
-        FileOutcome::Full => (200, Some((0, loaded.base_id.len))),
-        FileOutcome::Partial { start, end } => {
-            content_range = Some(format!("bytes {start}-{end}/{}", loaded.base_id.len));
-            (206, Some((start, end + 1)))
-        }
-        FileOutcome::NotModified => (304, None),
+async fn send_loaded<D: Downstream>(
+    d: &mut D,
+    request: &FileRequest<'_>,
+    head_only: bool,
+    loaded: LoadedFile,
+) -> io::Result<Outcome> {
+    match loaded.outcome {
         FileOutcome::PreconditionFailed => {
             let local = Local {
                 status: 412,
@@ -790,159 +1053,266 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
             };
             return send_local(d, &local, request).await;
         }
-    };
+        FileOutcome::Full | FileOutcome::Partial { .. } | FileOutcome::NotModified => {}
+    }
 
-    let content_type = mime::content_type(&loaded.base_path);
-
-    // 1. Ready packed sidecar match (for 200 or 304, never 206).
-    if let Some(sc) = loaded.sidecar
-        && matches!(status, 200 | 304)
-    {
-        let etag = encode::encoded_etag(base_etag.as_bytes(), sc.coding);
-        let coding = (status == 200).then_some(sc.coding);
-        let length = if status == 304 {
-            BodyLength::None
-        } else {
-            BodyLength::Known(sc.id.len)
-        };
-        send_file_head(
-            d,
-            request,
-            status,
-            length,
-            &etag,
-            last_modified.as_bytes(),
-            content_type,
+    match loaded.rep {
+        SelectedRep::Sidecar {
             coding,
-            None,
-        )
-        .await?;
-        let bytes_out = if head_only || status == 304 {
-            0
-        } else if let Some(bytes) = cached_sidecar_bytes {
-            let len = bytes.len() as u64;
-            timeout(request.idle, d.data_shared(bytes)).await??;
-            len
-        } else if let Some(file) = sc.file {
-            stream(d, file, 0, sc.id.len, request.idle).await?
-        } else {
-            0
-        };
-        timeout(request.idle, d.end(b"")).await??;
-        return Ok(Outcome {
-            status,
-            bytes_out,
-            keep_alive: request.keep_alive,
-            upstream: None,
-        });
-    }
-
-    // 2. Fallback: identity or on-the-fly compression (`compress` directive).
-    let full = encode::decide(
-        request.encode,
-        encode::RequestInfo {
-            method: d.head().method(),
-            streams: d.can_stream(),
-            accept_encoding: d.head().header(b"accept-encoding"),
-        },
-        encode::ResponseInfo {
-            status: 200,
-            content_type: Some(content_type.as_bytes()),
-            content_encoding: None,
-            cache_control: None,
-            length: Some(loaded.base_id.len),
-        },
-    );
-    let coding = full.coding().filter(|_| status == 200);
-    let etag = match full.coding() {
-        Some(c) if matches!(status, 200 | 304) => encode::encoded_etag(base_etag.as_bytes(), c),
-        _ => base_etag.into_bytes(),
-    };
-
-    let mut compressed = None;
-    if let Some(coding) = coding
-        && !head_only
-        && loaded.base_id.len <= BUFFER_COMPRESS_LIMIT
-    {
-        if let Some(ref raw) = cached_base_bytes {
-            let data = Arc::clone(raw);
-            let body = tokio::task::spawn_blocking(move || encode::compress(coding, &data))
-                .await
-                .map_err(io::Error::other)?;
-            compressed = Some(body);
-        } else if let Some(ref file) = loaded.base_file {
-            let reader = Arc::clone(file);
-            let len = loaded.base_id.len as usize;
-            let body = tokio::task::spawn_blocking(move || {
-                let mut data = Vec::new();
-                read_range_into(&reader, 0, len, &mut data)?;
-                Ok::<_, io::Error>(encode::compress(coding, &data))
-            })
-            .await
-            .map_err(io::Error::other)??;
-            compressed = Some(body);
-        }
-    }
-    let length = match (status, coding, &compressed) {
-        (304, _, _) => BodyLength::None,
-        (_, Some(_), Some(body)) => BodyLength::Known(body.len() as u64),
-        (_, Some(_), None) => BodyLength::Unknown,
-        _ => BodyLength::Known(range.map_or(0, |(start, end)| end - start)),
-    };
-    send_file_head(
-        d,
-        request,
-        status,
-        length,
-        &etag,
-        last_modified.as_bytes(),
-        content_type,
-        coding,
-        content_range.as_deref(),
-    )
-    .await?;
-
-    let bytes_out = match (range, compressed) {
-        _ if head_only => 0,
-        (_, Some(body)) => {
-            timeout(request.idle, d.data(&body)).await??;
-            body.len() as u64
-        }
-        (Some((start, end)), None) if end > start => match coding {
-            Some(coding) => {
-                let file = loaded
-                    .base_file
-                    .expect("large file handle retained for streaming compression");
-                stream_compressed(d, file, loaded.base_id.len, coding, request.idle).await?
+            id,
+            etag,
+            last_modified,
+            body,
+            ..
+        } => {
+            let status = match loaded.outcome {
+                FileOutcome::NotModified => 304,
+                FileOutcome::Full => 200,
+                _ => {
+                    return Err(io::Error::other(
+                        "unexpected range outcome for precompressed sidecar",
+                    ));
+                }
+            };
+            if !head_only && status == 200 {
+                verify_body_source(&body, id.len, 0, id.len)?;
             }
-            None => {
-                if let Some(bytes) = cached_base_bytes {
-                    if start == 0 && end == bytes.len() as u64 {
+            let length = if status == 304 {
+                BodyLength::None
+            } else {
+                BodyLength::Known(id.len)
+            };
+            let content_coding = (status == 200).then_some(coding);
+            send_file_head(
+                d,
+                request,
+                status,
+                length,
+                etag.as_bytes(),
+                last_modified.as_bytes(),
+                loaded.content_type,
+                content_coding,
+                None,
+            )
+            .await?;
+            let bytes_out = if head_only || status == 304 || id.len == 0 {
+                0
+            } else {
+                match body {
+                    OwnedBody::Memory(bytes) => {
                         let len = bytes.len() as u64;
                         timeout(request.idle, d.data_shared(bytes)).await??;
                         len
-                    } else {
-                        let slice = &bytes[start as usize..end as usize];
-                        timeout(request.idle, d.data(slice)).await??;
-                        slice.len() as u64
                     }
-                } else {
-                    let file = loaded
-                        .base_file
-                        .expect("file handle retained for streaming");
-                    stream(d, file, start, end, request.idle).await?
+                    OwnedBody::File(file) => stream(d, file, 0, id.len, request.idle).await?,
+                    OwnedBody::Empty => {
+                        return Err(io::Error::other(
+                            "file body unavailable for announced length",
+                        ));
+                    }
                 }
+            };
+            timeout(request.idle, d.end(b"")).await??;
+            Ok(Outcome {
+                status,
+                bytes_out,
+                keep_alive: request.keep_alive,
+                upstream: None,
+            })
+        }
+        SelectedRep::Dynamic {
+            coding,
+            etag,
+            last_modified,
+            ..
+        } => {
+            let status = match loaded.outcome {
+                FileOutcome::NotModified => 304,
+                FileOutcome::Full => 200,
+                _ => {
+                    return Err(io::Error::other(
+                        "unexpected range outcome for compressed response",
+                    ));
+                }
+            };
+            if status == 304 {
+                send_file_head(
+                    d,
+                    request,
+                    304,
+                    BodyLength::None,
+                    etag.as_bytes(),
+                    last_modified.as_bytes(),
+                    loaded.content_type,
+                    None,
+                    None,
+                )
+                .await?;
+                timeout(request.idle, d.end(b"")).await??;
+                return Ok(Outcome {
+                    status: 304,
+                    bytes_out: 0,
+                    keep_alive: request.keep_alive,
+                    upstream: None,
+                });
             }
-        },
-        _ => 0,
-    };
-    timeout(request.idle, d.end(b"")).await??;
-    Ok(Outcome {
-        status,
-        bytes_out,
-        keep_alive: request.keep_alive,
-        upstream: None,
-    })
+            if !head_only && loaded.base_id.len <= BUFFER_COMPRESS_LIMIT {
+                verify_body_source(&loaded.base_body, loaded.base_id.len, 0, loaded.base_id.len)?;
+                let compressed = match loaded.base_body {
+                    OwnedBody::Memory(raw) => {
+                        tokio::task::spawn_blocking(move || encode::compress(coding, &raw))
+                            .await
+                            .map_err(io::Error::other)?
+                    }
+                    OwnedBody::File(file) => {
+                        let len = loaded.base_id.len as usize;
+                        tokio::task::spawn_blocking(move || {
+                            let mut data = Vec::new();
+                            read_range_into(&file, 0, len, &mut data)?;
+                            Ok::<_, io::Error>(encode::compress(coding, &data))
+                        })
+                        .await
+                        .map_err(io::Error::other)??
+                    }
+                    OwnedBody::Empty if loaded.base_id.len == 0 => encode::compress(coding, &[]),
+                    OwnedBody::Empty => {
+                        return Err(io::Error::other(
+                            "file body unavailable for announced length",
+                        ));
+                    }
+                };
+                send_file_head(
+                    d,
+                    request,
+                    200,
+                    BodyLength::Known(compressed.len() as u64),
+                    etag.as_bytes(),
+                    last_modified.as_bytes(),
+                    loaded.content_type,
+                    Some(coding),
+                    None,
+                )
+                .await?;
+                timeout(request.idle, d.data(&compressed)).await??;
+                timeout(request.idle, d.end(b"")).await??;
+                return Ok(Outcome {
+                    status: 200,
+                    bytes_out: compressed.len() as u64,
+                    keep_alive: request.keep_alive,
+                    upstream: None,
+                });
+            }
+            let stream_file = if head_only {
+                None
+            } else {
+                match loaded.base_body {
+                    OwnedBody::File(file) => Some(file),
+                    _ => {
+                        return Err(io::Error::other(
+                            "file body unavailable for announced length",
+                        ));
+                    }
+                }
+            };
+            send_file_head(
+                d,
+                request,
+                200,
+                BodyLength::Unknown,
+                etag.as_bytes(),
+                last_modified.as_bytes(),
+                loaded.content_type,
+                Some(coding),
+                None,
+            )
+            .await?;
+            let bytes_out = match stream_file {
+                Some(file) => {
+                    stream_compressed(d, file, loaded.base_id.len, coding, request.idle).await?
+                }
+                None => 0,
+            };
+            timeout(request.idle, d.end(b"")).await??;
+            Ok(Outcome {
+                status: 200,
+                bytes_out,
+                keep_alive: request.keep_alive,
+                upstream: None,
+            })
+        }
+        SelectedRep::Identity {
+            etag,
+            last_modified,
+            ..
+        } => {
+            let mut content_range = None;
+            let (status, range) = match loaded.outcome {
+                FileOutcome::Full => (200, Some((0, loaded.base_id.len))),
+                FileOutcome::Partial { start, end } => {
+                    content_range = Some(format!("bytes {start}-{end}/{}", loaded.base_id.len));
+                    (206, Some((start, end + 1)))
+                }
+                FileOutcome::NotModified => (304, None),
+                _ => {
+                    return Err(io::Error::other("unexpected file outcome"));
+                }
+            };
+            if !head_only && let Some((start, end)) = range {
+                verify_body_source(&loaded.base_body, loaded.base_id.len, start, end)?;
+            }
+            let length = if status == 304 {
+                BodyLength::None
+            } else {
+                BodyLength::Known(range.map_or(0, |(start, end)| end - start))
+            };
+            send_file_head(
+                d,
+                request,
+                status,
+                length,
+                etag.as_bytes(),
+                last_modified.as_bytes(),
+                loaded.content_type,
+                None,
+                content_range.as_deref(),
+            )
+            .await?;
+            let bytes_out = if head_only {
+                0
+            } else if let Some((start, end)) = range
+                && end > start
+            {
+                match loaded.base_body {
+                    OwnedBody::Memory(bytes) => {
+                        if start == 0 && end == bytes.len() as u64 {
+                            let len = bytes.len() as u64;
+                            timeout(request.idle, d.data_shared(bytes)).await??;
+                            len
+                        } else {
+                            let slice = &bytes[start as usize..end as usize];
+                            timeout(request.idle, d.data(slice)).await??;
+                            slice.len() as u64
+                        }
+                    }
+                    OwnedBody::File(file) => stream(d, file, start, end, request.idle).await?,
+                    OwnedBody::Empty => {
+                        return Err(io::Error::other(
+                            "file body unavailable for announced length",
+                        ));
+                    }
+                }
+            } else {
+                0
+            };
+            timeout(request.idle, d.end(b"")).await??;
+            Ok(Outcome {
+                status,
+                bytes_out,
+                keep_alive: request.keep_alive,
+                upstream: None,
+            })
+        }
+    }
 }
 
 async fn send_cache_hit<D: Downstream>(
@@ -996,14 +1366,59 @@ async fn send_cache_hit<D: Downstream>(
                 upstream: None,
             })
         }
+        CacheHit::DynamicFull { payload, coding } => {
+            let raw = payload
+                .bytes
+                .ok_or_else(|| io::Error::other("file body unavailable for announced length"))?;
+            let compressed = tokio::task::spawn_blocking(move || encode::compress(coding, &raw))
+                .await
+                .map_err(io::Error::other)?;
+            send_file_head(
+                d,
+                request,
+                200,
+                BodyLength::Known(compressed.len() as u64),
+                payload.etag.as_bytes(),
+                payload.last_modified.as_bytes(),
+                payload.content_type,
+                Some(coding),
+                None,
+            )
+            .await?;
+            let bytes_out = if head_only {
+                0
+            } else {
+                timeout(request.idle, d.data(&compressed)).await??;
+                compressed.len() as u64
+            };
+            timeout(request.idle, d.end(b"")).await??;
+            Ok(Outcome {
+                status: 200,
+                bytes_out,
+                keep_alive: request.keep_alive,
+                upstream: None,
+            })
+        }
         CacheHit::Partial {
             payload,
             start,
             end_exclusive,
             total_len,
         } => {
+            let bytes = payload
+                .bytes
+                .as_ref()
+                .ok_or_else(|| io::Error::other("file body unavailable for announced length"))?;
+            if bytes.len() as u64 != total_len
+                || start >= end_exclusive
+                || end_exclusive > total_len
+            {
+                return Err(io::Error::other(
+                    "file body unavailable for announced length",
+                ));
+            }
             let content_range = format!("bytes {start}-{}/{total_len}", end_exclusive - 1);
-            let slice = &payload.bytes[start as usize..end_exclusive as usize];
+            let slice = &bytes[start as usize..end_exclusive as usize];
             send_file_head(
                 d,
                 request,
@@ -1035,6 +1450,17 @@ async fn send_cache_hit<D: Downstream>(
             coding,
             known_len,
         } => {
+            if !head_only && known_len > 0 {
+                let ok = payload
+                    .bytes
+                    .as_ref()
+                    .is_some_and(|b| b.len() as u64 == known_len);
+                if !ok {
+                    return Err(io::Error::other(
+                        "file body unavailable for announced length",
+                    ));
+                }
+            }
             send_file_head(
                 d,
                 request,
@@ -1047,11 +1473,14 @@ async fn send_cache_hit<D: Downstream>(
                 None,
             )
             .await?;
-            let bytes_out = if head_only || payload.bytes.is_empty() {
+            let bytes_out = if head_only || known_len == 0 {
                 0
             } else {
-                let len = payload.bytes.len() as u64;
-                timeout(request.idle, d.data_shared(payload.bytes)).await??;
+                let bytes = payload.bytes.ok_or_else(|| {
+                    io::Error::other("file body unavailable for announced length")
+                })?;
+                let len = bytes.len() as u64;
+                timeout(request.idle, d.data_shared(bytes)).await??;
                 len
             };
             timeout(request.idle, d.end(b"")).await??;
@@ -1134,28 +1563,94 @@ async fn send_file_head<D: Downstream>(
     Ok(())
 }
 
-struct LoadedSidecar {
-    coding: Coding,
-    id: FileIdentity,
-    /// `Some` when freshly read from disk (`<= MAX_CACHED_FILE`); `None` when
-    /// either unchanged in cache or streaming from `file`.
-    bytes: Option<Vec<u8>>,
-    /// Kept open only when `bytes` is `None` and the file is larger than
-    /// `MAX_CACHED_FILE` (or not cached).
-    file: Option<Arc<std::fs::File>>,
-    unchanged_in_cache: bool,
+/// Owned conditional request headers passed to `spawn_blocking` only on cache
+/// misses so representation selection and precondition evaluation happen BEFORE
+/// any file body bytes are read from disk.
+struct OwnedConditions {
+    method: Box<[u8]>,
+    if_match: Option<Box<str>>,
+    if_none_match: Option<Box<str>>,
+    if_modified_since: Option<Box<str>>,
+    if_unmodified_since: Option<Box<str>>,
+    range: Option<Box<str>>,
+    if_range: Option<Box<str>>,
+}
+
+impl OwnedConditions {
+    fn from_head(head: &caph_http::h1::RequestHead) -> OwnedConditions {
+        let header = |name: &[u8]| {
+            head.header(name)
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .map(Box::<str>::from)
+        };
+        OwnedConditions {
+            method: Box::from(head.method()),
+            if_match: header(b"if-match"),
+            if_none_match: header(b"if-none-match"),
+            if_modified_since: header(b"if-modified-since"),
+            if_unmodified_since: header(b"if-unmodified-since"),
+            range: header(b"range"),
+            if_range: header(b"if-range"),
+        }
+    }
+
+    fn as_conditions(&self) -> Conditions<'_> {
+        Conditions {
+            method: &self.method,
+            if_match: self.if_match.as_deref(),
+            if_none_match: self.if_none_match.as_deref(),
+            if_modified_since: self.if_modified_since.as_deref(),
+            if_unmodified_since: self.if_unmodified_since.as_deref(),
+            range: self.range.as_deref(),
+            if_range: self.if_range.as_deref(),
+        }
+    }
+}
+
+struct ResolveInput<'a> {
+    spec: &'a FilesSpec,
+    path: &'a [u8],
+    sidecar_cands: &'a [Coding],
+    conditions: &'a OwnedConditions,
+    accept_encoding: Option<&'a [u8]>,
+    encode: Option<&'a Encode>,
+    can_stream: bool,
+    hint: Option<Box<ExistingHint>>,
+}
+
+enum SelectedRep {
+    Sidecar {
+        coding: Coding,
+        id: FileIdentity,
+        validators: Validators,
+        etag: String,
+        last_modified: String,
+        body: OwnedBody,
+        cacheable: bool,
+    },
+    Dynamic {
+        coding: Coding,
+        etag: String,
+        last_modified: String,
+    },
+    Identity {
+        etag: String,
+        last_modified: String,
+    },
 }
 
 struct LoadedFile {
     checked_at: Instant,
+    rewritten: bool,
     base_id: FileIdentity,
     base_path: PathBuf,
-    base_bytes: Option<Vec<u8>>,
-    base_file: Option<Arc<std::fs::File>>,
-    base_unchanged_in_cache: bool,
-    sidecar: Option<LoadedSidecar>,
-    /// Number of leading entries in `probe_sidecars` confirmed absent on disk
-    /// (all entries before the matched sidecar, or all of them if none matched).
+    content_type: &'static str,
+    base_body: OwnedBody,
+    base_cacheable: bool,
+    rep: SelectedRep,
+    outcome: FileOutcome,
+    /// Number of leading entries in `sidecar_cands` confirmed absent or stale
+    /// on disk (`0` when sidecars were not probed).
     missing_sidecars: usize,
 }
 
@@ -1166,91 +1661,288 @@ enum BlockingResult {
     NotFound,
 }
 
-fn resolve_and_maybe_read(
-    spec: &FilesSpec,
-    path: &[u8],
-    probe_exts: &[&str],
-    probe_codings: &[Coding],
-    hint: Option<ExistingHint>,
-    want_cache_fill: bool,
-) -> io::Result<BlockingResult> {
-    let checked_at = Instant::now();
-    let res = caph_files::resolve::resolve_with_sidecar(
-        &caph_files::Options {
-            root: &spec.root,
-            try_files: &spec.try_files,
-            index: &spec.index,
-        },
-        path,
-        probe_exts,
-    )?;
-    let (base, sidecar) = match res {
-        ResolvedWithSidecar::File { base, sidecar } => (base, sidecar),
-        ResolvedWithSidecar::AddSlash => return Ok(BlockingResult::AddSlash),
-        ResolvedWithSidecar::RemoveSlash => return Ok(BlockingResult::RemoveSlash),
-        ResolvedWithSidecar::NotFound => return Ok(BlockingResult::NotFound),
-    };
-    let base_id = base.identity();
-    let base_unchanged = hint.is_some_and(|h| h.base_id == base_id);
+/// Loads `file` into an [`OwnedBody`] on the blocking thread, reusing a
+/// verified `hint_bytes` snapshot when unchanged, skipping disk reads when
+/// `!need_body`, verifying post-read `fstat` identity before caching (so
+/// concurrent in-place edits never cache torn snapshots), and converting fresh
+/// buffers directly to `Arc<[u8]>` off the async worker thread.
+fn load_body(
+    file: std::fs::File,
+    pre_id: FileIdentity,
+    hint_bytes: Option<Arc<[u8]>>,
+    need_body: bool,
+) -> io::Result<(OwnedBody, bool)> {
+    if let Some(bytes) = hint_bytes
+        && bytes.len() as u64 == pre_id.len
+    {
+        return Ok((OwnedBody::Memory(bytes), true));
+    }
+    if !need_body {
+        return Ok((OwnedBody::Empty, false));
+    }
+    if pre_id.len == 0 {
+        return Ok((OwnedBody::Memory(Arc::from([])), true));
+    }
+    if pre_id.len <= MAX_CACHED_FILE {
+        let mut buf = Vec::with_capacity(pre_id.len as usize);
+        read_range_into(&file, 0, pre_id.len as usize, &mut buf)?;
+        let post_id = FileIdentity::from_metadata(&file.metadata()?)?;
+        if post_id != pre_id {
+            if post_id.len < pre_id.len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file shrank while reading",
+                ));
+            }
+            return Ok((OwnedBody::File(Arc::new(file)), false));
+        }
+        return Ok((OwnedBody::Memory(Arc::<[u8]>::from(buf)), true));
+    }
+    Ok((OwnedBody::File(Arc::new(file)), false))
+}
 
+fn resolve_and_maybe_read(input: &ResolveInput<'_>) -> io::Result<BlockingResult> {
+    let checked_at = Instant::now();
+    let conditions = input.conditions.as_conditions();
+    let head_only = conditions.method == b"HEAD";
+    let opts = caph_files::Options {
+        root: &input.spec.root,
+        try_files: &input.spec.try_files,
+        index: &input.spec.index,
+    };
+
+    // When GET carries a Range header, resolve the base file first so
+    // `selects_range` decides whether a valid single range actually suppresses
+    // sidecars (RFC 9110 §13.1.5, §14.2). Invalid ranges, multi-range requests,
+    // and failed If-Range still probe and serve precompressed sidecars.
+    let (base, sidecar, rewritten, base_id, base_validators, wants_range) =
+        if conditions.method == b"GET" && conditions.range.is_some() {
+            let (base, rewritten) =
+                match caph_files::resolve::resolve_with_sidecar(&opts, input.path, &[])? {
+                    ResolvedWithSidecar::File {
+                        base, rewritten, ..
+                    } => (base, rewritten),
+                    ResolvedWithSidecar::AddSlash => return Ok(BlockingResult::AddSlash),
+                    ResolvedWithSidecar::RemoveSlash => return Ok(BlockingResult::RemoveSlash),
+                    ResolvedWithSidecar::NotFound => return Ok(BlockingResult::NotFound),
+                };
+            let base_id = base.identity();
+            let base_validators = Validators::new(base_id.len, base_id.modified);
+            let wants_range =
+                caph_files::conditional::selects_range(&conditions, &base_validators, base_id.len);
+            let mut sidecar = None;
+            if !wants_range
+                && !input.sidecar_cands.is_empty()
+                && !is_precompressed_extension(&base.path)
+            {
+                for (idx, &coding) in input.sidecar_cands.iter().enumerate() {
+                    let Some(ext) = coding.sidecar_ext() else {
+                        continue;
+                    };
+                    if let Some(open) =
+                        caph_files::resolve::open_sidecar(&input.spec.root, &base.path, ext)?
+                    {
+                        if open.modified < base.modified {
+                            continue;
+                        }
+                        sidecar = Some((idx, open));
+                        break;
+                    }
+                }
+            }
+            (
+                base,
+                sidecar,
+                rewritten,
+                base_id,
+                base_validators,
+                wants_range,
+            )
+        } else {
+            let mut exts = [""; Coding::ALL.len()];
+            let mut ext_n = 0usize;
+            for &c in input.sidecar_cands {
+                if let Some(ext) = c.sidecar_ext() {
+                    exts[ext_n] = ext;
+                    ext_n += 1;
+                }
+            }
+            let (base, sidecar, rewritten) =
+                match caph_files::resolve::resolve_with_sidecar(&opts, input.path, &exts[..ext_n])?
+                {
+                    ResolvedWithSidecar::File {
+                        base,
+                        sidecar,
+                        rewritten,
+                    } => (base, sidecar, rewritten),
+                    ResolvedWithSidecar::AddSlash => return Ok(BlockingResult::AddSlash),
+                    ResolvedWithSidecar::RemoveSlash => return Ok(BlockingResult::RemoveSlash),
+                    ResolvedWithSidecar::NotFound => return Ok(BlockingResult::NotFound),
+                };
+            let base_id = base.identity();
+            let base_validators = Validators::new(base_id.len, base_id.modified);
+            (base, sidecar, rewritten, base_id, base_validators, false)
+        };
+
+    let content_type = mime::content_type(&base.path);
+    let no_range_conds = Conditions {
+        range: None,
+        if_range: None,
+        ..conditions
+    };
+    let hint_base_bytes = input.hint.as_ref().and_then(|h| {
+        (h.base_id == base_id)
+            .then(|| h.base_bytes.as_ref().map(Arc::clone))
+            .flatten()
+    });
+
+    // 1. Precompressed sidecar matched.
     if let Some((idx, sc_open)) = sidecar {
-        let coding = probe_codings[idx];
+        let coding = input.sidecar_cands[idx];
         let sc_id = sc_open.identity();
         let slot = sidecar_slot(coding).expect("sidecar coding has slot");
-        let sc_unchanged = base_unchanged
-            && want_cache_fill
-            && hint.is_some_and(|h| h.sidecar_ids[slot] == Some(sc_id));
-        let (bytes, file) = if sc_unchanged {
-            (None, None)
-        } else if sc_id.len <= MAX_CACHED_FILE {
-            let mut buf = Vec::new();
-            read_range_into(&sc_open.file, 0, sc_id.len as usize, &mut buf)?;
-            (Some(buf), None)
-        } else {
-            (None, Some(Arc::new(sc_open.file)))
-        };
+        let sc_validators = Validators::for_sidecar(
+            base_id.len,
+            base_id.modified,
+            sc_id.len,
+            sc_id.modified,
+            coding.token(),
+        );
+        let outcome = caph_files::conditional::evaluate_representation(
+            &no_range_conds,
+            &sc_validators,
+            sc_id.len,
+        );
+        let need_body = !head_only && matches!(outcome, FileOutcome::Full);
+        let hint_sc_bytes = input.hint.as_ref().and_then(|h| {
+            if h.base_id != base_id {
+                return None;
+            }
+            let (hint_sc_id, bytes) = h.sidecars[slot].as_ref()?;
+            (*hint_sc_id == sc_id && bytes.len() as u64 == sc_id.len).then(|| Arc::clone(bytes))
+        });
+        let (sc_body, sc_cacheable) = load_body(sc_open.file, sc_id, hint_sc_bytes, need_body)?;
+        let etag = sc_validators.etag();
+        let last_modified = sc_validators.last_modified();
         return Ok(BlockingResult::File(Box::new(LoadedFile {
             checked_at,
+            rewritten,
             base_id,
             base_path: base.path,
-            base_bytes: None,
-            base_file: Some(Arc::new(base.file)),
-            base_unchanged_in_cache: base_unchanged && hint.is_some_and(|h| h.has_identity),
-            sidecar: Some(LoadedSidecar {
+            content_type,
+            base_body: OwnedBody::Empty,
+            base_cacheable: false,
+            rep: SelectedRep::Sidecar {
                 coding,
                 id: sc_id,
-                bytes,
-                file,
-                unchanged_in_cache: sc_unchanged,
-            }),
+                validators: sc_validators,
+                etag,
+                last_modified,
+                body: sc_body,
+                cacheable: sc_cacheable,
+            },
+            outcome,
             missing_sidecars: idx,
         })));
     }
 
-    // No sidecar matched: read base bytes in the same blocking call if small.
-    let base_reuse = base_unchanged && want_cache_fill && hint.is_some_and(|h| h.has_identity);
-    let (base_bytes, base_file) = if base_reuse {
-        (None, None)
-    } else if base_id.len <= MAX_CACHED_FILE {
-        let mut buf = Vec::new();
-        read_range_into(&base.file, 0, base_id.len as usize, &mut buf)?;
-        (Some(buf), None)
-    } else {
-        (None, Some(Arc::new(base.file)))
-    };
-    let missing_sidecars = if is_precompressed_extension(&base.path) {
+    let missing_sidecars = if wants_range || is_precompressed_extension(&base.path) {
         0
     } else {
-        probe_codings.len()
+        input.sidecar_cands.len()
     };
+
+    // 2. Dynamic on-the-fly compression (`encode` directive) when no sidecar matched.
+    if !wants_range {
+        let dyn_coding = encode::decide(
+            input.encode,
+            encode::RequestInfo {
+                method: conditions.method,
+                streams: input.can_stream,
+                accept_encoding: input.accept_encoding,
+            },
+            encode::ResponseInfo {
+                status: 200,
+                content_type: Some(content_type.as_bytes()),
+                content_encoding: None,
+                cache_control: None,
+                length: Some(base_id.len),
+            },
+        )
+        .coding();
+        if let Some(coding) = dyn_coding {
+            let enc_validators =
+                Validators::for_encoded(base_id.len, base_id.modified, coding.token());
+            let outcome = caph_files::conditional::evaluate_representation(
+                &no_range_conds,
+                &enc_validators,
+                base_id.len,
+            );
+            let need_body = !head_only && matches!(outcome, FileOutcome::Full);
+            let (base_body, base_cacheable) =
+                load_body(base.file, base_id, hint_base_bytes, need_body)?;
+            let etag = enc_validators.etag();
+            let last_modified = enc_validators.last_modified();
+            return Ok(BlockingResult::File(Box::new(LoadedFile {
+                checked_at,
+                rewritten,
+                base_id,
+                base_path: base.path,
+                content_type,
+                base_body,
+                base_cacheable,
+                rep: SelectedRep::Dynamic {
+                    coding,
+                    etag,
+                    last_modified,
+                },
+                outcome,
+                missing_sidecars,
+            })));
+        }
+    }
+
+    // 3. Identity representation (full or byte range).
+    let outcome = caph_files::conditional::evaluate_representation(
+        &conditions,
+        &base_validators,
+        base_id.len,
+    );
+    let (base_body, base_cacheable) = match outcome {
+        FileOutcome::Partial { .. } if !head_only => {
+            if let Some(bytes) = hint_base_bytes
+                && bytes.len() as u64 == base_id.len
+            {
+                (OwnedBody::Memory(bytes), true)
+            } else {
+                // Keep the open file descriptor on cold 206 requests so only
+                // the requested slice is read instead of up to MAX_CACHED_FILE.
+                (OwnedBody::File(Arc::new(base.file)), false)
+            }
+        }
+        FileOutcome::Full => load_body(base.file, base_id, hint_base_bytes, !head_only)?,
+        FileOutcome::Partial { .. }
+        | FileOutcome::NotModified
+        | FileOutcome::PreconditionFailed
+        | FileOutcome::RangeNotSatisfiable => {
+            load_body(base.file, base_id, hint_base_bytes, false)?
+        }
+    };
+    let etag = base_validators.etag();
+    let last_modified = base_validators.last_modified();
     Ok(BlockingResult::File(Box::new(LoadedFile {
         checked_at,
+        rewritten,
         base_id,
         base_path: base.path,
-        base_bytes,
-        base_file,
-        base_unchanged_in_cache: base_reuse,
-        sidecar: None,
+        content_type,
+        base_body,
+        base_cacheable,
+        rep: SelectedRep::Identity {
+            etag,
+            last_modified,
+        },
+        outcome,
         missing_sidecars,
     })))
 }
@@ -1260,103 +1952,149 @@ fn update_cache(
     path: &[u8],
     loaded: &LoadedFile,
     probe_sidecars: &[Coding],
-) -> CachedPair {
-    let new_base = loaded.base_bytes.as_deref().map(Arc::<[u8]>::from);
-    let new_sidecar = loaded
-        .sidecar
-        .as_ref()
-        .and_then(|s| s.bytes.as_deref().map(Arc::<[u8]>::from));
-
+    guard_token: Option<u64>,
+) {
     FILE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
+        // Do not cache `try_files` rewritten fallbacks (for example SPA
+        // catch-alls `/random -> /index.html`), preventing cache flooding, and
+        // remove any previously cached direct entry for `path`.
+        if loaded.rewritten {
+            cache.remove(key, path);
+            return;
+        }
         let tick = cache.next_tick();
-        let map = cache.route_map_or_insert(key);
+        let Some(map) = cache.route_map_or_insert(key) else {
+            return;
+        };
         let mut delta_bytes: isize = 0;
         let mut added_entry = false;
 
         let entry = match map.get_mut(path) {
             Some(existing) => {
+                // Reject out-of-order slower completions so an older disk
+                // snapshot can never overwrite a newer entry.
+                if existing.base_checked_at > loaded.checked_at {
+                    if guard_token
+                        .is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t))
+                    {
+                        existing.inflight = None;
+                    }
+                    return;
+                }
                 if existing.base_id != loaded.base_id {
-                    let freed = existing.clear_variants();
-                    delta_bytes -= freed as isize;
+                    let old_bytes = existing.bytes_used;
+                    let kept_inflight = existing.inflight.filter(|&(t, _)| guard_token != Some(t));
                     *existing = CachedEntry::new(
                         loaded.checked_at,
                         loaded.base_id,
                         &loaded.base_path,
+                        path.len(),
                         tick,
                     );
+                    existing.inflight = kept_inflight;
+                    delta_bytes += existing.bytes_used as isize - old_bytes as isize;
                 } else {
                     existing.base_checked_at = loaded.checked_at;
-                    existing.revalidating_until = None;
+                    if guard_token
+                        .is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t))
+                    {
+                        existing.inflight = None;
+                    }
                     existing.last_used = tick;
                 }
                 existing
             }
             None => {
                 added_entry = true;
-                map.entry(Box::<[u8]>::from(path)).or_insert_with(|| {
-                    CachedEntry::new(loaded.checked_at, loaded.base_id, &loaded.base_path, tick)
-                })
+                let fresh = CachedEntry::new(
+                    loaded.checked_at,
+                    loaded.base_id,
+                    &loaded.base_path,
+                    path.len(),
+                    tick,
+                );
+                delta_bytes += fresh.bytes_used as isize;
+                map.entry(Box::<[u8]>::from(path)).or_insert(fresh)
             }
         };
 
-        if let Some(ref bytes) = new_base {
+        if loaded.base_cacheable
+            && let OwnedBody::Memory(ref bytes) = loaded.base_body
+        {
             delta_bytes += entry.set_identity(Arc::clone(bytes));
         }
 
         for &missing_coding in &probe_sidecars[..loaded.missing_sidecars] {
-            if let Some(slot) = sidecar_slot(missing_coding) {
+            if let Some(slot) = sidecar_slot(missing_coding)
+                && entry.sidecars[slot]
+                    .checked_at()
+                    .is_none_or(|t| t <= loaded.checked_at)
+            {
                 delta_bytes += entry.set_sidecar(slot, SidecarState::Missing(loaded.checked_at));
             }
         }
 
-        let out_sidecar = if let Some(ref sc) = loaded.sidecar {
-            let slot = sidecar_slot(sc.coding).expect("sidecar coding has slot");
-            if let Some(ref bytes) = new_sidecar {
-                let etag = encoded_etag_arc(&entry.etag, sc.coding);
-                delta_bytes += entry.set_sidecar(
-                    slot,
-                    SidecarState::Cached(CachedSidecar {
-                        id: sc.id,
-                        checked_at: loaded.checked_at,
-                        bytes: Arc::clone(bytes),
-                        etag,
-                    }),
-                );
-                Some(Arc::clone(bytes))
-            } else if sc.unchanged_in_cache {
-                if let SidecarState::Cached(ref mut existing_sc) = entry.sidecars[slot] {
-                    existing_sc.checked_at = loaded.checked_at;
-                    Some(Arc::clone(&existing_sc.bytes))
-                } else {
-                    None
-                }
-            } else {
-                delta_bytes += entry.set_sidecar(slot, SidecarState::TooLarge(loaded.checked_at));
-                None
+        if let SelectedRep::Sidecar {
+            coding,
+            id,
+            validators,
+            etag,
+            last_modified,
+            body,
+            cacheable,
+        } = &loaded.rep
+        {
+            let slot = sidecar_slot(*coding).expect("sidecar coding has slot");
+            if entry.sidecars[slot]
+                .checked_at()
+                .is_none_or(|t| t <= loaded.checked_at)
+            {
+                let (bytes, reused_etag, reused_lm) = match &entry.sidecars[slot] {
+                    SidecarState::Present(prev) if prev.id == *id => {
+                        let b = if *cacheable && let OwnedBody::Memory(ref mem) = *body {
+                            Some(Arc::clone(mem))
+                        } else {
+                            prev.bytes.as_ref().map(Arc::clone)
+                        };
+                        (
+                            b,
+                            Some(Arc::clone(&prev.etag)),
+                            Some(Arc::clone(&prev.last_modified)),
+                        )
+                    }
+                    _ => {
+                        let b = if *cacheable && let OwnedBody::Memory(ref mem) = *body {
+                            Some(Arc::clone(mem))
+                        } else {
+                            None
+                        };
+                        (b, None, None)
+                    }
+                };
+                let cached = CachedSidecar {
+                    id: *id,
+                    checked_at: loaded.checked_at,
+                    bytes,
+                    validators: validators.clone(),
+                    etag: reused_etag.unwrap_or_else(|| Arc::from(etag.as_str())),
+                    last_modified: reused_lm.unwrap_or_else(|| Arc::from(last_modified.as_str())),
+                };
+                delta_bytes += entry.set_sidecar(slot, SidecarState::Present(cached));
             }
-        } else {
-            None
-        };
+        }
 
-        let out_base = new_base.or_else(|| {
-            if loaded.base_unchanged_in_cache {
-                entry.identity.as_ref().map(Arc::clone)
-            } else {
-                None
-            }
-        });
-
+        let entry_bytes = entry.bytes_used;
         if added_entry {
             cache.total_entries += 1;
         }
         cache.total_bytes = cache.total_bytes.saturating_add_signed(delta_bytes);
-        cache.evict_if_needed(key, path);
-        CachedPair {
-            base: out_base,
-            sidecar: out_sidecar,
+        if entry_bytes > cache.budget {
+            cache.remove(key, path);
+        } else {
+            cache.evict_if_needed(key, path);
         }
-    })
+    });
 }
 
 /// Reads exactly `len` bytes at `offset` into `buf`, reusing its capacity
@@ -2111,9 +2849,39 @@ mod tests {
         }
     }
 
+    struct CacheResetGuard;
+
+    impl CacheResetGuard {
+        fn new() -> CacheResetGuard {
+            reset_thread_cache();
+            CacheResetGuard
+        }
+    }
+
+    impl Drop for CacheResetGuard {
+        fn drop(&mut self) {
+            reset_thread_cache();
+        }
+    }
+
+    fn reset_thread_cache() {
+        FILE_CACHE.with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.routes.clear();
+            c.total_bytes = 0;
+            c.total_entries = 0;
+            c.instance = 0;
+            c.generation = 0;
+            c.budget = worker_cache_budget();
+            c.revalidate = REVALIDATE_INTERVAL;
+            c.max_stale_age = MAX_STALE_AGE;
+        });
+    }
+
     #[test]
     fn serves_precompressed_sidecars_head_304_range_and_large_streaming() {
         block_on(async {
+            let _reset = CacheResetGuard::new();
             let dir = TempDir::new("sidecars-e2e");
             let orig = b"console.log('original javascript payload');";
             let br = b"PRECOMPRESSED_BROTLI_DATA";
@@ -2141,6 +2909,7 @@ mod tests {
                 remote_host: "127.0.0.1",
             };
             let key = FileCacheKey {
+                instance: 1,
                 generation: 99,
                 site: 0,
                 route: 0,
@@ -2176,7 +2945,7 @@ mod tests {
             assert_eq!(d.header("vary"), Some("Accept-Encoding"));
             assert!(d.header("accept-ranges").is_none());
             let br_etag = d.header("etag").unwrap().to_owned();
-            assert!(br_etag.ends_with("-br\""), "{br_etag}");
+            assert!(br_etag.ends_with("-p-br\""), "{br_etag}");
 
             // 2. Second identical request hits per-worker cache cleanly.
             let mut d2 = CaptureDownstream::new(
@@ -2267,6 +3036,7 @@ mod tests {
     #[test]
     fn cache_follows_same_length_disk_replacements_deletions_and_budget() {
         block_on(async {
+            let _reset = CacheResetGuard::new();
             let dir = TempDir::new("cache-reval");
             dir.write("a.js", b"ORIG_JS_1234");
             dir.write("a.js.br", b"BR_V1_1234");
@@ -2284,6 +3054,7 @@ mod tests {
                 remote_host: "127.0.0.1",
             };
             let key = FileCacheKey {
+                instance: 2,
                 generation: 777,
                 site: 0,
                 route: 0,
@@ -2303,9 +3074,7 @@ mod tests {
 
             // Shorten revalidate window on this test thread to verify revalidation fast.
             FILE_CACHE.with(|cell| {
-                let mut c = cell.borrow_mut();
-                c.sync_generation(0);
-                c.revalidate = Duration::from_millis(30);
+                cell.borrow_mut().revalidate = Duration::from_millis(30);
             });
 
             let mut d1 = CaptureDownstream::new(
@@ -2352,19 +3121,13 @@ mod tests {
             );
             let out4 = serve(&mut d4, &req).await.unwrap();
             assert_eq!(out4.status, 404);
-
-            // Restore defaults on this thread.
-            FILE_CACHE.with(|cell| {
-                let mut c = cell.borrow_mut();
-                c.sync_generation(0);
-                c.revalidate = REVALIDATE_INTERVAL;
-            });
         });
     }
 
     #[test]
-    fn single_flight_revalidation_serves_concurrent_hits_while_one_revalidates() {
+    fn single_flight_revalidation_cancellation_max_stale_and_fail_closed_disk_error() {
         block_on(async {
+            let _reset = CacheResetGuard::new();
             let dir = TempDir::new("single-flight");
             dir.write("app.js", b"ORIG_JS");
             dir.write("app.js.br", b"BR_PAYLOAD");
@@ -2382,6 +3145,7 @@ mod tests {
                 remote_host: "127.0.0.1",
             };
             let key = FileCacheKey {
+                instance: 3,
                 generation: 888,
                 site: 0,
                 route: 0,
@@ -2401,8 +3165,8 @@ mod tests {
 
             FILE_CACHE.with(|cell| {
                 let mut c = cell.borrow_mut();
-                c.sync_generation(0);
                 c.revalidate = Duration::from_millis(20);
+                c.max_stale_age = Duration::from_millis(90);
             });
 
             // Warm the entry on this worker thread.
@@ -2412,17 +3176,12 @@ mod tests {
             serve(&mut d1, &req).await.unwrap();
             assert_eq!(d1.inner.body, b"BR_PAYLOAD");
 
-            // Let the revalidate window expire.
+            // Let `revalidate` expire while staying below `max_stale_age`.
             tokio::time::sleep(Duration::from_millis(30)).await;
 
             let cond = Conditions {
                 method: b"GET",
-                if_match: None,
-                if_none_match: None,
-                if_modified_since: None,
-                if_unmodified_since: None,
-                range: None,
-                if_range: None,
+                ..Conditions::default()
             };
             let query = CacheQuery {
                 key,
@@ -2435,29 +3194,896 @@ mod tests {
                 sidecar_cands: &[Coding::Br],
             };
 
-            // First caller after TTL expiry returns None to trigger a single revalidation.
-            assert!(try_cache_hit(&query).is_none());
-            // Second concurrent caller while revalidation is in flight gets an instant hit.
+            // First caller after TTL expiry returns Miss with an owning RevalidateGuard.
+            let guard1 = match lookup_cache(&query) {
+                CacheLookup::Miss {
+                    hint: Some(_),
+                    guard: Some(g),
+                } => g,
+                _ => panic!("expected Miss with hint and RevalidateGuard"),
+            };
+            let token1 = guard1.token;
+
+            // Second concurrent caller while guard1 holds lease gets an instant stale hit.
             assert!(matches!(
-                try_cache_hit(&query),
-                Some(CacheHit::Full {
+                lookup_cache(&query),
+                CacheLookup::Hit(CacheHit::Full {
                     coding: Some(Coding::Br),
                     ..
                 })
             ));
 
-            // Completing a revalidation clears the in-flight lease and refreshes timestamps.
+            // Dropping guard1 (simulated cancellation) immediately clears its token
+            // so the next caller acquires a fresh lease without waiting 250ms.
+            drop(guard1);
+            let guard2 = match lookup_cache(&query) {
+                CacheLookup::Miss { guard: Some(g), .. } => g,
+                _ => panic!("expected immediate Miss after guard1 drop"),
+            };
+            assert_ne!(guard2.token, token1);
+
+            // Dropping a stale guard with an older token must NOT clear guard2's active lease.
+            drop(RevalidateGuard {
+                key,
+                path: Box::from(&b"/app.js"[..]),
+                token: token1,
+                active: true,
+            });
+            assert!(matches!(
+                lookup_cache(&query),
+                CacheLookup::Hit(CacheHit::Full {
+                    coding: Some(Coding::Br),
+                    ..
+                })
+            ));
+            drop(guard2);
+
+            // Once age exceeds MAX_STALE_AGE, stale serving stops completely even
+            // while another revalidator holds an active in-flight guard.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let guard3 = match lookup_cache(&query) {
+                CacheLookup::Miss { guard: Some(g), .. } => g,
+                _ => panic!("expected Miss past MAX_STALE_AGE"),
+            };
+            assert!(matches!(
+                lookup_cache(&query),
+                CacheLookup::Miss { guard: None, .. }
+            ));
+            drop(guard3);
+
+            // Completing a revalidation refreshes timestamps.
             let mut d2 = CaptureDownstream::new(
                 b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
             );
             serve(&mut d2, &req).await.unwrap();
             assert_eq!(d2.inner.body, b"BR_PAYLOAD");
 
+            // Persistent disk error (un-canonicalizable deleted root) fails closed:
+            // returns 500 AND evicts the cached entry so stale 200s stop immediately.
+            std::fs::remove_dir_all(&dir.path).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut d_err = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            let out_err = serve(&mut d_err, &req).await.unwrap();
+            assert_eq!(out_err.status, 500);
+            FILE_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert_eq!(c.total_entries, 0, "disk error must evict cached entry");
+                assert_eq!(c.total_bytes, 0);
+            });
+        });
+    }
+
+    #[test]
+    fn eviction_replacement_and_out_of_order_completion_preserve_owned_body_and_order() {
+        block_on(async {
+            let _reset = CacheResetGuard::new();
+            let dir = TempDir::new("mid-reval");
+            let base_v1 = b"BASE_V1_BODY";
+            let br_v1 = b"BROTLI_V1_PAYLOAD";
+            dir.write("app.js", base_v1);
+            dir.write("app.js.br", br_v1);
+
+            let spec = FilesSpec {
+                root: dir.path.clone(),
+                try_files: Vec::new(),
+                index: Vec::new(),
+            };
+            let vars = RequestVars {
+                path: "/app.js",
+                query: None,
+                host: "app.test",
+                scheme: "https",
+                remote_host: "127.0.0.1",
+            };
+            let key = FileCacheKey {
+                instance: 4,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let req = FileRequest {
+                spec: &spec,
+                path: b"/app.js",
+                encoded: "/app.js",
+                query: None,
+                rules: &[],
+                vars: &vars,
+                keep_alive: true,
+                idle: Duration::from_secs(5),
+                encode: None,
+                cache_key: Some(key),
+            };
+
+            FILE_CACHE.with(|cell| {
+                cell.borrow_mut().revalidate = Duration::from_millis(15);
+            });
+
+            // 1. Warm cache with V1 (both sidecar and base identity).
+            let mut d = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            serve(&mut d, &req).await.unwrap();
+            assert_eq!(d.inner.body, br_v1);
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Capture owning hint as revalidation starts.
+            let cond = Conditions {
+                method: b"GET",
+                ..Conditions::default()
+            };
+            let (hint, guard) = match lookup_cache(&CacheQuery {
+                key,
+                path: b"/app.js",
+                head_only: false,
+                can_stream: true,
+                conditions: &cond,
+                accept_encoding: Some(b"br"),
+                encode: None,
+                sidecar_cands: &[Coding::Br],
+            }) {
+                CacheLookup::Miss {
+                    hint: Some(h),
+                    guard: Some(g),
+                } => (h, g),
+                _ => panic!("expected Miss with owning hint"),
+            };
+
+            // Mid-flight cache eviction BEFORE blocking work finishes!
+            cache_remove(key, b"/app.js");
+
+            let owned_cond = OwnedConditions {
+                method: Box::from(&b"GET"[..]),
+                if_match: None,
+                if_none_match: None,
+                if_modified_since: None,
+                if_unmodified_since: None,
+                range: None,
+                if_range: None,
+            };
+            let BlockingResult::File(loaded_v1) = resolve_and_maybe_read(&ResolveInput {
+                spec: &spec,
+                path: b"/app.js",
+                sidecar_cands: &[Coding::Br],
+                conditions: &owned_cond,
+                accept_encoding: Some(b"br"),
+                encode: None,
+                can_stream: true,
+                hint: Some(hint),
+            })
+            .unwrap() else {
+                panic!("expected File");
+            };
+            update_cache(
+                key,
+                b"/app.js",
+                &loaded_v1,
+                &[Coding::Br],
+                Some(guard.token),
+            );
+            drop(guard);
+
+            let mut d_evict = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            let out = send_loaded(&mut d_evict, &req, false, *loaded_v1)
+                .await
+                .unwrap();
+            assert_eq!(out.status, 200);
+            assert_eq!(out.bytes_out, br_v1.len() as u64);
+            assert_eq!(d_evict.inner.body, br_v1);
+            assert_eq!(
+                d_evict.inner.starts,
+                vec![(200, BodyLength::Known(br_v1.len() as u64))]
+            );
+
+            // 2. Out-of-order completion: older snapshot (t1, V1) finishes AFTER
+            // newer snapshot (t2, V2 with different length) already updated cache.
+            let BlockingResult::File(older_v1) = resolve_and_maybe_read(&ResolveInput {
+                spec: &spec,
+                path: b"/app.js",
+                sidecar_cands: &[Coding::Br],
+                conditions: &owned_cond,
+                accept_encoding: Some(b"br"),
+                encode: None,
+                can_stream: true,
+                hint: None,
+            })
+            .unwrap() else {
+                panic!("expected File V1");
+            };
+
+            let br_v2 = b"BROTLI_V2_MUCH_LONGER_PAYLOAD_DATA";
+            let tmp_base = dir.path.join("app.js.tmp");
+            let tmp_br = dir.path.join("app.js.br.tmp");
+            std::fs::write(&tmp_base, b"BASE_V2_DIFFERENT_LENGTH_BODY").unwrap();
+            std::fs::write(&tmp_br, br_v2).unwrap();
+            std::fs::rename(&tmp_base, dir.path.join("app.js")).unwrap();
+            std::fs::rename(&tmp_br, dir.path.join("app.js.br")).unwrap();
+
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let BlockingResult::File(newer_v2) = resolve_and_maybe_read(&ResolveInput {
+                spec: &spec,
+                path: b"/app.js",
+                sidecar_cands: &[Coding::Br],
+                conditions: &owned_cond,
+                accept_encoding: Some(b"br"),
+                encode: None,
+                can_stream: true,
+                hint: None,
+            })
+            .unwrap() else {
+                panic!("expected File V2");
+            };
+            assert!(newer_v2.checked_at > older_v1.checked_at);
+
+            // Newer V2 lands in cache first; then slower older V1 completes later.
+            update_cache(key, b"/app.js", &newer_v2, &[Coding::Br], None);
+            update_cache(key, b"/app.js", &older_v1, &[Coding::Br], None);
+
+            // Older task still serves its own consistent V1 snapshot (exact length).
+            let mut d_old = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            let out_old = send_loaded(&mut d_old, &req, false, *older_v1)
+                .await
+                .unwrap();
+            assert_eq!(out_old.bytes_out, br_v1.len() as u64);
+            assert_eq!(d_old.inner.body, br_v1);
+            assert_eq!(
+                d_old.inner.starts,
+                vec![(200, BodyLength::Known(br_v1.len() as u64))]
+            );
+
+            // Cache must still hold newer V2 (never overwritten by older V1).
+            let mut d_cur = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            let out_cur = serve(&mut d_cur, &req).await.unwrap();
+            assert_eq!(out_cur.status, 200);
+            assert_eq!(out_cur.bytes_out, br_v2.len() as u64);
+            assert_eq!(d_cur.inner.body, br_v2);
+
+            // 3. Pre-header body verification fails closed BEFORE writing any head
+            // when a non-empty response lacks a matching body source.
+            let broken = LoadedFile {
+                checked_at: Instant::now(),
+                rewritten: false,
+                base_id: newer_v2.base_id,
+                base_path: newer_v2.base_path.clone(),
+                content_type: newer_v2.content_type,
+                base_body: OwnedBody::Empty,
+                base_cacheable: false,
+                rep: SelectedRep::Identity {
+                    etag: "\"test\"".to_owned(),
+                    last_modified: "Mon, 21 Sep 2026 14:13:20 GMT".to_owned(),
+                },
+                outcome: FileOutcome::Full,
+                missing_sidecars: 0,
+            };
+            let mut d_broken =
+                CaptureDownstream::new(b"GET /app.js HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let err = send_loaded(&mut d_broken, &req, false, broken)
+                .await
+                .err()
+                .expect("expected pre-header body unavailable error");
+            assert!(err.to_string().contains("file body unavailable"));
+            assert!(
+                d_broken.inner.starts.is_empty(),
+                "must fail BEFORE sending response headers"
+            );
+
+            // 4. Post-read fstat mismatch (concurrent in-place edit) falls back to
+            // streaming without caching the potentially torn snapshot.
+            let m3_path = dir.write("m3.bin", b"SAME_LEN_CONTENT");
+            let m3_file = std::fs::File::open(&m3_path).unwrap();
+            let real_id = FileIdentity::from_metadata(&m3_file.metadata().unwrap()).unwrap();
+            let stale_pre_id = FileIdentity {
+                ctime_nsec: real_id.ctime_nsec.wrapping_add(1),
+                ..real_id
+            };
+            let (body, cacheable) = load_body(m3_file, stale_pre_id, None, true).unwrap();
+            assert!(
+                matches!(body, OwnedBody::File(_)),
+                "post-read identity mismatch must fall back to OwnedBody::File"
+            );
+            assert!(
+                !cacheable,
+                "post-read identity mismatch must never be cached"
+            );
+        });
+    }
+
+    #[test]
+    fn independent_sidecar_replacement_validators_and_stale_sidecar_skip() {
+        use std::time::UNIX_EPOCH;
+
+        block_on(async {
+            let _reset = CacheResetGuard::new();
+            let dir = TempDir::new("sidecar-validators");
+            let base_path = dir.write("app.js", b"console.log('base');");
+            let br_path = dir.write("app.js.br", b"BROTLI_V1");
+            let gz_path = dir.write("app.js.gz", b"GZIP_V1_DATA");
+
+            let t_base = UNIX_EPOCH + Duration::from_secs(1_790_000_000);
+            let t_sc1 = UNIX_EPOCH + Duration::from_secs(1_790_000_010);
+            let t_sc2 = UNIX_EPOCH + Duration::from_secs(1_790_000_030);
+            let t_stale = UNIX_EPOCH + Duration::from_secs(1_789_999_990);
+            for (p, t) in [(&base_path, t_base), (&br_path, t_sc1), (&gz_path, t_sc1)] {
+                OpenOptions::new()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_modified(t)
+                    .unwrap();
+            }
+
+            let spec = FilesSpec {
+                root: dir.path.clone(),
+                try_files: Vec::new(),
+                index: Vec::new(),
+            };
+            let vars = RequestVars {
+                path: "/app.js",
+                query: None,
+                host: "app.test",
+                scheme: "https",
+                remote_host: "127.0.0.1",
+            };
+            let key = FileCacheKey {
+                instance: 5,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let req = FileRequest {
+                spec: &spec,
+                path: b"/app.js",
+                encoded: "/app.js",
+                query: None,
+                rules: &[],
+                vars: &vars,
+                keep_alive: true,
+                idle: Duration::from_secs(5),
+                encode: None,
+                cache_key: Some(key),
+            };
+            FILE_CACHE.with(|cell| {
+                cell.borrow_mut().revalidate = Duration::from_millis(20);
+            });
+
+            // Fetch br and gzip variants and capture representation-specific validators.
+            let mut d_br = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            serve(&mut d_br, &req).await.unwrap();
+            assert_eq!(d_br.inner.body, b"BROTLI_V1");
+            let etag_br_v1 = d_br.header("etag").unwrap().to_owned();
+            let lm_br_v1 = d_br.header("last-modified").unwrap().to_owned();
+            assert!(etag_br_v1.ends_with("-p-br\""), "{etag_br_v1}");
+
+            let mut d_gz = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: gzip\r\n\r\n",
+            );
+            serve(&mut d_gz, &req).await.unwrap();
+            assert_eq!(d_gz.inner.body, b"GZIP_V1_DATA");
+            let etag_gz_v1 = d_gz.header("etag").unwrap().to_owned();
+            assert!(etag_gz_v1.ends_with("-p-gzip\""), "{etag_gz_v1}");
+            assert_ne!(etag_br_v1, etag_gz_v1);
+
+            // Cross-coding If-None-Match (gzip ETag sent with Accept-Encoding: br) -> 200, NOT 304.
+            let cross_inm = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-None-Match: {etag_gz_v1}\r\n\r\n"
+            );
+            let mut d_cross = CaptureDownstream::new(cross_inm.as_bytes());
+            let out_cross = serve(&mut d_cross, &req).await.unwrap();
+            assert_eq!(out_cross.status, 200);
+            assert_eq!(d_cross.inner.body, b"BROTLI_V1");
+
+            // If-Match with exact sidecar ETag succeeds (200); mismatched coding fails (412).
+            let im_ok = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-Match: {etag_br_v1}\r\n\r\n"
+            );
+            let mut d_im_ok = CaptureDownstream::new(im_ok.as_bytes());
+            assert_eq!(serve(&mut d_im_ok, &req).await.unwrap().status, 200);
+            assert_eq!(d_im_ok.inner.body, b"BROTLI_V1");
+
+            let im_bad = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-Match: {etag_gz_v1}\r\n\r\n"
+            );
+            let mut d_im_bad = CaptureDownstream::new(im_bad.as_bytes());
+            assert_eq!(serve(&mut d_im_bad, &req).await.unwrap().status, 412);
+
+            // Independently replace ONLY app.js.br with a newer timestamp (base untouched).
+            let tmp_br = dir.path.join("app.js.br.v2");
+            std::fs::write(&tmp_br, b"BROTLI_V2_UPDATED").unwrap();
+            OpenOptions::new()
+                .write(true)
+                .open(&tmp_br)
+                .unwrap()
+                .set_modified(t_sc2)
+                .unwrap();
+            std::fs::rename(&tmp_br, &br_path).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Old br ETag must return 200 (not 304) with updated ETag AND updated Last-Modified.
+            let old_inm = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-None-Match: {etag_br_v1}\r\n\r\n"
+            );
+            let mut d_v2 = CaptureDownstream::new(old_inm.as_bytes());
+            let out_v2 = serve(&mut d_v2, &req).await.unwrap();
+            assert_eq!(out_v2.status, 200);
+            assert_eq!(d_v2.inner.body, b"BROTLI_V2_UPDATED");
+            let etag_br_v2 = d_v2.header("etag").unwrap().to_owned();
+            let lm_br_v2 = d_v2.header("last-modified").unwrap().to_owned();
+            assert_ne!(etag_br_v2, etag_br_v1);
+            assert_ne!(lm_br_v2, lm_br_v1);
+
+            // New br ETag returns 304; old Last-Modified returns 200; new Last-Modified returns 304.
+            let new_inm = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-None-Match: {etag_br_v2}\r\n\r\n"
+            );
+            let mut d_304 = CaptureDownstream::new(new_inm.as_bytes());
+            assert_eq!(serve(&mut d_304, &req).await.unwrap().status, 304);
+
+            let old_ims = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-Modified-Since: {lm_br_v1}\r\n\r\n"
+            );
+            let mut d_ims_200 = CaptureDownstream::new(old_ims.as_bytes());
+            assert_eq!(serve(&mut d_ims_200, &req).await.unwrap().status, 200);
+
+            let new_ims = format!(
+                "GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-Modified-Since: {lm_br_v2}\r\n\r\n"
+            );
+            let mut d_ims_304 = CaptureDownstream::new(new_ims.as_bytes());
+            assert_eq!(serve(&mut d_ims_304, &req).await.unwrap().status, 304);
+
+            // Stale sidecar strictly older than base is skipped; fresh gzip still wins.
+            OpenOptions::new()
+                .write(true)
+                .open(&br_path)
+                .unwrap()
+                .set_modified(t_stale)
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut d_stale = CaptureDownstream::new(
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br, gzip\r\n\r\n",
+            );
+            let out_stale = serve(&mut d_stale, &req).await.unwrap();
+            assert_eq!(out_stale.status, 200);
+            assert_eq!(d_stale.header("content-encoding"), Some("gzip"));
+            assert_eq!(d_stale.inner.body, b"GZIP_V1_DATA");
+        });
+    }
+
+    #[test]
+    fn tight_budget_eviction_lru_empty_routes_generation_instance_and_rewritten_skip() {
+        block_on(async {
+            let _reset = CacheResetGuard::new();
+            let dir = TempDir::new("budget-lru");
+            let body_150 = vec![b'x'; 150];
+            dir.write("p1.txt", &body_150);
+            dir.write("p2.txt", &body_150);
+            dir.write("p3.txt", &body_150);
+            dir.write("r2.txt", &body_150);
+            dir.write("huge.txt", &vec![b'h'; 900]);
+            dir.write("index.html", b"SPA_INDEX");
+
+            let spec = FilesSpec {
+                root: dir.path.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let vars = RequestVars {
+                path: "/p1.txt",
+                query: None,
+                host: "app.test",
+                scheme: "https",
+                remote_host: "127.0.0.1",
+            };
+            let key_r0 = FileCacheKey {
+                instance: 10,
+                generation: 2,
+                site: 0,
+                route: 0,
+            };
+            let key_r1 = FileCacheKey {
+                instance: 10,
+                generation: 2,
+                site: 0,
+                route: 1,
+            };
+
+            // Tight 1024-byte budget: each entry is `path.len() (7) + 256 + 150 = 413` B,
+            // so at most 2 entries fit (826 <= 1024 < 1239).
+            FILE_CACHE.with(|cell| {
+                cell.borrow_mut().budget = 1024;
+            });
+
+            let make_req =
+                |key: FileCacheKey, path: &'static [u8], encoded: &'static str| FileRequest {
+                    spec: &spec,
+                    path,
+                    encoded,
+                    query: None,
+                    rules: &[],
+                    vars: &vars,
+                    keep_alive: true,
+                    idle: Duration::from_secs(5),
+                    encode: None,
+                    cache_key: Some(key),
+                };
+
+            // Insert /p1.txt then /p2.txt on route 0.
+            let mut d = CaptureDownstream::new(b"GET /p1.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &make_req(key_r0, b"/p1.txt", "/p1.txt"))
+                .await
+                .unwrap();
+            let mut d = CaptureDownstream::new(b"GET /p2.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &make_req(key_r0, b"/p2.txt", "/p2.txt"))
+                .await
+                .unwrap();
+
+            // Touch /p1.txt so /p2.txt becomes the LRU victim.
+            let mut d = CaptureDownstream::new(b"GET /p1.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &make_req(key_r0, b"/p1.txt", "/p1.txt"))
+                .await
+                .unwrap();
+
+            // Insert /p3.txt -> must evict /p2.txt, keeping /p1.txt and /p3.txt within 1024 B.
+            let mut d = CaptureDownstream::new(b"GET /p3.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &make_req(key_r0, b"/p3.txt", "/p3.txt"))
+                .await
+                .unwrap();
+
+            FILE_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert!(c.total_bytes <= 1024, "total_bytes={}", c.total_bytes);
+                assert_eq!(c.total_entries, 2);
+                let map = &c.routes[0].1;
+                assert!(map.contains_key(&b"/p1.txt"[..]));
+                assert!(!map.contains_key(&b"/p2.txt"[..]), "LRU victim evicted");
+                assert!(map.contains_key(&b"/p3.txt"[..]));
+                let expected_bytes: usize = map.values().map(|e| e.bytes_used).sum();
+                assert_eq!(c.total_bytes, expected_bytes);
+            });
+
+            // Single entry > budget (900 + 256 + 9 > 1024) still serves 200 without
+            // violating budget or wiping existing smaller entries.
+            let mut d = CaptureDownstream::new(b"GET /huge.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let out = serve(&mut d, &make_req(key_r0, b"/huge.txt", "/huge.txt"))
+                .await
+                .unwrap();
+            assert_eq!(out.status, 200);
+            assert_eq!(d.inner.body.len(), 900);
+            FILE_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert!(c.total_bytes <= 1024);
+                assert_eq!(c.total_entries, 2);
+            });
+
+            // Insert on route 1 then remove it -> empty route map must be pruned.
+            let mut d = CaptureDownstream::new(b"GET /r2.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &make_req(key_r1, b"/r2.txt", "/r2.txt"))
+                .await
+                .unwrap();
+            cache_remove(key_r1, b"/r2.txt");
+            FILE_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert!(
+                    c.routes.iter().all(|(_, m)| !m.is_empty()),
+                    "empty RouteCache maps must be removed"
+                );
+                assert!(!c.routes.iter().any(|(k, _)| *k == key_r1));
+            });
+
+            // Generation monotonicity: older generation (1 < 2) cannot wipe or roll back generation 2.
+            let old_gen = FileCacheKey {
+                instance: 10,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let mut d = CaptureDownstream::new(b"GET /p1.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &make_req(old_gen, b"/p1.txt", "/p1.txt"))
+                .await
+                .unwrap();
+            cache_remove(old_gen, b"/p3.txt");
+            FILE_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert_eq!(c.instance, 10);
+                assert_eq!(c.generation, 2);
+                assert_eq!(c.total_entries, 1);
+            });
+
+            // Instance isolation: distinct instance with same generation=2 cannot hit instance 10's cache.
+            let other_inst = FileCacheKey {
+                instance: 11,
+                generation: 2,
+                site: 0,
+                route: 0,
+            };
+            let cond = Conditions {
+                method: b"GET",
+                ..Conditions::default()
+            };
+            assert!(matches!(
+                lookup_cache(&CacheQuery {
+                    key: other_inst,
+                    path: b"/p3.txt",
+                    head_only: false,
+                    can_stream: true,
+                    conditions: &cond,
+                    accept_encoding: None,
+                    encode: None,
+                    sidecar_cands: &[],
+                }),
+                CacheLookup::Miss { hint: None, .. }
+            ));
+
+            // `try_files` rewritten fallback paths are NOT cached (no cache flooding).
             FILE_CACHE.with(|cell| {
                 let mut c = cell.borrow_mut();
-                c.sync_generation(0);
-                c.revalidate = REVALIDATE_INTERVAL;
+                c.budget = 64 * 1024;
             });
+            let spa_spec = FilesSpec {
+                root: dir.path.clone(),
+                try_files: vec!["{path}".to_owned(), "/index.html".to_owned()],
+                index: vec!["index.html".to_owned()],
+            };
+            let spa_key = FileCacheKey {
+                instance: 12,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            for (path, encoded) in [
+                (&b"/missing-1"[..], "/missing-1"),
+                (&b"/missing-2"[..], "/missing-2"),
+                (&b"/missing-3"[..], "/missing-3"),
+            ] {
+                let req = FileRequest {
+                    spec: &spa_spec,
+                    path,
+                    encoded,
+                    query: None,
+                    rules: &[],
+                    vars: &vars,
+                    keep_alive: true,
+                    idle: Duration::from_secs(5),
+                    encode: None,
+                    cache_key: Some(spa_key),
+                };
+                let raw = format!("GET {encoded} HTTP/1.1\r\nHost: app.test\r\n\r\n");
+                let mut d = CaptureDownstream::new(raw.as_bytes());
+                let out = serve(&mut d, &req).await.unwrap();
+                assert_eq!(out.status, 200);
+                assert_eq!(d.inner.body, b"SPA_INDEX");
+            }
+            FILE_CACHE.with(|cell| {
+                let c = cell.borrow();
+                assert_eq!(
+                    c.total_entries, 0,
+                    "rewritten SPA fallbacks must not populate cache"
+                );
+            });
+            // Direct /index.html match IS still cached.
+            let direct_req = FileRequest {
+                spec: &spa_spec,
+                path: b"/index.html",
+                encoded: "/index.html",
+                query: None,
+                rules: &[],
+                vars: &vars,
+                keep_alive: true,
+                idle: Duration::from_secs(5),
+                encode: None,
+                cache_key: Some(spa_key),
+            };
+            let mut d =
+                CaptureDownstream::new(b"GET /index.html HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            serve(&mut d, &direct_req).await.unwrap();
+            FILE_CACHE.with(|cell| {
+                assert_eq!(cell.borrow().total_entries, 1);
+            });
+        });
+    }
+
+    #[test]
+    fn cold_head_and_304_skip_body_reads_and_non_active_ranges_serve_sidecars() {
+        block_on(async {
+            let _reset = CacheResetGuard::new();
+            let dir = TempDir::new("cold-meta-and-range");
+            let base = b"console.log('cold metadata and range edge cases');";
+            let br = b"BR_SIDECAR_BYTES_DATA";
+            dir.write("head.js", base);
+            dir.write("head.js.br", br);
+            dir.write("cond.js", base);
+            dir.write("cond.js.br", br);
+            dir.write("edge.js", base);
+            dir.write("edge.js.br", br);
+
+            let spec = FilesSpec {
+                root: dir.path.clone(),
+                try_files: Vec::new(),
+                index: Vec::new(),
+            };
+            let vars = RequestVars {
+                path: "/head.js",
+                query: None,
+                host: "app.test",
+                scheme: "https",
+                remote_host: "127.0.0.1",
+            };
+            let key = FileCacheKey {
+                instance: 20,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let req_for = |path: &'static [u8], encoded: &'static str| FileRequest {
+                spec: &spec,
+                path,
+                encoded,
+                query: None,
+                rules: &[],
+                vars: &vars,
+                keep_alive: true,
+                idle: Duration::from_secs(5),
+                encode: None,
+                cache_key: Some(key),
+            };
+
+            // 1. Cold HEAD (both identity and sidecar) must NOT populate cached body bytes.
+            let mut d_head_id =
+                CaptureDownstream::new(b"HEAD /head.js HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            let out = serve(&mut d_head_id, &req_for(b"/head.js", "/head.js"))
+                .await
+                .unwrap();
+            assert_eq!(out.status, 200);
+            assert_eq!(out.bytes_out, 0);
+            assert_eq!(
+                d_head_id.inner.starts,
+                vec![(200, BodyLength::Known(base.len() as u64))]
+            );
+
+            let mut d_head_br = CaptureDownstream::new(
+                b"HEAD /head.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\n\r\n",
+            );
+            let out = serve(&mut d_head_br, &req_for(b"/head.js", "/head.js"))
+                .await
+                .unwrap();
+            assert_eq!(out.status, 200);
+            assert_eq!(out.bytes_out, 0);
+            assert_eq!(d_head_br.header("content-encoding"), Some("br"));
+            assert_eq!(
+                d_head_br.inner.starts,
+                vec![(200, BodyLength::Known(br.len() as u64))]
+            );
+
+            FILE_CACHE.with(|cell| {
+                let mut c = cell.borrow_mut();
+                let entry = c.route_map(key).unwrap().get(&b"/head.js"[..]).unwrap();
+                assert!(
+                    entry.identity.is_none(),
+                    "cold HEAD must not read/cache base body"
+                );
+                match &entry.sidecars[sidecar_slot(Coding::Br).unwrap()] {
+                    SidecarState::Present(sc) => {
+                        assert!(sc.bytes.is_none(), "cold HEAD must not read/cache br body");
+                    }
+                    _ => panic!("expected metadata-only Present sidecar"),
+                }
+            });
+
+            // 2. Cold 304 (If-Modified-Since in the far future) must NOT read/cache body bytes.
+            let mut d_304_id = CaptureDownstream::new(
+                b"GET /cond.js HTTP/1.1\r\nHost: app.test\r\nIf-Modified-Since: Fri, 31 Dec 2099 23:59:59 GMT\r\n\r\n",
+            );
+            assert_eq!(
+                serve(&mut d_304_id, &req_for(b"/cond.js", "/cond.js"))
+                    .await
+                    .unwrap()
+                    .status,
+                304
+            );
+            let mut d_304_br = CaptureDownstream::new(
+                b"GET /cond.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-Modified-Since: Fri, 31 Dec 2099 23:59:59 GMT\r\n\r\n",
+            );
+            assert_eq!(
+                serve(&mut d_304_br, &req_for(b"/cond.js", "/cond.js"))
+                    .await
+                    .unwrap()
+                    .status,
+                304
+            );
+            FILE_CACHE.with(|cell| {
+                let mut c = cell.borrow_mut();
+                let entry = c.route_map(key).unwrap().get(&b"/cond.js"[..]).unwrap();
+                assert!(
+                    entry.identity.is_none(),
+                    "cold 304 must not read/cache base body"
+                );
+                match &entry.sidecars[sidecar_slot(Coding::Br).unwrap()] {
+                    SidecarState::Present(sc) => {
+                        assert!(sc.bytes.is_none(), "cold 304 must not read/cache br body");
+                    }
+                    _ => panic!("expected metadata-only Present sidecar"),
+                }
+            });
+
+            // 3. HEAD + Range, malformed Range, multi-range, and failed If-Range all
+            // serve the .br sidecar on BOTH cold miss AND warm cache hit!
+            let cases: &[(&str, &[u8], bool)] = &[
+                (
+                    "HEAD+Range",
+                    b"HEAD /edge.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nRange: bytes=0-4\r\n\r\n",
+                    true,
+                ),
+                (
+                    "malformed Range",
+                    b"GET /edge.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nRange: bytes=bad\r\n\r\n",
+                    false,
+                ),
+                (
+                    "multi-range",
+                    b"GET /edge.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nRange: bytes=0-1,4-5\r\n\r\n",
+                    false,
+                ),
+                (
+                    "failed If-Range",
+                    b"GET /edge.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nRange: bytes=0-4\r\nIf-Range: \"stale\"\r\n\r\n",
+                    false,
+                ),
+            ];
+            for pass in ["cold", "warm"] {
+                for &(label, raw, is_head) in cases {
+                    if pass == "cold" {
+                        cache_remove(key, b"/edge.js");
+                    }
+                    let mut d = CaptureDownstream::new(raw);
+                    let out = serve(&mut d, &req_for(b"/edge.js", "/edge.js"))
+                        .await
+                        .unwrap();
+                    assert_eq!(out.status, 200, "{pass} {label}");
+                    assert_eq!(
+                        d.header("content-encoding"),
+                        Some("br"),
+                        "{pass} {label} must serve .br sidecar"
+                    );
+                    if is_head {
+                        assert!(d.inner.body.is_empty(), "{pass} {label}");
+                        assert_eq!(
+                            d.inner.starts,
+                            vec![(200, BodyLength::Known(br.len() as u64))]
+                        );
+                    } else {
+                        assert_eq!(d.inner.body, br, "{pass} {label}");
+                    }
+                }
+            }
         });
     }
 }

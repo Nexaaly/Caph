@@ -31,8 +31,14 @@ use crate::{
     upstream::{Registry, Upstream},
 };
 
+/// Monotonic identifier assigned to each [`Shared`] instance so per-worker
+/// static file caches never collide across distinct servers running on the same
+/// thread (for example in tests or embedded callers).
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct Runtime {
     pub config: Config,
+    pub instance: u64,
     pub generation: u64,
     /// This config's warnings (the Caphfile's and its certificate files'),
     /// logged when it went live and shown in status.
@@ -149,6 +155,7 @@ impl Caches {
 
 pub struct Shared {
     current: RwLock<Arc<Runtime>>,
+    instance: u64,
     generation: AtomicU64,
     pub upstreams: Arc<Registry>,
     /// Active health checks; the binary runs [`Checks::run`].
@@ -214,8 +221,10 @@ impl Shared {
         let rate_limits = Arc::new(RateLimiters::default());
         let (shutdown, _) = watch::channel(false);
         let (reloads, _) = watch::channel(1);
+        let instance = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         let runtime = build(
             config,
+            instance,
             1,
             (&upstreams, &checks, &caches, &rate_limits),
             certificate_warnings,
@@ -225,6 +234,7 @@ impl Shared {
         );
         Ok(Arc::new(Shared {
             current: RwLock::new(runtime),
+            instance,
             generation: AtomicU64::new(1),
             upstreams,
             checks,
@@ -250,6 +260,10 @@ impl Shared {
         Arc::clone(&self.current.read().unwrap_or_else(|p| p.into_inner()))
     }
 
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
@@ -267,6 +281,7 @@ impl Shared {
         let generation = self.generation() + 1;
         let runtime = build(
             config,
+            self.instance,
             generation,
             (
                 &self.upstreams,
@@ -450,8 +465,10 @@ fn configure_acme(acme: &Manager, config: &Config) {
 }
 
 /// Builds the runtime for `config` and logs its warnings.
+#[allow(clippy::too_many_arguments)]
 fn build(
     config: Config,
+    instance: u64,
     generation: u64,
     (registry, checks, caches, rate_limits): (&Registry, &Checks, &Caches, &RateLimiters),
     certificate_warnings: Vec<String>,
@@ -552,6 +569,7 @@ fn build(
         rate_limits.retain(&limited);
         Runtime {
             config,
+            instance,
             generation,
             warnings,
             loaded_at: SystemTime::now(),

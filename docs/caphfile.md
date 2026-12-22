@@ -300,15 +300,21 @@ the root; any before it are path patterns.
   `application/octet-stream`, never sniffed.
 - Ready packed sidecar files (`.zst`, `.br`, and `.gz` next to the original
   file, such as `app.js.br` beside `app.js`) are served automatically when the
-  client accepts that encoding in `Accept-Encoding`. Responses keep the
-  original file's `Content-Type`, add `Content-Encoding` and `Vary: Accept-Encoding`,
-  and follow the same root containment checks as regular files. Byte range
-  requests (`206`) always serve the uncompressed original file, and files that
-  already end in `.zst`, `.br`, or `.gz` never look for a second sidecar.
-- Small files and sidecars (up to 512 KiB) are cached lazily per worker thread
-  under a bounded memory budget and revalidated against disk every second on
-  device, inode, size, and modification time, so deploys and file edits appear
-  within a second without a restart. Larger files stream straight from disk.
+  client accepts that encoding in `Accept-Encoding` and the sidecar is not older
+  than the original file. Responses keep the original file's `Content-Type`, add
+  `Content-Encoding` and `Vary: Accept-Encoding`, derive a variant specific
+  `ETag` and `Last-Modified` from both the original file and the sidecar, and
+  enforce the same `caph-files` root containment and dotfile checks as regular
+  files. Sidecars are skipped when serving a `206` byte range or when the
+  original file already ends in `.zst`, `.br`, or `.gz`.
+- Direct small files and sidecars up to 512 KiB (excluding `tryFiles` fallback
+  rewrites) are cached lazily per worker thread under a bounded payload and key
+  residency target that clears on config reload. Cached entries revalidate
+  `(dev, ino, len, mtime, ctime)` against disk after 1 second, with bounded
+  stale serving up to 2 seconds while one revalidation runs and fail closed
+  invalidation on disk errors. Larger files stream straight from disk. In flight
+  responses and streaming reads hold memory outside the cached residency target
+  until they finish.
 
 ### reply
 

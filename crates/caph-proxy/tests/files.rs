@@ -310,3 +310,139 @@ fn serves_ready_packed_sidecars_over_real_listener() {
         assert!(header(&head_range, "content-encoding").is_none());
     });
 }
+
+/// Reads exactly one HTTP/1.1 response (status + headers + framed body) from
+/// `buf` / `stream`, leaving any pipelined or subsequent bytes in `buf`.
+async fn read_h1_response(stream: &mut TcpStream, buf: &mut Vec<u8>) -> (String, Vec<u8>) {
+    let split = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+            .await
+            .expect("timed out reading response head")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF reading response head");
+    };
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("HTTP status code");
+    let body_len = if status == 304 || status == 204 {
+        0usize
+    } else {
+        header(&head, "content-length")
+            .expect("Content-Length on static file response")
+            .parse::<usize>()
+            .unwrap()
+    };
+    while buf.len() < split + body_len {
+        let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+            .await
+            .expect("timed out reading response body")
+            .unwrap();
+        assert!(
+            n > 0,
+            "unexpected EOF mid-body (have {}, need {})",
+            buf.len() - split,
+            body_len
+        );
+    }
+    let body = buf[split..split + body_len].to_vec();
+    buf.drain(..split + body_len);
+    (head, body)
+}
+
+#[test]
+fn keep_alive_sequential_requests_stay_framed_across_sidecar_replacement() {
+    block_on(async {
+        let site = site("keepalive-replace", "  files ROOT").await;
+
+        let plain_v1 = b"export const version = 'v1';\n".repeat(40);
+        let br_v1 = caph_codec::brotli::brotli(&plain_v1, caph_codec::zstd::Level::Fast);
+        let gz_v1 = caph_codec::gzip::gzip(&plain_v1);
+        std::fs::write(site.root.join("bundle.js"), &plain_v1).unwrap();
+        std::fs::write(site.root.join("bundle.js.br"), &br_v1).unwrap();
+        std::fs::write(site.root.join("bundle.js.gz"), &gz_v1).unwrap();
+
+        let mut stream = TcpStream::connect(site.addr).await.unwrap();
+        let mut buf = Vec::new();
+
+        // Request 1 on keep-alive connection: real brotli sidecar V1.
+        write_all(
+            &mut stream,
+            b"GET /bundle.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br, gzip\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let (head1, body1) = read_h1_response(&mut stream, &mut buf).await;
+        assert!(head1.starts_with("HTTP/1.1 200"), "{head1}");
+        assert_eq!(header(&head1, "content-encoding").as_deref(), Some("br"));
+        assert_eq!(
+            header(&head1, "content-length").as_deref(),
+            Some(br_v1.len().to_string().as_str())
+        );
+        assert_eq!(body1, br_v1);
+        let etag1 = header(&head1, "etag").unwrap();
+        assert!(etag1.ends_with("-p-br\""), "{etag1}");
+
+        // Atomically replace base and both sidecars with different-length V2
+        // payloads and wait past the 1s revalidation interval while the
+        // keep-alive socket stays open.
+        let plain_v2 =
+            b"export const version = 'v2-longer-distinct-payload-0123456789';\n".repeat(90);
+        let br_v2 = caph_codec::brotli::brotli(&plain_v2, caph_codec::zstd::Level::Fast);
+        let gz_v2 = caph_codec::gzip::gzip(&plain_v2);
+        assert_ne!(br_v1.len(), br_v2.len());
+        assert_ne!(gz_v1.len(), gz_v2.len());
+
+        let tmp_base = site.root.join("bundle.js.tmp");
+        let tmp_br = site.root.join("bundle.js.br.tmp");
+        let tmp_gz = site.root.join("bundle.js.gz.tmp");
+        std::fs::write(&tmp_base, &plain_v2).unwrap();
+        std::fs::write(&tmp_br, &br_v2).unwrap();
+        std::fs::write(&tmp_gz, &gz_v2).unwrap();
+        std::fs::rename(&tmp_base, site.root.join("bundle.js")).unwrap();
+        std::fs::rename(&tmp_br, site.root.join("bundle.js.br")).unwrap();
+        std::fs::rename(&tmp_gz, site.root.join("bundle.js.gz")).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        // Request 2 on the SAME keep-alive connection with old ETag: must
+        // revalidate, return 200 (not 304) with exact V2 framing and bytes.
+        let req2 = format!(
+            "GET /bundle.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nIf-None-Match: {etag1}\r\n\r\n"
+        );
+        write_all(&mut stream, req2.as_bytes()).await.unwrap();
+        let (head2, body2) = read_h1_response(&mut stream, &mut buf).await;
+        assert!(head2.starts_with("HTTP/1.1 200"), "{head2}");
+        assert_eq!(header(&head2, "content-encoding").as_deref(), Some("br"));
+        assert_eq!(
+            header(&head2, "content-length").as_deref(),
+            Some(br_v2.len().to_string().as_str())
+        );
+        assert_eq!(body2, br_v2);
+        let etag2 = header(&head2, "etag").unwrap();
+        assert_ne!(etag2, etag1);
+
+        // Request 3 on the SAME keep-alive connection: real gzip V2 with
+        // brotli ETag in If-None-Match must return 200 (cross-coding mismatch).
+        let req3 = format!(
+            "GET /bundle.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: gzip\r\nIf-None-Match: {etag2}\r\nConnection: close\r\n\r\n"
+        );
+        write_all(&mut stream, req3.as_bytes()).await.unwrap();
+        let (head3, body3) = read_h1_response(&mut stream, &mut buf).await;
+        assert!(head3.starts_with("HTTP/1.1 200"), "{head3}");
+        assert_eq!(header(&head3, "content-encoding").as_deref(), Some("gzip"));
+        assert_eq!(
+            header(&head3, "content-length").as_deref(),
+            Some(gz_v2.len().to_string().as_str())
+        );
+        assert_eq!(&body3[..2], &[0x1f, 0x8b], "valid gzip magic");
+        assert_eq!(body3, gz_v2);
+        assert!(buf.is_empty(), "no stray framing bytes left on wire");
+    });
+}

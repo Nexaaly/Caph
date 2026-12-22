@@ -48,14 +48,32 @@ pub enum Resolution {
 }
 
 /// Filesystem identity of an opened regular file, for cache revalidation.
-/// Comparing `(dev, ino, len, modified)` detects in-place edits and same-length
-/// atomic replacements (`rename(2)`).
+/// Comparing `(dev, ino, len, modified, ctime_sec, ctime_nsec)` detects
+/// in-place edits, same-length atomic replacements (`rename(2)`), and
+/// backdated writes whose `mtime` alone did not move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
     pub dev: u64,
     pub ino: u64,
     pub len: u64,
     pub modified: SystemTime,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    /// Captures device, inode, length, nanosecond `mtime`, and nanosecond Unix
+    /// `ctime` from file metadata.
+    pub fn from_metadata(meta: &Metadata) -> io::Result<FileIdentity> {
+        Ok(FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified()?,
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -65,6 +83,8 @@ pub struct OpenFile {
     pub ino: u64,
     pub len: u64,
     pub modified: SystemTime,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
     /// The file actually served, for the content type.
     pub path: PathBuf,
 }
@@ -76,6 +96,8 @@ impl OpenFile {
             ino: self.ino,
             len: self.len,
             modified: self.modified,
+            ctime_sec: self.ctime_sec,
+            ctime_nsec: self.ctime_nsec,
         }
     }
 }
@@ -86,8 +108,13 @@ pub enum ResolvedWithSidecar {
     File {
         base: OpenFile,
         /// Index into the requested `sidecar_exts` slice of the first existing
-        /// contained sidecar, along with its open handle.
+        /// fresh, contained sidecar, along with its open handle.
         sidecar: Option<(usize, OpenFile)>,
+        /// `true` when `try_files` rewrote the request path to a different
+        /// target (for example SPA fallback `/random -> /index.html` or
+        /// `/about -> /about.html`), and `false` for direct file or directory
+        /// index matches.
+        rewritten: bool,
     },
     AddSlash,
     RemoveSlash,
@@ -151,7 +178,10 @@ pub fn resolve_with_sidecar(
     }
     // Caddy only redirects when the last path element was not rewritten, so
     // a `try` rewrite never turns into a redirect loop (caddy#4205).
-    let rewritten = base_name(&effective) != base_name(request_path);
+    let base_rewritten = base_name(&effective) != base_name(request_path);
+    // True whenever `try_files` selected a target path different from the
+    // request path (including SPA fallbacks that share a basename).
+    let try_rewritten = effective != request_path;
     let slash = request_path.ends_with(b"/");
 
     // `about.html/` must stat as `about.html` (ENOTDIR otherwise) so that
@@ -171,7 +201,7 @@ pub fn resolve_with_sidecar(
         for name in options.index {
             let index = path.join(name);
             if let Some(file) = open_contained(&root, options.root, &index)? {
-                if !rewritten && !slash {
+                if !base_rewritten && !slash {
                     return Ok(ResolvedWithSidecar::AddSlash);
                 }
                 found = Some(file);
@@ -189,7 +219,7 @@ pub fn resolve_with_sidecar(
         let Some(file) = open_contained(&root, options.root, &path)? else {
             return Ok(ResolvedWithSidecar::NotFound);
         };
-        if !rewritten && slash {
+        if !base_rewritten && slash {
             return Ok(ResolvedWithSidecar::RemoveSlash);
         }
         file
@@ -199,12 +229,22 @@ pub fn resolve_with_sidecar(
     if !sidecar_exts.is_empty() && !is_precompressed_extension(&base.path) {
         for (idx, ext) in sidecar_exts.iter().enumerate() {
             if let Some(open) = open_sidecar_under(&root, options.root, &base.path, ext)? {
+                // Skip stale sidecars strictly older than the base file so
+                // editing `index.html` without rebuilding `index.html.br`
+                // never serves outdated compressed content.
+                if open.modified < base.modified {
+                    continue;
+                }
                 sidecar = Some((idx, open));
                 break;
             }
         }
     }
-    Ok(ResolvedWithSidecar::File { base, sidecar })
+    Ok(ResolvedWithSidecar::File {
+        base,
+        sidecar,
+        rewritten: try_rewritten,
+    })
 }
 
 /// Opens a precompressed sidecar `<file_path>.<extension>` under `root`,
@@ -260,11 +300,14 @@ fn open_contained(canonical_root: &Path, root: &Path, path: &Path) -> io::Result
     if !is_allowed_under(&real, canonical_root, root) {
         return Ok(None);
     }
+    let id = FileIdentity::from_metadata(&meta)?;
     Ok(Some(OpenFile {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        len: meta.len(),
-        modified: meta.modified()?,
+        dev: id.dev,
+        ino: id.ino,
+        len: id.len,
+        modified: id.modified,
+        ctime_sec: id.ctime_sec,
+        ctime_nsec: id.ctime_nsec,
         path: real,
         file,
     }))
@@ -645,11 +688,15 @@ mod tests {
         };
 
         // Prefers first existing sidecar in caller order (.zst missing -> .br wins).
-        let ResolvedWithSidecar::File { base, sidecar } =
-            resolve_with_sidecar(&opts, b"/app.js", &["zst", "br", "gz"]).unwrap()
+        let ResolvedWithSidecar::File {
+            base,
+            sidecar,
+            rewritten,
+        } = resolve_with_sidecar(&opts, b"/app.js", &["zst", "br", "gz"]).unwrap()
         else {
             panic!("expected file");
         };
+        assert!(!rewritten);
         assert_eq!(base.len, 20);
         let (idx, mut sc) = sidecar.expect("br sidecar");
         assert_eq!(idx, 1);
@@ -695,5 +742,203 @@ mod tests {
         assert_ne!(before.identity(), after.identity());
 
         let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn stale_sidecar_is_skipped_and_later_fresh_sidecar_still_selected() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let site = Site::new("stale-sidecar");
+        let base_path = site.0.join("app.js");
+        let br_path = site.0.join("app.js.br");
+        let gz_path = site.0.join("app.js.gz");
+        fs::write(&base_path, "updated base").unwrap();
+        fs::write(&br_path, "STALE_BR").unwrap();
+        fs::write(&gz_path, "FRESH_GZ").unwrap();
+
+        let t_old = UNIX_EPOCH + Duration::from_secs(1_700_000_050);
+        let t_base = UNIX_EPOCH + Duration::from_secs(1_700_000_100);
+        File::options()
+            .write(true)
+            .open(&base_path)
+            .unwrap()
+            .set_modified(t_base)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&br_path)
+            .unwrap()
+            .set_modified(t_old)
+            .unwrap();
+        // Equal mtime counts as fresh (not strictly older).
+        File::options()
+            .write(true)
+            .open(&gz_path)
+            .unwrap()
+            .set_modified(t_base)
+            .unwrap();
+
+        let index = vec!["index.html".to_owned()];
+        let opts = Options {
+            root: &site.0,
+            try_files: &[],
+            index: &index,
+        };
+
+        // Only stale .br requested -> no sidecar.
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &["br"]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert!(sidecar.is_none(), "stale .br must be skipped");
+
+        // Stale .br followed by fresh .gz -> skips .br and serves .gz.
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &["br", "gz"]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        let (idx, mut sc) = sidecar.expect("fresh gz sidecar");
+        assert_eq!(idx, 1);
+        let mut buf = String::new();
+        io::Read::read_to_string(&mut sc.file, &mut buf).unwrap();
+        assert_eq!(buf, "FRESH_GZ");
+
+        // Make .gz strictly older too -> falls back to uncompressed base.
+        File::options()
+            .write(true)
+            .open(&gz_path)
+            .unwrap()
+            .set_modified(t_old)
+            .unwrap();
+        let ResolvedWithSidecar::File { sidecar, .. } =
+            resolve_with_sidecar(&opts, b"/app.js", &["br", "gz"]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert!(sidecar.is_none(), "all stale sidecars must be skipped");
+    }
+
+    #[test]
+    fn file_identity_from_metadata_captures_ctime_changes() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, UNIX_EPOCH},
+        };
+
+        let site = Site::new("ctime-id");
+        let target = site.0.join("about.html");
+        let fixed_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let before = FileIdentity::from_metadata(&fs::metadata(&target).unwrap()).unwrap();
+        let index = vec!["index.html".to_owned()];
+        let opts = Options {
+            root: &site.0,
+            try_files: &[],
+            index: &index,
+        };
+        let ResolvedWithSidecar::File { base, .. } =
+            resolve_with_sidecar(&opts, b"/about.html", &[]).unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert_eq!(base.identity(), before);
+
+        // Advance past at least one coarse kernel timestamp tick, then update
+        // metadata (chmod) so Unix ctime changes while dev, ino, len, and mtime
+        // stay identical.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let after = FileIdentity::from_metadata(&fs::metadata(&target).unwrap()).unwrap();
+        assert_eq!(before.dev, after.dev);
+        assert_eq!(before.ino, after.ino);
+        assert_eq!(before.len, after.len);
+        assert_eq!(before.modified, after.modified);
+        assert_ne!(
+            (before.ctime_sec, before.ctime_nsec),
+            (after.ctime_sec, after.ctime_nsec),
+            "chmod must advance ctime"
+        );
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn rewritten_flag_distinguishes_try_files_rewrites_from_direct_and_index() {
+        let site = Site::new("rewritten");
+        let index = vec!["index.html".to_owned()];
+        let no_try = Options {
+            root: &site.0,
+            try_files: &[],
+            index: &index,
+        };
+
+        // Direct file and directory index without try_files are not rewritten.
+        for path in [
+            b"/about.html".as_slice(),
+            b"/docs/".as_slice(),
+            b"/".as_slice(),
+        ] {
+            let ResolvedWithSidecar::File { rewritten, .. } =
+                resolve_with_sidecar(&no_try, path, &[]).unwrap()
+            else {
+                panic!("expected file for {:?}", std::str::from_utf8(path));
+            };
+            assert!(!rewritten, "expected rewritten=false for {path:?}");
+        }
+
+        let try_spa: Vec<String> = ["{path}", "{path}.html", "/index.html"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let with_try = Options {
+            root: &site.0,
+            try_files: &try_spa,
+            index: &index,
+        };
+
+        // Direct file and directory matches through `{path}` are not rewritten.
+        for path in [
+            b"/about.html".as_slice(),
+            b"/docs/".as_slice(),
+            b"/".as_slice(),
+        ] {
+            let ResolvedWithSidecar::File { rewritten, .. } =
+                resolve_with_sidecar(&with_try, path, &[]).unwrap()
+            else {
+                panic!("expected file for {:?}", std::str::from_utf8(path));
+            };
+            assert!(
+                !rewritten,
+                "expected rewritten=false on direct try_files match {path:?}"
+            );
+        }
+
+        // Fallbacks (`/random -> /index.html`, `/missing/index.html -> /index.html`,
+        // `/about -> /about.html`) all set rewritten=true.
+        for path in [
+            b"/random".as_slice(),
+            b"/random/deep/route".as_slice(),
+            b"/missing/index.html".as_slice(),
+            b"/about".as_slice(),
+        ] {
+            let ResolvedWithSidecar::File { rewritten, .. } =
+                resolve_with_sidecar(&with_try, path, &[]).unwrap()
+            else {
+                panic!("expected file for {:?}", std::str::from_utf8(path));
+            };
+            assert!(
+                rewritten,
+                "expected rewritten=true on try_files fallback {path:?}"
+            );
+        }
     }
 }

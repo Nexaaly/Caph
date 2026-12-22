@@ -3100,4 +3100,188 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn flush_outgoing_shared_chunk_handles_exact_room_boundaries_fin_and_single_drain() {
+        use crate::mux::PackedFields;
+
+        run_rt(async {
+            // 20,000-byte payload gives a 5-byte H3 DATA frame prefix
+            // (1-byte type 0x00 + 4-byte QUIC varint length >= 16,384), so
+            // room = 0, 1, prefix - 1 (4), prefix (5), prefix + 1 (6), and
+            // partial body (prefix + 100) are all distinct boundary points.
+            let payload: Arc<[u8]> = Arc::from(
+                (0..20_000usize)
+                    .map(|i| ((i.wrapping_mul(37).wrapping_add(11)) & 0xff) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            let mut expected_wire = Vec::new();
+            h3s::data_header(payload.len(), &mut expected_wire);
+            let prefix_len = expected_wire.len();
+            assert_eq!(prefix_len, 5);
+            expected_wire.extend_from_slice(&payload);
+
+            let rooms: [usize; 6] = [
+                0,
+                1,
+                prefix_len - 1,
+                prefix_len,
+                prefix_len + 1,
+                prefix_len + 100,
+            ];
+
+            for &initial_room in &rooms {
+                let mut h =
+                    Harness::with_window("", SharedMockSocket::new(false), 16 << 20, 16 << 20);
+                h.establish_h3().await;
+
+                // Open client bidi stream 0 without sending HEADERS so we
+                // drive `Driver::flush_outgoing` deterministically.
+                let stream_id = 0u64;
+                h.client.send_stream(stream_id, &[], false);
+                h.pump().await;
+                assert_eq!(
+                    h.driver.quic.streams().send_room(stream_id, SEND_BUFFER),
+                    Some(SEND_BUFFER)
+                );
+
+                // Pre-fill QUIC's stream send buffer so `send_room` equals `initial_room`.
+                let filler_len = SEND_BUFFER - initial_room;
+                if filler_len > 0 {
+                    let filler = vec![0x5a; filler_len];
+                    assert!(h.driver.quic.streams().write(stream_id, &filler));
+                }
+                assert_eq!(
+                    h.driver.quic.streams().send_room(stream_id, SEND_BUFFER),
+                    Some(initial_room)
+                );
+
+                let shared = Arc::new(Shared::default());
+                shared.queued.store(payload.len(), Ordering::SeqCst);
+                h.driver.requests.insert(
+                    stream_id,
+                    Request {
+                        shared: Arc::clone(&shared),
+                        inbound: 0,
+                        finished: false,
+                    },
+                );
+                // Register a drain waiter before flushing so we can verify it
+                // wakes ONLY when the entire shared chunk finishes.
+                let drained_flag = Arc::new(AtomicUsize::new(0));
+                let waiter_shared = Arc::clone(&shared);
+                let waiter_flag = Arc::clone(&drained_flag);
+                let drain_waiter = tokio::spawn(async move {
+                    waiter_shared.drained.notified().await;
+                    waiter_flag.fetch_add(1, Ordering::SeqCst);
+                });
+                tokio::task::yield_now().await;
+
+                h.driver.apply(Command::Data {
+                    stream: stream_id,
+                    data: PayloadChunk::from_shared(Arc::clone(&payload)),
+                });
+                h.driver.apply(Command::End {
+                    stream: stream_id,
+                    trailers: PackedFields::new(),
+                });
+
+                // Drive exactly one `flush_outgoing` at the exact boundary room.
+                h.driver.flush_outgoing();
+
+                let out = h
+                    .driver
+                    .outgoing
+                    .get(&stream_id)
+                    .expect("chunk still pending after partial room");
+                assert!(out.fin, "room={initial_room}: FIN must wait for body");
+                assert_eq!(out.chunks.len(), 1);
+                assert_eq!(
+                    out.chunks[0].0.len(),
+                    prefix_len + payload.len() - initial_room,
+                    "room={initial_room}: exact bytes advanced"
+                );
+                if initial_room == prefix_len {
+                    assert_eq!(
+                        out.chunks[0].0.as_slice(),
+                        payload.as_ref(),
+                        "room==prefix must stop exactly at body start"
+                    );
+                } else if initial_room == prefix_len + 1 {
+                    assert_eq!(
+                        out.chunks[0].0.as_slice(),
+                        &payload[1..],
+                        "room==prefix+1 must cross from inline prefix into shared body"
+                    );
+                }
+                assert_eq!(
+                    shared.queued.load(Ordering::SeqCst),
+                    payload.len(),
+                    "room={initial_room}: queued budget must not decrement before chunk completes"
+                );
+                tokio::task::yield_now().await;
+                assert_eq!(
+                    drained_flag.load(Ordering::SeqCst),
+                    0,
+                    "room={initial_room}: drained must not fire on partial write"
+                );
+
+                // Pump QUIC until the client receives the entire stream + FIN.
+                let (_, waker) = counting_waker();
+                let mut got_fin = false;
+                for _ in 0..4000 {
+                    while let Some(data) = h.client.datagram() {
+                        h.datagrams_tx
+                            .try_send(Datagram {
+                                data,
+                                remote: h.remote,
+                            })
+                            .unwrap();
+                    }
+                    let mut cx = Context::from_waker(&waker);
+                    let _ = h.driver.poll(&mut cx);
+                    for (_, datagram) in h.socket.take_sent() {
+                        h.client.receive(datagram);
+                    }
+                    if h.client
+                        .streams
+                        .get(&stream_id)
+                        .is_some_and(|(_, fin)| *fin)
+                    {
+                        got_fin = true;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(got_fin, "room={initial_room}: client must receive FIN");
+                tokio::time::timeout(Duration::from_secs(1), drain_waiter)
+                    .await
+                    .expect("drain notification fired")
+                    .unwrap();
+                assert_eq!(
+                    drained_flag.load(Ordering::SeqCst),
+                    1,
+                    "room={initial_room}: drained must fire exactly once"
+                );
+                assert_eq!(
+                    shared.queued.load(Ordering::SeqCst),
+                    0,
+                    "room={initial_room}: single exact drained credit"
+                );
+                assert!(
+                    h.driver.outgoing.is_empty(),
+                    "room={initial_room}: outgoing queue drained"
+                );
+
+                let (wire, fin) = h.client.streams.get(&stream_id).unwrap();
+                assert!(*fin);
+                assert_eq!(wire.len(), filler_len + expected_wire.len());
+                assert_eq!(
+                    &wire[filler_len..],
+                    expected_wire.as_slice(),
+                    "room={initial_room}: exact framed H3 DATA bytes"
+                );
+            }
+        });
+    }
 }

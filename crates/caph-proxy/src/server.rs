@@ -1212,6 +1212,7 @@ pub async fn serve_request<D: Downstream>(
                     idle: config.global.timeouts.body_idle,
                     encode: site.encode.as_ref(),
                     cache_key: Some(files::FileCacheKey {
+                        instance: runtime.instance,
                         generation: runtime.generation,
                         site: site_index,
                         route: route_index,

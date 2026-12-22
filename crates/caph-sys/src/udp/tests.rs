@@ -135,27 +135,52 @@ fn abi_layouts_and_linux_constants() {
 
 #[test]
 fn error_classification_helpers() {
-    for code in [ffi::EIO, ffi::EINVAL, ffi::ENOPROTOOPT, ffi::EPERM] {
+    for code in [ffi::EIO, ffi::ENOPROTOOPT] {
         let err = io::Error::from_raw_os_error(code);
         assert!(
-            is_gso_unsupported_err(&err),
-            "errno {code} must match GSO unsupported"
+            is_gso_permanent_err(&err),
+            "errno {code} must match permanent GSO error"
         );
+        assert!(!is_gso_transient_err(&err));
+        assert!(is_gso_unsupported_err(&err));
+        assert!(!is_emsgsize(&err), "errno {code} must not match EMSGSIZE");
+    }
+    for code in [ffi::EINVAL, ffi::EPERM] {
+        let err = io::Error::from_raw_os_error(code);
+        assert!(
+            is_gso_transient_err(&err),
+            "errno {code} must match per-burst transient GSO error"
+        );
+        assert!(!is_gso_permanent_err(&err));
+        assert!(is_gso_unsupported_err(&err));
         assert!(!is_emsgsize(&err), "errno {code} must not match EMSGSIZE");
     }
 
     let emsgsize = io::Error::from_raw_os_error(ffi::EMSGSIZE);
     assert!(is_emsgsize(&emsgsize));
+    assert!(!is_gso_permanent_err(&emsgsize));
+    assert!(!is_gso_transient_err(&emsgsize));
     assert!(!is_gso_unsupported_err(&emsgsize));
 
     for code in [ffi::EINTR, 9 /* EBADF */, 11 /* EAGAIN */] {
         let err = io::Error::from_raw_os_error(code);
+        assert!(!is_gso_permanent_err(&err));
+        assert!(!is_gso_transient_err(&err));
         assert!(!is_gso_unsupported_err(&err));
         assert!(!is_emsgsize(&err));
     }
     let custom = io::Error::other("non-os");
+    assert!(!is_gso_permanent_err(&custom));
+    assert!(!is_gso_transient_err(&custom));
     assert!(!is_gso_unsupported_err(&custom));
     assert!(!is_emsgsize(&custom));
+
+    // set_udp_pmtu_discover enables DF on an already-bound IPv4 socket.
+    let v4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    set_udp_pmtu_discover(v4.as_raw_fd(), false).unwrap();
+    if let Ok(mtu) = get_int_sockopt(v4.as_raw_fd(), ffi::IPPROTO_IP, ffi::IP_MTU_DISCOVER) {
+        assert_eq!(mtu, ffi::IP_PMTUDISC_DO);
+    }
 }
 
 #[test]

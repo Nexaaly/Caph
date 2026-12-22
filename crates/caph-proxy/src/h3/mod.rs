@@ -55,8 +55,9 @@ pub(crate) struct ForwardedDatagram {
 
 /// Shared state across all `N` QUIC worker reactors serving one TLS port.
 pub(crate) struct PortShared {
-    /// Random per-port mask secret embedded in worker-tagged local CIDs.
-    pub(crate) port_secret: u16,
+    /// Random 128-bit per-port SipHash-2-4 key used by [`caph_quic::cid::CidMint`]
+    /// to PRF-mask worker indices inside local connection IDs.
+    pub(crate) cid_key: [u64; 2],
     /// Shared stateless-reset HMAC key so stateless reset tokens remain valid
     /// regardless of which worker handles a migrated packet.
     pub(crate) reset_key: Arc<hmac::Key>,
@@ -86,9 +87,9 @@ impl PortGroup {
             peers.push(tx);
             receivers.push(rx);
         }
-        let port_secret = u16::from_be_bytes(caph_quic::cid::random());
+        let cid_key = caph_quic::cid::cid_key();
         let shared = Arc::new(PortShared {
-            port_secret,
+            cid_key,
             reset_key: Arc::new(caph_quic::cid::reset_key()),
             unvalidated: Arc::new(AtomicUsize::new(0)),
             active_quic_conns: Arc::new(AtomicUsize::new(0)),
@@ -157,10 +158,22 @@ pub(super) struct ActiveConnGuard {
 }
 
 impl ActiveConnGuard {
-    pub(super) fn acquire(counter: &Arc<AtomicUsize>) -> ActiveConnGuard {
-        counter.fetch_add(1, Ordering::Relaxed);
-        ActiveConnGuard {
-            counter: Arc::clone(counter),
+    /// Atomically reserves one active connection slot under `max`, returning
+    /// `None` if `max` is already reached across all workers of the port.
+    pub(super) fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<ActiveConnGuard> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(ActiveConnGuard {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
 }

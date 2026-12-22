@@ -60,6 +60,11 @@ pub const PMTU_TARGET_V4: usize = 1452;
 pub const PMTU_TARGET_V6: usize = 1432;
 /// Maximum number of RFC 8899 DPLPMTUD probe datagrams sent per path.
 pub(super) const PMTU_MAX_PROBES: u8 = 2;
+/// RFC 8899 section 4.3: consecutive 1-RTT PTOs with unacked large packets
+/// before dropping back to [`MIN_DATAGRAM_SIZE`].
+pub(super) const PMTU_BLACKHOLE_PTO_THRESHOLD: u8 = 2;
+/// Cooldown after a PMTU blackhole drop before attempting to probe again.
+pub(super) const PMTU_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(60);
 /// CRYPTO data buffered beyond what TLS consumed (section 7.5).
 const MAX_CRYPTO_BUFFER: u64 = 64 << 10;
 /// How many connection IDs we keep issued at once.
@@ -179,14 +184,20 @@ pub enum CidEvent {
 pub(super) enum PmtuState {
     /// Waiting for `State::Established` and the first 1-RTT ACK confirming the path.
     Waiting,
-    /// Probing `target` (up to [`PMTU_MAX_PROBES`] attempts).
+    /// Probing `target` (up to [`PMTU_MAX_PROBES`] attempts). `probe_deadline`
+    /// gives standalone `in_flight: false` probes a reliable retry timeout
+    /// independent of `ack_eliciting_in_flight` PTO accounting.
     Probing {
         target: usize,
         sent: u8,
         in_flight_pn: Option<u64>,
+        probe_deadline: Option<Instant>,
     },
     /// Target confirmed or probe budget exhausted on this path.
     Done,
+    /// Blackhole detected (RFC 8899 section 4.3): clamped back to
+    /// [`MIN_DATAGRAM_SIZE`] until `reprobe_at` before trying to raise again.
+    Cooldown { reprobe_at: Instant },
     /// Permanently disabled after [`Connection::on_emsgsize`].
     Disabled,
 }
@@ -236,6 +247,9 @@ pub struct Connection {
     streams: Streams,
     max_datagram_size: usize,
     pmtu: PmtuState,
+    /// Consecutive 1-RTT PTOs while unacked large (> 1200 B) packets are in
+    /// flight without any large packet ACK (RFC 8899 section 4.3).
+    pmtu_blackhole_ptos: u8,
 
     remote: SocketAddr,
     /// While the path is unvalidated: bytes received and sent on it, for
@@ -397,6 +411,7 @@ impl Connection {
             streams: Streams::new(config.limits),
             max_datagram_size,
             pmtu: PmtuState::Waiting,
+            pmtu_blackhole_ptos: 0,
             remote,
             // RFC 9000 section 8.1: a valid Retry token already proved the
             // client's return address, lifting the 3x anti-amplification cap.
@@ -569,6 +584,7 @@ impl Connection {
         self.recovery
             .set_max_datagram_size(MIN_DATAGRAM_SIZE as u64);
         self.pmtu = PmtuState::Disabled;
+        self.pmtu_blackhole_ptos = 0;
     }
 
     /// Connection IDs issued or retired since the last call.
@@ -720,6 +736,13 @@ impl Connection {
         false
     }
 
+    fn pmtu_probe_timer(&self) -> Option<Instant> {
+        match self.pmtu {
+            PmtuState::Probing { probe_deadline, .. } => probe_deadline,
+            _ => None,
+        }
+    }
+
     /// When the connection next needs [`Connection::handle_timeout`].
     pub fn poll_timeout(&self) -> Option<Instant> {
         match self.state {
@@ -741,6 +764,7 @@ impl Connection {
                         .min()
                 })
                 .flatten(),
+            self.pmtu_probe_timer(),
             self.pacing_until,
             self.previous_keys_until,
         ];
@@ -782,6 +806,17 @@ impl Connection {
         if self.pacing_until.is_some_and(|at| at <= now) {
             self.pacing_until = None;
         }
+        if let PmtuState::Probing {
+            in_flight_pn: Some(probe_pn),
+            probe_deadline: Some(deadline),
+            ..
+        } = self.pmtu
+            && now >= deadline
+        {
+            self.trace
+                .record_at(now, "pmtu probe timeout pn={a}", probe_pn, 0);
+            self.on_pmtu_probe_lost(probe_pn);
+        }
         let loss_timer = self
             .recovery
             .timer(self.handshake_complete, self.amplification_blocked());
@@ -819,6 +854,34 @@ impl Connection {
                 }
                 if space == Space::Data {
                     self.refresh_path_challenge();
+                    // RFC 8899 section 4.3: detect path MTU blackholes without
+                    // relying solely on ICMP. After consecutive 1-RTT PTOs with
+                    // unacked large (> 1200 B) packets in flight, drop back to
+                    // MIN_DATAGRAM_SIZE before sending the PTO probes.
+                    if self.max_datagram_size > MIN_DATAGRAM_SIZE
+                        && self
+                            .recovery
+                            .has_large_in_flight(Space::Data, MIN_DATAGRAM_SIZE as u64)
+                    {
+                        self.pmtu_blackhole_ptos = self.pmtu_blackhole_ptos.saturating_add(1);
+                        if self.pmtu_blackhole_ptos >= PMTU_BLACKHOLE_PTO_THRESHOLD {
+                            self.max_datagram_size = MIN_DATAGRAM_SIZE;
+                            self.recovery
+                                .set_max_datagram_size(MIN_DATAGRAM_SIZE as u64);
+                            self.pmtu_blackhole_ptos = 0;
+                            if self.pmtu != PmtuState::Disabled {
+                                self.pmtu = PmtuState::Cooldown {
+                                    reprobe_at: now + PMTU_BLACKHOLE_COOLDOWN,
+                                };
+                            }
+                            self.trace.record_at(
+                                now,
+                                "pmtu blackhole detected; clamped to {a}",
+                                MIN_DATAGRAM_SIZE as u64,
+                                0,
+                            );
+                        }
+                    }
                 }
                 self.spaces[space.index()].probes = 2;
             }
@@ -831,9 +894,11 @@ impl Connection {
             target,
             sent,
             in_flight_pn: Some(probe_pn),
+            ..
         } = self.pmtu
             && pn == probe_pn
         {
+            self.recovery.forget_packet(Space::Data, probe_pn);
             if sent >= PMTU_MAX_PROBES {
                 self.pmtu = PmtuState::Done;
             } else {
@@ -841,6 +906,7 @@ impl Connection {
                     target,
                     sent,
                     in_flight_pn: None,
+                    probe_deadline: None,
                 };
             }
         }

@@ -353,6 +353,24 @@ impl Recovery {
         self.spaces[space.index()].ack_eliciting_in_flight > 0
     }
 
+    /// Whether `space` has any unacknowledged in-flight packet larger than
+    /// `min_size` bytes (used by RFC 8899 section 4.3 PMTU blackhole detection).
+    pub fn has_large_in_flight(&self, space: Space, min_size: u64) -> bool {
+        self.spaces[space.index()]
+            .sent
+            .values()
+            .any(|p| p.in_flight && p.size > min_size)
+    }
+
+    /// Removes a timed-out standalone `in_flight: false` PMTU probe from
+    /// recovery tracking without triggering congestion control.
+    pub fn forget_packet(&mut self, space: Space, pn: u64) {
+        let state = &mut self.spaces[space.index()];
+        if let Some(pkt) = state.sent.remove(&pn) {
+            state.forget(&pkt);
+        }
+    }
+
     /// A.5.
     pub fn on_packet_sent(&mut self, space: Space, packet: SentPacket) {
         let state = &mut self.spaces[space.index()];

@@ -514,40 +514,34 @@ mod tests {
 
     #[test]
     fn router_with_cid_mint_stamps_local_cids_and_retry_scids() {
-        let secret = 0xc371;
+        let key = cid::cid_key();
         let worker = 11;
-        let mint = CidMint::new(worker, secret);
+        let mint = CidMint::new(worker, key);
         let router = Router::with_cid_mint(mint);
         assert_eq!(router.cid_mint(), Some(mint));
 
         let cid1 = router.fresh_cid();
         let cid2 = router.fresh_cid_avoiding(&cid1);
         assert_ne!(cid1, cid2);
-        assert_eq!(
-            CidMint::decode_worker(cid1.as_slice(), secret),
-            Some(worker)
-        );
-        assert_eq!(
-            CidMint::decode_worker(cid2.as_slice(), secret),
-            Some(worker)
-        );
+        assert_eq!(CidMint::decode_worker(cid1.as_slice(), key), Some(worker));
+        assert_eq!(CidMint::decode_worker(cid2.as_slice(), key), Some(worker));
 
         // Retry SCID emitted by route_with_retry must also carry the worker tag.
-        let key = cid::reset_key();
+        let reset = cid::reset_key();
         let now = Instant::now();
         let mut tokens = RetryTokens::new(now);
         let odcid = ConnectionId::new(&[0x44; 8]).unwrap();
         let client_scid = ConnectionId::new(&[0x55; 6]).unwrap();
         let first = initial_with_token(odcid.as_slice(), client_scid.as_slice(), &[], 1200);
         let Route::Respond(retry_pkt) =
-            router.route_with_retry(&first, addr(1), &key, &mut tokens, true, now)
+            router.route_with_retry(&first, addr(1), &reset, &mut tokens, true, now)
         else {
             panic!("expected stateless Retry packet");
         };
         let parsed = retry::parse_retry_packet(&retry_pkt, &odcid).expect("valid Retry");
         assert_eq!(parsed.scid.len(), LOCAL_CID_LEN);
         assert_eq!(
-            CidMint::decode_worker(parsed.scid.as_slice(), secret),
+            CidMint::decode_worker(parsed.scid.as_slice(), key),
             Some(worker),
             "retry_scid must decode to the originating worker"
         );

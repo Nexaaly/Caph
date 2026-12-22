@@ -309,8 +309,12 @@ impl SendStream {
 
     pub fn write(&mut self, data: &[u8]) {
         debug_assert!(!self.is_finished());
+        let new_buffered = self
+            .buffered
+            .checked_add(data.len())
+            .expect("send stream buffered length overflow");
         self.segments.push_owned(data);
-        self.buffered += data.len();
+        self.buffered = new_buffered;
     }
 
     /// Buffers `prefix` followed by zero-copy shared `body`, optionally
@@ -328,6 +332,10 @@ impl SendStream {
             .len()
             .checked_add(body.len())
             .ok_or(WriteError::OffsetLimit)?;
+        let new_buffered = self
+            .buffered
+            .checked_add(total)
+            .ok_or(WriteError::OffsetLimit)?;
         let new_end = self
             .end()
             .checked_add(total as u64)
@@ -337,7 +345,7 @@ impl SendStream {
         }
         self.segments.push_owned(prefix);
         self.segments.push_shared(body);
-        self.buffered += total;
+        self.buffered = new_buffered;
         if fin {
             self.fin = true;
         }

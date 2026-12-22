@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+#[path = "../../crates/caph-quic/src/buf.rs"]
+pub mod buf;
 #[path = "../../crates/caph-codec/src/der.rs"]
 pub mod der;
 #[path = "../../crates/caph-http/src/h1/mod.rs"]

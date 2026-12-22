@@ -969,9 +969,9 @@ fn server_advertises_max_udp_payload_size_4096() {
 fn cid_mint_preserves_worker_tag_across_handshake_and_rotation() {
     use crate::endpoint::Router;
 
-    let secret = 0x7b39;
+    let key = cid::cid_key();
     let worker = 9;
-    let mint = CidMint::new(worker, secret);
+    let mint = CidMint::new(worker, key);
     let router = Router::with_cid_mint(mint);
 
     let (server_config, client_config) = configs();
@@ -979,10 +979,7 @@ fn cid_mint_preserves_worker_tag_across_handshake_and_rotation() {
     let now = Instant::now();
     let remote: SocketAddr = CLIENT.parse().unwrap();
     let local = router.fresh_cid();
-    assert_eq!(
-        CidMint::decode_worker(local.as_slice(), secret),
-        Some(worker)
-    );
+    assert_eq!(CidMint::decode_worker(local.as_slice(), key), Some(worker));
     let server = Connection::new(server_config, remote, client.dcid, client.scid, local, now)
         .unwrap()
         .with_cid_mint(Some(mint));
@@ -1006,7 +1003,7 @@ fn cid_mint_preserves_worker_tag_across_handshake_and_rotation() {
     assert_eq!(cids.len(), 2);
     for id in &cids {
         assert_eq!(
-            CidMint::decode_worker(id.as_slice(), secret),
+            CidMint::decode_worker(id.as_slice(), key),
             Some(worker),
             "handshake-issued CID {id:?} lost worker tag"
         );
@@ -1038,7 +1035,7 @@ fn cid_mint_preserves_worker_tag_across_handshake_and_rotation() {
     assert_ne!(rotated, local);
     assert_ne!(rotated, seq1_cid);
     assert_eq!(
-        CidMint::decode_worker(rotated.as_slice(), secret),
+        CidMint::decode_worker(rotated.as_slice(), key),
         Some(worker),
         "rotated NEW_CONNECTION_ID must carry the worker tag"
     );
@@ -1438,4 +1435,209 @@ fn dplpmtud_promotes_v4_and_v6_and_on_emsgsize_clamps_to_1200() {
     // After 2 failed probes, no 3rd probe is emitted and MTU stays 1200.
     assert_eq!(server_d.poll_transmit(now_d, &mut buf), None);
     assert_eq!(server_d.max_datagram_size(), MIN_DATAGRAM_SIZE);
+}
+
+#[test]
+fn lost_standalone_pmtu_probe_retries_via_poll_timeout_without_cwnd_penalty() {
+    let mut pair = Pair::new();
+    pair.run();
+    assert_eq!(pair.server.state(), State::Established);
+    assert_eq!(pair.server.max_datagram_size(), PMTU_TARGET_V4);
+
+    // Start a fresh connection where the standalone PMTU probe is the ONLY
+    // outstanding packet (no other traffic to trigger ACK packet threshold).
+    let remote: SocketAddr = "127.0.0.1:50021".parse().unwrap();
+    let (server_config, client_config) = configs();
+    let mut client = Client::new(client_config);
+    let mut now = Instant::now();
+    let local = cid::generate();
+    let mut server =
+        Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+    let mut buf = Vec::new();
+    for _ in 0..32 {
+        let mut moved = false;
+        while let Some(mut d) = client.datagram() {
+            server.handle_datagram(remote, &mut d, now);
+            moved = true;
+        }
+        if server.state() == State::Established && server.pmtu != super::PmtuState::Waiting {
+            break;
+        }
+        while server.poll_transmit(now, &mut buf).is_some() {
+            client.receive(buf.clone());
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+        now += Duration::from_millis(1);
+    }
+    // Emit standalone probe #1 and drop it silently (no other packets in flight!).
+    assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+    assert_eq!(buf.len(), PMTU_TARGET_V4);
+    assert!(
+        matches!(
+            server.pmtu,
+            super::PmtuState::Probing {
+                sent: 1,
+                in_flight_pn: Some(_),
+                probe_deadline: Some(_),
+                ..
+            }
+        ),
+        "standalone probe #1 must be in flight with an independent deadline: {:?}",
+        server.pmtu
+    );
+    let cwnd_before = server.recovery.cc.window();
+    let deadline = server
+        .poll_timeout()
+        .expect("probe_deadline must surface via poll_timeout()");
+    assert!(
+        deadline.saturating_duration_since(now) < Duration::from_secs(5),
+        "probe timeout must fire well before idle_timeout"
+    );
+
+    // Advance to probe_deadline with ZERO other traffic -> server retries probe #2!
+    now = deadline;
+    server.handle_timeout(now);
+    assert!(
+        server.recovery.cc.window() >= cwnd_before,
+        "standalone probe timeout must not reduce cwnd"
+    );
+    assert_eq!(server.poll_transmit(now, &mut buf), Some(remote));
+    assert_eq!(buf.len(), PMTU_TARGET_V4, "retry probe #2 must be emitted");
+    // Deliver probe #2 and confirm PMTU raises to 1452.
+    client.receive(buf.clone());
+    now += Duration::from_millis(1);
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    assert_eq!(server.max_datagram_size(), PMTU_TARGET_V4);
+}
+
+#[test]
+fn pmtu_blackhole_clamps_back_to_1200_after_two_consecutive_ptos() {
+    let mut pair = Pair::new();
+    pair.run();
+    assert_eq!(pair.server.state(), State::Established);
+    assert_eq!(pair.server.max_datagram_size(), PMTU_TARGET_V4);
+
+    // Open a stream and queue > 4 KiB so the server emits full 1452 B packets.
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    pair.client.outgoing.push((0, b"go".to_vec(), true));
+    while let Some(mut d) = pair.client.datagram() {
+        pair.server.handle_datagram(remote, &mut d, pair.now);
+    }
+    assert_eq!(pair.server.streams().accept_bidi(), Some(0));
+    pair.server.streams().write(0, &[0xab; 8192]);
+    pair.server.streams().finish(0);
+
+    // Transmit large (> 1200 B) packets and blackhole ALL of them (drop silently).
+    let mut buf = Vec::new();
+    let mut saw_large = false;
+    while pair.server.poll_transmit(pair.now, &mut buf).is_some() {
+        if buf.len() > MIN_DATAGRAM_SIZE {
+            saw_large = true;
+        }
+    }
+    assert!(
+        saw_large,
+        "server must transmit > 1200 B packets once PMTU is raised"
+    );
+
+    // PTO #1: still at 1452 B (1 consecutive PTO is below threshold 2).
+    let pto1 = pair.server.poll_timeout().expect("PTO #1 armed");
+    pair.now = pto1;
+    pair.server.handle_timeout(pair.now);
+    assert_eq!(pair.server.max_datagram_size(), PMTU_TARGET_V4);
+    while pair.server.poll_transmit(pair.now, &mut buf).is_some() {}
+
+    // PTO #2: blackhole detected (RFC 8899 §4.3) -> drops back to 1200 B BEFORE
+    // PTO #2 probe retransmits go out!
+    let pto2 = pair.server.poll_timeout().expect("PTO #2 armed");
+    pair.now = pto2;
+    pair.server.handle_timeout(pair.now);
+    assert_eq!(
+        pair.server.max_datagram_size(),
+        MIN_DATAGRAM_SIZE,
+        "2 consecutive PTOs with unacked large packets must clamp PMTU to 1200"
+    );
+    assert!(matches!(
+        pair.server.pmtu,
+        super::PmtuState::Cooldown { .. }
+    ));
+
+    // Every subsequent PTO probe packet fits <= 1200 B and delivers cleanly!
+    let mut sent_small = 0usize;
+    while pair.server.poll_transmit(pair.now, &mut buf).is_some() {
+        assert!(
+            buf.len() <= MIN_DATAGRAM_SIZE,
+            "post-blackhole packet {} > 1200 B",
+            buf.len()
+        );
+        pair.client.receive(buf.clone());
+        sent_small += 1;
+    }
+    assert!(sent_small > 0);
+}
+
+#[test]
+fn shortened_ack_fits_tight_anti_amplification_budget_with_32_ranges() {
+    let mut pair = Pair::new();
+    pair.run();
+    assert_eq!(pair.server.state(), State::Established);
+
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    // Skip odd packet numbers so the server accumulates 32 disjoint ACK ranges
+    // (old worst-case `ack_size()` = 545 B).
+    for _ in 0..32 {
+        pair.client.next_pn[2] += 1;
+        let pn = pair.client.next_pn[2];
+        pair.client.next_pn[2] += 1;
+        let mut pkt = Vec::new();
+        let pn_at = packet::write_short_header(&mut pkt, &pair.client.dcid, false, false, pn, 2);
+        let header_end = pkt.len();
+        frame::write_ping(&mut pkt);
+        pkt.resize(header_end + 32, 0);
+        pair.client
+            .one_rtt
+            .as_mut()
+            .unwrap()
+            .seal(&mut pkt, 0, pn_at, header_end, pn);
+        pair.server.handle_datagram(remote, &mut pkt, pair.now);
+    }
+    let mut buf = Vec::new();
+    while pair.server.poll_transmit(pair.now, &mut buf).is_some() {
+        pair.client.receive(buf.clone());
+    }
+
+    // Migrate to a new source port with one ~120 B in-order PING -> 3x budget is
+    // ~360 B (< 545 B worst-case ack_size!), and ignore PATH_CHALLENGE.
+    let new_port: SocketAddr = "127.0.0.1:59999".parse().unwrap();
+    let pn = pair.client.next_pn[2];
+    pair.client.next_pn[2] += 1;
+    let mut pkt = Vec::new();
+    let pn_at = packet::write_short_header(&mut pkt, &pair.client.dcid, false, false, pn, 2);
+    let header_end = pkt.len();
+    frame::write_ping(&mut pkt);
+    pkt.resize(header_end + 80, 0);
+    pair.client
+        .one_rtt
+        .as_mut()
+        .unwrap()
+        .seal(&mut pkt, 0, pn_at, header_end, pn);
+    assert!(pkt.len() < 180, "test packet ~120 B so 3x budget < 545 B");
+    pair.server.handle_datagram(new_port, &mut pkt, pair.now);
+
+    // Advance past delayed-ACK deadline (25 ms) and confirm the server emits a
+    // shortened ACK fitting the budget and clears its ACK timer!
+    pair.now += Duration::from_millis(30);
+    pair.server.handle_timeout(pair.now);
+    let sent = pair.server.poll_transmit(pair.now, &mut buf);
+    assert_eq!(sent, Some(new_port), "shortened ACK must fit 3x budget");
+    assert!(buf.len() <= 3 * pkt.len());
+    assert!(
+        !pair.server.spaces[crate::recovery::Space::Data.index()].ack_due(pair.now),
+        "shortened ACK must clear pending ACK deadline"
+    );
 }

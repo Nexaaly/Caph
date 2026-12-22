@@ -285,6 +285,7 @@ impl Connection {
                 target,
                 sent,
                 in_flight_pn: None,
+                ..
             } = self.pmtu
             && sent < PMTU_MAX_PROBES
             && target <= max_bytes
@@ -323,6 +324,7 @@ impl Connection {
                 target,
                 sent: sent + 1,
                 in_flight_pn: Some(layout.pn),
+                probe_deadline: Some(now + self.recovery.pto()),
             };
             return self.finish_datagram(buf, start);
         }
@@ -497,8 +499,12 @@ impl Connection {
         let mut eliciting = false;
 
         if self.spaces[i].has_ack()
-            && buf.len() + self.spaces[i].ack_size() <= max
-            && let Some(largest) = self.spaces[i].write_ack(buf, ACK_DELAY_EXPONENT, now)
+            && let Some(largest) = self.spaces[i].write_ack_capped(
+                buf,
+                ACK_DELAY_EXPONENT,
+                now,
+                max.saturating_sub(buf.len()),
+            )
         {
             frames.push(SentFrame::Ack { largest });
         }

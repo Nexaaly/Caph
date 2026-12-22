@@ -7,11 +7,16 @@
 //!   [`MAX_GSO_BYTES`] (`65,487` B) on first use and are recycled via an O(1)
 //!   free list.
 //! - Partial `sendmmsg_batch` returns `Ok(k)` advance the queue by `k` slots.
-//! - On `is_gso_unsupported_err` (`EIO | EINVAL | ENOPROTOOPT | EPERM`) for a
-//!   GSO slot (`segment_size > 0`), GSO is permanently latched off, logged
-//!   once, and every sealed QUIC packet in `buf[offset..len]` is sent
+//! - On permanent GSO rejection (`is_gso_permanent_err`: `EIO | ENOPROTOOPT`)
+//!   for a GSO slot (`segment_size > 0`), GSO is permanently latched off,
+//!   logged once, and every sealed QUIC packet in `buf[offset..len]` is sent
 //!   individually via plain `sendmmsg_batch` with zero packet loss (even
 //!   across `WouldBlock` mid-split).
+//! - On per-burst/per-flow rejection (`is_gso_transient_err`: `EINVAL | EPERM`)
+//!   for a GSO slot, only that burst is split and resent as plain datagrams
+//!   while GSO stays enabled globally; if a plain split chunk then returns
+//!   `EMSGSIZE` (e.g. Linux 6.1 smaller path MTU), `on_emsgsize()` clamps only
+//!   that connection's PMTU back to 1200 B.
 //! - On `is_emsgsize`, only the owning connection's `on_emsgsize()` callback
 //!   fires (dropping its PMTU back to 1200 B); GSO stays enabled globally.
 
@@ -28,15 +33,17 @@ use std::{
 };
 
 use caph_quic::conn::{GsoTransmit, MAX_GSO_BYTES, MAX_GSO_SEGMENTS};
-use caph_sys::{MAX_UDP_BATCH, UdpRxSlot, UdpTxSlot, is_emsgsize, is_gso_unsupported_err};
+use caph_sys::{
+    MAX_UDP_BATCH, UdpRxSlot, UdpTxSlot, is_emsgsize, is_gso_permanent_err, is_gso_transient_err,
+};
 use tokio::{io::Interest, net::UdpSocket};
 
 /// Maximum queued transmit slots per worker (matches `MAX_UDP_BATCH`).
 pub(super) const TX_BATCH: usize = MAX_UDP_BATCH;
 
 /// Process-wide GSO latch: starts `true` and flips permanently to `false` on
-/// the first kernel/NIC/container `EIO | EINVAL | ENOPROTOOPT | EPERM` for a
-/// `UDP_SEGMENT` send.
+/// the first kernel/NIC `EIO | ENOPROTOOPT` for a `UDP_SEGMENT` send.
+/// Per-burst `EINVAL | EPERM` splits only that burst without flipping this.
 static GSO_ENABLED: AtomicBool = AtomicBool::new(true);
 static GSO_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -153,6 +160,9 @@ struct TxEntry {
     len: usize,
     /// `0` = plain single datagram; `> 0` = `UDP_SEGMENT` GSO segment size.
     segment_size: u16,
+    /// Set on per-burst `EINVAL | EPERM` so only this entry splits into plain
+    /// datagrams without disabling GSO globally.
+    split_plain: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -277,6 +287,7 @@ impl TxQueue {
             offset: 0,
             len: tx.len,
             segment_size: tx.segment_size,
+            split_plain: false,
         });
     }
 
@@ -298,6 +309,7 @@ impl TxQueue {
             offset: 0,
             len: data.len(),
             segment_size: 0,
+            split_plain: false,
         });
     }
 
@@ -315,10 +327,11 @@ impl TxQueue {
             let gso_ok = self.gso_enabled();
             let front = *self.pending.front().expect("checked non-empty");
 
-            // Case 1: queued GSO burst after GSO was latched off -> split
+            // Case 1: queued GSO burst after GSO was latched off globally OR
+            // marked `split_plain` after a per-burst `EINVAL | EPERM` -> split
             // `buf[offset..len]` into individual `segment_size` plain datagrams
             // with zero packet loss (resumable across partial sends / WouldBlock).
-            if front.segment_size > 0 && !gso_ok {
+            if front.segment_size > 0 && (!gso_ok || front.split_plain) {
                 let seg = usize::from(front.segment_size);
                 let payload = &self.bufs[front.buf_idx][front.offset..front.len];
                 let mut plain_slots = [UdpTxSlot::plain(front.to, &[]); MAX_UDP_BATCH];
@@ -376,7 +389,9 @@ impl TxQueue {
             let mut batch = [UdpTxSlot::plain(front.to, &[]); MAX_UDP_BATCH];
             let mut count = 0usize;
             for entry in &self.pending {
-                if count >= MAX_UDP_BATCH || (entry.segment_size > 0 && !gso_ok) {
+                if count >= MAX_UDP_BATCH
+                    || (entry.segment_size > 0 && (!gso_ok || entry.split_plain))
+                {
                     break;
                 }
                 batch[count] = UdpTxSlot {
@@ -400,10 +415,19 @@ impl TxQueue {
                     }
                 }
                 Poll::Ready(Err(err)) => {
-                    if front.segment_size > 0 && is_gso_unsupported_err(&err) {
-                        // Permanently disable GSO and immediately re-enter the
-                        // loop in Case 1 to split `front` with zero packet loss.
+                    if front.segment_size > 0 && is_gso_permanent_err(&err) {
+                        // Permanently disable GSO on EIO / ENOPROTOOPT and
+                        // immediately re-enter Case 1 to split `front` losslessly.
                         self.disable_gso(&err);
+                        continue;
+                    }
+                    if front.segment_size > 0 && is_gso_transient_err(&err) {
+                        // Per-flow / per-burst EINVAL (e.g. Linux 6.1 path MTU
+                        // below segment size) or EPERM (firewall rule): split
+                        // ONLY this burst without disabling GSO globally. If a
+                        // plain split chunk hits EMSGSIZE, Case 1 clamps this
+                        // connection's PMTU via `on_emsgsize`.
+                        self.pending.front_mut().expect("checked").split_plain = true;
                         continue;
                     }
                     outcome.sent_any = true;

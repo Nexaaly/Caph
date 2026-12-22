@@ -27,8 +27,9 @@ pub use memory::{disable_transparent_huge_pages, trim_allocator};
 pub use socket::{DEFAULT_TCP_USER_TIMEOUT, set_linger_abort, set_tcp_user_timeout};
 pub use udp::{
     DEFAULT_UDP_BUF_SIZE, MAX_UDP_BATCH, UdpBindOptions, UdpRxSlot, UdpTxSlot, bind_udp_dual_stack,
-    bind_udp_dual_stack_reuseport, bind_udp_dual_stack_with, is_emsgsize, is_gso_unsupported_err,
-    recvmmsg_batch, sendmmsg_batch,
+    bind_udp_dual_stack_reuseport, bind_udp_dual_stack_with, is_emsgsize, is_gso_permanent_err,
+    is_gso_transient_err, is_gso_unsupported_err, recvmmsg_batch, sendmmsg_batch,
+    set_udp_pmtu_discover,
 };
 
 mod ffi {

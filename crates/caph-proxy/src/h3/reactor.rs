@@ -157,7 +157,7 @@ impl<S: BatchSend> Reactor<S> {
         cfg.reset_key = (*port_shared.reset_key).clone();
         let config = Arc::new(cfg);
 
-        let mint = CidMint::new(worker_idx as u16, port_shared.port_secret);
+        let mint = CidMint::new(worker_idx as u16, port_shared.cid_key);
         let router = Router::with_cid_mint(mint);
         let cid_mint = Some(mint);
         let replay_capacity = (16_384 / port_shared.num_workers.max(1)).clamp(1024, 16_384);
@@ -444,7 +444,7 @@ impl<S: BatchSend> Reactor<S> {
                 };
                 if forwardable
                     && let Some(target) =
-                        CidMint::decode_worker(hdr.dcid.as_slice(), self.port_shared.port_secret)
+                        CidMint::decode_worker(hdr.dcid.as_slice(), self.port_shared.cid_key)
                 {
                     let target = usize::from(target);
                     if target < self.port_shared.num_workers && target != self.worker_idx {
@@ -519,11 +519,15 @@ impl<S: BatchSend> Reactor<S> {
                 retry_scid,
                 client_scid,
             } => {
-                if self.stopping
-                    || self.port_shared.active_quic_conns.load(Ordering::Relaxed) >= MAX_CONNECTIONS
-                {
+                if self.stopping {
                     return;
                 }
+                let Some(active_guard) = ActiveConnGuard::try_acquire(
+                    &self.port_shared.active_quic_conns,
+                    MAX_CONNECTIONS,
+                ) else {
+                    return;
+                };
                 let validated = retry_scid.is_some();
                 let admitted = if validated {
                     self.server.admission.admit(
@@ -573,7 +577,6 @@ impl<S: BatchSend> Reactor<S> {
                 } else {
                     HandshakeGuard::acquire(&self.port_shared.unvalidated)
                 };
-                let active_guard = ActiveConnGuard::acquire(&self.port_shared.active_quic_conns);
                 let conn_guard = ConnGuard::new(Arc::clone(&self.server));
                 let handle = self.next_handle;
                 self.next_handle += 1;
@@ -632,6 +635,7 @@ impl<S: BatchSend> Reactor<S> {
                 );
 
                 // Collect outbound GSO bursts while the TX queue is not blocked.
+                let mut produced_tx = false;
                 loop {
                     if conn.quic.is_closed() {
                         break;
@@ -658,6 +662,7 @@ impl<S: BatchSend> Reactor<S> {
                     };
                     match conn.quic.poll_transmit_gso(now, max_segs, buf) {
                         Some(tx) => {
+                            produced_tx = true;
                             self.tx_queue.push_gso(handle, buf_idx, tx);
                             conn.on_close_transition(false, &mut self.tx_queue);
                         }
@@ -688,12 +693,15 @@ impl<S: BatchSend> Reactor<S> {
                 if conn.quic.is_closed() {
                     closed = true;
                 } else {
+                    let backoff_overdue =
+                        self.tx_blocked || !self.tx_queue.has_room() || !produced_tx;
                     next_deadline = conn.next_deadline().map(|at| {
-                        // When a transmit-cleared timer (such as `ack_deadline`)
-                        // is already due behind a blocked socket or full TX
-                        // queue, wake via the short fallback retry instead of
-                        // spinning on `at <= now`.
-                        if (self.tx_blocked || !self.tx_queue.has_room()) && at <= now {
+                        // Whenever a deadline is still due (`at <= now`) after a
+                        // drive that could not transmit (blocked socket, full TX
+                        // queue, or an unsendable packet such as an
+                        // anti-amplification budget cap), back off via the short
+                        // fallback timer instead of spinning the worker at 100%.
+                        if backoff_overdue && at <= now {
                             now + BLOCKED_TIMER_RETRY
                         } else {
                             at

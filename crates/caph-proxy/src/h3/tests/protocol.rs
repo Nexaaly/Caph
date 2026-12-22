@@ -198,6 +198,192 @@ fn gso_eio_splits_3_segment_buffer_losslessly_and_latches_gso_off() {
 }
 
 #[test]
+fn gso_einval_and_eperm_split_single_burst_without_disabling_gso_and_emsgsize_clamps_conn() {
+    const EINVAL: i32 = 22;
+    const EPERM: i32 = 1;
+    const EMSGSIZE: i32 = 90;
+    const ENOPROTOOPT: i32 = 92;
+    let to: SocketAddr = "127.0.0.1:44445".parse().unwrap();
+    let (_, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // 1. EINVAL and EPERM split ONLY the failing burst while keeping GSO enabled globally.
+    for errno in [EINVAL, EPERM] {
+        let gso_flag = Arc::new(AtomicBool::new(true));
+        let mut tx = TxQueue::with_gso_override(Some(Arc::clone(&gso_flag)));
+        let sock = MockBatchSocket::new(false);
+        sock.state.lock().unwrap().fail_gso_errno = Some(errno);
+
+        let seg1 = vec![0xaa; 1452];
+        let seg2 = vec![0xbb; 600];
+        let (idx, buf) = tx.alloc_buf().unwrap();
+        buf[..1452].copy_from_slice(&seg1);
+        buf[1452..2052].copy_from_slice(&seg2);
+        tx.push_gso(
+            9,
+            idx,
+            GsoTransmit {
+                to,
+                len: 2052,
+                segment_size: 1452,
+                segments: 2,
+            },
+        );
+        let mut clamped = Vec::new();
+        let outcome = tx.flush(&mut cx, &sock, &mut |h| clamped.push(h));
+        assert!(outcome.sent_any);
+        assert!(!outcome.blocked);
+        assert!(tx.is_empty());
+        assert!(clamped.is_empty());
+        assert!(
+            gso_flag.load(Ordering::Relaxed),
+            "errno {errno} must NOT disable GSO globally"
+        );
+        assert!(tx.max_gso_segments() > 1);
+        assert_eq!(sock.take_sent(), vec![(to, seg1), (to, seg2)]);
+    }
+
+    // 2. Linux 6.1 path: EINVAL on GSO -> plain split hits EMSGSIZE -> clamps ONLY that conn.
+    {
+        let gso_flag = Arc::new(AtomicBool::new(true));
+        let mut tx = TxQueue::with_gso_override(Some(Arc::clone(&gso_flag)));
+        let sock = MockBatchSocket::new(false);
+        {
+            let mut st = sock.state.lock().unwrap();
+            st.fail_gso_errno = Some(EINVAL);
+            st.next_send_err = Some(EMSGSIZE);
+        }
+        let (idx, buf) = tx.alloc_buf().unwrap();
+        buf[..2904].fill(0xcc);
+        tx.push_gso(
+            42,
+            idx,
+            GsoTransmit {
+                to,
+                len: 2904,
+                segment_size: 1452,
+                segments: 2,
+            },
+        );
+        let mut clamped = Vec::new();
+        let outcome = tx.flush(&mut cx, &sock, &mut |h| clamped.push(h));
+        assert!(outcome.sent_any);
+        assert!(tx.is_empty());
+        assert_eq!(
+            clamped,
+            vec![42],
+            "EMSGSIZE after EINVAL split must clamp owning conn"
+        );
+        assert!(
+            gso_flag.load(Ordering::Relaxed),
+            "per-flow EINVAL + EMSGSIZE must keep GSO enabled globally"
+        );
+    }
+
+    // 3. ENOPROTOOPT permanently latches GSO off globally.
+    {
+        let gso_flag = Arc::new(AtomicBool::new(true));
+        let mut tx = TxQueue::with_gso_override(Some(Arc::clone(&gso_flag)));
+        let sock = MockBatchSocket::new(false);
+        sock.state.lock().unwrap().fail_gso_errno = Some(ENOPROTOOPT);
+        let (idx, buf) = tx.alloc_buf().unwrap();
+        buf[..1200].fill(0xdd);
+        tx.push_gso(
+            1,
+            idx,
+            GsoTransmit {
+                to,
+                len: 1200,
+                segment_size: 1200,
+                segments: 1,
+            },
+        );
+        let _ = tx.flush(&mut cx, &sock, &mut |_| {});
+        assert!(!gso_flag.load(Ordering::Relaxed));
+        assert_eq!(tx.max_gso_segments(), 1);
+    }
+}
+
+#[test]
+fn active_conn_guard_try_acquire_enforces_exact_cap() {
+    use super::super::ActiveConnGuard;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let g1 = ActiveConnGuard::try_acquire(&counter, 2).expect("slot 1");
+    let g2 = ActiveConnGuard::try_acquire(&counter, 2).expect("slot 2");
+    assert!(
+        ActiveConnGuard::try_acquire(&counter, 2).is_none(),
+        "must fail atomically at exact cap"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    drop(g1);
+    let g3 = ActiveConnGuard::try_acquire(&counter, 2).expect("reclaimed slot");
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+    drop(g2);
+    drop(g3);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn unvalidated_migration_with_32_ack_ranges_and_190b_ping_does_not_spin_worker() {
+    run_rt(async {
+        let mut h = Harness::new("", MockBatchSocket::new(false));
+        h.establish_h3().await;
+
+        // Build 32 disjoint ACK ranges by skipping every second packet number.
+        for _ in 0..32 {
+            h.client.next_pn[2] += 1;
+            h.client.send_ping();
+            h.send_client_datagrams();
+        }
+        h.pump().await;
+        let _ = h.socket.take_sent();
+
+        // Migrate to a new source port with one ~190 B in-order PING and ignore
+        // the server's PATH_CHALLENGE.
+        let new_remote: SocketAddr = "127.0.0.1:59876".parse().unwrap();
+        let pn = h.client.next_pn[2];
+        h.client.next_pn[2] += 1;
+        let mut ping = Vec::new();
+        let phase = h.client.one_rtt.as_ref().unwrap().phase();
+        let pn_at = packet::write_short_header(&mut ping, &h.client.dcid, false, phase, pn, 2);
+        let header_end = ping.len();
+        caph_quic::frame::write_ping(&mut ping);
+        ping.resize(header_end + 160, 0);
+        h.client
+            .one_rtt
+            .as_mut()
+            .unwrap()
+            .seal(&mut ping, 0, pn_at, header_end, pn);
+        assert!((180..=210).contains(&ping.len()), "len={}", ping.len());
+        h.socket.push_rx(new_remote, ping);
+
+        let (wakes, waker) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(h.reactor.poll(&mut cx), Poll::Pending);
+
+        // Wait past the 25 ms delayed-ACK timer so the timer fires, then poll
+        // and verify zero busy-spin wakes over the next 30 ms!
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        wakes.0.store(0, Ordering::SeqCst);
+        assert_eq!(h.reactor.poll(&mut cx), Poll::Pending);
+        let immediate_wakes = wakes.0.load(Ordering::SeqCst);
+        assert_eq!(
+            immediate_wakes, 0,
+            "reactor must not self-wake in a 100% CPU spin loop after overdue ACK timer"
+        );
+        // Shortened ACK must have been sent cleanly within the 3x amplification budget.
+        let sent = h.socket.take_sent();
+        assert!(!sent.is_empty(), "shortened ACK/PATH_CHALLENGE transmitted");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            wakes.0.load(Ordering::SeqCst) <= 4,
+            "no spin wakes after ACK cleared: {}",
+            wakes.0.load(Ordering::SeqCst)
+        );
+    });
+}
+
+#[test]
 fn emsgsize_clamps_connection_pmtu_without_disabling_gso() {
     const EMSGSIZE: i32 = 90;
     run_rt(async {
@@ -289,7 +475,7 @@ fn cross_worker_cid_routing_forwards_1_hop_without_stateless_reset() {
         }
         assert!(!client.tls.is_handshaking(), "handshake completed on w0");
         assert_eq!(
-            CidMint::decode_worker(client.dcid.as_slice(), port_shared.port_secret),
+            CidMint::decode_worker(client.dcid.as_slice(), port_shared.cid_key),
             Some(0),
             "initial local CID must carry worker 0 tag"
         );
@@ -300,7 +486,7 @@ fn cross_worker_cid_routing_forwards_1_hop_without_stateless_reset() {
         );
         for cid in &client.issued_server_cids {
             assert_eq!(
-                CidMint::decode_worker(cid.as_slice(), port_shared.port_secret),
+                CidMint::decode_worker(cid.as_slice(), port_shared.cid_key),
                 Some(0),
                 "rotated NEW_CONNECTION_ID must also decode to worker 0"
             );
@@ -361,7 +547,7 @@ fn cross_worker_cid_routing_forwards_1_hop_without_stateless_reset() {
 
         // 3. Loop-freedom check: an unknown short header stamped for w0 arriving
         //    at w1 forwards ONCE to w0, and w0 emits a stateless reset (no ping-pong).
-        let ghost_cid = CidMint::new(0, port_shared.port_secret).generate();
+        let ghost_cid = CidMint::new(0, port_shared.cid_key).generate();
         let mut unknown_short = Vec::new();
         packet::write_short_header(&mut unknown_short, &ghost_cid, false, false, 1, 2);
         unknown_short.resize(40, 0xaa);
@@ -405,7 +591,7 @@ fn cross_worker_cid_routing_forwards_1_hop_without_stateless_reset() {
             retry::parse_retry_packet(&retry_replies[0].1, &odcid).expect("valid Retry packet");
         assert_eq!(parsed_retry.scid.len(), LOCAL_CID_LEN);
         assert_eq!(
-            CidMint::decode_worker(parsed_retry.scid.as_slice(), port_shared.port_secret),
+            CidMint::decode_worker(parsed_retry.scid.as_slice(), port_shared.cid_key),
             Some(0)
         );
 

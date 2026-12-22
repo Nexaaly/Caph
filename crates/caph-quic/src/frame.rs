@@ -367,23 +367,64 @@ pub fn write_ack(out: &mut Vec<u8>, received: &RangeSet, delay: u64) {
 }
 
 pub(crate) fn write_ack_to(out: &mut impl WriteBuf, received: &RangeSet, delay: u64) {
+    let _ = write_ack_capped_to(out, received, delay, usize::MAX);
+}
+
+/// Writes an ACK frame for the highest ACK ranges in `received` that fit
+/// within `max_bytes`, returning `Some(largest)` if at least the newest range
+/// fit or `None` without writing any bytes if even a single-range ACK exceeds
+/// `max_bytes`.
+pub(crate) fn write_ack_capped_to(
+    out: &mut impl WriteBuf,
+    received: &RangeSet,
+    delay: u64,
+    max_bytes: usize,
+) -> Option<u64> {
     let mut ranges = received.iter_rev();
-    let Some(first) = ranges.next() else {
-        return;
-    };
-    out.push(kind::ACK as u8);
+    let first = ranges.next()?;
     let largest = first.end - 1;
-    varint::write_to(out, largest);
-    varint::write_to(out, delay);
-    varint::write_to(out, received.len() as u64 - 1);
-    varint::write_to(out, largest - first.start);
+    let first_range = largest - first.start;
+    let fixed_without_count =
+        1 + varint::size(largest) + varint::size(delay) + varint::size(first_range);
+    if fixed_without_count + 1 > max_bytes {
+        return None;
+    }
+
+    // Count how many additional older ranges fit alongside the exact varint
+    // size of `ack_range_count`.
+    let mut extra_count = 0usize;
+    let mut extra_bytes = 0usize;
     let mut smallest = first.start;
     for range in ranges {
+        let range_largest = range.end - 1;
+        let gap = smallest - range_largest - 2;
+        let range_len = range_largest - range.start;
+        let next_count = extra_count + 1;
+        let next_extra_bytes = extra_bytes + varint::size(gap) + varint::size(range_len);
+        let total = fixed_without_count + varint::size(next_count as u64) + next_extra_bytes;
+        if total > max_bytes {
+            break;
+        }
+        extra_count = next_count;
+        extra_bytes = next_extra_bytes;
+        smallest = range.start;
+    }
+
+    let before = out.len();
+    out.push(kind::ACK as u8);
+    varint::write_to(out, largest);
+    varint::write_to(out, delay);
+    varint::write_to(out, extra_count as u64);
+    varint::write_to(out, first_range);
+    let mut smallest = first.start;
+    for range in received.iter_rev().skip(1).take(extra_count) {
         let range_largest = range.end - 1;
         varint::write_to(out, smallest - range_largest - 2);
         varint::write_to(out, range_largest - range.start);
         smallest = range.start;
     }
+    debug_assert!(out.len() - before <= max_bytes);
+    Some(largest)
 }
 
 /// Bytes a CRYPTO frame header takes for this offset and length.

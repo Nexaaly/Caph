@@ -236,6 +236,7 @@ impl Connection {
             if self.pmtu != PmtuState::Disabled {
                 self.pmtu = PmtuState::Waiting;
             }
+            self.pmtu_blackhole_ptos = 0;
         }
         self.amplification = Some((received, 0));
         self.prev_path_challenge = None;
@@ -266,6 +267,9 @@ impl Connection {
                     .map_err(|e| e.with_frame(kind::ACK))?;
                 for packet in &outcome.acked {
                     if space == Space::Data {
+                        if packet.size > MIN_DATAGRAM_SIZE as u64 {
+                            self.pmtu_blackhole_ptos = 0;
+                        }
                         self.on_pmtu_probe_acked(packet.pn, now);
                     }
                     for frame in &packet.frames {
@@ -274,10 +278,13 @@ impl Connection {
                 }
                 if space == Space::Data
                     && self.state == State::Established
-                    && self.pmtu == PmtuState::Waiting
                     && !outcome.acked.is_empty()
                 {
-                    self.start_pmtu_probing();
+                    let ready_to_probe = matches!(self.pmtu, PmtuState::Waiting)
+                        || matches!(self.pmtu, PmtuState::Cooldown { reprobe_at } if now >= reprobe_at);
+                    if ready_to_probe {
+                        self.start_pmtu_probing();
+                    }
                 }
                 self.stats.packets_lost += outcome.lost.len() as u64;
                 for packet in &outcome.lost {
@@ -451,6 +458,7 @@ impl Connection {
                 target,
                 sent: 0,
                 in_flight_pn: None,
+                probe_deadline: None,
             };
         } else {
             self.pmtu = PmtuState::Done;
@@ -468,6 +476,7 @@ impl Connection {
             self.max_datagram_size = target;
             self.recovery.set_max_datagram_size(target as u64);
             self.pmtu = PmtuState::Done;
+            self.pmtu_blackhole_ptos = 0;
             self.trace
                 .record_at(now, "pmtu raised to {a} pn={b}", target as u64, pn);
         }

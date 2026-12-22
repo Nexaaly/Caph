@@ -54,9 +54,9 @@ fn dual_stack(port: u16, reuse_port: bool) -> io::Result<TcpSocket> {
 }
 
 /// One `SO_REUSEPORT` listener per worker, each registered on its worker's
-/// runtime. A plain bind comes first: `SO_REUSEPORT` would otherwise let
-/// this process silently share the port with another one already listening
-/// there (say an old instance still running), instead of failing.
+/// runtime. A preliminary plain non-`SO_REUSEPORT` bind runs first as
+/// best-effort conflict detection against another process already listening on
+/// `port` (not an atomic kernel lock across concurrent same-UID binders).
 fn bind_workers(port: u16, workers: &Workers) -> io::Result<Vec<Arc<TcpListener>>> {
     drop(dual_stack(port, false)?);
     workers
@@ -72,9 +72,11 @@ fn bind_workers(port: u16, workers: &Workers) -> io::Result<Vec<Arc<TcpListener>
 const QUIC_SOCKET_BUFFER: i32 = caph_sys::DEFAULT_UDP_BUF_SIZE;
 
 /// One `SO_REUSEPORT` UDP socket per worker, each registered on its worker's
-/// runtime. Mirrors [`bind_workers`]: a plain non-`SO_REUSEPORT` probe bind
-/// runs first so another process holding the UDP port fails fast with
-/// `EADDRINUSE` instead of silently sharing traffic.
+/// runtime. Mirrors [`bind_workers`]: a preliminary plain non-`SO_REUSEPORT`
+/// probe bind runs first as best-effort conflict detection so another process
+/// already holding `port` fails fast with `EADDRINUSE` (the drop-then-rebind
+/// probe is best-effort, not an atomic kernel reservation across concurrent
+/// same-UID binders).
 fn bind_quic_workers(port: u16, workers: &Workers) -> io::Result<Vec<Arc<tokio::net::UdpSocket>>> {
     drop(caph_sys::bind_udp_dual_stack_reuseport(
         port,
@@ -228,10 +230,21 @@ pub struct Prepared {
     bound: HashMap<u16, Vec<Arc<TcpListener>>>,
 }
 
+/// QUIC reactors from a removed TLS port that are still draining existing
+/// connections. Does not retain strong `Arc<UdpSocket>` handles so the kernel
+/// frees the port the instant the last draining connection closes; if a reload
+/// re-adds the same TLS port before drain completes, we cancel these tasks via
+/// `handover` and await their socket drop before rebinding.
+struct DrainingQuic {
+    handover: watch::Sender<bool>,
+    tasks: Vec<Supervised>,
+}
+
 /// The running accept loops, per port.
 #[derive(Default)]
 pub struct Listeners {
     active: HashMap<u16, Active>,
+    draining_udp: HashMap<u16, DrainingQuic>,
     workers: Option<Arc<Workers>>,
     quic_gate: Option<watch::Receiver<bool>>,
 }
@@ -241,6 +254,7 @@ impl Listeners {
     pub fn with_workers(workers: Arc<Workers>) -> Listeners {
         Listeners {
             active: HashMap::new(),
+            draining_udp: HashMap::new(),
             workers: Some(workers),
             quic_gate: None,
         }
@@ -281,6 +295,8 @@ impl Listeners {
     /// normally), restarts ports whose mode changed on the same socket, and
     /// starts new ones.
     pub async fn apply(&mut self, shared: &Arc<Shared>, mut prepared: Prepared) {
+        self.draining_udp
+            .retain(|_, draining| !draining.tasks.iter().all(Supervised::is_finished));
         let removed: Vec<u16> = self
             .active
             .keys()
@@ -292,12 +308,43 @@ impl Listeners {
                 active.stop.send_replace(true);
                 if !active.quic.is_empty() {
                     shared.set_alt_svc(port, None);
+                    if let Some(prev) = self.draining_udp.insert(
+                        port,
+                        DrainingQuic {
+                            handover: active.quic_handover,
+                            tasks: active.quic,
+                        },
+                    ) {
+                        prev.handover.send_replace(true);
+                    }
+                }
+                // Drop `active.listeners` and wait for `accept_on` loops to
+                // exit (they do not drain connections; they stop immediately on
+                // `stop`) so a rapid remove-and-readd reload never races its
+                // own TCP probe bind for `EADDRINUSE`.
+                drop(active.listeners);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                for tcp in active.tcp {
+                    await_stop(tcp, deadline).await;
                 }
             }
         }
         for (port, tls) in prepared.wanted.clone() {
             let listeners = match self.active.remove(&port) {
-                Some(active) if active.tls == tls => {
+                Some(mut active) if active.tls == tls => {
+                    if tls && active.quic.is_empty() {
+                        // Do not treat matching TLS mode alone as proof HTTP/3
+                        // is provisioned: stop any draining group on this port
+                        // and retry UDP/QUIC startup cleanly.
+                        self.stop_draining_udp(port).await;
+                        let stopped = active.stop.subscribe();
+                        let handover = active.quic_handover.subscribe();
+                        let (quic, udp, udp_legacy) =
+                            self.provision_quic(shared, port, &stopped, &handover, None);
+                        active.quic = quic;
+                        active.udp = udp;
+                        active.udp_legacy = udp_legacy;
+                    }
                     self.active.insert(port, active);
                     continue;
                 }
@@ -325,7 +372,20 @@ impl Listeners {
                     .remove(&port)
                     .expect("prepared binds new ports"),
             };
+            if tls {
+                self.stop_draining_udp(port).await;
+            }
             self.start(shared, port, tls, listeners, None);
+        }
+    }
+
+    async fn stop_draining_udp(&mut self, port: u16) {
+        if let Some(draining) = self.draining_udp.remove(&port) {
+            draining.handover.send_replace(true);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for quic in draining.tasks {
+                await_stop(quic, deadline).await;
+            }
         }
     }
 
@@ -463,12 +523,18 @@ impl Listeners {
                     for (index, socket) in slots.into_iter().enumerate() {
                         let _runtime = workers.handles().nth(index).expect("worker index").enter();
                         let socket = socket.expect("validated UDP socket set");
+                        let is_v6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
+                        let _ = caph_sys::set_udp_pmtu_discover(socket.as_raw_fd(), is_v6);
                         socket.set_nonblocking(true)?;
                         converted.push(Arc::new(tokio::net::UdpSocket::from_std(socket)?));
                     }
                     Some(InheritedUdp::Workers(converted))
                 } else if let Some(socket) = udp_legacy.remove(&port) {
                     let _runtime = workers.handles().next().expect("worker 0").enter();
+                    // RFC 9000 section 14: ensure DF / PMTUDISC_DO is enabled on
+                    // legacy Handover V1 sockets adopted from older binaries.
+                    let is_v6 = socket.local_addr().is_ok_and(|a| a.is_ipv6());
+                    let _ = caph_sys::set_udp_pmtu_discover(socket.as_raw_fd(), is_v6);
                     socket.set_nonblocking(true)?;
                     Some(InheritedUdp::Legacy(Arc::new(
                         tokio::net::UdpSocket::from_std(socket)?,
@@ -528,10 +594,19 @@ impl Listeners {
     /// endpoint receivers return immediately instead of draining them.
     pub async fn stop_for_handover(&mut self) {
         let active = std::mem::take(&mut self.active);
+        let draining = std::mem::take(&mut self.draining_udp);
         let deadline = Instant::now() + Duration::from_secs(5);
         for port in active.values() {
             port.stop.send_replace(true);
             port.quic_handover.send_replace(true);
+        }
+        for d in draining.values() {
+            d.handover.send_replace(true);
+        }
+        for (_, d) in draining {
+            for quic in d.tasks {
+                await_stop(quic, deadline).await;
+            }
         }
         for (_, port) in active {
             for quic in port.quic {
@@ -563,6 +638,107 @@ impl Listeners {
         Ok(generation)
     }
 
+    fn provision_quic(
+        &self,
+        shared: &Arc<Shared>,
+        port: u16,
+        stopped: &watch::Receiver<bool>,
+        quic_handover_rx: &watch::Receiver<bool>,
+        inherited_udp: Option<InheritedUdp>,
+    ) -> (Vec<Supervised>, Vec<Arc<tokio::net::UdpSocket>>, bool) {
+        // RFC 9114 section 3.1: HTTP/3 on the same port over UDP, found by
+        // clients through Alt-Svc. Without it TCP keeps serving.
+        let bound_udp = match inherited_udp {
+            Some(InheritedUdp::Workers(sockets)) => Ok((sockets, false)),
+            Some(InheritedUdp::Legacy(socket)) => Ok((vec![socket], true)),
+            None => match &self.workers {
+                Some(workers) => bind_quic_workers(port, workers).map(|s| (s, false)),
+                None => bind_quic(port).map(|s| (vec![s], false)),
+            },
+        };
+        match bound_udp {
+            Ok((sockets, legacy)) => {
+                if legacy {
+                    caph_obs::info!(
+                        "listening on port {port} (QUIC, HTTP/3 legacy handover compatibility)"
+                    );
+                } else {
+                    caph_obs::info!("listening on port {port} (QUIC, HTTP/3)");
+                }
+                shared.set_alt_svc(port, Some(crate::h3::alt_svc(port)));
+                let (port_shared, forwarded_rxs) = crate::h3::PortGroup::create(sockets.len());
+                let quic = sockets
+                    .iter()
+                    .zip(forwarded_rxs)
+                    .enumerate()
+                    .map(|(i, (socket, forwarded_rx))| {
+                        let (shared, socket, stopped, handover) = (
+                            Arc::clone(shared),
+                            Arc::clone(socket),
+                            stopped.clone(),
+                            quic_handover_rx.clone(),
+                        );
+                        let port_shared = Arc::clone(&port_shared);
+                        let rx_slot = Arc::new(std::sync::Mutex::new(Some(forwarded_rx)));
+                        let gate = self.quic_gate.clone();
+                        let name = match &self.workers {
+                            Some(_) => format!("http3 :{port} w{i}"),
+                            None => format!("http3 :{port}"),
+                        };
+                        let _runtime = self
+                            .workers
+                            .as_ref()
+                            .and_then(|workers| workers.handles().nth(i))
+                            .map(|handle| handle.enter());
+                        supervise_stoppable(name, LOOP_BUDGET, move |beat| {
+                            let mut gate = gate.clone();
+                            let shared = Arc::clone(&shared);
+                            let socket = Arc::clone(&socket);
+                            let port_shared = Arc::clone(&port_shared);
+                            let rx_slot = Arc::clone(&rx_slot);
+                            let stopped = stopped.clone();
+                            let handover = handover.clone();
+                            async move {
+                                if let Some(ref mut gate) = gate {
+                                    loop {
+                                        beat.beat();
+                                        if *stopped.borrow() || *handover.borrow() {
+                                            return;
+                                        }
+                                        if *gate.borrow_and_update() {
+                                            break;
+                                        }
+                                        if gate.changed().await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                crate::h3::serve_worker(
+                                    shared,
+                                    socket,
+                                    port,
+                                    i,
+                                    port_shared,
+                                    rx_slot,
+                                    stopped,
+                                    Some(handover),
+                                    beat,
+                                    crate::h3::RetryPolicy::Auto,
+                                )
+                                .await
+                            }
+                        })
+                    })
+                    .collect();
+                (quic, sockets, legacy)
+            }
+            Err(e) => {
+                caph_obs::warn!("HTTP/3 disabled on port {port}: {e}");
+                (Vec::new(), Vec::new(), false)
+            }
+        }
+    }
+
     fn start(
         &mut self,
         shared: &Arc<Shared>,
@@ -577,102 +753,10 @@ impl Listeners {
         );
         let (stop, stopped) = watch::channel(false);
         let (quic_handover, quic_handover_rx) = watch::channel(false);
-        // RFC 9114 section 3.1: HTTP/3 on the same port over UDP, found by
-        // clients through Alt-Svc. Without it TCP keeps serving.
-        let mut udp = Vec::new();
-        let mut udp_legacy = false;
-        let quic = if tls {
-            let bound_udp = match inherited_udp {
-                Some(InheritedUdp::Workers(sockets)) => Ok((sockets, false)),
-                Some(InheritedUdp::Legacy(socket)) => Ok((vec![socket], true)),
-                None => match &self.workers {
-                    Some(workers) => bind_quic_workers(port, workers).map(|s| (s, false)),
-                    None => bind_quic(port).map(|s| (vec![s], false)),
-                },
-            };
-            match bound_udp {
-                Ok((sockets, legacy)) => {
-                    if legacy {
-                        caph_obs::info!(
-                            "listening on port {port} (QUIC, HTTP/3 legacy handover compatibility)"
-                        );
-                    } else {
-                        caph_obs::info!("listening on port {port} (QUIC, HTTP/3)");
-                    }
-                    shared.set_alt_svc(port, Some(crate::h3::alt_svc(port)));
-                    udp_legacy = legacy;
-                    let (port_shared, forwarded_rxs) = crate::h3::PortGroup::create(sockets.len());
-                    udp = sockets;
-                    udp.iter()
-                        .zip(forwarded_rxs)
-                        .enumerate()
-                        .map(|(i, (socket, forwarded_rx))| {
-                            let (shared, socket, stopped, handover) = (
-                                Arc::clone(shared),
-                                Arc::clone(socket),
-                                stopped.clone(),
-                                quic_handover_rx.clone(),
-                            );
-                            let port_shared = Arc::clone(&port_shared);
-                            let rx_slot = Arc::new(std::sync::Mutex::new(Some(forwarded_rx)));
-                            let gate = self.quic_gate.clone();
-                            let name = match &self.workers {
-                                Some(_) => format!("http3 :{port} w{i}"),
-                                None => format!("http3 :{port}"),
-                            };
-                            let _runtime = self
-                                .workers
-                                .as_ref()
-                                .and_then(|workers| workers.handles().nth(i))
-                                .map(|handle| handle.enter());
-                            supervise_stoppable(name, LOOP_BUDGET, move |beat| {
-                                let mut gate = gate.clone();
-                                let shared = Arc::clone(&shared);
-                                let socket = Arc::clone(&socket);
-                                let port_shared = Arc::clone(&port_shared);
-                                let rx_slot = Arc::clone(&rx_slot);
-                                let stopped = stopped.clone();
-                                let handover = handover.clone();
-                                async move {
-                                    if let Some(ref mut gate) = gate {
-                                        loop {
-                                            beat.beat();
-                                            if *stopped.borrow() || *handover.borrow() {
-                                                return;
-                                            }
-                                            if *gate.borrow_and_update() {
-                                                break;
-                                            }
-                                            if gate.changed().await.is_err() {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    crate::h3::serve_worker(
-                                        shared,
-                                        socket,
-                                        port,
-                                        i,
-                                        port_shared,
-                                        rx_slot,
-                                        stopped,
-                                        Some(handover),
-                                        beat,
-                                        crate::h3::RetryPolicy::Auto,
-                                    )
-                                    .await
-                                }
-                            })
-                        })
-                        .collect()
-                }
-                Err(e) => {
-                    caph_obs::warn!("HTTP/3 disabled on port {port}: {e}");
-                    Vec::new()
-                }
-            }
+        let (quic, udp, udp_legacy) = if tls {
+            self.provision_quic(shared, port, &stopped, &quic_handover_rx, inherited_udp)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new(), false)
         };
         let tcp = listeners
             .iter()
@@ -721,7 +805,11 @@ impl Listeners {
         for active in self.active.values() {
             active.stop.send_replace(true);
         }
+        for draining in self.draining_udp.values() {
+            draining.handover.send_replace(true);
+        }
         self.active.clear();
+        self.draining_udp.clear();
     }
 }
 

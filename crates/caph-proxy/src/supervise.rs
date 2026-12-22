@@ -81,6 +81,11 @@ pub struct Supervised {
 }
 
 impl Supervised {
+    /// Returns `true` once the supervisor task has already exited.
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
     /// Waits until the task exits cleanly before `deadline`; if it has not
     /// exited by then (e.g. sleeping in crash backoff or still running),
     /// signals cancellation so the supervisor aborts AND awaits its inner

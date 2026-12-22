@@ -168,6 +168,28 @@ fn set_mtu_discover_best_effort(
     }
 }
 
+/// Enables best-effort Path MTU Discovery (`IP_PMTUDISC_DO` and, for IPv6
+/// sockets, `IPV6_PMTUDISC_DO`) on an already-bound UDP descriptor so the
+/// kernel sets the Don't Fragment bit instead of silently fragmenting QUIC
+/// datagrams (RFC 8899 / RFC 9000 section 14). Ignores `ENOPROTOOPT` and
+/// `EINVAL` on restricted kernels.
+pub fn set_udp_pmtu_discover(fd: RawFd, is_v6: bool) -> io::Result<()> {
+    if is_v6 {
+        set_mtu_discover_best_effort(
+            fd,
+            ffi::IPPROTO_IPV6,
+            ffi::IPV6_MTU_DISCOVER,
+            ffi::IPV6_PMTUDISC_DO,
+        )?;
+    }
+    set_mtu_discover_best_effort(
+        fd,
+        ffi::IPPROTO_IP,
+        ffi::IP_MTU_DISCOVER,
+        ffi::IP_PMTUDISC_DO,
+    )
+}
+
 /// Binds a non-blocking UDP socket to `[::]:port` accepting IPv4 too, with full
 /// control over buffer sizes, `SO_REUSEPORT`, and Path MTU Discovery
 /// (`IP_MTU_DISCOVER` / `IPV6_MTU_DISCOVER`).
@@ -204,18 +226,7 @@ pub fn bind_udp_dual_stack_with(port: u16, options: UdpBindOptions) -> io::Resul
             // IPv6 and IPv4-mapped traffic so DPLPMTUD probes fail cleanly
             // instead of silently fragmenting. Ignore ENOPROTOOPT/EINVAL so
             // restricted kernels still bind.
-            set_mtu_discover_best_effort(
-                fd,
-                ffi::IPPROTO_IPV6,
-                ffi::IPV6_MTU_DISCOVER,
-                ffi::IPV6_PMTUDISC_DO,
-            )?;
-            set_mtu_discover_best_effort(
-                fd,
-                ffi::IPPROTO_IP,
-                ffi::IP_MTU_DISCOVER,
-                ffi::IP_PMTUDISC_DO,
-            )?;
+            set_udp_pmtu_discover(fd, true)?;
         }
         let addr = ffi::SockaddrIn6 {
             sin6_family: ffi::AF_INET6 as u16,
@@ -414,14 +425,25 @@ pub fn recvmmsg_batch(fd: RawFd, slots: &mut [UdpRxSlot]) -> io::Result<usize> {
         return Err(err);
     };
 
-    for ((slot, addr), mmsg) in slots[..n].iter_mut().zip(&addrs[..n]).zip(&mmsgs[..n]) {
-        let raw_len = mmsg.msg_len as usize;
+    let mut valid = 0usize;
+    for i in 0..n {
+        let Ok(from) = read_sockaddr(&addrs[i], mmsgs[i].msg_hdr.msg_namelen as usize) else {
+            // Skip an individual unreadable peer address instead of discarding
+            // the remaining valid datagrams in this batch.
+            continue;
+        };
+        let slot = &mut slots[i];
+        let raw_len = mmsgs[i].msg_len as usize;
         slot.len = raw_len.min(slot.buf.len());
-        slot.truncated = (mmsg.msg_hdr.msg_flags & ffi::MSG_TRUNC) != 0;
-        slot.from = read_sockaddr(addr, mmsg.msg_hdr.msg_namelen as usize)?;
+        slot.truncated = (mmsgs[i].msg_hdr.msg_flags & ffi::MSG_TRUNC) != 0;
+        slot.from = from;
+        if valid != i {
+            slots.swap(valid, i);
+        }
+        valid += 1;
     }
 
-    Ok(n)
+    Ok(valid)
 }
 
 /// Sends up to `slots.len().min(MAX_UDP_BATCH)` UDP datagrams (or `UDP_SEGMENT`
@@ -505,14 +527,25 @@ pub fn sendmmsg_batch(
 }
 
 /// Returns `true` when `err` indicates that Linux `UDP_SEGMENT` GSO is
-/// unsupported or blocked by the kernel, container, or NIC (`EIO`, `EINVAL`,
-/// `ENOPROTOOPT`, or `EPERM`), so callers should latch GSO off and resend each
-/// segment individually via plain `sendmmsg_batch`.
+/// permanently unsupported by the kernel or NIC (`EIO` or `ENOPROTOOPT`), so
+/// callers should latch GSO off globally and split the pending burst into plain
+/// datagrams.
+pub fn is_gso_permanent_err(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(ffi::EIO | ffi::ENOPROTOOPT))
+}
+
+/// Returns `true` when `err` indicates a per-flow or per-burst `UDP_SEGMENT`
+/// rejection (`EINVAL` — e.g. Linux 6.1 path MTU smaller than segment size —
+/// or `EPERM` from a flow firewall rule), so callers should split and resend
+/// only that burst without disabling GSO process-wide.
+pub fn is_gso_transient_err(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(ffi::EINVAL | ffi::EPERM))
+}
+
+/// Returns `true` for either a permanent ([`is_gso_permanent_err`]) or
+/// per-burst transient ([`is_gso_transient_err`]) `UDP_SEGMENT` GSO send error.
 pub fn is_gso_unsupported_err(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(ffi::EIO | ffi::EINVAL | ffi::ENOPROTOOPT | ffi::EPERM)
-    )
+    is_gso_permanent_err(err) || is_gso_transient_err(err)
 }
 
 /// Returns `true` when `err` is Linux `EMSGSIZE` (datagram exceeded path MTU),

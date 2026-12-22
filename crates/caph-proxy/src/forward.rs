@@ -719,12 +719,13 @@ pub(crate) async fn fail<D: Downstream>(
     upstream: Option<Arc<str>>,
 ) -> io::Result<Outcome> {
     // Any unread request body is abandoned, so the connection closes.
-    let bytes_out = local::send(
+    let bytes_out = local::send_with_timeout(
         d,
         &Local::error(status, Some(error)),
         request.site_rules,
         request.vars,
         false,
+        request.body_idle,
     )
     .await?;
     Ok(Outcome {
@@ -759,12 +760,13 @@ pub(crate) async fn client_failed<D: Downstream>(
     upstream: Option<Arc<str>>,
 ) -> io::Result<Outcome> {
     // Best effort: the client may already be gone.
-    let bytes_out = local::send(
+    let bytes_out = local::send_with_timeout(
         d,
         &Local::error(status, None),
         request.site_rules,
         request.vars,
         false,
+        request.body_idle,
     )
     .await
     .unwrap_or(0);

@@ -550,9 +550,11 @@ pub(crate) fn invoke_module(
                 &format!("{context}: {msg}"),
                 trace,
             );
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 drop(payload);
-            }));
+            })) {
+                std::mem::forget(nested);
+            }
             Err(())
         }
     }

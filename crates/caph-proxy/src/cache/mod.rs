@@ -986,12 +986,13 @@ async fn serve_inner<D: Downstream>(
 /// the origin.
 async fn only_if_cached<D: Downstream>(d: &mut D, request: &Request<'_>) -> io::Result<Outcome> {
     let keep_alive = request.keep_alive && d.discard_body().await;
-    let bytes_out = local::send(
+    let bytes_out = local::send_with_timeout(
         d,
         &Local::error(504, None),
         request.site_rules,
         request.vars,
         keep_alive,
+        request.body_idle,
     )
     .await?;
     Ok(Outcome {

@@ -16,6 +16,7 @@ fn all_preferred_names_are_exact_and_have_no_underscores() {
         &FILES,
         &COMPRESS,
         &CACHE,
+        &RATE_LIMIT,
     ] {
         for (preferred, original) in names.0 {
             assert!(!preferred.contains('_'), "{preferred}");
@@ -45,6 +46,7 @@ fn preferred_and_original_names_build_the_same_runtime_config() {
         body_idle 2s
         idle 1m
         grace 10s
+        min_body_rate 4KB/s
     }
 }
 http://example.test:8080 {
@@ -55,6 +57,10 @@ http://example.test:8080 {
     cache 8MiB {
         max_entry 1MiB
     }
+    rate_limit /api/* 60/m {
+        burst 20
+    }
+    rate_limit 300/m
     proxy /api/* localhost:9000 localhost:9001 {
         balance least_conn
         health /health
@@ -92,6 +98,7 @@ http://example.test:8080 {
         bodyIdle 2s
         idle 1m
         shutdownGrace 10s
+        minBodyRate 4KB/s
     }
 }
 http://example.test:8080 {
@@ -102,6 +109,10 @@ http://example.test:8080 {
     cache 8MiB {
         maxEntrySize 1MiB
     }
+    rateLimit /api/* 60/m {
+        burst 20
+    }
+    rateLimit 300/m
     reverseProxy /api/* localhost:9000, localhost:9001 {
         loadBalance leastBusy
         healthCheck /health
@@ -150,6 +161,19 @@ fn typos_are_rejected_with_preferred_suggestions() {
     assert_eq!(error.hint.as_deref(), Some("did you mean `reverseProxy`?"));
     assert_eq!(error.pos.line, 2);
     assert_eq!(error.pos.col, 5);
+    for typo in ["ratelimit 10/s", "rateLimt 10/s", "rate_limt 10/s"] {
+        let error = crate::load_str(
+            "Caphfile",
+            &format!("http://example.test {{\n    {typo}\n}}\n"),
+            &|_| None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("did you mean `rateLimit`?"),
+            "{typo}"
+        );
+    }
 }
 
 #[test]

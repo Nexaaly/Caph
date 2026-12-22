@@ -26,6 +26,7 @@ USAGE:
   caph reverseProxy --listen PORT|ADDR --to APP [--to APP...]
                                          send requests to an app without a Caphfile, e.g.
                                          caph reverseProxy --listen 8080 --to localhost:3000
+                                         or --to unix:/run/app.sock
   caph import-caddy CADDYFILE        print the equivalent Caphfile (notes go to stderr)
   caph completion bash              print the built-in Bash completion script
   caph completion install           install it for your user and enable it in ~/.bashrc
@@ -286,6 +287,36 @@ mod tests {
         assert!(parse_str("reverseProxy --listen 65536 --to localhost:3000").is_err());
         assert!(parse_str("reverseProxy --listen 8080 --listen 9000 --to localhost:3000").is_err());
         assert!(parse_str("reverseProxy --listen 8080 --from :9000 --to localhost:3000").is_err());
+        assert_eq!(
+            parse_str("reverseProxy --listen 8080 --to unix:/run/app.sock").unwrap(),
+            Command::Proxy {
+                from: ":8080".into(),
+                to: vec!["unix:/run/app.sock".into()],
+            }
+        );
+        assert_eq!(
+            parse(
+                [
+                    "reverseProxy",
+                    "--listen",
+                    "8080",
+                    "--to",
+                    "unix:/run/my app.sock",
+                    "--to",
+                    "h2c+unix:/run/grpc.sock",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            )
+            .unwrap(),
+            Command::Proxy {
+                from: ":8080".into(),
+                to: vec![
+                    "unix:/run/my app.sock".into(),
+                    "h2c+unix:/run/grpc.sock".into(),
+                ],
+            }
+        );
     }
 
     #[test]

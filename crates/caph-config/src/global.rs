@@ -90,12 +90,16 @@ pub(crate) fn compile_global(directives: &[Directive]) -> Result<Global, ConfigE
             }
             "timeouts" => {
                 for t in block(d)? {
-                    let value = values::duration(one_arg(t)?)?;
                     match names::SERVER_TIMEOUTS.resolve(&t.name.text) {
-                        "read_header" => global.timeouts.read_header = value,
-                        "idle" => global.timeouts.idle = value,
-                        "body_idle" => global.timeouts.body_idle = value,
-                        "grace" => global.timeouts.grace = value,
+                        "read_header" => {
+                            global.timeouts.read_header = values::duration(one_arg(t)?)?
+                        }
+                        "idle" => global.timeouts.idle = values::duration(one_arg(t)?)?,
+                        "body_idle" => global.timeouts.body_idle = values::duration(one_arg(t)?)?,
+                        "grace" => global.timeouts.grace = values::duration(one_arg(t)?)?,
+                        "min_body_rate" => {
+                            global.timeouts.min_body_rate = values::rate(one_arg(t)?)?;
+                        }
                         _ => return Err(names::SERVER_TIMEOUTS.unknown(&t.name, "timeout")),
                     }
                 }
@@ -306,5 +310,41 @@ mod tests {
             e.hint.as_deref(),
             Some("a positive number of connections, or off")
         );
+    }
+
+    #[test]
+    fn min_body_rate_defaults_and_validates() {
+        let default = config("http://a.com {\n}\n").unwrap();
+        assert_eq!(default.global.timeouts.min_body_rate, Some(1024));
+
+        for (line, expected) in [
+            ("minBodyRate 64B/s", Some(64)),
+            ("minBodyRate 1KiB/s", Some(1024)),
+            ("min_body_rate 4KB/s", Some(4000)),
+            ("minBodyRate 100MiB/s", Some(100 * 1024 * 1024)),
+            ("minBodyRate off", None),
+            ("min_body_rate off", None),
+        ] {
+            let c = config(&format!("{{\n  timeouts {{\n    {line}\n  }}\n}}\n")).unwrap();
+            assert_eq!(c.global.timeouts.min_body_rate, expected, "{line}");
+        }
+
+        for bad in [
+            "minBodyRate 0B/s",
+            "minBodyRate 63B/s",
+            "minBodyRate 101MiB/s",
+            "minBodyRate 1KiB",
+            "minBodyRate -1KiB/s",
+            "minBodyRate fast",
+            "minBodyRate",
+        ] {
+            assert!(
+                config(&format!("{{\n  timeouts {{\n    {bad}\n  }}\n}}\n")).is_err(),
+                "{bad}"
+            );
+        }
+
+        let typo = config("{\n  timeouts {\n    minBodyRat 1KiB/s\n  }\n}\n").unwrap_err();
+        assert_eq!(typo.hint.as_deref(), Some("did you mean `minBodyRate`?"));
     }
 }

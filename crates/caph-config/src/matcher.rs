@@ -13,12 +13,12 @@ use std::fmt::Write as _;
 
 use crate::{ConfigError, Pos};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PathMatcher {
     patterns: Vec<Pattern>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Pattern {
     Exact(Vec<u8>),
     Prefix(Vec<u8>),
@@ -32,6 +32,31 @@ impl PathMatcher {
 
     pub fn is_any(&self) -> bool {
         self.patterns.is_empty()
+    }
+
+    /// Human-readable summary of the matched paths (for `caph status`).
+    pub fn summary(&self) -> String {
+        if self.patterns.is_empty() {
+            return "*".to_owned();
+        }
+        let mut out = String::new();
+        for (i, pattern) in self.patterns.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            match pattern {
+                Pattern::Exact(exact) => out.push_str(&String::from_utf8_lossy(exact)),
+                Pattern::Prefix(prefix) => {
+                    out.push_str(&String::from_utf8_lossy(prefix));
+                    out.push('*');
+                }
+                Pattern::Suffix(suffix) => {
+                    out.push('*');
+                    out.push_str(&String::from_utf8_lossy(suffix));
+                }
+            }
+        }
+        out
     }
 
     pub fn parse(patterns: &[(&str, &Pos)]) -> Result<PathMatcher, ConfigError> {
@@ -314,6 +339,16 @@ mod tests {
         for bad in ["/a/*/b", "api", "*", "/a**"] {
             assert!(PathMatcher::parse(&[(bad, &p)]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn summary_formats_any_and_multiple_patterns() {
+        assert_eq!(PathMatcher::any().summary(), "*");
+        assert_eq!(matcher(&["/api/*"]).summary(), "/api/*");
+        assert_eq!(
+            matcher(&["/API/*", "/Login", "*.PHP"]).summary(),
+            "/api/* /login *.php"
+        );
     }
 
     #[test]

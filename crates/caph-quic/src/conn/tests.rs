@@ -820,3 +820,120 @@ fn invalid_retry_token_closes_statelessly_with_invalid_token_error() {
     client.receive(close_pkt);
     assert_eq!(client.closed, Some(code::INVALID_TOKEN));
 }
+
+/// Builds an encrypted Initial packet carrying only a PING frame (padded to
+/// 1200 bytes as RFC 9000 section 14.1 requires for client Initials).
+fn client_initial_ping(client: &mut Client) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let pn = client.next_pn[0];
+    client.next_pn[0] += 1;
+    let (length_at, pn_at) =
+        packet::write_long_header(&mut buf, Kind::Initial, &client.dcid, &client.scid, pn, 2);
+    let header_end = buf.len();
+    frame::write_ping(&mut buf);
+    buf.resize(MIN_DATAGRAM_SIZE - TAG_LEN, 0);
+    let length = buf.len() - pn_at + TAG_LEN;
+    packet::patch_length(&mut buf, length_at, length);
+    let keys = client.keys[0].as_ref().unwrap();
+    crypto::seal(
+        &mut buf,
+        0,
+        pn_at,
+        header_end,
+        pn,
+        &*keys.local.packet,
+        &*keys.local.header,
+    );
+    buf
+}
+
+#[test]
+fn decrypted_pings_cannot_extend_incomplete_handshake_past_deadline() {
+    let mut pair = Pair::new();
+    let started = pair.now;
+    let handshake_timeout = pair.server.config.handshake_timeout;
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+
+    // Send decrypted Initial PING packets every 2s and let the server reply
+    // with ACKs/probes: neither incoming packets nor outgoing ack-eliciting
+    // sends may push the hard handshake deadline past `started + handshake_timeout`.
+    let mut out = Vec::new();
+    for step in 1..5u64 {
+        pair.now = started + Duration::from_secs(step * 2);
+        let mut ping = client_initial_ping(&mut pair.client);
+        pair.server.handle_datagram(remote, &mut ping, pair.now);
+        while pair.server.poll_transmit(pair.now, &mut out).is_some() {}
+        assert_eq!(pair.server.state(), State::Handshake);
+        let next = pair.server.poll_timeout().expect("handshake timer armed");
+        assert!(
+            next <= started + handshake_timeout,
+            "poll_timeout {next:?} exceeded hard handshake deadline"
+        );
+    }
+
+    // At the exact hard handshake deadline, handle_timeout closes silently
+    // as Ending::Idle without completing the handshake.
+    let deadline = started + handshake_timeout;
+    pair.server.handle_timeout(deadline);
+    assert!(pair.server.is_closed());
+    assert!(!pair.server.handshake_completed());
+    assert_eq!(pair.server.ending(), &super::Ending::Idle);
+    assert!(
+        pair.server.trace().render().contains("handshake timeout"),
+        "{}",
+        pair.server.trace().render()
+    );
+}
+
+#[test]
+fn datagram_or_transmit_past_handshake_deadline_closes_immediately() {
+    // 1. A finishing Handshake datagram arriving at or after the hard deadline
+    //    cannot sneak handshake completion past `started + handshake_timeout`.
+    let mut pair = Pair::new();
+    let started = pair.now;
+    let deadline = started + pair.server.config.handshake_timeout;
+    pair.server_to_client();
+    let mut finishing = pair
+        .client
+        .datagram()
+        .expect("client has Handshake Finished flight");
+    pair.server
+        .handle_datagram(CLIENT.parse().unwrap(), &mut finishing, deadline);
+    assert!(pair.server.is_closed());
+    assert!(!pair.server.handshake_completed());
+    assert_eq!(pair.server.ending(), &super::Ending::Idle);
+
+    // 2. poll_transmit also stops once the hard handshake deadline passes.
+    let mut pair2 = Pair::new();
+    let deadline2 = pair2.now + pair2.server.config.handshake_timeout;
+    let mut out = Vec::new();
+    assert_eq!(pair2.server.poll_transmit(deadline2, &mut out), None);
+    assert!(pair2.server.is_closed());
+    assert_eq!(pair2.server.ending(), &super::Ending::Idle);
+
+    // 3. Contrast: an established connection survives well past handshake_timeout
+    //    when kept active by 1-RTT PINGs.
+    let mut ok = Pair::new();
+    let t0 = ok.now;
+    ok.run();
+    assert_eq!(ok.server.state(), State::Established);
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    for step in 1..=4u64 {
+        ok.now = t0 + Duration::from_secs(step * 5);
+        let mut buf = Vec::new();
+        let pn = ok.client.next_pn[2];
+        ok.client.next_pn[2] += 1;
+        let pn_at = packet::write_short_header(&mut buf, &ok.client.dcid, false, false, pn, 2);
+        let header_end = buf.len();
+        frame::write_ping(&mut buf);
+        buf.resize(header_end + 32, 0);
+        ok.client
+            .one_rtt
+            .as_mut()
+            .unwrap()
+            .seal(&mut buf, 0, pn_at, header_end, pn);
+        ok.server.handle_datagram(remote, &mut buf, ok.now);
+        ok.server.handle_timeout(ok.now);
+        assert_eq!(ok.server.state(), State::Established);
+    }
+}

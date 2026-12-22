@@ -100,8 +100,56 @@ const HOP_BY_HOP: &[&[u8]] = &[
 ];
 
 /// Names a `Connection` header may never remove (RFC 9110 section 7.6.1 lets
-/// senders list only hop-by-hop fields; honouring these would drop framing).
-const PROTECTED: &[&[u8]] = &[b"host", b"content-length", b"transfer-encoding"];
+/// senders list only hop-by-hop fields; honouring these would drop framing,
+/// authentication, caching, CORS, security policy, or trusted forwarding
+/// semantics).
+///
+/// Note: WebSocket handshake tokens (`sec-websocket-key`, `sec-websocket-version`,
+/// `sec-websocket-accept`) are deliberately NOT listed here so `forward.rs` and
+/// `websocket.rs` continue to fail closed (`400`/`502`) when a peer lists them
+/// in `Connection`.
+const PROTECTED: &[&[u8]] = &[
+    b"host",
+    b"content-length",
+    b"transfer-encoding",
+    b"origin",
+    b"authorization",
+    b"proxy-authorization",
+    b"cookie",
+    b"set-cookie",
+    b"cache-control",
+    b"vary",
+    b"etag",
+    b"last-modified",
+    b"expires",
+    b"age",
+    b"if-none-match",
+    b"if-modified-since",
+    b"if-match",
+    b"if-unmodified-since",
+    b"range",
+    b"if-range",
+    b"content-type",
+    b"content-encoding",
+    b"content-security-policy",
+    b"strict-transport-security",
+    b"x-frame-options",
+    b"x-content-type-options",
+    b"access-control-allow-origin",
+    b"access-control-allow-credentials",
+    b"x-real-ip",
+    b"forwarded",
+    b"x-forwarded-for",
+    b"x-forwarded-host",
+    b"x-forwarded-proto",
+];
+
+/// Returns `true` for end-to-end framing, authentication, caching, security,
+/// CORS, representation, and forwarding identity fields that a `Connection`
+/// header must never strip (RFC 9110 section 7.6.1).
+pub fn is_protected_header(name: &[u8]) -> bool {
+    PROTECTED.iter().any(|p| name.eq_ignore_ascii_case(p))
+}
 
 /// Fields common to requests and responses.
 #[derive(Clone, Debug, Default)]
@@ -312,6 +360,28 @@ impl RequestHead {
             // RFC 9112 section 3.2: a server MUST respond 400 to HTTP/1.1 without Host.
             return Err(HeadError::bad("missing Host header"));
         }
+        // RFC 9112 section 3.2.2: when a request-target uses absolute-form
+        // (`http://` or `https://`), validate its authority and fail closed if
+        // the `Host` header disagrees with it.
+        let target_bytes = self.target.get(&f.buf);
+        if let Some((scheme, after_scheme)) = split_http_scheme(target_bytes) {
+            let auth_end = after_scheme
+                .iter()
+                .position(|&b| b == b'/' || b == b'?')
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..auth_end];
+            if !valid_host(authority) {
+                return Err(HeadError::bad("invalid absolute-URI authority"));
+            }
+            if let Some(host_span) = self.host {
+                let host_bytes = host_span.get(&f.buf);
+                if !same_authority(host_bytes, authority, Some(scheme)) {
+                    return Err(HeadError::bad(
+                        "Host header differs from absolute-URI authority",
+                    ));
+                }
+            }
+        }
         self.framing = Some(if f.transfer_encoding {
             if f.content_length.is_some() {
                 // RFC 9112 section 6.3 (3): both present is a smuggling attempt.
@@ -517,9 +587,34 @@ impl ResponseHead {
         self.version.unwrap_or(Version::Http11)
     }
 
+    /// Parsed `Content-Length` value (collapsed when identical comma-separated
+    /// or repeated values appeared, RFC 9110 section 8.6).
+    pub fn content_length(&self) -> Option<u64> {
+        self.fields.content_length
+    }
+
     /// Body framing, which depends on the request (RFC 9112 section 6.3).
     pub fn framing(&self, request_method: &[u8]) -> Result<Framing, HeadError> {
         let f = &self.fields;
+        if f.transfer_encoding {
+            // RFC 9112 section 6.1: 1xx and 204 responses MUST NOT carry
+            // Transfer-Encoding, and HTTP/1.0 has no Transfer-Encoding.
+            // Section 6.3: Transfer-Encoding alongside Content-Length is
+            // ambiguous, and we only decode plain `chunked` (stripping any
+            // other coding while forwarding raw bytes would desync framing).
+            if (100..200).contains(&self.status)
+                || self.status == 204
+                || self.version() == Version::Http10
+                || f.content_length.is_some()
+                || f.other_coding
+                || !f.chunked_final
+            {
+                return Err(HeadError::new(
+                    502,
+                    "invalid or unsupported Transfer-Encoding from upstream",
+                ));
+            }
+        }
         if request_method == b"HEAD"
             || (100..200).contains(&self.status)
             || self.status == 204
@@ -528,20 +623,7 @@ impl ResponseHead {
             return Ok(Framing::None);
         }
         if f.transfer_encoding {
-            if f.other_coding && f.chunked_final {
-                // We would strip the coding while re-chunking; refuse instead.
-                return Err(HeadError::new(
-                    502,
-                    "unsupported transfer coding from upstream",
-                ));
-            }
-            // A response with a non-chunked final coding runs until close; a
-            // Content-Length alongside Transfer-Encoding is ignored.
-            return Ok(if f.chunked_final {
-                Framing::Chunked
-            } else {
-                Framing::UntilClose
-            });
+            return Ok(Framing::Chunked);
         }
         Ok(match f.content_length {
             Some(length) => Framing::Length(length),
@@ -556,8 +638,11 @@ impl ResponseHead {
             Version::Http11 => !f.close,
             Version::Http10 => f.keep_alive && !f.close,
         };
-        // Transfer-Encoding with Content-Length is a sign of a confused peer.
-        reusable && !(f.transfer_encoding && f.content_length.is_some())
+        // Transfer-Encoding with Content-Length or on HTTP/1.0 is a sign of a
+        // confused peer and must never be pooled.
+        reusable
+            && !(f.transfer_encoding
+                && (f.content_length.is_some() || self.version() == Version::Http10))
     }
 
     /// `timeout=N` from a `Keep-Alive` header: how long the upstream keeps an
@@ -650,23 +735,23 @@ fn parse_fields(
             // RFC 9112 section 5.1: whitespace between name and colon MUST be rejected.
             return Err(HeadError::bad("invalid header name"));
         }
-        let mut value_start = colon + 1;
-        let mut value_end = line.len();
-        while value_start < value_end && matches!(line[value_start], b' ' | b'\t') {
-            value_start += 1;
+        let mut value = line.get(colon + 1..).unwrap_or(&[]);
+        let mut leading = 0usize;
+        while let Some((&(b' ' | b'\t'), rest)) = value.split_first() {
+            value = rest;
+            leading += 1;
         }
-        while value_end > value_start && matches!(line[value_end - 1], b' ' | b'\t') {
-            value_end -= 1;
+        while let Some((&(b' ' | b'\t'), rest)) = value.split_last() {
+            value = rest;
         }
-        if !line[value_start..value_end]
-            .iter()
-            .all(|&b| is_field_vchar(b))
-        {
+        if !value.iter().all(|&b| is_field_vchar(b)) {
             return Err(HeadError::bad("invalid byte in header value"));
         }
         if fields.headers.len() == limits.max_headers {
             return Err(HeadError::new(431, "too many headers"));
         }
+        let value_start = colon + 1 + leading;
+        let value_end = value_start + value.len();
         let name_span = Span::new(pos, pos + colon);
         let value_span = Span::new(pos + value_start, pos + value_end);
         fields.headers.push(Header {
@@ -731,7 +816,7 @@ fn record_framing(fields: &mut Fields, name: Span, value: Span) -> Result<(), He
                 fields.keep_alive = true;
             } else if token.eq_ignore_ascii_case(b"upgrade") {
                 fields.upgrade_token = true;
-            } else if !PROTECTED.iter().any(|p| token.eq_ignore_ascii_case(p)) {
+            } else if !is_protected_header(token) {
                 let offset = token.as_ptr() as usize - fields.buf.as_ptr() as usize;
                 fields
                     .connection_tokens
@@ -787,11 +872,40 @@ pub fn is_field_vchar(b: u8) -> bool {
     b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80
 }
 
+/// Splits an absolute-form HTTP/HTTPS target into `(scheme, rest_after_scheme_sep)`.
+fn split_http_scheme(target: &[u8]) -> Option<(&[u8], &[u8])> {
+    if !matches!(target.first(), Some(b'h' | b'H')) {
+        return None;
+    }
+    if target.len() >= 7 && target[..7].eq_ignore_ascii_case(b"http://") {
+        return Some((&target[..4], &target[7..]));
+    }
+    if target.len() >= 8 && target[..8].eq_ignore_ascii_case(b"https://") {
+        return Some((&target[..5], &target[8..]));
+    }
+    None
+}
+
+/// Whether two validated `host[:port]` authorities match under RFC 3986
+/// section 6.2.3 scheme-based normalization (case-insensitive, with the
+/// scheme's default port implied). Allocates nothing.
+pub fn same_authority(a: &[u8], b: &[u8], scheme: Option<&[u8]>) -> bool {
+    let default = match scheme {
+        Some(s) if s.eq_ignore_ascii_case(b"http") => Some(&b":80"[..]),
+        Some(s) if s.eq_ignore_ascii_case(b"https") => Some(&b":443"[..]),
+        _ => None,
+    };
+    let a = default.and_then(|port| a.strip_suffix(port)).unwrap_or(a);
+    let b = default.and_then(|port| b.strip_suffix(port)).unwrap_or(b);
+    a.eq_ignore_ascii_case(b)
+}
+
 /// `uri-host [ ":" port ]` with a conservative character set: registered
 /// names, IPv4, and bracketed IPv6 (RFC 9110 section 7.2, RFC 3986 section 3.2).
-/// Rejects dot-only names (`.` / `..`) and port `0`; anything ambiguous could
-/// confuse routing.
-pub(crate) fn valid_host(host: &[u8]) -> bool {
+/// Rejects empty labels (leading `.`, consecutive `..`, multiple trailing `.`),
+/// invalid IPv6 literals, port `0`, and leading-zero ports (`:00443`); anything
+/// ambiguous could confuse routing or cache keys.
+pub fn valid_host(host: &[u8]) -> bool {
     if host.is_empty() || host.len() > 255 {
         return false;
     }
@@ -799,10 +913,11 @@ pub(crate) fn valid_host(host: &[u8]) -> bool {
         let Some(close) = host.iter().position(|&b| b == b']') else {
             return false;
         };
-        if close <= 1
-            || !host[1..close]
-                .iter()
-                .all(|&b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        let inside = &host[1..close];
+        if std::str::from_utf8(inside)
+            .ok()
+            .and_then(|s| s.parse::<std::net::Ipv6Addr>().ok())
+            .is_none()
         {
             return false;
         }
@@ -813,20 +928,35 @@ pub(crate) fn valid_host(host: &[u8]) -> bool {
             None => (host, &host[host.len()..]),
         }
     };
-    if name.is_empty()
-        || (name[0] != b'['
-            && (!name
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
-                || name.iter().all(|&b| b == b'.')))
-    {
+    if name.is_empty() {
         return false;
+    }
+    if name[0] != b'[' {
+        // Allow at most one trailing DNS root dot (e.g. `example.com.`), then
+        // require every DNS label to be non-empty and <= 63 bytes (RFC 1035
+        // section 2.3.4). Rejects `.`, `..`, `.example.com`, `example..com`,
+        // and `example.com..`.
+        let trimmed = name.strip_suffix(b".").unwrap_or(name);
+        if trimmed.is_empty()
+            || !trimmed.split(|&b| b == b'.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return false;
+        }
     }
     match port {
         [] => true,
         [b':', digits @ ..] => {
             !digits.is_empty()
                 && digits.len() <= 5
+                // Reject `:0` and leading-zero ports such as `:080` or `:00443`
+                // so authority normalization and port comparison stay canonical.
+                && digits[0] != b'0'
                 && digits.iter().all(u8::is_ascii_digit)
                 && (1..=u32::from(u16::MAX)).contains(
                     &digits
@@ -1177,13 +1307,134 @@ mod tests {
         let head = response("HTTP/1.1 200 OK\r\n\r\n");
         assert_eq!(head.framing(b"GET").unwrap(), Framing::UntilClose);
         let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n");
-        assert_eq!(head.framing(b"GET").unwrap(), Framing::UntilClose);
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
+        let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
         let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n");
         assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
         let head =
             response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 9\r\n\r\n");
-        assert_eq!(head.framing(b"GET").unwrap(), Framing::Chunked);
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
+        assert_eq!(head.framing(b"HEAD").unwrap_err().status, 502);
         assert!(!head.keep_alive(), "a confused upstream is never pooled");
+        let head = response("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
+        assert!(!head.keep_alive());
+        let head = response("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
+        let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap_err().status, 502);
+        let head = response("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(head.framing(b"GET").unwrap(), Framing::Chunked);
+        assert_eq!(head.framing(b"HEAD").unwrap(), Framing::None);
+        let head = response("HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n");
+        assert_eq!(head.content_length(), Some(5));
+        assert_eq!(head.framing(b"HEAD").unwrap(), Framing::None);
+    }
+
+    #[test]
+    fn host_hardening_rejects_multidot_leading_zero_ports_bad_ipv6_and_abs_uri_mismatch() {
+        // Multi-dot, leading-dot, trailing double-dot, and overlong label.
+        rejects("GET / HTTP/1.1\r\nHost: .example.com\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example..com\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com..\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com...\r\n\r\n", 400);
+        let long_label = format!("GET / HTTP/1.1\r\nHost: {}.com\r\n\r\n", "a".repeat(64));
+        rejects(&long_label, 400);
+        // Leading-zero and malformed ports.
+        rejects("GET / HTTP/1.1\r\nHost: example.com:080\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com:00443\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: [::1]:00443\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com:\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n", 400);
+        // Malformed IPv6 literals.
+        rejects("GET / HTTP/1.1\r\nHost: [::1::2]\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: [gggg::1]\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: [::1]junk\r\n\r\n", 400);
+        rejects("GET / HTTP/1.1\r\nHost: []\r\n\r\n", 400);
+        assert!(request("GET / HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n").is_ok());
+
+        // RFC 9112 section 3.2.2: absolute-URI authority vs Host header match.
+        assert!(
+            request("GET http://example.com/a HTTP/1.1\r\nHost: EXAMPLE.COM:80\r\n\r\n").is_ok()
+        );
+        assert!(
+            request("GET https://example.com:443/ HTTP/1.1\r\nHost: example.com\r\n\r\n").is_ok()
+        );
+        assert!(request("GET http://[::1]:80/ HTTP/1.1\r\nHost: [::1]\r\n\r\n").is_ok());
+        assert!(request("GET http://example.com/ HTTP/1.0\r\n\r\n").is_ok());
+        rejects(
+            "GET http://a.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n",
+            400,
+        );
+        rejects(
+            "GET http://a.example:8080/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            400,
+        );
+        rejects(
+            "GET http://a.example/ HTTP/1.1\r\nHost: a.example:443\r\n\r\n",
+            400,
+        );
+        rejects(
+            "GET http://a.example./ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            400,
+        );
+        rejects(
+            "GET http://user@a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            400,
+        );
+        rejects(
+            "GET http://a..example/ HTTP/1.1\r\nHost: a..example\r\n\r\n",
+            400,
+        );
+    }
+
+    #[test]
+    fn connection_header_cannot_strip_protected_end_to_end_headers() {
+        let protected = [
+            "Origin",
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "Cache-Control",
+            "Vary",
+            "Content-Security-Policy",
+            "Strict-Transport-Security",
+            "X-Real-IP",
+            "Forwarded",
+            "X-Forwarded-For",
+            "X-Forwarded-Host",
+            "X-Forwarded-Proto",
+            "Host",
+            "X-Frame-Options",
+            "Access-Control-Allow-Origin",
+            "ETag",
+        ];
+        let conn_line = format!(
+            "Connection: close, {}, X-Disposable\r\n",
+            protected.join(", ")
+        );
+        let req = request(&format!(
+            "GET / HTTP/1.1\r\nHost: a.test\r\n{conn_line}\r\n"
+        ))
+        .unwrap();
+        for name in protected {
+            assert!(
+                !req.is_hop_by_hop(name.as_bytes()),
+                "request Connection: must not strip {name}"
+            );
+        }
+        assert!(req.is_hop_by_hop(b"x-disposable"));
+
+        let resp = response(&format!("HTTP/1.1 200 OK\r\n{conn_line}\r\n"));
+        for name in protected {
+            assert!(
+                !resp.is_hop_by_hop(name.as_bytes()),
+                "response Connection: must not strip {name}"
+            );
+        }
+        assert!(resp.is_hop_by_hop(b"x-disposable"));
     }
 
     #[test]

@@ -26,6 +26,7 @@ use tokio::sync::watch;
 use crate::{
     admission::Admission,
     checks::{Check, Checks},
+    ratelimit::{RateLimiter, RateLimiters},
     upconn::TlsTarget,
     upstream::{Registry, Upstream},
 };
@@ -42,6 +43,8 @@ pub struct Runtime {
     proxies: Vec<Vec<Option<ProxyRuntime>>>,
     /// `caches[site]` is `Some` for sites with `cache`.
     caches: Vec<Option<Arc<Cache>>>,
+    /// `rate_limits[site][rule]` mirrors `config.sites[site].rate_limits[rule]`.
+    rate_limits: Vec<Box<[Arc<RateLimiter>]>>,
     shutdown: watch::Receiver<bool>,
     reloads: watch::Receiver<u64>,
 }
@@ -77,6 +80,10 @@ impl Runtime {
 
     pub fn cache(&self, site: usize) -> Option<&Cache> {
         self.caches.get(site)?.as_deref()
+    }
+
+    pub fn rate_limits(&self, site: usize) -> &[Arc<RateLimiter>] {
+        self.rate_limits.get(site).map_or(&[], Box::as_ref)
     }
 
     pub(crate) fn shared_cache(&self, site: usize) -> Option<Arc<Cache>> {
@@ -148,6 +155,9 @@ pub struct Shared {
     pub checks: Arc<Checks>,
     /// Response caches by site.
     pub caches: Arc<Caches>,
+    /// Per-visitor HTTP request rate limiters, preserved across reloads while
+    /// a rule's site, path matcher, and rate spec stay unchanged.
+    pub rate_limits: Arc<RateLimiters>,
     /// Certificates by SNI name; reloads swap its contents.
     pub certs: Arc<CertStore>,
     /// One TLS config for the process lifetime, so session tickets survive reloads.
@@ -201,12 +211,13 @@ impl Shared {
         configure_acme(&acme, &config);
         let checks = Arc::new(Checks::default());
         let caches = Arc::new(Caches::default());
+        let rate_limits = Arc::new(RateLimiters::default());
         let (shutdown, _) = watch::channel(false);
         let (reloads, _) = watch::channel(1);
         let runtime = build(
             config,
             1,
-            (&upstreams, &checks, &caches),
+            (&upstreams, &checks, &caches, &rate_limits),
             certificate_warnings,
             &upstream_tls,
             shutdown.subscribe(),
@@ -218,6 +229,7 @@ impl Shared {
             upstreams,
             checks,
             caches,
+            rate_limits,
             certs,
             tls,
             quic_tls,
@@ -256,7 +268,12 @@ impl Shared {
         let runtime = build(
             config,
             generation,
-            (&self.upstreams, &self.checks, &self.caches),
+            (
+                &self.upstreams,
+                &self.checks,
+                &self.caches,
+                &self.rate_limits,
+            ),
             certificate_warnings,
             &upstream_tls,
             self.shutdown.subscribe(),
@@ -436,7 +453,7 @@ fn configure_acme(acme: &Manager, config: &Config) {
 fn build(
     config: Config,
     generation: u64,
-    (registry, checks, caches): (&Registry, &Checks, &Caches),
+    (registry, checks, caches, rate_limits): (&Registry, &Checks, &Caches, &RateLimiters),
     certificate_warnings: Vec<String>,
     upstream_tls: &HashMap<UpstreamAddr, Arc<TlsTarget>>,
     shutdown: watch::Receiver<bool>,
@@ -517,6 +534,22 @@ fn build(
             })
             .collect();
         caches.retain(&cached);
+        let mut limited = HashSet::new();
+        let site_rate_limits = config
+            .sites
+            .iter()
+            .map(|site| {
+                site.rate_limits
+                    .iter()
+                    .map(|rule| {
+                        limited.insert((site.name.clone(), rule.paths.clone(), rule.spec.clone()));
+                        rate_limits.get(&site.name, &rule.paths, &rule.spec)
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            })
+            .collect();
+        rate_limits.retain(&limited);
         Runtime {
             config,
             generation,
@@ -524,6 +557,7 @@ fn build(
             loaded_at: SystemTime::now(),
             proxies,
             caches: site_caches,
+            rate_limits: site_rate_limits,
             shutdown,
             reloads,
         }

@@ -137,6 +137,7 @@ impl Connection {
                 end_stream: header.has(frame::END_STREAM),
                 self_dependent,
                 frames: 0,
+                started: now,
                 block: fragment.to_vec(),
             });
         }

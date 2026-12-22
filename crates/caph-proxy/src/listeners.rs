@@ -46,6 +46,9 @@ fn dual_stack(port: u16, reuse_port: bool) -> io::Result<TcpSocket> {
         socket.set_reuseport(true)?;
     }
     socket.set_nodelay(true)?;
+    // RFC 5482: inherit TCP_USER_TIMEOUT onto accepted sockets before userspace
+    // wakes so zero-window Sockstress peers cannot leave ~15 minute kernel orphans.
+    caph_sys::set_tcp_user_timeout(socket.as_raw_fd(), caph_sys::DEFAULT_TCP_USER_TIMEOUT)?;
     socket.bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
     Ok(socket)
 }

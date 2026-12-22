@@ -195,6 +195,29 @@ pub fn report(shared: &Shared) -> Value {
             ),
         ),
         (
+            "rate_limits".into(),
+            Value::Array(
+                shared
+                    .rate_limits
+                    .all()
+                    .into_iter()
+                    .map(|(site, paths, spec, limiter)| {
+                        let stats = limiter.stats();
+                        Value::Object(vec![
+                            ("site".into(), Value::string(site)),
+                            ("paths".into(), Value::string(paths.summary())),
+                            ("count".into(), Value::number(spec.count)),
+                            ("period_ms".into(), Value::number(spec.period_ms())),
+                            ("burst".into(), Value::number(spec.burst)),
+                            ("allowed".into(), Value::number(stats.allowed)),
+                            ("limited".into(), Value::number(stats.limited)),
+                            ("active_clients".into(), Value::number(stats.active_clients)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
             "certificates_at_risk".into(),
             Value::Array(
                 crate::watchdog::at_risk(&shared.certs, std::time::SystemTime::now())
@@ -503,5 +526,80 @@ mod tests {
             Some("unknown directive `respnd`")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_reports_rate_limits_and_updates_across_reload() {
+        use caph_proxy::admission::Client;
+
+        let config = caph_config::load_str(
+            "Caphfile",
+            "http://api.test {\n\
+               rateLimit /login 2/m {\n\
+                 burst 2\n\
+               }\n\
+               rateLimit 60/m\n\
+               respond \"ok\"\n\
+             }\n",
+            &|_| None,
+        )
+        .unwrap();
+        let shared = Shared::new(config).unwrap();
+        let runtime = shared.current();
+        let visitor = Client::of("198.51.100.7".parse().unwrap());
+        let login = &runtime.rate_limits(0)[0];
+        assert_eq!(login.check(visitor), caph_proxy::ratelimit::Decision::Allow);
+        assert_eq!(login.check(visitor), caph_proxy::ratelimit::Decision::Allow);
+        assert!(matches!(
+            login.check(visitor),
+            caph_proxy::ratelimit::Decision::Deny { .. }
+        ));
+
+        let status = report(&shared);
+        let rules = field(&status, "rate_limits").as_array().unwrap();
+        assert_eq!(rules.len(), 2);
+        // Sorted by (site, paths): "*" then "/login".
+        assert_eq!(field(&rules[0], "site").as_str(), Some("http://api.test"));
+        assert_eq!(field(&rules[0], "paths").as_str(), Some("*"));
+        assert_eq!(field(&rules[0], "count"), &Value::number(60u64));
+        assert_eq!(field(&rules[0], "period_ms"), &Value::number(60_000u64));
+        assert_eq!(field(&rules[0], "burst"), &Value::number(60u64));
+        assert_eq!(field(&rules[0], "allowed"), &Value::number(0u64));
+        assert_eq!(field(&rules[0], "limited"), &Value::number(0u64));
+        assert_eq!(field(&rules[0], "active_clients"), &Value::number(0u64));
+
+        assert_eq!(field(&rules[1], "site").as_str(), Some("http://api.test"));
+        assert_eq!(field(&rules[1], "paths").as_str(), Some("/login"));
+        assert_eq!(field(&rules[1], "count"), &Value::number(2u64));
+        assert_eq!(field(&rules[1], "period_ms"), &Value::number(60_000u64));
+        assert_eq!(field(&rules[1], "burst"), &Value::number(2u64));
+        assert_eq!(field(&rules[1], "allowed"), &Value::number(2u64));
+        assert_eq!(field(&rules[1], "limited"), &Value::number(1u64));
+        assert_eq!(field(&rules[1], "active_clients"), &Value::number(1u64));
+
+        // Reload keeping /login identical (only line numbers + second rule changed).
+        let reloaded = caph_config::load_str(
+            "Caphfile",
+            "\n\nhttp://api.test {\n\
+               rateLimit /login 2/m {\n\
+                 burst 2\n\
+               }\n\
+               respond \"ok\"\n\
+             }\n",
+            &|_| None,
+        )
+        .unwrap();
+        shared.reload(reloaded).unwrap();
+
+        let status_after = report(&shared);
+        let rules_after = field(&status_after, "rate_limits").as_array().unwrap();
+        assert_eq!(rules_after.len(), 1, "removed site-wide rule pruned");
+        assert_eq!(field(&rules_after[0], "paths").as_str(), Some("/login"));
+        assert_eq!(field(&rules_after[0], "allowed"), &Value::number(2u64));
+        assert_eq!(field(&rules_after[0], "limited"), &Value::number(1u64));
+        assert_eq!(
+            field(&rules_after[0], "active_clients"),
+            &Value::number(1u64)
+        );
     }
 }

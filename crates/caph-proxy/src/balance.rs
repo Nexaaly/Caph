@@ -261,17 +261,7 @@ mod tests {
     fn runtime(count: usize, balance: &Balance) -> ProxyRuntime {
         let registry = Registry::default();
         let upstreams: Vec<_> = (0..count)
-            .map(|i| {
-                registry.get(
-                    &UpstreamAddr {
-                        host: "127.0.0.1".into(),
-                        port: 9000 + i as u16,
-                        tls: None,
-                        transport: Default::default(),
-                    },
-                    None,
-                )
-            })
+            .map(|i| registry.get(&UpstreamAddr::tcp("127.0.0.1", 9000 + i as u16), None))
             .collect();
         let checks = crate::checks::Checks::default();
         let settings = caph_config::HealthCheck::new("/healthz".into());

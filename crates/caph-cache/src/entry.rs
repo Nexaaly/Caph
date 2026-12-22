@@ -565,7 +565,12 @@ fn initial_age(head: &ResponseHead<'_>) -> Option<u64> {
         return None;
     }
     let age = if let Some((_, value)) = ages.first() {
-        std::str::from_utf8(trim(value)).ok()?.parse::<u64>().ok()?
+        let digits = trim(value);
+        // RFC 9111 section 5.1 / section 1.2.2: `Age = 1*DIGIT` (no leading `+`).
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?
     } else {
         0
     };
@@ -713,7 +718,13 @@ fn storable<'a>(fields: Fields<'a>) -> Vec<(&'a [u8], &'a [u8])> {
         .filter(|(n, _)| n.eq_ignore_ascii_case(b"connection"))
     {
         for name in v.split(|&b| b == b',') {
-            connection.push(trim(name).to_ascii_lowercase());
+            let name = trim(name);
+            // RFC 9110 section 7.6.1: senders MUST NOT list end-to-end fields
+            // in `Connection`; refuse to drop protected security, caching,
+            // auth, CORS, representation, or forwarding identity fields.
+            if !name.is_empty() && !caph_http::h1::head::is_protected_header(name) {
+                connection.push(name);
+            }
         }
     }
     fields
@@ -789,5 +800,54 @@ mod tests {
                 (b"Cache-Control", b"max-age=60"),
             ]
         );
+    }
+
+    #[test]
+    fn storable_refuses_to_strip_protected_headers_via_connection() {
+        let fields: &[(&[u8], &[u8])] = &[
+            (
+                b"Connection",
+                b"Cache-Control, Vary, Content-Security-Policy, Strict-Transport-Security, ETag, Origin, X-Drop-Me",
+            ),
+            (b"Cache-Control", b"public, max-age=60"),
+            (b"Vary", b"Accept-Encoding"),
+            (b"Content-Security-Policy", b"default-src 'self'"),
+            (b"Strict-Transport-Security", b"max-age=31536000"),
+            (b"ETag", b"\"v1\""),
+            (b"Origin", b"https://app.test"),
+            (b"Proxy-Authorization", b"Basic secret"),
+            (b"X-Drop-Me", b"hop"),
+        ];
+        let kept = storable(fields);
+        assert_eq!(
+            kept,
+            vec![
+                (&b"Cache-Control"[..], &b"public, max-age=60"[..]),
+                (b"Vary", b"Accept-Encoding"),
+                (b"Content-Security-Policy", b"default-src 'self'"),
+                (b"Strict-Transport-Security", b"max-age=31536000"),
+                (b"ETag", b"\"v1\""),
+                (b"Origin", b"https://app.test"),
+            ]
+        );
+    }
+
+    #[test]
+    fn initial_age_requires_strict_ascii_digits() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let check = |raw: &[u8]| {
+            initial_age(&ResponseHead {
+                status: 200,
+                headers: &[(b"Age", raw)],
+                request_time: now,
+                response_time: now,
+            })
+        };
+        assert_eq!(check(b"0"), Some(0));
+        assert_eq!(check(b" 42 "), Some(42));
+        assert_eq!(check(b"+5"), None);
+        assert_eq!(check(b"-5"), None);
+        assert_eq!(check(b""), None);
+        assert_eq!(check(b"5s"), None);
     }
 }

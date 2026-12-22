@@ -17,6 +17,7 @@ pub(crate) const SITE_DIRECTIVES: names::Keywords = names::SITE;
 
 pub fn compile_site(site: &SiteBlock) -> Result<Site, ConfigError> {
     let mut routes = Vec::new();
+    let mut rate_limits = Vec::new();
     let mut response_headers = Vec::new();
     let mut tls = None;
     let mut encode = None;
@@ -29,6 +30,7 @@ pub fn compile_site(site: &SiteBlock) -> Result<Site, ConfigError> {
             "rewrite" => routes.push(rewrite(d)?),
             "redirect" => routes.push(redirect(d)?),
             "header" => response_headers.extend(header(d)?),
+            "rate_limit" => rate_limits.push(crate::ratelimit::rate_limit(d)?),
             "tls" => {
                 if tls.is_some() {
                     return Err(ConfigError::at(
@@ -77,6 +79,7 @@ pub fn compile_site(site: &SiteBlock) -> Result<Site, ConfigError> {
     Ok(Site {
         name: site.addresses[0].text.clone(),
         routes,
+        rate_limits,
         response_headers,
         tls,
         tls_names: Vec::new(),
@@ -343,9 +346,10 @@ pub(crate) enum HeaderDirection {
 }
 
 /// Fields the protocol layer writes (message framing, RFC 9112 section 6)
-/// or that only describe one connection (RFC 9110 section 7.6.1). A header
-/// rule setting one would add a second copy next to ours: two framings are
-/// a request-smuggling shape and a compliant peer answers 400.
+/// or that only describe one connection (RFC 9110 section 7.6.1, RFC 9113
+/// section 3.2). A header rule setting one would add a second copy next to
+/// ours: two framings are a request-smuggling shape and a compliant peer
+/// answers 400.
 pub(crate) fn is_protocol_field(name: &str) -> bool {
     [
         "content-length",
@@ -356,9 +360,65 @@ pub(crate) fn is_protocol_field(name: &str) -> bool {
         "upgrade",
         "te",
         "trailer",
+        "http2-settings",
     ]
     .iter()
     .any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Validates a static `Host` header value (`uri-host [ ":" port ]`, RFC 9110
+/// section 7.2 / RFC 3986 section 3.2), matching `caph_http::h1::head::valid_host`.
+pub(crate) fn is_valid_host_header(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 255 {
+        return false;
+    }
+    let (name, port) = if bytes[0] == b'[' {
+        let Some(close) = bytes.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        if host[1..close].parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        (&bytes[..=close], &bytes[close + 1..])
+    } else {
+        match bytes.iter().position(|&b| b == b':') {
+            Some(colon) => (&bytes[..colon], &bytes[colon..]),
+            None => (bytes, &bytes[bytes.len()..]),
+        }
+    };
+    if name.is_empty() {
+        return false;
+    }
+    if name[0] != b'[' {
+        let trimmed = name.strip_suffix(b".").unwrap_or(name);
+        if trimmed.is_empty()
+            || !trimmed.split(|&b| b == b'.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .iter()
+                        .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return false;
+        }
+    }
+    match port {
+        [] => true,
+        [b':', digits @ ..] => {
+            !digits.is_empty()
+                && digits.len() <= 5
+                && digits[0] != b'0'
+                && digits.iter().all(u8::is_ascii_digit)
+                && (1..=u32::from(u16::MAX)).contains(
+                    &digits
+                        .iter()
+                        .fold(0u32, |acc, &b| acc * 10 + u32::from(b - b'0')),
+                )
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn header_op(
@@ -415,15 +475,15 @@ pub(crate) fn header_op(
             HeaderAction::Set | HeaderAction::Default => {}
         }
     }
-    let value = match (action, value) {
-        (HeaderAction::Remove, []) => Template::literal(""),
+    let (value, value_pos) = match (action, value) {
+        (HeaderAction::Remove, []) => (Template::literal(""), &name.pos),
         (HeaderAction::Remove, [extra, ..]) => {
             return Err(ConfigError::at(
                 &extra.pos,
                 "removing a header takes no value",
             ));
         }
-        (_, [value]) => Template::parse(&value.text, &value.pos)?,
+        (_, [value]) => (Template::parse(&value.text, &value.pos)?, &value.pos),
         (_, []) => {
             return Err(ConfigError::at(
                 &name.pos,
@@ -437,6 +497,19 @@ pub(crate) fn header_op(
             ));
         }
     };
+    if direction == HeaderDirection::Request
+        && field.eq_ignore_ascii_case("host")
+        && let Some(literal) = value.as_literal()
+        && !is_valid_host_header(literal)
+    {
+        return Err(ConfigError::at(
+            value_pos,
+            format!("invalid `Host` header value `{literal}` (RFC 9110 section 7.2)"),
+        )
+        .with_hint(
+            "use a host name or IP with an optional port, like `internal.test` or `127.0.0.1:8080`",
+        ));
+    }
     Ok(HeaderOp {
         action,
         name: field.to_owned(),
@@ -525,6 +598,8 @@ mod tests {
             "header_up +Transfer-Encoding chunked",
             "header_down Connection close",
             "header_up TE trailers",
+            "header_up HTTP2-Settings AAMAAABkAAQCAAAAAAIAAAAA",
+            "header_down http2-settings AAAA",
         ] {
             let e = site(&format!("  proxy 10.0.0.2:8080 {{\n    {rule}\n  }}")).unwrap_err();
             assert!(
@@ -535,8 +610,34 @@ mod tests {
         }
         let e = site("  header -Keep-Alive").unwrap_err();
         assert!(e.hint.unwrap().contains("framing or connection"));
+        assert!(site("  header HTTP2-Settings AAAA").is_err());
         assert!(site("  proxy 10.0.0.2:8080 {\n    header_up Host internal.test\n  }").is_ok());
         assert!(site("  proxy 10.0.0.2:8080 {\n    header_up ?Host internal.test\n  }").is_ok());
+        assert!(site("  proxy 10.0.0.2:8080 {\n    header_up Host [::1]:8080\n  }").is_ok());
+        assert!(site("  proxy 10.0.0.2:8080 {\n    header_up Host {host}\n  }").is_ok());
+        for bad_static_host in [
+            "header_up Host \"bad host\"",
+            "header_up Host user@internal.test",
+            "header_up Host internal..test",
+            "header_up Host internal.test..",
+            "header_up Host internal.test:00443",
+            "header_up Host internal.test:0",
+            "header_up Host internal.test:65536",
+            "header_up Host internal.test/path",
+            "header_up Host [::1::2]",
+            "header_up Host \"\"",
+            "header_up ?Host \"bad host\"",
+        ] {
+            let e = site(&format!(
+                "  proxy 10.0.0.2:8080 {{\n    {bad_static_host}\n  }}"
+            ))
+            .unwrap_err();
+            assert!(
+                e.message.contains("invalid `Host` header value"),
+                "{bad_static_host}: {}",
+                e.message
+            );
+        }
         for (bad_host, needle) in [
             ("header_up +Host internal.test", "cannot add a second"),
             ("header_up +host a.test", "cannot add a second"),

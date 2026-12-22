@@ -836,3 +836,99 @@ fn initial_window_update_ignores_closed_streams_awaiting_app_done() {
     client.frame(frame::SETTINGS, 0, 0, &payload);
     assert!(goaway_code(&client.output()).is_none());
 }
+
+#[test]
+fn preface_and_continuation_header_deadlines_fail_closed() {
+    let t0 = Instant::now();
+    let timeout = Duration::from_secs(10);
+
+    // Preface + SETTINGS tracking.
+    let mut conn = Connection::new(Config::default());
+    assert!(conn.is_awaiting_preface());
+    assert!(!conn.has_incomplete_headers());
+    assert_eq!(conn.next_header_deadline(timeout), None);
+    conn.recv(&PREFACE[..10], t0);
+    assert!(conn.is_awaiting_preface());
+    conn.recv(PREFACE, t0);
+    assert!(
+        conn.is_awaiting_preface(),
+        "still awaiting initial SETTINGS"
+    );
+    let mut settings = Vec::new();
+    frame::settings(&mut settings, &[]);
+    conn.recv(&settings, t0);
+    assert!(!conn.is_awaiting_preface());
+
+    // Open stream 1 normally, then start stream 3 HEADERS without END_HEADERS
+    // at t0 and drip a CONTINUATION at t0 + 5s: deadline stays anchored at t0.
+    let mut client = Client::new();
+    client.now = t0;
+    client.output();
+    client.get(1);
+    client.events();
+    let block = client.block(&get_fields("/slow"));
+    let split = block.len() / 2;
+    client.frame(frame::HEADERS, 0, 3, &block[..split]);
+    assert!(client.conn.has_incomplete_headers());
+    assert_eq!(client.conn.header_started(), Some(t0));
+    assert_eq!(
+        client.conn.next_header_deadline(timeout),
+        Some(t0 + timeout)
+    );
+
+    client.now = t0 + Duration::from_secs(5);
+    client.frame(frame::CONTINUATION, 0, 3, &block[split..split + 1]);
+    assert_eq!(
+        client.conn.next_header_deadline(timeout),
+        Some(t0 + timeout),
+        "dripping CONTINUATION must not extend readHeader deadline"
+    );
+    assert!(
+        !client
+            .conn
+            .expire_continuation(t0 + Duration::from_secs(9), timeout)
+    );
+    assert!(client.conn.has_incomplete_headers());
+
+    // At deadline: connection closes with GOAWAY(ENHANCE_YOUR_CALM) even while
+    // stream 1 is active.
+    assert!(client.conn.expire_continuation(t0 + timeout, timeout));
+    assert!(!client.conn.has_incomplete_headers());
+    assert_eq!(client.conn.header_started(), None);
+    assert_eq!(client.conn.next_header_deadline(timeout), None);
+    assert_eq!(
+        goaway_code(&client.output()),
+        Some(ErrorCode::EnhanceYourCalm)
+    );
+    assert!(client.conn.is_finished());
+    assert_eq!(
+        client.conn.failure().map(|(c, _)| c),
+        Some(ErrorCode::EnhanceYourCalm)
+    );
+
+    // Completing a CONTINUATION before timeout clears header_started cleanly.
+    let mut ok_client = Client::new();
+    ok_client.now = t0;
+    let block = ok_client.block(&get_fields("/ok"));
+    ok_client.frame(frame::HEADERS, 0, 1, &block[..1]);
+    assert!(ok_client.conn.has_incomplete_headers());
+    ok_client.now = t0 + Duration::from_secs(2);
+    ok_client.frame(frame::CONTINUATION, frame::END_HEADERS, 1, &block[1..]);
+    assert!(!ok_client.conn.has_incomplete_headers());
+    assert_eq!(ok_client.conn.header_started(), None);
+    assert!(
+        !ok_client
+            .conn
+            .expire_continuation(t0 + Duration::from_secs(30), timeout)
+    );
+
+    // Driver-initiated fail_connection sends GOAWAY and finishes the connection.
+    let mut aborted = Client::new();
+    aborted.output();
+    aborted.conn.fail_connection(ErrorCode::EnhanceYourCalm);
+    assert_eq!(
+        goaway_code(&aborted.output()),
+        Some(ErrorCode::EnhanceYourCalm)
+    );
+    assert!(aborted.conn.is_finished());
+}

@@ -383,7 +383,7 @@ pub async fn serve_endpoint_with_retry(
                 // Count the connection before spawning so graceful shutdown
                 // cannot observe a zero-connection window prior to driver start.
                 let conn_guard = crate::server::ConnGuard::new(Arc::clone(&server));
-                tokio::spawn(driver::run(
+                driver::spawn(
                     Arc::clone(&server),
                     Arc::clone(&socket),
                     handle,
@@ -395,7 +395,7 @@ pub async fn serve_endpoint_with_retry(
                     admitted,
                     conn_guard,
                     handshake_guard,
-                ));
+                );
             }
             Route::Respond(bytes) => {
                 // Stateless replies (Version Negotiation, stateless Retry,

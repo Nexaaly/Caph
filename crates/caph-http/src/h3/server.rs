@@ -23,7 +23,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -117,6 +117,9 @@ enum Phase {
 struct RequestStream {
     frames: FrameReader,
     phase: Phase,
+    /// When the first byte arrived while awaiting initial `HEADERS`, never
+    /// reset by subsequent partial bytes; cleared once `Phase::Headers` ends.
+    header_started: Option<Instant>,
     trailers: Vec<u8>,
     /// A Request event went out, so a failure must reach its handler.
     announced: bool,
@@ -140,10 +143,16 @@ enum Uni {
 /// HTTP/2 reset budget).
 pub const CANCEL_BURST: f64 = 200.0;
 pub const CANCEL_RATE: f64 = 50.0;
+/// Non-productive frames (empty DATA, unknown/reserved types) a client may
+/// burst, then sustain per second (matching HTTP/2's junk budget; RFC 9114
+/// section 10.8).
+pub const JUNK_BURST: f64 = 1000.0;
+pub const JUNK_RATE: f64 = 200.0;
 
 pub struct Connection {
     config: Config,
     cancels: Bucket,
+    junk: Bucket,
     requests: HashMap<u64, RequestStream>,
     uni: HashMap<u64, Uni>,
     have_control: bool,
@@ -169,6 +178,7 @@ impl Connection {
         Connection {
             config,
             cancels: Bucket::new(CANCEL_BURST, CANCEL_RATE),
+            junk: Bucket::new(JUNK_BURST, JUNK_RATE),
             requests: HashMap::new(),
             uni: HashMap::new(),
             have_control: false,
@@ -292,6 +302,7 @@ impl Connection {
             return Ok(());
         }
         request.phase = Phase::Done;
+        request.header_started = None;
         self.cancel(stream, code, now)
     }
 
@@ -316,12 +327,73 @@ impl Connection {
 
     /// Bytes arrived on a client stream; `fin` if it ended there.
     pub fn recv(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+        self.recv_at(stream, data, fin, Instant::now())
+    }
+
+    /// Like [`Connection::recv`], using caller-supplied monotonic `now` for
+    /// incomplete-header deadlines and junk-frame rate limiting.
+    pub fn recv_at(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+    ) -> Result<(), H3Error> {
         match stream & 0x3 {
-            0x0 => self.recv_request(stream, data, fin),
-            0x2 => self.recv_uni(stream, data, fin),
+            0x0 => self.recv_request(stream, data, fin, now),
+            0x2 => self.recv_uni(stream, data, fin, now),
             // Server-initiated IDs never carry client data (QUIC enforces).
             _ => Ok(()),
         }
+    }
+
+    /// Earliest deadline by which an incomplete request `HEADERS` frame must
+    /// finish (RFC 9114 section 4.1), or `None` when no stream is awaiting
+    /// initial headers.
+    pub fn next_header_deadline(&self, timeout: Duration) -> Option<Instant> {
+        self.requests
+            .values()
+            .filter(|r| r.phase == Phase::Headers)
+            .filter_map(|r| r.header_started?.checked_add(timeout))
+            .min()
+    }
+
+    /// Aborts every request stream still awaiting initial `HEADERS` at or past
+    /// `timeout` with `H3_REQUEST_INCOMPLETE` (RFC 9114 section 8.1), charging
+    /// each timeout against the cancellation budget. Returns the sorted expired
+    /// stream IDs, or `H3_EXCESSIVE_LOAD` once the cancel budget runs dry.
+    pub fn expire_headers(&mut self, now: Instant, timeout: Duration) -> Result<Vec<u64>, H3Error> {
+        let mut expired: Vec<u64> = self
+            .requests
+            .iter()
+            .filter(|(_, r)| {
+                r.phase == Phase::Headers
+                    && r.header_started
+                        .is_some_and(|started| now.saturating_duration_since(started) >= timeout)
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if expired.is_empty() {
+            return Ok(expired);
+        }
+        expired.sort_unstable();
+        for &stream in &expired {
+            let request = self.requests.get_mut(&stream).expect("collected above");
+            request.phase = Phase::Done;
+            request.header_started = None;
+            request.cancelled = true;
+            self.actions.push_back(Action::Abort {
+                stream,
+                code: code::REQUEST_INCOMPLETE,
+            });
+            if !self.cancels.take(now) {
+                return Err(H3Error::new(
+                    code::EXCESSIVE_LOAD,
+                    "too many incomplete requests",
+                ));
+            }
+        }
+        Ok(expired)
     }
 
     /// The client reset its side of a stream (RESET_STREAM).
@@ -338,6 +410,7 @@ impl Connection {
             let already_aborted = request.phase == Phase::Done;
             let announced = request.announced;
             request.phase = Phase::Done;
+            request.header_started = None;
             if !announced && !already_aborted {
                 // RFC 9114 section 4.1.1: no handler owns this stream, so
                 // reset our sending half now to let QUIC reclaim MAX_STREAMS.
@@ -375,6 +448,7 @@ impl Connection {
                 RequestStream {
                     frames: FrameReader::default(),
                     phase,
+                    header_started: None,
                     trailers: Vec::new(),
                     announced: false,
                     cancelled: false,
@@ -383,10 +457,17 @@ impl Connection {
         }
     }
 
-    fn recv_request(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    fn recv_request(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+    ) -> Result<(), H3Error> {
         self.open_request(stream);
         let Connection {
             config,
+            junk,
             requests,
             events,
             actions,
@@ -398,12 +479,19 @@ impl Connection {
         if request.phase == Phase::Done {
             return Ok(());
         }
+        if request.phase == Phase::Headers {
+            // Start the read_header clock once on first arrival; never reset on drips.
+            request.header_started.get_or_insert(now);
+        }
         request.frames.push(data);
         let max_headers = 2 * config.max_field_section_size as u64;
         let too_long = H3Error::new(code::EXCESSIVE_LOAD, "HEADERS frame too large");
         while let Some(item) = request.frames.next(max_headers, too_long)? {
             let failure = match item {
-                Item::Unknown => None,
+                Item::Unknown => {
+                    spend_junk(junk, now)?;
+                    None
+                }
                 Item::Frame {
                     ty: kind::HEADERS,
                     payload,
@@ -433,6 +521,7 @@ impl Connection {
                                     code: code::NO_ERROR,
                                 });
                                 request.phase = Phase::Done;
+                                request.header_started = None;
                                 return Ok(());
                             }
                             Ok(()) => {}
@@ -447,6 +536,7 @@ impl Connection {
                                         received: 0,
                                     }
                                 };
+                                request.header_started = None;
                                 request.announced = true;
                                 events.push_back(Event::Request {
                                     stream,
@@ -515,7 +605,9 @@ impl Connection {
                         if content_length.is_some_and(|n| *received > n) {
                             Some(code::MESSAGE_ERROR)
                         } else {
-                            if !data.is_empty() {
+                            if data.is_empty() {
+                                spend_junk(junk, now)?;
+                            } else {
                                 events.push_back(Event::Data { stream, data });
                             }
                             None
@@ -564,13 +656,19 @@ impl Connection {
         Ok(())
     }
 
-    fn recv_uni(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    fn recv_uni(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+    ) -> Result<(), H3Error> {
         let entry = self
             .uni
             .entry(stream)
             .or_insert_with(|| Uni::Pending(Vec::new()));
         let Uni::Pending(buf) = entry else {
-            return self.feed_uni(stream, data, fin);
+            return self.feed_uni(stream, data, fin, now);
         };
         buf.extend_from_slice(data);
         let Some((ty, used)) = frame::read_varint(buf) else {
@@ -611,12 +709,19 @@ impl Connection {
             ));
         }
         self.uni.insert(stream, next);
-        self.feed_uni(stream, &rest, fin)
+        self.feed_uni(stream, &rest, fin, now)
     }
 
-    fn feed_uni(&mut self, stream: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
+    fn feed_uni(
+        &mut self,
+        stream: u64,
+        data: &[u8],
+        fin: bool,
+        now: Instant,
+    ) -> Result<(), H3Error> {
         let closed = H3Error::new(code::CLOSED_CRITICAL_STREAM, "critical stream closed");
-        match self.uni.get_mut(&stream) {
+        let Connection { uni, junk, .. } = self;
+        match uni.get_mut(&stream) {
             Some(Uni::Control { frames, settings }) => {
                 frames.push(data);
                 let too_long = H3Error::new(code::EXCESSIVE_LOAD, "control frame too large");
@@ -640,7 +745,7 @@ impl Connection {
                                 "control stream without SETTINGS first",
                             ));
                         }
-                        Item::Unknown => {}
+                        Item::Unknown => spend_junk(junk, now)?,
                         Item::Data(_) => {
                             return Err(H3Error::new(
                                 code::FRAME_UNEXPECTED,
@@ -737,6 +842,14 @@ impl Connection {
     }
 }
 
+fn spend_junk(junk: &mut Bucket, now: Instant) -> Result<(), H3Error> {
+    if junk.take(now) {
+        Ok(())
+    } else {
+        Err(H3Error::new(code::EXCESSIVE_LOAD, "excessive junk frames"))
+    }
+}
+
 fn fail(
     request: &mut RequestStream,
     stream: u64,
@@ -750,6 +863,7 @@ fn fail(
         events.push_back(Event::Reset { stream, code });
     }
     request.phase = Phase::Done;
+    request.header_started = None;
 }
 
 fn qpack_error(error: QpackError) -> H3Error {
@@ -779,11 +893,15 @@ fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
     }
 }
 
-/// Section 4.2: connection-specific fields cannot be sent in HTTP/3.
+/// RFC 9114 section 4.2 and RFC 9113 section 3.2: connection-specific fields
+/// cannot be sent in HTTP/3 responses or trailers (including `te`, which is
+/// forbidden in responses and trailers, and `http2-settings`).
 fn connection_specific(name: &[u8]) -> bool {
     match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
         7 => name.eq_ignore_ascii_case(b"upgrade"),
         10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"http2-settings"),
         16 => name.eq_ignore_ascii_case(b"proxy-connection"),
         17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
         _ => false,
@@ -793,8 +911,10 @@ fn connection_specific(name: &[u8]) -> bool {
 /// Fast path of [`connection_specific`] for already-lowercased field names.
 fn connection_specific_lower(name: &[u8]) -> bool {
     match name.len() {
+        2 => name == b"te",
         7 => name == b"upgrade",
         10 => name == b"connection" || name == b"keep-alive",
+        14 => name == b"http2-settings",
         16 => name == b"proxy-connection",
         17 => name == b"transfer-encoding",
         _ => false,
@@ -892,7 +1012,7 @@ fn collect_lowercased<'f>(
         } else {
             FieldName::Borrowed(name)
         };
-        entries.push((key, value));
+        entries.push((key, crate::h1::head::trim_ows(value)));
     }
 }
 
@@ -938,7 +1058,7 @@ pub fn encode_response_lower<'f>(
                         );
                         !connection_specific_lower(name)
                     })
-                    .map(|(n, v)| -> (&[u8], &[u8]) { (n, v) }),
+                    .map(|(n, v)| -> (&[u8], &[u8]) { (n, crate::h1::head::trim_ows(v)) }),
             ),
             buf,
         );
@@ -969,13 +1089,16 @@ pub fn encode_trailers_lower<'f>(
 ) {
     write_headers_in_place(out, |buf| {
         qpack::encode(
-            fields.into_iter().filter(|(name, _)| {
-                debug_assert!(
-                    !name.iter().any(u8::is_ascii_uppercase),
-                    "encode_trailers_lower requires lowercase ASCII field names"
-                );
-                !connection_specific_lower(name)
-            }),
+            fields
+                .into_iter()
+                .filter(|(name, _)| {
+                    debug_assert!(
+                        !name.iter().any(u8::is_ascii_uppercase),
+                        "encode_trailers_lower requires lowercase ASCII field names"
+                    );
+                    !connection_specific_lower(name)
+                })
+                .map(|(n, v)| -> (&[u8], &[u8]) { (n, crate::h1::head::trim_ows(v)) }),
             buf,
         );
     });

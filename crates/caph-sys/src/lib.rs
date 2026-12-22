@@ -21,8 +21,10 @@ use std::{
 
 mod identity;
 mod memory;
+mod socket;
 pub use identity::{effective_user_id, peer_user_id};
 pub use memory::{disable_transparent_huge_pages, trim_allocator};
+pub use socket::{DEFAULT_TCP_USER_TIMEOUT, set_linger_abort, set_tcp_user_timeout};
 
 mod ffi {
     use std::ffi::{c_int, c_ulong, c_void};

@@ -1,12 +1,15 @@
 //! Parsing single argument values: durations, sizes, ports, status codes,
 //! CIDRs, host names and upstream addresses. Each returns a positioned error.
 
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, path::PathBuf, time::Duration};
 
 use crate::{
-    ConfigError,
+    ConfigError, Pos,
     lexer::Token,
-    model::{Cidr, Transport, UpstreamAddr, UpstreamTls},
+    model::{
+        Cidr, MAX_CONFIGURABLE_BODY_RATE, MIN_CONFIGURABLE_BODY_RATE, Transport, UpstreamAddr,
+        UpstreamTarget, UpstreamTls,
+    },
 };
 
 /// Upper bound on any configured timeout or interval (`u32::MAX` seconds, ~136
@@ -70,6 +73,35 @@ pub fn size(token: &Token) -> Result<u64, ConfigError> {
 fn bad_size(token: &Token) -> ConfigError {
     ConfigError::at(&token.pos, format!("invalid size `{}`", token.text))
         .with_hint("use bytes or a number with KB, MB, GB, KiB, MiB or GiB, like 64MB")
+}
+
+/// A minimum sustained body transfer rate in bytes per second (`<size>/s` in
+/// `64B/s..=100MiB/s`) or `off` (`None`).
+pub fn rate(token: &Token) -> Result<Option<u64>, ConfigError> {
+    if token.text == "off" {
+        return Ok(None);
+    }
+    let Some(size_text) = token.text.strip_suffix("/s") else {
+        return Err(bad_rate(token));
+    };
+    let size_tok = Token {
+        text: size_text.to_owned(),
+        ..token.clone()
+    };
+    let bytes_per_sec = self::size(&size_tok).map_err(|_| bad_rate(token))?;
+    if !(MIN_CONFIGURABLE_BODY_RATE..=MAX_CONFIGURABLE_BODY_RATE).contains(&bytes_per_sec) {
+        return Err(ConfigError::at(
+            &token.pos,
+            format!("rate `{}` must be between 64B/s and 100MiB/s", token.text),
+        )
+        .with_hint("use a rate like 1KiB/s or off"));
+    }
+    Ok(Some(bytes_per_sec))
+}
+
+fn bad_rate(token: &Token) -> ConfigError {
+    ConfigError::at(&token.pos, format!("invalid rate `{}`", token.text))
+        .with_hint("use a rate like 1KiB/s or off")
 }
 
 pub fn port(token: &Token) -> Result<u16, ConfigError> {
@@ -139,17 +171,123 @@ pub fn host_name(text: &str, token: &Token) -> Result<String, ConfigError> {
     }
 }
 
-/// `host:port`, `[v6]:port`, `http://host[:port]`, `https://host[:port]`,
-/// `h2c://host[:port]` (cleartext HTTP/2). Without a port, plain upstreams
-/// use 80 and TLS upstreams 443.
-pub fn upstream(token: &Token) -> Result<UpstreamAddr, ConfigError> {
-    let text = token.text.as_str();
-    if text.starts_with("unix:") {
+/// Validates an absolute Linux Unix domain socket path. Fails closed on
+/// relative paths, abstract namespace sockets (`@`), ambiguous leading `//`,
+/// trailing `/`, `..` traversal segments, NUL or ASCII control bytes, and
+/// paths exceeding the 107 byte Linux `sockaddr_un.sun_path` limit (`unix(7)`).
+pub(crate) fn validate_unix_path(path: &str, pos: &Pos) -> Result<PathBuf, ConfigError> {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ConfigError::at(
+            pos,
+            "Unix socket path must not contain NUL or control characters",
+        ));
+    }
+    if path.starts_with('@') {
+        return Err(ConfigError::at(
+            pos,
+            format!("abstract Unix sockets are not supported: `{path}`"),
+        )
+        .with_hint("use an absolute filesystem socket path starting with /"));
+    }
+    if !path.starts_with('/') {
+        return Err(
+            ConfigError::at(pos, format!("Unix socket path must be absolute: `{path}`"))
+                .with_hint("use an absolute path starting with /, like unix:/run/app.sock"),
+        );
+    }
+    if path.starts_with("//") {
+        return Err(ConfigError::at(
+            pos,
+            format!("Unix socket path has ambiguous leading slashes: `{path}`"),
+        )
+        .with_hint("use `unix:/path/to.sock` or `unix:///path/to.sock`"));
+    }
+    if path.ends_with('/') {
+        return Err(ConfigError::at(
+            pos,
+            format!("Unix socket path cannot end with `/`: `{path}`"),
+        )
+        .with_hint("point to a socket file, like unix:/run/app.sock"));
+    }
+    if path.split('/').any(|segment| segment == "..") {
+        return Err(ConfigError::at(
+            pos,
+            format!("Unix socket path cannot contain `..`: `{path}`"),
+        )
+        .with_hint("use a canonical absolute path without `..`"));
+    }
+    if path.len() > UpstreamAddr::MAX_UNIX_PATH_LEN {
+        return Err(ConfigError::at(
+            pos,
+            format!(
+                "Unix socket path is {} bytes, exceeding the {} byte Linux sun_path limit",
+                path.len(),
+                UpstreamAddr::MAX_UNIX_PATH_LEN
+            ),
+        )
+        .with_hint("use a shorter socket path (at most 107 bytes)"));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn parse_unix_upstream(
+    raw: &str,
+    transport: Transport,
+    token: &Token,
+) -> Result<UpstreamAddr, ConfigError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(ConfigError::at(
             &token.pos,
-            format!("Unix socket upstreams are not supported yet: `{text}`"),
+            "Unix socket path must not contain NUL or control characters",
+        ));
+    }
+    let path = if let Some(after_authority) = raw.strip_prefix("//") {
+        if !after_authority.starts_with('/') {
+            return Err(ConfigError::at(
+                &token.pos,
+                format!(
+                    "Unix socket upstream `{}` must not carry an authority",
+                    token.text
+                ),
+            )
+            .with_hint("use `unix:/path/to.sock` or `unix:///path/to.sock`"));
+        }
+        after_authority
+    } else {
+        raw
+    };
+    let path = validate_unix_path(path, &token.pos)?;
+    Ok(UpstreamAddr {
+        target: UpstreamTarget::Unix(path),
+        tls: None,
+        transport,
+    })
+}
+
+/// `host:port`, `[v6]:port`, `http://host[:port]`, `https://host[:port]`,
+/// `h2c://host[:port]` (cleartext HTTP/2), `unix:/path`, `unix:///path`, or
+/// `h2c+unix:/path`. Without a port, plain TCP upstreams use 80 and TLS
+/// upstreams 443.
+pub fn upstream(token: &Token) -> Result<UpstreamAddr, ConfigError> {
+    let text = token.text.as_str();
+    if text.starts_with("https+unix:")
+        || text.starts_with("tls+unix:")
+        || text.starts_with("unix+https:")
+        || text.starts_with("unix+tls:")
+    {
+        return Err(ConfigError::at(
+            &token.pos,
+            "TLS is not supported on Unix socket upstreams",
         )
-        .with_hint("have the upstream listen on 127.0.0.1:<port>"));
+        .with_hint(
+            "use `unix:/path/to.sock` for local sockets, or `https://host:port` for TLS over TCP",
+        ));
+    }
+    if let Some(raw) = text.strip_prefix("h2c+unix:") {
+        return parse_unix_upstream(raw, Transport::Http2, token);
+    }
+    if let Some(raw) = text.strip_prefix("unix:") {
+        return parse_unix_upstream(raw, Transport::Http1, token);
     }
     let (tls, transport, rest) = if let Some(rest) = text.strip_prefix("https://") {
         (true, Transport::Http1, rest)
@@ -162,7 +300,7 @@ pub fn upstream(token: &Token) -> Result<UpstreamAddr, ConfigError> {
             &token.pos,
             format!("unsupported upstream scheme in `{text}`"),
         )
-        .with_hint("use http://, https:// or h2c://"));
+        .with_hint("use http://, https://, h2c://, unix: or h2c+unix:"));
     } else {
         (false, Transport::Http1, text)
     };
@@ -201,8 +339,7 @@ pub fn upstream(token: &Token) -> Result<UpstreamAddr, ConfigError> {
         .with_hint("use 127.0.0.1, ::1 or the upstream's own address"));
     }
     Ok(UpstreamAddr {
-        host,
-        port,
+        target: UpstreamTarget::Tcp { host, port },
         tls: tls.then(UpstreamTls::default),
         transport,
     })
@@ -239,12 +376,95 @@ mod tests {
         for (text, expect) in [
             ("0.0.0.0:8080", "any address"),
             ("[::]:8080", "any address"),
-            ("unix:/run/app.sock", "not supported yet"),
+            ("https+unix:/run/app.sock", "TLS is not supported"),
+            ("tls+unix:/run/app.sock", "TLS is not supported"),
+            ("unix+https:/run/app.sock", "TLS is not supported"),
+            ("unix+tls:/run/app.sock", "TLS is not supported"),
         ] {
             let e = upstream(&tok(text)).unwrap_err();
             assert!(e.message.contains(expect), "{text}: {}", e.message);
         }
         assert!(upstream(&tok("127.0.0.1:8080")).is_ok());
+    }
+
+    #[test]
+    fn unix_upstreams_parse_and_normalize() {
+        let a = upstream(&tok("unix:/run/app.sock")).unwrap();
+        let b = upstream(&tok("unix:///run/app.sock")).unwrap();
+        assert_eq!(a, UpstreamAddr::unix("/run/app.sock"));
+        assert_eq!(a, b);
+        assert_eq!(a.label(), "unix:/run/app.sock");
+        assert_eq!(a.authority(), "unix:/run/app.sock");
+        assert_eq!(a.default_probe_host(), "localhost");
+
+        let h2a = upstream(&tok("h2c+unix:/run/grpc.sock")).unwrap();
+        let h2b = upstream(&tok("h2c+unix:///run/grpc.sock")).unwrap();
+        assert_eq!(h2a, h2b);
+        assert_eq!(h2a.transport, Transport::Http2);
+        assert_eq!(h2a.tls, None);
+        assert_eq!(
+            h2a.target,
+            UpstreamTarget::Unix(PathBuf::from("/run/grpc.sock"))
+        );
+        assert_eq!(h2a.label(), "h2c+unix:/run/grpc.sock");
+        assert_eq!(h2a.default_probe_host(), "localhost");
+
+        // Spaces inside quoted paths and names containing `..` as part of a
+        // filename (not a `..` segment) are allowed.
+        let spaced = upstream(&tok("unix:/run/my app..sock")).unwrap();
+        assert_eq!(spaced, UpstreamAddr::unix("/run/my app..sock"));
+
+        // Exact 107 byte Linux sun_path limit succeeds.
+        let max_path = format!("/{}", "a".repeat(106));
+        assert_eq!(max_path.len(), 107);
+        assert_eq!(
+            upstream(&tok(&format!("unix:{max_path}"))).unwrap(),
+            UpstreamAddr::unix(&max_path)
+        );
+    }
+
+    #[test]
+    fn invalid_unix_upstreams_fail_closed() {
+        let too_long = format!("unix:/{}", "a".repeat(107));
+        assert_eq!(too_long.len() - "unix:".len(), 108);
+        let utf8_too_long = format!("unix:/run/{}", "é".repeat(52)); // 5 + 104 = 109 bytes
+        for (text, expect) in [
+            ("unix:", "must be absolute"),
+            ("unix:app.sock", "must be absolute"),
+            ("unix:./app.sock", "must be absolute"),
+            ("unix:../app.sock", "must be absolute"),
+            ("unix:@app", "abstract Unix sockets"),
+            ("h2c+unix:@app", "abstract Unix sockets"),
+            ("unix:/", "cannot end with `/`"),
+            ("unix:///", "cannot end with `/`"),
+            ("unix:/run/", "cannot end with `/`"),
+            ("unix://", "must not carry an authority"),
+            ("unix://run/app.sock", "must not carry an authority"),
+            (
+                "unix://localhost/run/app.sock",
+                "must not carry an authority",
+            ),
+            ("unix://@app", "must not carry an authority"),
+            ("h2c+unix://run/app.sock", "must not carry an authority"),
+            ("unix:////run/app.sock", "ambiguous leading slashes"),
+            ("h2c+unix:////run/app.sock", "ambiguous leading slashes"),
+            ("unix:/run/../etc/app.sock", "cannot contain `..`"),
+            ("unix:/run/..", "cannot contain `..`"),
+            ("unix:/run/app\0.sock", "NUL or control"),
+            ("unix:/run/app\n.sock", "NUL or control"),
+            ("unix:/run/app\t.sock", "NUL or control"),
+            ("unix:/run/app\x7f.sock", "NUL or control"),
+            ("unix://run/\0bad", "NUL or control"),
+            (too_long.as_str(), "107 byte Linux sun_path limit"),
+            (utf8_too_long.as_str(), "107 byte Linux sun_path limit"),
+        ] {
+            let err = upstream(&tok(text)).unwrap_err();
+            assert!(
+                err.message.contains(expect),
+                "expected `{expect}` for `{text}`, got: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
@@ -293,28 +513,76 @@ mod tests {
     }
 
     #[test]
+    fn body_rates() {
+        assert_eq!(rate(&tok("off")).unwrap(), None);
+        assert_eq!(rate(&tok("64B/s")).unwrap(), Some(64));
+        assert_eq!(rate(&tok("512B/s")).unwrap(), Some(512));
+        assert_eq!(rate(&tok("1024/s")).unwrap(), Some(1024));
+        assert_eq!(rate(&tok("1KiB/s")).unwrap(), Some(1024));
+        assert_eq!(rate(&tok("4KB/s")).unwrap(), Some(4000));
+        assert_eq!(rate(&tok("1MiB/s")).unwrap(), Some(1 << 20));
+        assert_eq!(
+            rate(&tok("100MiB/s")).unwrap(),
+            Some(MAX_CONFIGURABLE_BODY_RATE)
+        );
+        for (bad, needle) in [
+            ("0B/s", "between 64B/s and 100MiB/s"),
+            ("10B/s", "between 64B/s and 100MiB/s"),
+            ("63B/s", "between 64B/s and 100MiB/s"),
+            ("101MiB/s", "between 64B/s and 100MiB/s"),
+            ("1GiB/s", "between 64B/s and 100MiB/s"),
+            ("1KiB", "invalid rate"),
+            ("1KiB/m", "invalid rate"),
+            ("1KiB/s/s", "invalid rate"),
+            ("/s", "invalid rate"),
+            ("-1KiB/s", "invalid rate"),
+            ("+64B/s", "invalid rate"),
+            ("fast", "invalid rate"),
+            ("99999999999999999999GiB/s", "invalid rate"),
+        ] {
+            let err = rate(&tok(bad)).unwrap_err();
+            assert!(err.message.contains(needle), "{bad}: {err}");
+            assert_eq!(err.hint.as_deref(), Some("use a rate like 1KiB/s or off"));
+        }
+    }
+
+    #[test]
     fn upstreams() {
         let u = upstream(&tok("127.0.0.1:8081")).unwrap();
-        assert_eq!((u.host.as_str(), u.port, u.tls), ("127.0.0.1", 8081, None));
-        assert_eq!(upstream(&tok("https://api.internal")).unwrap().port, 443);
+        assert_eq!(u, UpstreamAddr::tcp("127.0.0.1", 8081));
+        assert_eq!(
+            upstream(&tok("https://api.internal")).unwrap().target,
+            UpstreamTarget::Tcp {
+                host: "api.internal".into(),
+                port: 443,
+            }
+        );
         assert_eq!(
             upstream(&tok("App.Local")).unwrap(),
-            UpstreamAddr {
-                host: "app.local".into(),
-                port: 80,
-                tls: None,
-                transport: Transport::Http1,
-            }
+            UpstreamAddr::tcp("app.local", 80)
         );
         let h2c = upstream(&tok("h2c://grpc.internal:50051")).unwrap();
         assert_eq!(
-            (h2c.port, &h2c.tls, h2c.transport),
-            (50051, &None, Transport::Http2)
+            (&h2c.target, &h2c.tls, h2c.transport),
+            (
+                &UpstreamTarget::Tcp {
+                    host: "grpc.internal".into(),
+                    port: 50051,
+                },
+                &None,
+                Transport::Http2
+            )
         );
         assert_eq!(h2c.label(), "h2c://grpc.internal:50051");
-        assert_eq!(upstream(&tok("h2c://grpc.internal")).unwrap().port, 80);
+        assert_eq!(
+            upstream(&tok("h2c://grpc.internal")).unwrap().target,
+            UpstreamTarget::Tcp {
+                host: "grpc.internal".into(),
+                port: 80,
+            }
+        );
         let v6 = upstream(&tok("[::1]:9000")).unwrap();
-        assert_eq!((v6.host.as_str(), v6.port), ("::1", 9000));
+        assert_eq!(v6, UpstreamAddr::tcp("::1", 9000));
         assert_eq!(v6.authority(), "[::1]:9000");
         for bad in [
             "http://a/b",

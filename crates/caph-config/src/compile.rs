@@ -25,6 +25,7 @@ pub fn compile(document: Document) -> Result<Config, ConfigError> {
         let index = sites.len();
         let mut site = directives::compile_site(block)?;
         warn_shadowed_routes(&site, &mut warnings);
+        warn_shadowed_rate_limits(&site, &mut warnings);
         let mut plain = false;
         for token in &block.addresses {
             let address = parse_address(token, &global)?;
@@ -201,6 +202,27 @@ fn warn_shadowed_routes(site: &Site, warnings: &mut Vec<ConfigError>) {
     }
 }
 
+fn warn_shadowed_rate_limits(site: &Site, warnings: &mut Vec<ConfigError>) {
+    for (later, rule) in site.rate_limits.iter().enumerate() {
+        if let Some(earlier) = site.rate_limits[..later]
+            .iter()
+            .rev()
+            .find(|r| r.paths.covers(&rule.paths))
+        {
+            warnings.push(
+                ConfigError::at(
+                    &rule.pos,
+                    format!(
+                        "this `rateLimit` rule never applies: the one at line {} already matches every path it covers",
+                        earlier.pos.line
+                    ),
+                )
+                .with_hint("rateLimit rules are tried in file order; move the more specific one up"),
+            );
+        }
+    }
+}
+
 /// Automatic certificates are validated over plain HTTP (HTTP-01, RFC 8555
 /// section 8.3), which the CA always sends to port 80. A TLS site on the
 /// HTTP port makes that impossible; another HTTP port only works behind a
@@ -274,6 +296,7 @@ fn add_https_redirects(global: &Global, sites: &mut Vec<Site>, listeners: &mut V
                 },
                 pos: Pos::default(),
             }],
+            rate_limits: Vec::new(),
             response_headers: Vec::new(),
             tls: None,
             tls_names: Vec::new(),

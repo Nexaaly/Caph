@@ -6,6 +6,7 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
+    io::{self, Write},
     sync::atomic::{AtomicIsize, AtomicUsize, Ordering},
     time::Duration,
 };
@@ -75,7 +76,9 @@ unsafe impl GlobalAlloc for Counted {
 
 pub fn snapshot() {
     let mut total = 0isize;
-    println!(
+    let mut out = io::stdout().lock();
+    let _ = writeln!(
+        out,
         "idle-profile begin alloc_ops={}",
         ALLOCS.load(Ordering::Relaxed)
     );
@@ -84,10 +87,14 @@ pub fn snapshot() {
         let objects = objects.load(Ordering::Relaxed);
         total += bytes;
         if objects != 0 {
-            println!("idle-profile class={index} objects={objects} bytes={bytes}");
+            let _ = writeln!(
+                out,
+                "idle-profile class={index} objects={objects} bytes={bytes}"
+            );
         }
     }
-    println!("idle-profile end live_requested_bytes={total}");
+    let _ = writeln!(out, "idle-profile end live_requested_bytes={total}");
+    let _ = out.flush();
 }
 
 pub fn start() {
@@ -101,7 +108,9 @@ pub fn start() {
             for tick in 1u64..=u64::MAX {
                 std::thread::sleep(Duration::from_secs(2));
                 if trim_at == Some(tick * 2) {
-                    println!("idle-profile malloc_trim={}", caph_sys::trim_heap());
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(out, "idle-profile malloc_trim={}", caph_sys::trim_heap());
+                    let _ = out.flush();
                 }
                 snapshot();
             }

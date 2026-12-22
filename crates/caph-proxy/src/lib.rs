@@ -3,6 +3,8 @@
 //! - [`listeners`]: the bound sockets per port, reconciled on reload.
 //! - [`server`]: accept loops, the per-connection keep-alive loop, routing.
 //! - [`admission`]: caps on open client connections, in total and per client.
+//! - [`ratelimit`]: per-visitor HTTP request rate limiting (`rateLimit`).
+//! - [`slow`]: zero-allocation sustained body rate watch (`RateWatch`) and slow-attack defense.
 //! - [`forward`]: the `proxy` handler (upstream exchange, pooling).
 //! - [`acquire`]: choosing and connecting to an upstream for one request, retries.
 //! - [`pump`]: streaming one body between client and upstream (framing, compression, splice).
@@ -52,8 +54,10 @@ pub mod local;
 pub mod mux;
 mod mux_io;
 pub mod pump;
+pub mod ratelimit;
 pub mod runtime;
 pub mod server;
+pub mod slow;
 pub mod splice;
 pub mod supervise;
 pub mod upconn;

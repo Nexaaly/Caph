@@ -17,13 +17,14 @@ use caph_config::{Handler, RequestVars};
 use caph_http::{h1::RequestHead, io::race};
 use tokio::sync::{Semaphore, watch};
 
-use super::Hooks;
+use super::{Hooks, RuleSink};
 use crate::{
     downstream::{
         BodyFailure, BodySink, BodySource, ConnInfo, Downstream, Fields, Next, NoBody, Protocol,
         ResponseStart,
     },
     forward::{self, Request},
+    headers::Rules,
     runtime::ProxyRuntime,
 };
 
@@ -112,11 +113,71 @@ pub(super) fn revalidate<D: Downstream>(
         let Handler::Proxy(spec) = &config.sites[site].routes[index].handler else {
             return;
         };
-        let fields: Vec<(&[u8], &[u8])> = head
-            .headers()
-            .filter(|(name, _)| {
-                !crate::headers::is_stripped_client_header(name, trusted, head.is_hop_by_hop(name))
-            })
+        let vars = RequestVars {
+            path: &path,
+            query: query.as_deref(),
+            host: &host,
+            scheme: info.scheme(),
+            remote_host: &remote,
+        };
+        let rules = Rules::new(&spec.header_up, &[]);
+        let has_rules = !spec.header_up.is_empty();
+        let mut present = 0u64;
+        let mut bytes = Vec::new();
+        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (name, v) in head.headers() {
+            let hop = head.is_hop_by_hop(name);
+            if crate::headers::is_stripped_client_header(name, trusted, hop)
+                || crate::headers::is_regenerated_forwarding(name)
+                || (has_rules && rules.overrides(name))
+            {
+                continue;
+            }
+            if has_rules {
+                rules.mark_present(name, &mut present);
+            }
+            let start = bytes.len();
+            bytes.extend_from_slice(name);
+            let mid = bytes.len();
+            bytes.extend_from_slice(v);
+            spans.push((start, mid, bytes.len()));
+        }
+        let mut xff_buf = Vec::new();
+        let (xff, xfp, xfh) = crate::headers::effective_forwarding(
+            head.headers(),
+            |name| head.is_hop_by_hop(name),
+            trusted,
+            info.remote.as_bytes(),
+            info.scheme().as_bytes(),
+            &host_header,
+            &mut xff_buf,
+        );
+        for (name, value) in [
+            (&b"x-forwarded-for"[..], xff),
+            (&b"x-forwarded-proto"[..], xfp),
+            (&b"x-forwarded-host"[..], xfh),
+        ] {
+            if !has_rules || !rules.overrides(name) {
+                if has_rules {
+                    rules.mark_present(name, &mut present);
+                }
+                let start = bytes.len();
+                bytes.extend_from_slice(name);
+                let mid = bytes.len();
+                bytes.extend_from_slice(value);
+                spans.push((start, mid, bytes.len()));
+            }
+        }
+        if has_rules {
+            let mut sink = RuleSink {
+                bytes: &mut bytes,
+                spans: &mut spans,
+            };
+            rules.write(&mut sink, &vars, &mut String::new(), present);
+        }
+        let fields: Vec<(&[u8], &[u8])> = spans
+            .iter()
+            .map(|&(start, mid, end)| (&bytes[start..mid], &bytes[mid..end]))
             .collect();
         let req = caph_cache::Request {
             method: b"GET",
@@ -129,13 +190,6 @@ pub(super) fn revalidate<D: Downstream>(
         let mut hooks = Hooks::new(&cache, req);
         hooks.guard(reloads.clone(), generation, shutdown.clone());
         hooks.revalidating(stale, Some(fill));
-        let vars = RequestVars {
-            path: &path,
-            query: query.as_deref(),
-            host: &host,
-            scheme: info.scheme(),
-            remote_host: &remote,
-        };
         let request = Request {
             target: &target,
             host_header: &host_header,
@@ -143,6 +197,7 @@ pub(super) fn revalidate<D: Downstream>(
             site_rules: &config.sites[site].response_headers,
             trusted,
             body_idle,
+            min_body_rate: None,
             keep_alive: false,
             encode: None,
             cache: None,

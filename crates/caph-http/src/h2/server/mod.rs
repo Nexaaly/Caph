@@ -30,7 +30,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     panic::Location,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use caph_obs::trace::Trace;
@@ -172,6 +172,10 @@ struct Continuation {
     end_stream: bool,
     self_dependent: bool,
     frames: u16,
+    /// When the opening `HEADERS` frame (without `END_HEADERS`) arrived; never
+    /// reset by subsequent `CONTINUATION` frames so `readHeader` bounds the
+    /// whole field block (RFC 9113 section 6.10).
+    started: Instant,
     block: Vec<u8>,
 }
 
@@ -346,6 +350,55 @@ impl Connection {
         self.streams.len()
     }
 
+    /// True until the client preface and initial `SETTINGS` frame have arrived
+    /// (RFC 9113 section 3.4), and false once the connection has failed.
+    pub fn is_awaiting_preface(&self) -> bool {
+        matches!(self.phase, Phase::Preface | Phase::Settings)
+    }
+
+    /// True while a `HEADERS` block is waiting on `CONTINUATION` frames with
+    /// `END_HEADERS` (RFC 9113 section 6.10), and false once failed.
+    pub fn has_incomplete_headers(&self) -> bool {
+        self.phase != Phase::Failed && self.continuation.is_some()
+    }
+
+    /// Monotonic start time of the active incomplete `HEADERS`/`CONTINUATION`
+    /// block, or `None` when none is open or the connection has failed.
+    pub fn header_started(&self) -> Option<Instant> {
+        (self.phase != Phase::Failed)
+            .then(|| self.continuation.as_ref().map(|c| c.started))
+            .flatten()
+    }
+
+    /// Deadline by which an active `HEADERS`/`CONTINUATION` block must finish
+    /// with `END_HEADERS` (RFC 9113 section 6.10), or `None` when none is open.
+    pub fn next_header_deadline(&self, timeout: Duration) -> Option<Instant> {
+        self.header_started()?.checked_add(timeout)
+    }
+
+    /// Fails the connection with `GOAWAY(ENHANCE_YOUR_CALM)` when an incomplete
+    /// `HEADERS`/`CONTINUATION` block has been open for at least `timeout`
+    /// (RFC 9113 section 6.10). Returns `true` if the connection was expired.
+    #[track_caller]
+    pub fn expire_continuation(&mut self, now: Instant, timeout: Duration) -> bool {
+        let Some(started) = self.header_started() else {
+            return false;
+        };
+        if now.saturating_duration_since(started) >= timeout {
+            self.connection_error(ErrorCode::EnhanceYourCalm);
+            return true;
+        }
+        false
+    }
+
+    /// Fails the connection with `GOAWAY(code)` and resets open streams
+    /// (RFC 9113 section 5.4.1), for driver-enforced deadlines such as slow
+    /// preface/partial-frame reads or slow response drains.
+    #[track_caller]
+    pub fn fail_connection(&mut self, code: ErrorCode) {
+        self.connection_error(code);
+    }
+
     /// Whether any open stream still has response data or an ending queued
     /// behind peer flow control or output backpressure (RFC 9113 section 6.9).
     pub fn has_pending_output(&self) -> bool {
@@ -474,6 +527,7 @@ impl Connection {
             return;
         }
         self.failure = Some((code, Location::caller()));
+        self.continuation = None;
         self.trace
             .record("tx GOAWAY code={a:x}", u64::from(code.to_u32()), 0);
         self.phase = Phase::Failed;

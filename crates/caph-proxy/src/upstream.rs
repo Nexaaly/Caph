@@ -11,8 +11,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
+    pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
@@ -20,8 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use caph_config::{Transport, UpstreamAddr};
-use tokio::net::TcpStream;
+use caph_config::{Transport, UpstreamAddr, UpstreamTarget};
+use tokio::net::{TcpStream, UnixStream};
 
 use caph_http::hpack::FieldList;
 
@@ -101,9 +103,12 @@ impl Registry {
             if last_dns.elapsed() >= DNS_REFRESH {
                 last_dns = Instant::now();
                 for upstream in upstreams.into_iter().filter(|u| u.dynamic) {
+                    let UpstreamTarget::Tcp { host, port } = &upstream.addr.target else {
+                        continue;
+                    };
                     beat.beat();
-                    let host = upstream.addr.host.clone();
-                    let port = upstream.addr.port;
+                    let host = host.clone();
+                    let port = *port;
                     refresh_bounded(&upstream, DNS_RESOLVE_TIMEOUT, move || {
                         lookup_addrs(&host, port)
                     })
@@ -153,18 +158,21 @@ where
 
 pub struct Upstream {
     pub addr: UpstreamAddr,
-    /// `host:port`, for logs and error messages.
+    /// Display label (such as `host:port` or `unix:/path`), for logs and errors.
     pub label: Arc<str>,
-    /// True when `addr.host` is a name that needs DNS.
+    /// True when `addr.target` is a TCP host name that needs DNS.
     dynamic: bool,
     resolved: RwLock<Arc<[SocketAddr]>>,
     in_flight: AtomicUsize,
-    /// Idle connections per worker (slot 0: the main runtime): a socket is
-    /// registered with the runtime that opened it, so reusing it on another
-    /// thread would bring back the cross-thread wakeups workers avoid.
-    idle: Box<[Mutex<Vec<Idle>>]>,
-    /// HTTP/2 connections per worker, each carrying many requests at once.
-    h2: Box<[Mutex<H2Slot>]>,
+    /// Idle connections for the main runtime and per worker thread: a socket
+    /// is registered with the runtime that opened it, so keeping one slot per
+    /// worker avoids cross-thread wakeups.
+    idle_main: Mutex<Vec<Idle>>,
+    idle_workers: Box<[Mutex<Vec<Idle>>]>,
+    /// HTTP/2 connections for the main runtime and per worker thread, each
+    /// carrying many requests at once.
+    h2_main: Mutex<H2Slot>,
+    h2_workers: Box<[Mutex<H2Slot>]>,
     /// For an `https://` upstream: how to open TLS.
     tls: RwLock<Option<Arc<TlsTarget>>>,
     pub health: Health,
@@ -174,10 +182,10 @@ pub struct Upstream {
     pub label_hash: u64,
 }
 
-/// Pool slots: one per possible worker plus the main runtime.
-fn pool_slots() -> usize {
+/// Worker pool slots: one per core (`available_parallelism`).
+fn worker_slots() -> usize {
     static SLOTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *SLOTS.get_or_init(|| crate::workers::Workers::default_count() + 1)
+    *SLOTS.get_or_init(crate::workers::Workers::default_count)
 }
 
 struct Idle {
@@ -217,19 +225,23 @@ pub enum ConnectError {
 
 impl Upstream {
     fn new(addr: UpstreamAddr) -> Upstream {
-        let literal = addr.host.parse::<IpAddr>().ok();
+        let (dynamic, resolved) = match &addr.target {
+            UpstreamTarget::Tcp { host, port } => match host.parse::<IpAddr>().ok() {
+                Some(ip) => (false, vec![SocketAddr::new(ip, *port)]),
+                None => (true, Vec::new()),
+            },
+            UpstreamTarget::Unix(_) => (false, Vec::new()),
+        };
+        let slots = worker_slots();
         Upstream {
             label: Arc::from(addr.label()),
-            dynamic: literal.is_none(),
-            resolved: RwLock::new(
-                literal
-                    .map(|ip| vec![SocketAddr::new(ip, addr.port)])
-                    .unwrap_or_default()
-                    .into(),
-            ),
+            dynamic,
+            resolved: RwLock::new(resolved.into()),
             in_flight: AtomicUsize::new(0),
-            idle: (0..pool_slots()).map(|_| Mutex::default()).collect(),
-            h2: (0..pool_slots()).map(|_| Mutex::default()).collect(),
+            idle_main: Mutex::default(),
+            idle_workers: (0..slots).map(|_| Mutex::default()).collect(),
+            h2_main: Mutex::default(),
+            h2_workers: (0..slots).map(|_| Mutex::default()).collect(),
             tls: RwLock::new(None),
             latency: Latency::default(),
             label_hash: crate::balance::label_hash(&addr.label()),
@@ -246,7 +258,10 @@ impl Upstream {
 
     /// Blocking DNS lookup; call from startup or `spawn_blocking` only.
     fn resolve(&self) {
-        match lookup_addrs(&self.addr.host, self.addr.port) {
+        let UpstreamTarget::Tcp { host, port } = &self.addr.target else {
+            return;
+        };
+        match lookup_addrs(host, *port) {
             Ok(addrs) => self.publish_resolved(addrs),
             Err(e) => caph_obs::warn!("resolving upstream {} failed: {e}", self.label),
         }
@@ -262,24 +277,20 @@ impl Upstream {
         InFlight(Arc::clone(self))
     }
 
-    /// This thread's pool slot.
-    fn slot() -> usize {
-        // `pool_slots` is at least 2: the main runtime plus one worker.
-        crate::workers::current().map_or(0, |i| 1 + i % (pool_slots() - 1))
-    }
-
     /// This thread's slot of the idle pool.
     fn idle_here(&self) -> std::sync::MutexGuard<'_, Vec<Idle>> {
-        self.idle[Self::slot()]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        let slot = crate::workers::current()
+            .and_then(|i| self.idle_workers.get(i))
+            .unwrap_or(&self.idle_main);
+        slot.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// This thread's HTTP/2 connections.
     pub fn h2_here(&self) -> std::sync::MutexGuard<'_, H2Slot> {
-        self.h2[Self::slot()]
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        let slot = crate::workers::current()
+            .and_then(|i| self.h2_workers.get(i))
+            .unwrap_or(&self.h2_main);
+        slot.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// A new stream on one of this thread's HTTP/2 connections that has
@@ -322,12 +333,12 @@ impl Upstream {
 
     fn reap(&self) {
         let now = Instant::now();
-        for slot in &self.idle {
+        for slot in std::iter::once(&self.idle_main).chain(self.idle_workers.iter()) {
             slot.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .retain_mut(|c| c.expires > now && c.stream.idle_and_open());
         }
-        for slot in &self.h2 {
+        for slot in std::iter::once(&self.h2_main).chain(self.h2_workers.iter()) {
             slot.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .conns
@@ -338,6 +349,22 @@ impl Upstream {
     /// A new connection, TLS included for an `https://` upstream, within
     /// `timeout` per address tried.
     pub async fn connect(&self, timeout: Duration) -> Result<UpstreamStream, ConnectError> {
+        if let UpstreamTarget::Unix(path) = &self.addr.target {
+            // Defense in depth: config validation and `TlsTarget::for_upstream`
+            // already reject TLS on Unix upstreams; fail closed here too.
+            if self.addr.tls.is_some()
+                || self.tls.read().unwrap_or_else(|p| p.into_inner()).is_some()
+            {
+                return Err(ConnectError::Protocol(
+                    "TLS is not supported on Unix domain socket upstreams".into(),
+                ));
+            }
+            return match tokio::time::timeout(timeout, UnixStream::connect(path)).await {
+                Ok(Ok(stream)) => Ok(UpstreamStream::Unix(stream)),
+                Ok(Err(e)) => Err(ConnectError::Io(e)),
+                Err(_) => Err(ConnectError::Timeout),
+            };
+        }
         let addrs = Arc::clone(&self.resolved.read().unwrap_or_else(|p| p.into_inner()));
         if addrs.is_empty() {
             return Err(ConnectError::NoAddress);
@@ -361,23 +388,45 @@ impl Upstream {
             let Some(tls) = &tls else {
                 return Ok(UpstreamStream::Plain(stream));
             };
-            let handshake = caph_tls::connect(stream, Arc::clone(&tls.config), tls.name.clone());
-            match tokio::time::timeout_at(deadline, handshake).await {
-                // RFC 9113 section 3.2: HTTP/2 over TLS needs ALPN "h2"; a
-                // server that ignores ALPN would get a preface it cannot read.
-                Ok(Ok(stream))
-                    if self.addr.transport == Transport::Http2
-                        && stream.alpn_protocol() != Some(b"h2") =>
-                {
-                    last = ConnectError::Protocol("it did not agree to HTTP/2 (ALPN h2)".into());
-                }
-                Ok(Ok(stream)) => return Ok(UpstreamStream::Tls(Box::new(stream))),
-                Ok(Err(e)) => last = ConnectError::Tls(TlsFailure::of(&e)),
-                Err(_) => last = ConnectError::Timeout,
+            match connect_tls(
+                stream,
+                Arc::clone(tls),
+                deadline,
+                self.addr.transport == Transport::Http2,
+            )
+            .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last = err,
             }
         }
         Err(last)
     }
+}
+
+/// Out-of-line boxed TLS upstream handshake so plain TCP and Unix upstream
+/// dials do not carry `rustls::ClientConnection` (~12 KiB) on `Upstream::connect`'s stack.
+#[cold]
+#[inline(never)]
+fn connect_tls(
+    stream: TcpStream,
+    tls: Arc<TlsTarget>,
+    deadline: tokio::time::Instant,
+    require_h2: bool,
+) -> Pin<Box<dyn Future<Output = Result<UpstreamStream, ConnectError>> + Send>> {
+    Box::pin(async move {
+        let handshake = caph_tls::connect(stream, Arc::clone(&tls.config), tls.name.clone());
+        match tokio::time::timeout_at(deadline, handshake).await {
+            // RFC 9113 section 3.2: HTTP/2 over TLS needs ALPN "h2"; a
+            // server that ignores ALPN would get a preface it cannot read.
+            Ok(Ok(stream)) if require_h2 && stream.alpn_protocol() != Some(b"h2") => Err(
+                ConnectError::Protocol("it did not agree to HTTP/2 (ALPN h2)".into()),
+            ),
+            Ok(Ok(stream)) => Ok(UpstreamStream::Tls(Box::new(stream))),
+            Ok(Err(e)) => Err(ConnectError::Tls(TlsFailure::of(&e))),
+            Err(_) => Err(ConnectError::Timeout),
+        }
+    })
 }
 
 pub struct InFlight(Arc<Upstream>);
@@ -395,19 +444,35 @@ mod tests {
     #[test]
     fn in_flight_guard_counts() {
         let registry = Registry::default();
-        let upstream = registry.get(
-            &UpstreamAddr {
-                host: "127.0.0.1".into(),
-                port: 9000,
-                tls: None,
-                transport: Default::default(),
-            },
-            None,
-        );
+        let upstream = registry.get(&UpstreamAddr::tcp("127.0.0.1", 9000), None);
         let guard = upstream.begin();
         assert_eq!(upstream.in_flight(), 1);
         drop(guard);
         assert_eq!(upstream.in_flight(), 0);
+    }
+
+    #[test]
+    fn unix_upstream_skips_dns_and_rejects_tls() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let upstream = Upstream::new(UpstreamAddr::unix("/tmp/caph-nonexistent-unit.sock"));
+            assert!(!upstream.dynamic);
+            assert!(upstream.resolved.read().unwrap().is_empty());
+            assert_eq!(&*upstream.label, "unix:/tmp/caph-nonexistent-unit.sock");
+
+            let mut tls_addr = UpstreamAddr::unix("/tmp/caph-nonexistent-unit.sock");
+            tls_addr.tls = Some(caph_config::UpstreamTls::default());
+            let tls_upstream = Upstream::new(tls_addr);
+            let err = tls_upstream
+                .connect(Duration::from_secs(1))
+                .await
+                .err()
+                .expect("TLS over Unix must fail closed");
+            assert!(matches!(err, ConnectError::Protocol(_)), "{err:?}");
+        });
     }
 
     #[test]
@@ -417,12 +482,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let upstream = Upstream::new(UpstreamAddr {
-                host: "app.example.test".into(),
-                port: 9000,
-                tls: None,
-                transport: Default::default(),
-            });
+            let upstream = Upstream::new(UpstreamAddr::tcp("app.example.test", 9000));
             let stale: SocketAddr = "127.0.0.99:9000".parse().unwrap();
             let fresh: SocketAddr = "127.0.0.2:9000".parse().unwrap();
 
@@ -472,5 +532,53 @@ mod tests {
             assert!(!panicked, "JoinError must not be treated as success");
             assert_eq!(upstream.resolved.read().unwrap().as_ref(), &[fresh]);
         });
+    }
+
+    #[test]
+    fn pool_slots_isolate_workers_and_fall_back_safely_without_modulo() {
+        let idle_addr = |u: &Upstream| &*u.idle_here() as *const Vec<Idle> as usize;
+        let h2_addr = |u: &Upstream| &*u.h2_here() as *const H2Slot as usize;
+
+        let upstream = Arc::new(Upstream::new(UpstreamAddr::tcp("127.0.0.1", 9000)));
+        let main_idle_ptr = idle_addr(&upstream);
+        let main_h2_ptr = h2_addr(&upstream);
+
+        let workers = crate::workers::Workers::start(2).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for handle in workers.handles() {
+            let tx = tx.clone();
+            let u = Arc::clone(&upstream);
+            handle.spawn(async move {
+                let idx = crate::workers::current().unwrap();
+                tx.send((idx, idle_addr(&u), h2_addr(&u))).unwrap();
+            });
+        }
+        let mut seen = [rx.recv().unwrap(), rx.recv().unwrap()];
+        seen.sort_by_key(|(idx, _, _)| *idx);
+        assert_ne!(seen[0].1, main_idle_ptr);
+        assert_ne!(seen[0].2, main_h2_ptr);
+        if upstream.idle_workers.len() >= 2 {
+            assert_ne!(seen[0].1, seen[1].1);
+            assert_ne!(seen[0].2, seen[1].2);
+        }
+        drop(workers);
+
+        // Out-of-range worker index (e.g. inherited worker count exceeding
+        // current `available_parallelism`) falls back cleanly to the main slot.
+        let mut empty_workers = Upstream::new(UpstreamAddr::tcp("127.0.0.1", 9001));
+        empty_workers.idle_workers = Box::new([]);
+        empty_workers.h2_workers = Box::new([]);
+        let empty_workers = Arc::new(empty_workers);
+        let fallback_idle = idle_addr(&empty_workers);
+        let fallback_h2 = h2_addr(&empty_workers);
+        let workers = crate::workers::Workers::start(1).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let u = Arc::clone(&empty_workers);
+        workers.handles().next().unwrap().spawn(async move {
+            tx.send((idle_addr(&u), h2_addr(&u))).unwrap();
+        });
+        let (w_idle, w_h2) = rx.recv().unwrap();
+        assert_eq!(w_idle, fallback_idle);
+        assert_eq!(w_h2, fallback_h2);
     }
 }

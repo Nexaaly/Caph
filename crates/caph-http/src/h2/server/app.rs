@@ -42,9 +42,13 @@ impl Connection {
         let mut status_buf = [0u8; 5];
         let status_bytes = format_status(status, &mut status_buf);
         let fields = [(&b":status"[..], status_bytes)].into_iter().chain(
-            fields
-                .filter(|(name, _)| !connection_specific(name))
-                .map(|(name, value)| -> (&[u8], &[u8]) { (name, value) }),
+            fields.filter(|(name, _)| !connection_specific(name)).map(
+                |(name, value)| -> (&[u8], &[u8]) {
+                    // RFC 9113 section 8.2.1: field values must not begin or
+                    // end with SP/HTAB.
+                    (name, crate::h1::head::trim_ows(value))
+                },
+            ),
         );
         self.block.clear();
         self.encoder.encode(fields, &mut self.block);
@@ -112,7 +116,7 @@ impl Connection {
         let mut packed = FieldList::default();
         for (name, value) in trailers {
             if !connection_specific(name) {
-                packed.push(name, value);
+                packed.push(name, crate::h1::head::trim_ows(value));
             }
         }
         stream.end = Some(if packed.is_empty() {
@@ -326,11 +330,15 @@ fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
     }
 }
 
-/// Section 8.2.2: fields that never appear in HTTP/2.
+/// RFC 9113 section 8.2.2 and section 3.2: connection-specific fields that
+/// never appear in HTTP/2 responses or trailers (including `te`, which is
+/// forbidden in responses and trailers, and `http2-settings`).
 fn connection_specific(name: &[u8]) -> bool {
     match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
         7 => name.eq_ignore_ascii_case(b"upgrade"),
         10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"http2-settings"),
         16 => name.eq_ignore_ascii_case(b"proxy-connection"),
         17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
         _ => false,
@@ -390,8 +398,11 @@ mod tests {
                 1,
                 200,
                 [
-                    (&b"content-type"[..], &b"application/octet-stream"[..]),
+                    (&b"content-type"[..], &b" application/octet-stream \t"[..]),
                     (b"connection", b"close"),
+                    (b"te", b"trailers"),
+                    (b"TE", b"gzip"),
+                    (b"HTTP2-Settings", b"AAMAAABkAAQCAAAAAAIAAAAA"),
                 ]
                 .into_iter(),
                 false,
@@ -416,8 +427,10 @@ mod tests {
             conn.queue_end(
                 1,
                 [
-                    (&b"Grpc-Status"[..], &b"0"[..]),
+                    (&b"Grpc-Status"[..], &b" 0 "[..]),
                     (b"Transfer-Encoding", b"chunked"),
+                    (b"TE", b"trailers"),
+                    (b"HTTP2-Settings", b"AAMAAABkAAQCAAAAAAIAAAAA"),
                     (b"x-digest", b"sha256=ok"),
                 ]
                 .into_iter(),

@@ -30,6 +30,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     panic::Location,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -122,11 +123,34 @@ enum End {
     Trailers(FieldList),
 }
 
+/// Backing bytes of a queued HTTP/2 response chunk: either an owned buffer
+/// or a shared immutable slice (such as a cached static file) queued without
+/// copying.
+#[derive(Debug)]
+enum ChunkBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl ChunkBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ChunkBytes::Owned(v) => v,
+            ChunkBytes::Shared(s) => s,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 /// Queued response body bytes starting at `start` within `data`, allowing
-/// callers to reserve leading framing headroom without copying the payload.
+/// callers to reserve leading framing headroom or share cached buffers without
+/// copying the payload.
 #[derive(Debug)]
 struct PendingChunk {
-    data: Vec<u8>,
+    data: ChunkBytes,
     start: usize,
 }
 

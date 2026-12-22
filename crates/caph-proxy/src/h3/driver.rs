@@ -1060,9 +1060,12 @@ impl<S: DatagramSend> Driver<S> {
                     let entry = self.pending_bidi.entry(id).or_default();
                     entry.buffered = SEND_BUFFER.saturating_sub(room) + n;
                 }
-                if n < slice.len() {
-                    chunk.advance(n);
-                    break;
+                chunk.advance(n);
+                if !chunk.is_empty() {
+                    if n == room {
+                        break;
+                    }
+                    continue;
                 }
                 let drained = *drained;
                 out.chunks.pop_front();

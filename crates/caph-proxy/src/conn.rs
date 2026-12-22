@@ -508,6 +508,32 @@ impl<S: Stream> BodySink for Client<S> {
             }
             return Ok(());
         }
+        if self.head_pending
+            && !bytes.is_empty()
+            && matches!(self.framing_out, H1Framing::Length | H1Framing::Close)
+        {
+            self.head_pending = false;
+            let res = write_all_vectored_watched_with_sleep(
+                &mut self.stream,
+                &[&self.out, bytes],
+                &mut self.write_watch,
+                self.write_idle,
+                &mut self.stall_sleep,
+            )
+            .await;
+            self.check_slow(res)?;
+            if S::NEEDS_FLUSH {
+                let res = flush_watched_with_sleep(
+                    &mut self.stream,
+                    &mut self.write_watch,
+                    self.write_idle,
+                    &mut self.stall_sleep,
+                )
+                .await;
+                return self.check_slow(res);
+            }
+            return Ok(());
+        }
         self.write_pending_head().await?;
         if bytes.is_empty() {
             return Ok(());

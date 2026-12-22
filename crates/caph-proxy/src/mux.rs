@@ -143,12 +143,46 @@ impl PackedFields {
     }
 }
 
-/// Owned response bytes with an O(1) read cursor (`start`) and optional
-/// leading headroom for in-place HTTP/3 DATA framing.
-#[derive(Debug, Default)]
+/// Unpacked payload handed directly into `caph_http::h2::Connection` with zero
+/// copy for both owned buffers and shared cached static slices.
+pub enum H2Payload {
+    Owned(Vec<u8>, usize),
+    Shared(Arc<[u8]>, usize),
+}
+
+#[derive(Debug)]
+enum ChunkBacking {
+    Owned {
+        buf: Vec<u8>,
+        start: usize,
+    },
+    Shared {
+        /// Optional inline HTTP/3 DATA frame header sent before `bytes`.
+        prefix: [u8; H3_HEADROOM],
+        prefix_start: usize,
+        prefix_len: usize,
+        bytes: Arc<[u8]>,
+        start: usize,
+    },
+}
+
+/// Response bytes with an O(1) read cursor and zero-copy support for both
+/// owned buffers (with in-place HTTP/3 DATA headroom) and shared immutable
+/// slices (with an inline HTTP/3 DATA header prefix).
+#[derive(Debug)]
 pub struct PayloadChunk {
-    buf: Vec<u8>,
-    start: usize,
+    backing: ChunkBacking,
+}
+
+impl Default for PayloadChunk {
+    fn default() -> PayloadChunk {
+        PayloadChunk {
+            backing: ChunkBacking::Owned {
+                buf: Vec::new(),
+                start: 0,
+            },
+        }
+    }
 }
 
 impl PayloadChunk {
@@ -161,58 +195,144 @@ impl PayloadChunk {
         buf.resize(H3_HEADROOM, 0);
         buf.extend_from_slice(bytes);
         PayloadChunk {
-            buf,
-            start: H3_HEADROOM,
+            backing: ChunkBacking::Owned {
+                buf,
+                start: H3_HEADROOM,
+            },
+        }
+    }
+
+    /// Wraps a shared immutable payload with zero allocation and zero copy.
+    pub fn from_shared(bytes: Arc<[u8]>) -> PayloadChunk {
+        if bytes.is_empty() {
+            return PayloadChunk::default();
+        }
+        PayloadChunk {
+            backing: ChunkBacking::Shared {
+                prefix: [0u8; H3_HEADROOM],
+                prefix_start: 0,
+                prefix_len: 0,
+                bytes,
+                start: 0,
+            },
         }
     }
 
     /// Wraps already-framed bytes (such as HEADERS or control frames) with
     /// cursor at 0 and no copy.
     pub fn from_raw(buf: Vec<u8>) -> PayloadChunk {
-        PayloadChunk { buf, start: 0 }
+        PayloadChunk {
+            backing: ChunkBacking::Owned { buf, start: 0 },
+        }
     }
 
+    /// Next contiguous unread slice. For `Shared` chunks with an HTTP/3 DATA
+    /// prefix, callers drain the prefix slice first and then the shared body
+    /// slice until [`Self::is_empty`] becomes true.
     pub fn as_slice(&self) -> &[u8] {
-        &self.buf[self.start..]
+        match &self.backing {
+            ChunkBacking::Owned { buf, start } => &buf[*start..],
+            ChunkBacking::Shared {
+                prefix,
+                prefix_start,
+                prefix_len,
+                bytes,
+                start,
+            } => {
+                if *prefix_start < *prefix_len {
+                    &prefix[*prefix_start..*prefix_len]
+                } else {
+                    &bytes[*start..]
+                }
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.buf.len() - self.start
+        match &self.backing {
+            ChunkBacking::Owned { buf, start } => buf.len() - *start,
+            ChunkBacking::Shared {
+                prefix_start,
+                prefix_len,
+                bytes,
+                start,
+                ..
+            } => (*prefix_len - *prefix_start) + (bytes.len() - *start),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.start == self.buf.len()
+        self.len() == 0
     }
 
     /// Advances the read cursor by `n` bytes in O(1) without shifting the
     /// remaining payload.
-    pub fn advance(&mut self, n: usize) {
+    pub fn advance(&mut self, mut n: usize) {
         debug_assert!(n <= self.len(), "advance past end of PayloadChunk");
-        self.start = self.start.saturating_add(n).min(self.buf.len());
+        match &mut self.backing {
+            ChunkBacking::Owned { buf, start } => {
+                *start = start.saturating_add(n).min(buf.len());
+            }
+            ChunkBacking::Shared {
+                prefix_start,
+                prefix_len,
+                bytes,
+                start,
+                ..
+            } => {
+                let rem_prefix = *prefix_len - *prefix_start;
+                if n <= rem_prefix {
+                    *prefix_start += n;
+                } else {
+                    *prefix_start = *prefix_len;
+                    n -= rem_prefix;
+                    *start = start.saturating_add(n).min(bytes.len());
+                }
+            }
+        }
     }
 
-    /// Writes the HTTP/3 DATA frame header for the current payload length into
-    /// the reserved headroom prefix in place (zero payload copy).
+    /// Writes the HTTP/3 DATA frame header for the current payload length
+    /// without copying the payload (in place for `Owned`, inline prefix for
+    /// `Shared`).
     pub fn prepend_h3_data_frame(&mut self) {
         let payload_len = self.len();
         let mut hdr_buf = [0u8; H3_HEADROOM];
         let hdr = caph_http::h3::server::data_header_bytes(payload_len, &mut hdr_buf);
-        if self.start >= hdr.len() {
-            self.start -= hdr.len();
-            self.buf[self.start..self.start + hdr.len()].copy_from_slice(hdr);
-        } else {
-            let mut framed = Vec::with_capacity(hdr.len() + payload_len);
-            framed.extend_from_slice(hdr);
-            framed.extend_from_slice(self.as_slice());
-            self.buf = framed;
-            self.start = 0;
+        match &mut self.backing {
+            ChunkBacking::Owned { buf, start } => {
+                if *start >= hdr.len() {
+                    *start -= hdr.len();
+                    buf[*start..*start + hdr.len()].copy_from_slice(hdr);
+                } else {
+                    let mut framed = Vec::with_capacity(hdr.len() + payload_len);
+                    framed.extend_from_slice(hdr);
+                    framed.extend_from_slice(&buf[*start..]);
+                    *buf = framed;
+                    *start = 0;
+                }
+            }
+            ChunkBacking::Shared {
+                prefix,
+                prefix_start,
+                prefix_len,
+                ..
+            } => {
+                debug_assert_eq!(*prefix_start, *prefix_len, "DATA frame prepended twice");
+                prefix[..hdr.len()].copy_from_slice(hdr);
+                *prefix_start = 0;
+                *prefix_len = hdr.len();
+            }
         }
     }
 
-    /// Returns the backing buffer and unread start offset so HTTP/2 can queue
-    /// `&buf[start..]` directly with zero extra copy.
-    pub fn into_parts(self) -> (Vec<u8>, usize) {
-        (self.buf, self.start)
+    /// Converts into an HTTP/2 payload without copying either owned or shared
+    /// backing bytes.
+    pub fn into_h2(self) -> H2Payload {
+        match self.backing {
+            ChunkBacking::Owned { buf, start } => H2Payload::Owned(buf, start),
+            ChunkBacking::Shared { bytes, start, .. } => H2Payload::Shared(bytes, start),
+        }
     }
 }
 
@@ -542,11 +662,8 @@ impl BodySource for MuxBody {
     }
 }
 
-impl BodySink for MuxStream {
-    async fn data(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.is_empty() || self.finished {
-            return Ok(());
-        }
+impl MuxStream {
+    async fn wait_queue_room(&self) -> io::Result<()> {
         while self.shared.queued.load(Ordering::Acquire) >= QUEUE_LIMIT {
             if let Some(code) = self.shared.is_reset() {
                 return Err(io::Error::new(
@@ -556,10 +673,32 @@ impl BodySink for MuxStream {
             }
             self.shared.drained.notified().await;
         }
+        Ok(())
+    }
+}
+
+impl BodySink for MuxStream {
+    async fn data(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() || self.finished {
+            return Ok(());
+        }
+        self.wait_queue_room().await?;
         self.shared.queued.fetch_add(bytes.len(), Ordering::AcqRel);
         self.send(Command::Data {
             stream: self.id,
             data: PayloadChunk::from_slice(bytes),
+        })
+    }
+
+    async fn data_shared(&mut self, bytes: Arc<[u8]>) -> io::Result<()> {
+        if bytes.is_empty() || self.finished {
+            return Ok(());
+        }
+        self.wait_queue_room().await?;
+        self.shared.queued.fetch_add(bytes.len(), Ordering::AcqRel);
+        self.send(Command::Data {
+            stream: self.id,
+            data: PayloadChunk::from_shared(bytes),
         })
     }
 
@@ -944,9 +1083,14 @@ mod tests {
 
     #[test]
     fn payload_chunk_in_place_h3_framing_and_cursor_advance() {
+        let owned_meta = |chunk: &PayloadChunk| match &chunk.backing {
+            ChunkBacking::Owned { buf, .. } => (buf.as_ptr(), buf.capacity()),
+            ChunkBacking::Shared { .. } => panic!("expected owned chunk"),
+        };
+
         let empty = PayloadChunk::from_slice(&[]);
         assert!(empty.is_empty());
-        assert_eq!(empty.buf.capacity(), 0);
+        assert_eq!(owned_meta(&empty).1, 0);
 
         for (len, expected_hdr_len) in [
             (1usize, 2),
@@ -961,16 +1105,15 @@ mod tests {
             let mut chunk = PayloadChunk::from_slice(&payload);
             assert_eq!(chunk.as_slice(), payload.as_slice());
 
-            let buf_ptr_before = chunk.buf.as_ptr();
-            let buf_cap_before = chunk.buf.capacity();
+            let (buf_ptr_before, buf_cap_before) = owned_meta(&chunk);
             let payload_ptr_before = chunk.as_slice().as_ptr();
 
             chunk.prepend_h3_data_frame();
 
             // Zero reallocation and zero payload copy: the payload bytes stayed
             // at the exact same address and the header landed right before them.
-            assert_eq!(chunk.buf.as_ptr(), buf_ptr_before, "len={len}");
-            assert_eq!(chunk.buf.capacity(), buf_cap_before, "len={len}");
+            assert_eq!(owned_meta(&chunk).0, buf_ptr_before, "len={len}");
+            assert_eq!(owned_meta(&chunk).1, buf_cap_before, "len={len}");
             assert_eq!(
                 &chunk.as_slice()[expected_hdr_len] as *const u8,
                 payload_ptr_before,
@@ -991,12 +1134,61 @@ mod tests {
                 reassembled.extend_from_slice(&slice[..step]);
                 chunk.advance(step);
                 consumed += step;
-                assert_eq!(chunk.buf.as_ptr(), buf_ptr_before);
-                assert_eq!(chunk.buf.capacity(), buf_cap_before);
+                assert_eq!(owned_meta(&chunk).0, buf_ptr_before);
+                assert_eq!(owned_meta(&chunk).1, buf_cap_before);
                 assert_eq!(chunk.len(), expected.len() - consumed);
             }
             assert_eq!(reassembled, expected);
         }
+    }
+
+    #[test]
+    fn payload_chunk_shared_zero_copy_h2_and_h3() {
+        let bytes: Arc<[u8]> = Arc::from(
+            (0..20_000)
+                .map(|i| (i * 23 % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let raw_ptr = bytes.as_ptr();
+
+        // HTTP/2 path passes the exact same Arc allocation through without copying.
+        let h2_chunk = PayloadChunk::from_shared(Arc::clone(&bytes));
+        assert_eq!(h2_chunk.len(), bytes.len());
+        match h2_chunk.into_h2() {
+            H2Payload::Shared(shared, start) => {
+                assert_eq!(start, 0);
+                assert_eq!(shared.as_ptr(), raw_ptr);
+            }
+            H2Payload::Owned(..) => panic!("expected shared HTTP/2 payload"),
+        }
+
+        // HTTP/3 path emits inline DATA frame header followed by the shared slice,
+        // supporting tiny partial advances across the prefix/payload boundary.
+        let mut h3_chunk = PayloadChunk::from_shared(Arc::clone(&bytes));
+        h3_chunk.prepend_h3_data_frame();
+        let mut expected = Vec::new();
+        caph_http::h3::server::data_header(bytes.len(), &mut expected);
+        expected.extend_from_slice(&bytes);
+        assert_eq!(h3_chunk.len(), expected.len());
+
+        let mut reassembled = Vec::with_capacity(expected.len());
+        for step in [1usize, 2, 1, 7, 137, 4096, 65_536] {
+            if h3_chunk.is_empty() {
+                break;
+            }
+            let slice = h3_chunk.as_slice();
+            let take = slice.len().min(step);
+            reassembled.extend_from_slice(&slice[..take]);
+            h3_chunk.advance(take);
+        }
+        while !h3_chunk.is_empty() {
+            let slice = h3_chunk.as_slice();
+            assert_eq!(slice.as_ptr(), bytes[bytes.len() - slice.len()..].as_ptr());
+            let take = slice.len().min(3000);
+            reassembled.extend_from_slice(&slice[..take]);
+            h3_chunk.advance(take);
+        }
+        assert_eq!(reassembled, expected);
     }
 
     #[test]

@@ -2,8 +2,11 @@
 //! data and its flushing under the peer's flow-control windows, releasing
 //! request body window, resets, and graceful shutdown.
 
+use std::sync::Arc;
+
 use super::{
-    ClosedBy, Connection, End, Event, OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM, Stream,
+    ChunkBytes, ClosedBy, Connection, End, Event, OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM,
+    Stream,
 };
 use crate::{
     h2::{ErrorCode, frame},
@@ -79,7 +82,20 @@ impl Connection {
     /// copying the payload; [`Connection::flush`] sends `&data[offset..]`.
     /// Returns `false` if `offset > data.len()` or the stream cannot accept data.
     pub fn queue_data_at(&mut self, id: u32, data: Vec<u8>, offset: usize) -> bool {
-        if offset > data.len() {
+        self.queue_pending(id, ChunkBytes::Owned(data), offset)
+    }
+
+    /// Queues shared immutable response body bytes starting at `offset` within
+    /// `data` without copying the payload; [`Connection::flush`] sends
+    /// `&data[offset..]`. Returns `false` if `offset > data.len()` or the
+    /// stream cannot accept data.
+    pub fn queue_data_shared(&mut self, id: u32, data: Arc<[u8]>, offset: usize) -> bool {
+        self.queue_pending(id, ChunkBytes::Shared(data), offset)
+    }
+
+    fn queue_pending(&mut self, id: u32, data: ChunkBytes, offset: usize) -> bool {
+        let len = data.len();
+        if offset > len {
             return false;
         }
         let Some(stream) = self.sendable(id) else {
@@ -88,7 +104,7 @@ impl Connection {
         if !stream.responded || stream.end.is_some() {
             return false;
         }
-        if offset < data.len() {
+        if offset < len {
             stream.pending.push_back(PendingChunk {
                 data,
                 start: offset,
@@ -228,7 +244,8 @@ impl Connection {
                     if available <= 0 || sent >= QUANTUM {
                         break;
                     }
-                    let rest = &front.data[front.start + stream.offset..];
+                    let slice = front.data.as_slice();
+                    let rest = &slice[front.start + stream.offset..];
                     let n = rest
                         .len()
                         .min(available as usize)
@@ -241,7 +258,7 @@ impl Connection {
                     self.send_window -= n as i64;
                     sent += n;
                     stream.offset += n;
-                    if front.start + stream.offset == front.data.len() {
+                    if front.start + stream.offset == slice.len() {
                         stream.pending.pop_front();
                         stream.offset = 0;
                     }
@@ -498,5 +515,61 @@ mod tests {
                 (b"x-digest".to_vec(), b"sha256=ok".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn queue_data_shared_streams_without_copy_and_validates_offset() {
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        let mut req_block = Vec::new();
+        client_enc.encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":scheme", b"https"),
+                (b":authority", b"app.test"),
+                (b":path", b"/shared"),
+            ]
+            .into_iter(),
+            &mut req_block,
+        );
+        frame::headers(&mut init, 1, &req_block, true, 16_384);
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        conn.advance_output(conn.output_slice().len());
+
+        assert!(conn.send_response(1, 200, std::iter::empty(), false));
+        let shared: Arc<[u8]> = Arc::from(
+            (0..24_000)
+                .map(|i| (i * 17 % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        assert!(!conn.queue_data_shared(1, Arc::clone(&shared), shared.len() + 1));
+        assert!(conn.queue_data_shared(1, Arc::clone(&shared), shared.len()));
+        assert!(conn.queue_data_shared(1, Arc::clone(&shared), 100));
+        assert!(conn.queue_end(1, std::iter::empty()));
+
+        let mut wire = Vec::new();
+        for _ in 0..8 {
+            conn.flush();
+            wire.extend_from_slice(conn.output_slice());
+            conn.advance_output(conn.output_slice().len());
+        }
+        let mut rest = wire.as_slice();
+        let mut body = Vec::new();
+        let mut saw_end = false;
+        while rest.len() >= frame::HEADER_LEN {
+            let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + hdr.length as usize;
+            let payload = &rest[frame::HEADER_LEN..end];
+            rest = &rest[end..];
+            if hdr.kind == frame::DATA {
+                body.extend_from_slice(payload);
+                saw_end |= hdr.has(frame::END_STREAM);
+            }
+        }
+        assert!(rest.is_empty());
+        assert!(saw_end);
+        assert_eq!(body, &shared[100..]);
     }
 }

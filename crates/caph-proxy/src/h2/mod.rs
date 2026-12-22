@@ -34,7 +34,7 @@ use tokio::{
 use crate::{
     conn::Stream,
     downstream::{ConnInfo, Downstream, Protocol},
-    mux::{Command, MuxStream, Shared},
+    mux::{Command, H2Payload, MuxStream, Shared},
     runtime::Shared as Server,
     server::{ConnGuard, log_access, serve_request},
     slow::RateWatch,
@@ -558,8 +558,12 @@ impl<S: Stream> Driver<S> {
             ),
             Command::Data { stream, data } => {
                 let len = data.len();
-                let (buf, start) = data.into_parts();
-                let accepted = self.conn.queue_data_at(id(stream), buf, start);
+                let accepted = match data.into_h2() {
+                    H2Payload::Owned(buf, start) => self.conn.queue_data_at(id(stream), buf, start),
+                    H2Payload::Shared(bytes, start) => {
+                        self.conn.queue_data_shared(id(stream), bytes, start)
+                    }
+                };
                 if !accepted && let Some(shared) = self.streams.get(&id(stream)) {
                     shared.queued.fetch_sub(len, Ordering::AcqRel);
                 }

@@ -5,10 +5,10 @@ change the curation in `tools/rfcs.py` and regenerate. Titles and status are liv
 
 | Tier | Meaning | Count |
 | --- | --- | ---: |
-| **MUST** | Required before Caph replaces Caddy in production. | 57 |
+| **MUST** | Required before Caph replaces Caddy in production. | 58 |
 | **SHOULD** | Needed for good interoperability and a solid v1. | 19 |
 | **LATER** | Feature work after v1. | 31 |
-| **READ** | Guidance and background. Read it; there is nothing to implement directly. | 24 |
+| **READ** | Guidance and background. Read it; there is nothing to implement directly. | 25 |
 
 ## Guidance
 
@@ -17,6 +17,7 @@ change the curation in `tools/rfcs.py` and regenerate. Titles and status are liv
 | [9205](https://www.rfc-editor.org/rfc/rfc9205) | READ | Building Protocols with HTTP | Best Current Practice, 2022 | BCP 56: building protocols with HTTP. How an HTTP intermediary is expected to behave. |
 | [7457](https://www.rfc-editor.org/rfc/rfc7457) | READ | Summarizing Known Attacks on Transport Layer Security (TLS) and Datagram TLS (DTLS) | Informational, 2015 | Known attacks on TLS. The threat model behind our TLS defaults. |
 | [9852](https://www.rfc-editor.org/rfc/rfc9852) | READ | New Protocols Using TLS Must Require TLS 1.3 | Best Current Practice, 2026 | BCP: new protocols using TLS must require TLS 1.3. Applies to our admin and control protocols. |
+| [10095](https://www.rfc-editor.org/rfc/rfc10095) | READ | Protecting Credentials with HTTP APIs | Best Current Practice, 2026 | Protecting credentials with HTTP APIs: HTTP to HTTPS redirect pitfalls for authenticated API traffic (2026). |
 | [5234](https://www.rfc-editor.org/rfc/rfc5234) | READ | Augmented BNF for Syntax Specifications: ABNF | Internet Standard, 2008 | ABNF, the grammar notation of every HTTP RFC. |
 | [7405](https://www.rfc-editor.org/rfc/rfc7405) | READ | Case-Sensitive String Support in ABNF | Internet Standard, 2014 | Case-sensitive strings in ABNF. |
 
@@ -29,8 +30,8 @@ change the curation in `tools/rfcs.py` and regenerate. Titles and status are liv
 | [9931](https://www.rfc-editor.org/rfc/rfc9931) | MUST | Security Considerations for Optimistic Protocol Transitions in HTTP/1.1 | Proposed Standard, 2026 | Optimistic protocol transitions in HTTP/1.1: upgrade and smuggling hazards for proxies (2026). |
 | [10036](https://www.rfc-editor.org/rfc/rfc10036) | MUST | Incremental Forwarding of HTTP Messages | Proposed Standard, 2026 | Incremental forwarding: stream bodies as they arrive instead of buffering (SSE, uploads, 2026). |
 | [3986](https://www.rfc-editor.org/rfc/rfc3986) | MUST | Uniform Resource Identifier (URI): Generic Syntax | Internet Standard, 2005 | URI syntax and dot-segment removal, the basis of fail-closed path canonicalization. |
-| [6585](https://www.rfc-editor.org/rfc/rfc6585) | MUST | Additional HTTP Status Codes | Proposed Standard, 2012 | Status codes 428, 429, 431, 511. 431 answers oversized headers. |
-| [8615](https://www.rfc-editor.org/rfc/rfc8615) | MUST | Well-Known Uniform Resource Identifiers (URIs) | Proposed Standard, 2019 | Well-known URIs (/.well-known/acme-challenge). |
+| [6585](https://www.rfc-editor.org/rfc/rfc6585) | MUST | Additional HTTP Status Codes | Proposed Standard, 2012 | Status codes 428, 429, 431, 511. 429 answers per visitor rateLimit rejections; 431 answers oversized headers. |
+| [8615](https://www.rfc-editor.org/rfc/rfc8615) | MUST | Well-Known Uniform Resource Identifiers (URIs) | Proposed Standard, 2019 | Well known URIs (/.well-known/acme-challenge, and the sole hidden directory exception under serveFiles). |
 | [10008](https://www.rfc-editor.org/rfc/rfc10008) | SHOULD | The HTTP QUERY Method | Proposed Standard, 2026 | The QUERY method (2026): forwarded like any other method token. |
 | [8297](https://www.rfc-editor.org/rfc/rfc8297) | SHOULD | An HTTP Status Code for Indicating Hints | Proposed Standard, 2017 | 103 Early Hints, forwarded to clients. |
 | [9651](https://www.rfc-editor.org/rfc/rfc9651) | SHOULD | Structured Field Values for HTTP | Proposed Standard, 2024 | Structured field values (Proxy-Status, Priority). |
@@ -158,6 +159,7 @@ change the curation in `tools/rfcs.py` and regenerate. Titles and status are liv
 | ---: | --- | --- | --- | --- |
 | [8305](https://www.rfc-editor.org/rfc/rfc8305) | SHOULD | Happy Eyeballs Version 2: Better Connectivity Using Concurrency | Proposed Standard, 2017 | Happy Eyeballs v2 for dual-stack upstream connections. |
 | [9293](https://www.rfc-editor.org/rfc/rfc9293) | READ | Transmission Control Protocol (TCP) | Internet Standard, 2022 | TCP. |
+| [5482](https://www.rfc-editor.org/rfc/rfc5482) | MUST | TCP User Timeout Option | Proposed Standard, 2009 | TCP user timeout: Linux TCP_USER_TIMEOUT (30 s) terminates stuck zero window TCP sockets. |
 | [7413](https://www.rfc-editor.org/rfc/rfc7413) | READ | TCP Fast Open | Experimental, 2014 | TCP Fast Open. Deliberately not used: browsers dropped it. |
 | [1034](https://www.rfc-editor.org/rfc/rfc1034) | MUST | Domain names - concepts and facilities | Internet Standard, 1987 | DNS concepts: authoritative zones and empty non-terminals. |
 | [1035](https://www.rfc-editor.org/rfc/rfc1035) | MUST | Domain names - implementation and specification | Internet Standard, 1987 | DNS wire format, names, records and UDP replies in caph-dns. |

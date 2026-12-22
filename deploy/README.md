@@ -123,3 +123,46 @@ Caph also disables transparent huge pages for its own process before
 starting threads, so a host configured with THP `always` cannot promote sparse
 buffer pools back into large resident regions after a trim. The host's global
 policy is not changed; `/proc/<pid>/status` reports `THP_enabled: 0`.
+
+## Host hardening for SYN floods and Sockstress
+
+Caph handles application and slow transport abuse inside the server out of the
+box: `maxConnectionsPerClient` bounds concurrent sockets per client, `rateLimit`
+bounds request bursts, `readHeader` bounds headers and handshakes across
+HTTP/1.1, TLS, HTTP/2, QUIC, and HTTP/3, `minBodyRate` drops stalled or dripping
+bodies, `TCP_USER_TIMEOUT` (`30s`) terminates stuck zero window TCP sockets in
+the kernel, and `SO_LINGER` abort teardown clears confirmed slow attack sockets
+without leaving `FIN-WAIT-1` orphans. Caph keeps `TCP_DEFER_ACCEPT` off so
+silent connections still reach `accept` and count against
+`maxConnectionsPerClient`.
+
+To protect the host kernel against volumetric SYN floods and connection table
+exhaustion in front of Caph, add a sysctl drop in at `/etc/sysctl.d/99-caph.conf`:
+
+```ini
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_max_syn_backlog = 8192
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_orphans = 16384
+net.ipv4.tcp_orphan_retries = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_synack_retries = 2
+```
+
+Apply the values with `sudo sysctl --system`. Setting
+`net.ipv4.tcp_orphan_retries = 1` and `net.ipv4.tcp_fin_timeout = 15` reclaims
+orphaned `FIN-WAIT-1` sockets quickly even for connections outside Caph.
+
+For volumetric connection floods, you can also cap new TCP connections per
+source IP in `deploy/nftables.conf` inside `chain input` right before the
+`tcp dport { 22, 80, 443 } accept` rule:
+
+```nft
+tcp dport { 80, 443 } ct state new meter flood4 { ip saddr limit rate over 60/second burst 120 packets } drop
+tcp dport { 80, 443 } ct state new meter flood6 { ip6 saddr and ffff:ffff:ffff:ffff:: limit rate over 60/second burst 120 packets } drop
+```
+
+For sustained volumetric SYN floods, add an `nftables` `synproxy` rule in the
+`raw` table (with `net.netfilter.nf_conntrack_tcp_loose = 0`) so spoofed SYN
+packets never allocate conntrack entries. Tune the per source rate to match
+NAT gateways serving legitimate users.

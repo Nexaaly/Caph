@@ -19,7 +19,7 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
  ├─ caph-dns        delegated ACME authoritative zone and bounded stub resolver         built
  ├─ caph-files      static files: try_files, index, conditional and range requests        built
  ├─ caph-codec      JSON, dates, base64, DER, DEFLATE/gzip/zlib, zstd, Brotli             built
- └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE)
+ └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, SO_LINGER)
 ```
 
 `caph-cache` is a separate workspace crate depending on `caph-http` and
@@ -79,7 +79,13 @@ RFC 9111, a request carrying `Cookie` shares only responses the origin marked
 forgot `private` never reaches another user. `Vary`
 matches nominated request fields conservatively: field names are case-insensitive,
 outer OWS is trimmed, duplicate lines are joined in order, and arbitrary field
-values are not case-folded or reordered. `Vary: *` is not stored.
+values are not case-folded or reordered. `Vary: *` is not stored. `caph-proxy/src/cache/`
+feeds effective regenerated forwarding headers (`X-Forwarded-For`,
+`X-Forwarded-Proto`, `X-Forwarded-Host`) into `Vary` evaluation so responses
+varying on client identity never leak across visitors, `caph-cache/src/key.rs`
+canonicalizes authority to prevent port or trailing dot cache fragmentation,
+and `entry.rs` applies the protected end to end header list when filtering
+`Connection:` tokens along with strict ASCII digit parsing for `Age`.
 
 The store is sharded by the primary URI key. Each shard has a fixed slice of the
 total byte budget and a CLOCK ring (second chance, O(1) per hit; a hit only sets a
@@ -134,7 +140,8 @@ at one shard.
 
 1. `caph-proxy/src/server.rs` accepts a TCP connection and admits it against `max_connections` and the
    client's `max_connections_per_ip` share (`admission.rs`; over a cap it is closed unread). It sets
-   `TCP_NODELAY` and takes a snapshot of the
+   `TCP_NODELAY` and `TCP_USER_TIMEOUT` (`30s`, `caph-sys/src/socket.rs`, also inherited from listeners)
+   and takes a snapshot of the
    current `Arc<Runtime>` (config plus resolved upstream handles, `runtime.rs`) for this connection.
    On a TLS port, `handshake_then_serve` first runs the handshake through `caph-tls/src/stream.rs` under the
    header read timeout; `caph-tls/src/store.rs` picks the certificate from the SNI (exact, then one-label
@@ -142,16 +149,19 @@ at one shard.
    On a plain port, a `GET /.well-known/acme-challenge/<token>` for a token we published is answered from
    `caph-acme/src/challenge.rs` before host routing, so HTTPS redirects never swallow a validation.
 2. The connection reads into its reusable buffer until `caph-http/src/h1/head.rs` returns a complete
-   `RequestHead` (`conn.rs::read_head`). The header read timeout applies from the first byte. Parse errors
+   `RequestHead` (`conn.rs::read_head`). Brand new silent sockets wait at most `read_header.min(idle)`
+   before their first request; the header read timeout applies from the first byte. Parse errors
    map straight to 400/408/414/431/501 responses built by `caph-proxy/src/local.rs`, and the connection
    closes.
 3. `caph-http/src/uri.rs` canonicalizes the path once: decode, remove dot segments, reject anything that
-   escapes the root, smuggles a separator, or hides a dot segment behind parameters (`..;`). Routing uses
-   it without path parameters (as Java upstreams do); forwarding re-encodes it keeping every octet the
+   escapes the root, smuggles a separator or encoded `?`/`#`, or hides a dot segment behind parameters (`..;`). Routing uses
+   it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding re-encodes it keeping every octet the
    client encoded, except unreserved ones (RFC 3986 sections 2.2 and 6.2.2.2), so `%3B` is never turned
    into a parameter separator.
 4. The router picks the site by Host (exact, then wildcard). On TLS, a Host whose certificate differs from
-   the one the SNI negotiated gets 421. It then walks the site's routes **in file order**; the first
+   the one the SNI negotiated gets 421. Per visitor `rateLimit` (`ratelimit.rs`) runs right after
+   `prepare_request` across HTTP/1.1, HTTP/2, and HTTP/3 (and runs again after any `rewrite` that moves
+   the request onto a different rule). The router then walks the site's routes **in file order**; the first
    matching route's handler runs. Handlers: `proxy`, `files` (`caph-proxy/src/files.rs`, deciding with
    `caph-files`), `respond`, `rewrite`, `redirect`, `header`. `encode` is a site setting applied as each of
    those writes its response (`caph-proxy/src/encode.rs`, compressing with `caph-codec`). The walk lives in
@@ -159,10 +169,12 @@ at one shard.
 5. `proxy`: `caph-proxy/src/acquire.rs` chooses an upstream with the configured balancer (`balance.rs`,
    skipping upstreams whose circuit breaker is open, `health.rs`, or whose active checks failed,
    `checks.rs`) and checks out a pooled connection from `upstream.rs` (a liveness probe discards dead
-   ones) or dials one, trying other upstreams on a connect failure. `caph-proxy/src/forward.rs` writes a
+   ones) or dials one (TCP or Unix domain socket via `UpstreamTarget::Unix` / `UpstreamStream::Unix`,
+   skipping DNS and `splice(2)` for Unix sockets), trying other upstreams on a connect failure. `caph-proxy/src/forward.rs` writes a
    freshly serialized request head (hop-by-hop headers stripped, `X-Forwarded-*` set, `Via` added),
    streams the body through `caph-http/src/h1/body.rs` (decode, then re-encode; never pass the client's
-   framing through; `pump.rs`), reads the response head, forwards 1xx, then streams the response body
+   framing through; `pump.rs`, metering slow uploads with `RateWatch` and watching the upstream for
+   early responses), reads the response head, forwards up to 8 interim 1xx responses, then streams the response body
    back. Each outcome feeds the upstream's circuit breaker: 502/503/504, a response timeout or a broken
    response counts as a gateway failure, anything else closes it.
 6. The upstream connection returns to the pool only if its response framing was complete and both sides
@@ -239,13 +251,34 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
 
 ## Invariants (read before touching parsing, routing or forwarding)
 
-- **Framing is ours.** Content-Length plus Transfer-Encoding, non-final `chunked`, bare CR/LF, obs-fold,
+- **Framing is ours.** Content-Length plus Transfer-Encoding, non final `chunked`, bare CR/LF, obs-fold,
   whitespace before a colon and duplicate differing Content-Length are all rejected (RFC 9112 sections 6.3
-  and 11). Bodies are always re-framed on the way out.
-- **Paths fail closed.** `%2F`, `%5C`, `%00` and dot segments that climb above `/` are 400, never
-  normalized silently (RFC 3986 section 5.2.4).
-- **Headers named by `Connection` are removed before we add our own**, and `Connection` can never remove
-  Host, Content-Length or Transfer-Encoding.
+  and 11). Upstream HTTP/1.1 responses likewise reject non chunked `Transfer-Encoding`, `Transfer-Encoding`
+  combined with `Content-Length`, and HTTP/1.0 `Transfer-Encoding` with 502, and cap interim `1xx` heads at
+  8 (`h1up.rs`). Relay paths omit `Content-Length` on `204 No Content` and emit canonical single decimal
+  `Content-Length` on `HEAD` and `304` (RFC 9110 section 8.6, RFC 9113 section 8.1.1). Chunked decoding
+  bounds chunk extension line length (`256` B), cumulative extension credit (`1024` B), and trailer count
+  (`64`, `caph-http/src/h1/body.rs`). Bodies are always re-framed on the way out.
+- **Early upstream responses never poison the pool.** While pumping an HTTP/1.1 request body (`h1up.rs`,
+  `forward.rs`), Caph watches the upstream socket for unexpected readability and rechecks `idle_and_open()`
+  before returning a socket to the pool; any early response (`0.CL` or pause based desync) or dirty socket
+  is closed rather than pooled (RFC 9112 section 9.6).
+- **Paths fail closed.** `%2F`, `%5C`, `%3F`, `%23`, `%00`, and dot segments that climb above `/` are 400,
+  never normalized silently (RFC 3986 sections 2.2 and 5.2.4). Only raw unencoded `;` strips path
+  parameters for routing; percent encoded `%3B` stays literal for routing and forwarding alike.
+- **Host authority is validated and consistent.** `valid_host` (`caph-http/src/h1/head.rs`) rejects multi
+  dot labels, leading zero ports, and invalid IPv6 literals; HTTP/1.1 absolute URI authority must match
+  `Host` (RFC 9112 section 3.2.2); mismatched ports from untrusted peers cannot poison upstream `Host` or
+  `X-Forwarded-Host` or fragment cache keys (`caph-cache/src/key.rs`); and access logs record the routed
+  authority.
+- **Headers named by `Connection` are removed before we add our own**, and the `PROTECTED` guard list in
+  `caph-http/src/h1/head.rs` and `caph-cache/src/entry.rs` prevents `Connection` from stripping end to end
+  framing, authentication, cookie, CORS, WebSocket, caching, security, or forwarding identity fields
+  (`Host`, `Content-Length`, `Transfer-Encoding`, `Origin`, `Authorization`, `Proxy-Authorization`,
+  `Cookie`, `Set-Cookie`, `Cache-Control`, `Vary`, `Content-Security-Policy`, `Strict-Transport-Security`,
+  `X-Real-IP`, `Forwarded`, `X-Forwarded-*`, and related fields). `http2-settings` is forbidden in header
+  rules (`directives.rs`), and HTTP/2 and HTTP/3 responses strip `te` and trim outer OWS on rendered header
+  values (RFC 9113 sections 8.2.1 and 8.2.2, RFC 9114 section 4.2).
 - **`X-Forwarded-For` is overwritten** with the client address unless the peer is a configured trusted proxy,
   and from untrusted peers every other claim about the client's address or scheme (`Forwarded`,
   `X-Real-IP`, `X-Forwarded-Ssl`, ...) is dropped. Names with `_` (they shadow `-` names in CGI/WSGI) and
@@ -336,8 +369,11 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
 - **An issued certificate is checked before it is stored or served**: it parses, names every requested
   identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are re-checked on
   load, and live under a per-CA directory so a staging certificate is never served in production.
-- **Static files are contained by the file opened, not by a path string**: after `open`, the real path from
-  `/proc/self/fd` must sit under the canonical root, so a symlink swapped in mid-request cannot escape it.
+- **Static files are contained by the file opened and hide dotfiles by default**: after `open`, the real
+  path from `/proc/self/fd` must sit under the canonical root, so a symlink swapped in mid request cannot
+  escape it. Any dotfile or hidden directory segment (such as `.git`, `.env`, `.htpasswd`) in either the
+  request path or the resolved path returns `404`, except the top level `/.well-known/` directory
+  (RFC 8615); `ENAMETOOLONG` also maps to `404` (`caph-files/src/resolve.rs`).
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
   byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the
@@ -362,6 +398,37 @@ Every TLS port also binds the same port over UDP (`server.rs::Listeners`); TCP r
   spoofed UDP floods cannot exhaust `max_connections`. The `Admitted` guard lives in the active connection
   task, or in the plain idle registry while parked, so closing, expiry and failed wakeup give its slots back
   (`tests/limits.rs`, `tests/idle_park.rs`, `tests/h3.rs`).
+- **Unix domain socket upstreams fail closed and stay kernel portable.** `caph-config/src/values.rs`
+  accepts only absolute filesystem paths of at most 107 bytes (`sockaddr_un.sun_path`) with no `..`,
+  abstract `@`, authority, trailing `/`, control bytes, or TLS. `UpstreamStream::as_tcp()` returns `None`
+  for `Unix` so large bodies copy cleanly instead of hitting `splice(2)` `EINVAL` on Linux kernels below
+  6.5, while `is_plain()` keeps byte zero `HeadNotSent` stale pool recovery (`h1up.rs`). Active
+  `healthCheck` probes default to `localhost` for `Host` and `:authority` (RFC 9110 section 7.2, RFC 9113
+  section 8.3.1), and dial errors return 502 `Proxy-Status` without leaking filesystem paths.
+- **Per visitor rate limiting is fixed memory, race free, and rewrite safe.**
+  `caph-proxy/src/ratelimit.rs` enforces exact integer nanosecond GCRA across 64 cache line padded shards
+  of 8 way set associative tables (32,768 slots, ~576 KiB per rule, zero per request allocation) with
+  `min_tat` eviction that reclaims refilled slots losslessly first and keeps active abusers pinned under
+  IP spray floods. Direct peers always key on canonical socket IP (IPv4 `/32`, IPv6 `/64`); `trustedProxies`
+  peers run a zero allocation single pass equivalent to a right to left `X-Forwarded-For` walk that fails
+  closed on malformed or empty tokens. HTTP/1.1, HTTP/2, and HTTP/3 share one limiter per rule, checked
+  before routing and rechecked after `Handler::Rewrite` if the target matches a different rule, answering
+  `429 Too Many Requests` with stack formatted `Retry-After` (RFC 6585 section 4, RFC 9110 section 10.2.3)
+  and zero `Blame::Ours` anomalies. Unchanged rules keep their live buckets across `Shared::reload`.
+- **Slow attack defenses bound headers, active backpressure, and kernel teardown without false positives.**
+  `readHeader` enforces a hard wall clock deadline on brand new silent HTTP/1.1 sockets (`!served`),
+  HTTP/1.1 request heads, TLS handshakes, QUIC handshakes (`started + handshake_timeout`, immune to
+  decrypted `PING` extension), HTTP/2 prefaces, partial frames, and `CONTINUATION` blocks, and HTTP/3
+  `HEADERS` frames (with an H3 junk frame token bucket closing empty `DATA` or unknown frame floods with
+  `H3_EXCESSIVE_LOAD`). `RateWatch` (`caph-proxy/src/slow.rs`, 32 bytes, `Copy`, integer `u128`, capped 5s
+  grace) meters only active blocked client reads (R.U.D.Y., returning `408`) and active client write
+  backpressure (Slow Read across H1 `conn.rs`/`splice.rs`, H2 `h2/mod.rs`, and H3 `h3/driver.rs`), taking
+  zero syscalls and zero allocations on fast `Poll::Ready` writes and charging nothing during upstream
+  think time, SSE pauses, or quiet WebSockets (WebSocket `copy_bidirectional_until_idle` tracks per
+  direction write stalls independently). Linux `TCP_USER_TIMEOUT` (`30s`, RFC 5482) applies on listeners
+  and accepted sockets (`TCP_DEFER_ACCEPT` stays off so silent sockets reach `accept` and count toward
+  `maxConnectionsPerClient`), while `SO_LINGER(1, 0)` (`caph-sys/src/socket.rs::set_linger_abort`) is
+  restricted strictly to confirmed slow attack aborts and never used on normal closes or admission refusals.
 
 ## Concurrency model
 

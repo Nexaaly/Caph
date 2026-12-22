@@ -24,6 +24,7 @@ The common instructions are:
 | `reverseProxy localhost:9000` | Send requests to your app. |
 | `serveFiles /srv/my-website` | Serve website files from this folder. |
 | `reply "Hello"` | Answer with a message. |
+| `rateLimit /api/* 60/m` | Limit how often each visitor may request matching paths. |
 | `compress` | Make suitable responses smaller. |
 | `redirect https://example.com{uri}` | Send the visitor to another address. |
 
@@ -66,17 +67,20 @@ Plain HTTP ports speak HTTP/1.1 only (no cleartext HTTP/2).
 Inside a site, directives that answer requests (`reverseProxy`, `serveFiles`, `reply`,
 `redirect`) and `rewrite` are tried **in the order written**. The first one
 whose paths match answers; `rewrite` changes the path and routing continues
-with the next line. No match gives 404.
+with the next line. No match gives 404. `rateLimit` rules run on the canonical
+path before routing, and run again after any `rewrite` that moves the request
+onto a different rule.
 
-Paths are matched against the canonical path: percent-decoded once, dot
-segments resolved, repeated slashes collapsed, case-insensitive, and path
-parameters (`;x` in a segment) ignored, as Java servers ignore them: so
-`/admin;jsessionid=1/secret` meets the rules for `/admin/*`. Encoded
-slashes, backslashes and control bytes, paths that climb above `/`, and dot
-or empty segments carrying parameters (`/..;/`, `/;x/`) are rejected with 400
-before routing. Upstreams receive the canonical path with every octet the
-client percent-encoded still encoded (`%3B` stays `%3B`), except letters,
-digits and `-._~`.
+Paths are matched against the canonical path: percent decoded once, dot
+segments resolved, repeated slashes collapsed, case insensitive, and unencoded
+path parameters (`;x` in a segment) ignored, as Java servers ignore them: so
+`/admin;jsessionid=1/secret` meets the rules for `/admin/*`, while percent
+encoded `%3B` stays literal in both routing and forwarding. Encoded slashes
+(`%2F`), backslashes (`%5C`), question marks (`%3F`), hashes (`%23`), and
+control bytes, paths that climb above `/`, and dot or empty segments carrying
+parameters (`/..;/`, `/;x/`) are rejected with 400 before routing. Upstreams
+receive the canonical path with every octet the client percent encoded still
+encoded (`%3B` stays `%3B`), except letters, digits and `-._~`.
 
 Path patterns: `/exact`, `/prefix/*` (matches `/prefix/` and below, but not
 `/prefix`), and `*.suffix`. A directive without patterns matches every path.
@@ -104,14 +108,14 @@ reverseProxy [paths...] app-address, app-address... [{
     responseHeader Name value    # set a response header
     tlsServerName api.internal # https:// upstreams: name to ask for and verify (default: the host)
     tlsCa /etc/caph/ca.pem  # https:// upstreams: CAs to trust instead of the system roots
-    transport http1|http2        # HTTP version to every upstream (h2c:// implies http2)
+    transport http1|http2        # HTTP version to every upstream (h2c:// and h2c+unix: imply http2)
     healthCheck /healthz [{       # actively check each app (off by default)
         interval 5s              # between probes (at least 100ms)
         timeout 2s                # per probe, connect included (at most interval)
         expect 2xx 3xx           # statuses that pass: codes like 200 or classes like 2xx (default 2xx 3xx)
         passes 2                 # passes in a row that bring a failed upstream back
         fails 3                  # failures in a row that take a healthy upstream out
-        host api.internal        # Host of the probe (default: the upstream's host:port)
+        host api.internal        # Host of the probe (default: host:port for TCP, localhost for Unix sockets)
     }]
 }]
 ```
@@ -161,14 +165,52 @@ consecutive connect and gateway failures and remaining skip time, and under
 `health_checks` each check's state, last probe time, and status or error.
 
 Upstreams are `host:port`, `[v6]:port`, `http://host[:port]`,
-`https://host[:port]` (port 443 by default) or `h2c://host[:port]`
-(cleartext HTTP/2). Host names are resolved in the background every 30
-seconds, never per request.
+`https://host[:port]` (port 443 by default), `h2c://host[:port]`
+(cleartext HTTP/2), `unix:/run/app.sock`, `unix:///run/app.sock`, or
+`h2c+unix:/run/grpc.sock` (`h2c+unix:///run/grpc.sock` is also accepted).
+Host names are resolved in the background every 30 seconds, never per request;
+Unix sockets skip DNS lookup completely.
+
+Unix domain socket upstreams support HTTP/1.1, cleartext HTTP/2 (`h2c+unix:`
+or `unix:` with `transport http2`), WebSocket upgrades (over HTTP/1.1),
+connection pooling, load balancing, mixed TCP and Unix pools sharing one
+`transport`, circuit breakers, and active `healthCheck` probes:
+
+```
+app.example.com {
+    reverseProxy unix:/run/app.sock
+}
+
+grpc.example.com {
+    reverseProxy h2c+unix:/run/grpc.sock
+}
+```
+
+Unix socket paths are validated strictly when the Caphfile loads:
+
+- The path must be an absolute filesystem path starting with `/`, at most 107
+  bytes long (the Linux `sockaddr_un.sun_path` limit). Quote paths containing
+  spaces (`"unix:/run/my app.sock"`).
+- Relative paths (`unix:app.sock`), abstract namespace sockets (`unix:@app`),
+  authority hosts (`unix://localhost/run/app.sock`), ambiguous leading slashes
+  (`unix:////run/app.sock`), trailing slashes (`unix:/run/`), `..` path
+  segments, and NUL or ASCII control bytes are rejected.
+- TLS is not supported on Unix sockets (`https+unix:`, `tls+unix:`,
+  `unix+https:`, `unix+tls:`, and `tlsCa` or `tlsServerName` without an
+  `https://` upstream are rejected).
+- `caph check` does not require the socket file to exist yet. At runtime, a
+  missing or refused socket answers 502 with `Proxy-Status`
+  (`destination_unavailable` or `connection_refused`) without exposing the
+  filesystem path. Active `healthCheck` probes send `Host: localhost` (or
+  `:authority: localhost` over HTTP/2) unless `host` is set explicitly. Large
+  responses from Unix sockets use the buffered copy path instead of
+  `splice(2)`.
 
 Upstreams are spoken to over HTTP/1.1 unless the route says HTTP/2:
-`h2c://` upstreams (HTTP/2 with prior knowledge, as gRPC servers without TLS
-expect), or `transport http2` for all of a route's upstreams (over TLS the
-upstream must agree to ALPN `h2`). One route speaks one version to all its
+`h2c://` or `h2c+unix:` upstreams (HTTP/2 with prior knowledge, as gRPC
+servers without TLS expect), or `transport http2` for all of a route's
+upstreams (including `unix:/run/grpc.sock` with `transport http2`; over TLS
+the upstream must agree to ALPN `h2`). One route speaks one version to all its
 upstreams. HTTP/2 is what gRPC needs:
 
 ```
@@ -220,8 +262,7 @@ to the upstream as an ordinary HTTP/1.1 upgrade, making and checking the
 (default 300 s) with no traffic either way; applications should send pings.
 An upstream's own `Alt-Svc` is not relayed: Caph advertises its own
 HTTP/3. For HSTS, add `responseHeader Strict-Transport-Security "max-age=31536000"`
-to the HTTPS site. `0.0.0.0` and `[::]` are refused as upstreams, as are Unix
-sockets (not supported yet).
+to the HTTPS site. `0.0.0.0` and `[::]` are refused as upstreams.
 
 ### serveFiles
 
@@ -245,6 +286,12 @@ the root; any before it are path patterns.
   does. Directories are never listed.
 - Symlinks inside the root are followed, but a file whose real location is
   outside the root is never served.
+- Dotfiles and hidden directories (any path segment starting with `.`, such as
+  `.git`, `.env`, `.htpasswd`, or `.htaccess`) are refused with 404 by default,
+  both in the request path and after resolving symlinks. The only exception is
+  the top level `/.well-known/` directory (RFC 8615), so ACME challenges and
+  well known files like `/.well-known/security.txt` stay reachable. Overlong
+  filename segments also answer 404 rather than 500.
 - Responses carry `ETag`, `Last-Modified` and `Accept-Ranges`, and answer
   `If-None-Match`, `If-Modified-Since`, `If-Match`, `If-Unmodified-Since`,
   `If-Range` and single byte ranges (RFC 9110). A request for several ranges
@@ -352,6 +399,69 @@ applies to stored responses per client, so one stored copy serves every
 coding. Stored responses survive a reload while the site's address and
 `cache` settings stay the same; `caph status` shows each cache's
 entries, bytes, hits and misses.
+
+### rateLimit
+
+```
+rateLimit [paths...] <count>/<period> [{
+    burst <count>
+}]
+```
+
+Limits how often each visitor may request matching paths on the site. A site
+may declare several `rateLimit` rules, combining narrow limits on sensitive
+endpoints with a broader site default:
+
+```
+example.com {
+    rateLimit /api/login 5/m {
+        burst 5
+    }
+    rateLimit /api/* 60/m {
+        burst 20
+    }
+    rateLimit 300/m
+    reverseProxy 127.0.0.1:8080
+}
+```
+
+- **Rate and burst:** `<count>` is a whole number from 1 to 10000000.
+  `<period>` accepts `s` (1s), `m` (60s), `h` (3600s), or any duration from
+  `1ms` to `24h` (such as `500ms`, `10s`, `5m`, or `1h`), with sustained rate
+  capped at 1 request per nanosecond. `burst` is a whole number from 1 to
+  10000000 and defaults to `<count>` when omitted, with the total burst window
+  bounded to 365 days.
+- **Matching order and rewrites:** rules use the same canonical path patterns
+  as routes (`/exact`, `/prefix/*`, `*.suffix`, or omitted for every path on
+  the site). Rules are tried **in file order**, and the **first matching rule**
+  governs the request. Exact patterns match literally: `rateLimit /login 5/m`
+  matches `/login` and not `/login/`, so list `/login /login/` if your backend
+  treats both the same. Rules run before routing and are checked again after
+  any `rewrite` that moves the request onto a different rule, so a rewrite
+  cannot bypass a tighter limit. `caph check` warns when an earlier `rateLimit`
+  rule shadows every path of a later one. ACME HTTP-01 challenges
+  (`/.well-known/acme-challenge/...`), `OPTIONS *`, and malformed requests
+  finish before rate limiting.
+- **Visitor identity:** HTTP/1.1, HTTP/2, and HTTP/3 share one limiter per
+  rule. Visitors are keyed by IPv4 `/32` address (IPv4 mapped IPv6 addresses
+  canonicalize to IPv4) or IPv6 `/64` prefix so rotating addresses inside one
+  `/64` allocation cannot multiply quota. For direct peers not listed in
+  `trustedProxies`, Caph always keys on the peer socket address and ignores
+  `X-Forwarded-For` completely. For peers in `trustedProxies`, Caph walks
+  `X-Forwarded-For` right to left, skipping trusted proxy hops and stopping at
+  the rightmost untrusted client address; any empty or malformed entry fails
+  closed and discards everything to its left.
+- **Responses, memory, and reloads:** Caph enforces limits with an exact
+  integer nanosecond GCRA in fixed memory (32,768 visitor slots per rule across
+  64 shards; refilled entries are reclaimed first and active heavy abusers stay
+  pinned under IP spray floods). Limited requests receive `429 Too Many
+  Requests` (RFC 6585 section 4) with `Retry-After` in whole seconds (at least
+  1, RFC 9110 section 10.2.3) and no `Proxy-Status` header. Rejected requests
+  do not extend a visitor's lockout, appear as status 429 in access logs, and
+  never trigger server error alerts. Live visitor buckets survive `caph reload`
+  while a rule's site, path patterns, count, period, and burst stay unchanged.
+  `caph status` reports every active rule under `rate_limits`. The legacy
+  spelling `rate_limit` remains accepted.
 
 ### responseHeader
 
@@ -599,10 +709,11 @@ unset variable without a default is an error.
     maxConnections auto               # client connections at once, every protocol (auto|N)
     maxConnectionsPerClient 512         # per IPv4 address or IPv6 /64 (N|off)
     timeouts {
-        readHeader 10s                # slowloris defense
+        readHeader 10s                # slowloris and slow handshake defense
         idle 60s                       # keep-alive wait for the next request
         bodyIdle 60s                  # longest pause in a request body
         shutdownGrace 30s                      # shutdown drain time
+        minBodyRate 1KiB/s            # minimum sustained client body rate (64B/s to 100MiB/s, or off)
     }
 }
 ```
@@ -635,6 +746,49 @@ the QUIC handshake proves the client's address, so forged Initial packets
 cannot use up someone else's share; a connection over it is closed with
 `H3_EXCESSIVE_LOAD`. Load tests from a single machine need
 `maxConnectionsPerClient off`.
+
+### Slow attack protection
+
+Slow transport defenses are active by default with no configuration required:
+
+- **Slowloris and slow handshakes (`readHeader`, default `10s`):** bounds brand
+  new silent HTTP/1.1 sockets before their first request (instead of waiting
+  `idle`), HTTP/1.1 request heads (returning `408 Request Timeout`), TLS
+  handshakes, QUIC handshakes (as a hard wall clock deadline that QUIC `PING`
+  frames cannot extend), HTTP/2 prefaces, initial `SETTINGS`, partial frames,
+  and `CONTINUATION` blocks (closing with `GOAWAY` `ENHANCE_YOUR_CALM`), and
+  HTTP/3 `HEADERS` frames (aborting with `H3_REQUEST_INCOMPLETE`, alongside a
+  junk frame budget that closes floods with `H3_EXCESSIVE_LOAD`).
+- **R.U.D.Y. and slow uploads (`minBodyRate`, default `1KiB/s`):** sets the
+  minimum sustained client payload transfer rate across HTTP/1.1
+  `Content-Length`, chunked bodies and chunk extensions, HTTP/2, and HTTP/3
+  while Caph is actively blocked waiting for request body bytes. After a capped
+  grace window (up to 5 seconds, scaled down when `bodyIdle` is under 10
+  seconds), sustained drips below `minBodyRate` fail with `408 Request Timeout`
+  (RFC 9110) and close the upstream cleanly without opening its circuit
+  breaker. Because credit is capped at the grace window, sending an initial
+  burst cannot bank extra stall time.
+- **Slow Read without breaking streaming:** enforces the same `minBodyRate`
+  when a client stalls reading proxied responses (both buffered and
+  `splice(2)`), `serveFiles` responses, `cache` hits, HTTP/2 flow control
+  (`WINDOW_UPDATE` drips close with `GOAWAY` `ENHANCE_YOUR_CALM`), and HTTP/3
+  stream flow control (`MAX_DATA` stalls close with `H3_EXCESSIVE_LOAD`). Only
+  time actively blocked on client backpressure counts: upstream think time,
+  pauses between SSE or LLM streaming tokens, and quiet WebSocket connections
+  incur zero charge and are never disconnected by `minBodyRate`. Valid settings
+  are `64B/s` to `100MiB/s` (using byte units such as `256B/s`, `1KiB/s`,
+  `4KB/s`, `1024/s`, `10MiB/s`) or `off` (use `off` only for deliberately idle
+  long lived client streaming uploads; `readHeader`, `idle`, `bodyIdle`, and
+  `TCP_USER_TIMEOUT` stay active). The legacy name `min_body_rate` remains
+  accepted.
+- **Linux TCP socket hardening:** Caph sets `TCP_USER_TIMEOUT` (`30s`, RFC
+  5482) on listening and accepted client TCP sockets so Sockstress zero window
+  stalls terminate in the kernel instead of lingering for minutes; idle keep
+  alive sockets and paused SSE streams have no unacknowledged data in flight
+  and are unaffected. Confirmed slow attack aborts close the TCP socket with
+  `SO_LINGER(1, 0)` (an immediate `RST`) to reclaim kernel buffers and avoid
+  `FIN-WAIT-1` orphans, while normal closes, idle expirations, graceful
+  shutdowns, and connection cap refusals always close cleanly.
 
 ### Alerts
 
@@ -696,6 +850,7 @@ caph check [--config Caphfile] [--offline]   # --offline: skip the DNS setup loo
 caph reload                     # or send SIGHUP
 caph alert-test                 # send a test alert to the `alert` target
 caph reverseProxy --listen 8080 --to localhost:3000
+caph reverseProxy --listen 8080 --to unix:/run/app.sock
 caph import-caddy Caddyfile > Caphfile   # translate a Caddyfile; notes go to stderr
 ```
 
@@ -717,7 +872,9 @@ emits routes in the order Caddy would evaluate them. Anything it cannot
 translate faithfully is an error at the Caddyfile line, never a guess; what it
 drops on purpose (Caddy's TCP admin endpoint, `log`, compression levels) is
 listed as notes
-and repeated as comments at the top of the output.
+and repeated as comments at the top of the output. Caddy Unix socket upstreams
+(`unix//abs/path`, such as `unix//run/app.sock`) translate to `unix:/abs/path`;
+relative and abstract socket paths are rejected.
 
 A reload that fails validation, a certificate file that does not load, or a
 new port that cannot be bound rejects the whole reload: the running config
@@ -743,6 +900,7 @@ using both `compress` and `encode` in one site is a duplicate setting.
 | `reply` | `respond` |
 | `compress` | `encode` |
 | `responseHeader` in a site | `header` |
+| `rateLimit` | `rate_limit` |
 | `loadBalance` | `balance` |
 | `healthCheck` | `health` |
 | `requestHeader` | `header_up` |
@@ -753,7 +911,7 @@ using both `compress` and `encode` in one site is a duplicate setting.
 | `adminSocket`, `accessLog` | `admin`, `access_log` |
 | `maxConnections`, `maxConnectionsPerClient` | `max_connections`, `max_connections_per_ip` |
 | `httpPort`, `httpsPort`, `trustedProxies` | `http_port`, `https_port`, `trusted_proxies` |
-| `readHeader`, `bodyIdle`, `shutdownGrace` | `read_header`, `body_idle`, `grace` |
+| `readHeader`, `bodyIdle`, `shutdownGrace`, `minBodyRate` | `read_header`, `body_idle`, `grace`, `min_body_rate` |
 | `responseHeader`, `keepAlive` in proxy timeouts | `response_header`, `keepalive` |
 | `tlsServerName`, `tlsCa` | `tls_server_name`, `tls_ca` |
 | `minimumSize`, `maxEntrySize` | `minimum_length`, `max_entry` |

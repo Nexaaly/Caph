@@ -79,6 +79,7 @@ async fn read_slice<R: AsyncRead + Unpin>(reader: &mut R, dst: &mut [u8]) -> io:
 
 const IPPROTO_TCP: c_int = 6;
 const TCP_USER_TIMEOUT: c_int = 18;
+const TCP_NOTSENT_LOWAT: c_int = 25;
 
 unsafe extern "C" {
     fn getsockopt(
@@ -100,6 +101,27 @@ fn get_tcp_user_timeout_ms(fd: RawFd) -> io::Result<u32> {
             fd,
             IPPROTO_TCP,
             TCP_USER_TIMEOUT,
+            (&mut val as *mut u32).cast::<c_void>(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Ok(val)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn get_tcp_notsent_lowat_bytes(fd: RawFd) -> io::Result<u32> {
+    let mut val: u32 = 0;
+    let mut len: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `val` and `len` are valid, aligned stack storage matching the
+    // Linux `getsockopt(IPPROTO_TCP, TCP_NOTSENT_LOWAT)` u32 ABI.
+    let rc = unsafe {
+        getsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_NOTSENT_LOWAT,
             (&mut val as *mut u32).cast::<c_void>(),
             &mut len,
         )
@@ -742,6 +764,8 @@ fn slow_read_h1_splice_pump_files_and_cache_abort_with_rst_before_body_idle() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("files")).unwrap();
         std::fs::write(dir.join("files/big.bin"), vec![b'F'; PAYLOAD_LEN]).unwrap();
+        const CACHED_STATIC_LEN: usize = 300 * 1024;
+        std::fs::write(dir.join("files/vendor.js"), vec![b'J'; CACHED_STATIC_LEN]).unwrap();
 
         // bodyIdle = 1600ms -> grace = 800ms; minBodyRate = 16KiB/s.
         // Every slow-read path MUST abort around ~800ms, strictly < 1500ms (< bodyIdle).
@@ -783,14 +807,49 @@ fn slow_read_h1_splice_pump_files_and_cache_abort_with_rst_before_body_idle() {
         }
         settle_open(&shared, 0, Duration::from_secs(1)).await;
 
+        // Pre-warm `/files/vendor.js` (300 KiB cached static file) so the slow
+        // reader exercises the HTTP/1.1 fast-static 32 KiB chunked path.
+        {
+            let mut fast = TcpStream::connect(addr).await.unwrap();
+            write_all(
+                &mut fast,
+                b"GET /files/vendor.js HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut sink = vec![0u8; 64 * 1024];
+            let mut total = 0usize;
+            loop {
+                let n = read_slice(&mut fast, &mut sink).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            assert!(
+                total > CACHED_STATIC_LEN,
+                "static cache warm-up failed ({total} bytes)"
+            );
+        }
+        settle_open(&shared, 0, Duration::from_secs(1)).await;
+
         // (a) H1 proxied zero-copy splice(2).
         assert_slow_read_aborts_with_rst(&shared, addr, "/splice", PAYLOAD_LEN, bound).await;
         // (b) H1 proxied buffered pump (`Transfer-Encoding: chunked`).
         assert_slow_read_aborts_with_rst(&shared, addr, "/chunked", PAYLOAD_LEN, bound).await;
-        // (c) Static `files` handler.
+        // (c) Static `files` handler (uncached 8 MiB streaming).
         assert_slow_read_aborts_with_rst(&shared, addr, "/files/big.bin", PAYLOAD_LEN, bound).await;
         // (d) Cached response streaming.
         assert_slow_read_aborts_with_rst(&shared, addr, "/cached", PAYLOAD_LEN, bound).await;
+        // (e) Static `files` cached 300 KiB fast-static body with TCP_NOTSENT_LOWAT.
+        assert_slow_read_aborts_with_rst(
+            &shared,
+            addr,
+            "/files/vendor.js",
+            CACHED_STATIC_LEN,
+            bound,
+        )
+        .await;
 
         let _ = std::fs::remove_dir_all(&dir);
     });
@@ -1250,6 +1309,28 @@ fn sockstress_tcp_user_timeout_is_active_and_per_client_cap_enforced() {
             get_tcp_user_timeout_ms(accepted.as_raw_fd()).unwrap(),
             caph_sys::DEFAULT_TCP_USER_TIMEOUT.as_millis() as u32,
             "accepted TCP socket must inherit TCP_USER_TIMEOUT"
+        );
+
+        // Verify `caph_proxy::listeners::bind` sets BOTH `TCP_USER_TIMEOUT` and
+        // `TCP_NOTSENT_LOWAT` and accepted dual-stack sockets inherit both.
+        let prod_listener = caph_proxy::listeners::bind(0).unwrap();
+        let prod_port = prod_listener.local_addr().unwrap().port();
+        assert_eq!(
+            get_tcp_notsent_lowat_bytes(prod_listener.as_raw_fd()).unwrap(),
+            caph_sys::DEFAULT_TCP_NOTSENT_LOWAT
+        );
+        let prod_client_task = tokio::spawn(TcpStream::connect(("127.0.0.1", prod_port)));
+        let (prod_accepted, _) = prod_listener.accept().await.unwrap();
+        let _prod_client = prod_client_task.await.unwrap().unwrap();
+        assert_eq!(
+            get_tcp_user_timeout_ms(prod_accepted.as_raw_fd()).unwrap(),
+            caph_sys::DEFAULT_TCP_USER_TIMEOUT.as_millis() as u32,
+            "dual-stack listener accepted socket must inherit TCP_USER_TIMEOUT"
+        );
+        assert_eq!(
+            get_tcp_notsent_lowat_bytes(prod_accepted.as_raw_fd()).unwrap(),
+            caph_sys::DEFAULT_TCP_NOTSENT_LOWAT,
+            "dual-stack listener accepted socket must inherit TCP_NOTSENT_LOWAT"
         );
 
         // Verify `Listeners` + `maxConnectionsPerClient` (`max_connections_per_ip`) caps

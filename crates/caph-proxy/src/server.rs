@@ -15,12 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use caph_config::{Handler, RequestVars};
+use caph_config::{Handler, RequestVars, ServerTimeouts};
 use caph_http::{
     buf::RecvBuf,
-    h1::Limits,
+    h1::{Framing, Limits, Version},
     io::{Either, race, shutdown},
-    uri::{ParsedTarget, TargetForm, parse_target_ref},
+    uri::{ParsedTarget, TargetForm, parse_target_ref, split_canonical_origin},
 };
 use caph_obs::tasks::Heartbeat;
 use tokio::{net::TcpListener, sync::watch};
@@ -31,12 +31,14 @@ use crate::{
         Client, HeadRead, Quiet, Stream, authority_port, deadline_after, host_without_port,
         same_authority, valid_authority,
     },
-    downstream::{ConnInfo, Downstream},
+    downstream::{ConnInfo, Downstream, Next},
     files,
     forward::{self, Outcome, Request},
     local::{self, Local},
+    module::{self, Module, ModuleHeaders, ModuleRequest, ModuleResponse, PooledModuleScratch},
     ratelimit,
     runtime::{Runtime, Shared},
+    slow::RateWatch,
     supervise::TICK,
 };
 
@@ -72,6 +74,8 @@ pub async fn accept_loop(
     tls: bool,
     stop: watch::Receiver<bool>,
 ) {
+    let _ =
+        caph_sys::set_tcp_notsent_lowat(listener.as_raw_fd(), caph_sys::DEFAULT_TCP_NOTSENT_LOWAT);
     accept_on(
         shared,
         Arc::new(listener),
@@ -388,6 +392,11 @@ async fn serve_plain_active(
                 break None;
             }
             keep_alive
+        } else if let Some(fast_mod) = try_h1_fast_module(shutting_down, &runtime, &client) {
+            match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
+                Ok(keep_alive) => keep_alive,
+                Err(_) => break None,
+            }
         } else {
             let outcome = match serve_request(shared, &runtime, &mut client).await {
                 Ok(outcome) => outcome,
@@ -433,7 +442,7 @@ async fn handshake_then_serve(
     // Cancel safety: `accept_fut` remains alive on stack while `timer` fires,
     // so `fd` is still owned by `stream` when we set `SO_LINGER(1, 0)` right
     // before dropping `accept_fut`.
-    let mut accept_fut = std::pin::pin!(caph_tls::accept(stream, Arc::clone(&shared.tls)));
+    let mut accept_fut = std::pin::pin!(caph_tls::accept(stream, shared.tls_for_port(port)));
     let mut timer = std::pin::pin!(tokio::time::sleep(limit));
     match race(&mut accept_fut, &mut timer).await {
         Either::Left(Ok(tls)) => {
@@ -632,6 +641,11 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 break;
             }
             keep_alive
+        } else if let Some(fast_mod) = try_h1_fast_module(shutting_down, &runtime, &client) {
+            match serve_h1_fast_module(&mut client, fast_mod, &alt_svc_h1, &timeouts).await {
+                Ok(keep_alive) => keep_alive,
+                Err(_) => break,
+            }
         } else {
             let outcome = match serve_request(&shared, &runtime, &mut client).await {
                 Ok(outcome) => outcome,
@@ -1039,10 +1053,13 @@ fn prepare_request<D: Downstream>(
     // RFC 9110 section 7.4: a TLS connection may only carry requests its
     // certificate covers. Answer 421 when Host would need a different one;
     // hosts sharing the certificate may share the connection (HTTP/2 coalescing).
+    // When `sni` is `None` (no-SNI connection accepted via `fallback: true`),
+    // route cleanly by the `Host` header (or `listener.hosts.any`).
     if let Some(sni) = client.info().sni.as_deref()
         && !sni.eq_ignore_ascii_case(&host)
     {
-        let same_certificate = match (shared.certs.lookup(sni), shared.certs.lookup(&host)) {
+        let certs = shared.certs_for_port(client.info().port);
+        let same_certificate = match (certs.lookup(sni), certs.lookup(&host)) {
             (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
             _ => false,
         };
@@ -1129,7 +1146,8 @@ pub(crate) fn try_fast_static(
             Handler::Rewrite { .. }
             | Handler::Proxy(_)
             | Handler::Respond { .. }
-            | Handler::Redirect { .. } => return None,
+            | Handler::Redirect { .. }
+            | Handler::Module(_) => return None,
         }
     }
     let route_index = matched_route?;
@@ -1240,9 +1258,415 @@ async fn send_h1_fast_static<S: Stream>(
             head_only,
             keep_alive,
             idle,
-            files::STATIC_CHUNK,
+            files::h1_static_chunk_size(body.len()),
         )
         .await
+}
+
+/// Resolved module route eligible for inline fast-path execution across
+/// HTTP/1.1, HTTP/2, and HTTP/3.
+pub(crate) struct FastModuleMatch<'r> {
+    pub(crate) module: &'r Arc<dyn Module>,
+    pub(crate) site_headers: &'r [caph_config::HeaderOp],
+}
+
+/// Shared zero-allocation module fast-path router used by HTTP/1.1 (`server.rs`),
+/// inline HTTP/2 (`h2/mod.rs`), and inline HTTP/3 (`h3/conn.rs`).
+///
+/// Enforces every routing, host/port/SNI, rate-limit, access-log, static-header,
+/// and compression gate. `path` must already be canonical origin-form (from
+/// [`split_canonical_origin`]). Any ineligible condition returns `None` so the
+/// request falls seamlessly through to [`serve_request`].
+pub(crate) fn try_fast_module<'r>(
+    runtime: &'r Runtime,
+    info: &ConnInfo,
+    path: &[u8],
+    raw_host: &[u8],
+) -> Option<FastModuleMatch<'r>> {
+    if runtime.config.global.access_log || raw_host.is_empty() {
+        return None;
+    }
+    let config = &runtime.config;
+    let trusted = config.global.trusts(info.peer);
+    if !trusted
+        && let Some(explicit_port) = authority_port(raw_host)
+        && explicit_port != info.port
+        && explicit_port != info.local_port
+    {
+        return None;
+    }
+    let host = host_without_port(raw_host);
+    let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
+    if let Some(sni) = info.sni.as_deref()
+        && !sni.eq_ignore_ascii_case(&host)
+    {
+        // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+        // so the cert store lock stays off the hot path.
+        return None;
+    }
+    let site = &config.sites[site_index];
+    if !site.rate_limits.is_empty()
+        || site.encode.is_some()
+        || !crate::headers::is_static_response_rules(&site.response_headers)
+    {
+        return None;
+    }
+    let mut matched_route = None;
+    for (route_index, route) in site.routes.iter().enumerate() {
+        if !route.paths.matches(path) {
+            continue;
+        }
+        match &route.handler {
+            Handler::Module(_) => {
+                matched_route = Some(route_index);
+                break;
+            }
+            Handler::Rewrite { .. }
+            | Handler::Proxy(_)
+            | Handler::Respond { .. }
+            | Handler::Redirect { .. }
+            | Handler::Files(_) => return None,
+        }
+    }
+    let route_index = matched_route?;
+    let module = runtime.module(site_index, route_index)?;
+    Some(FastModuleMatch {
+        module,
+        site_headers: &site.response_headers,
+    })
+}
+
+struct H1FastModuleMatch<'r> {
+    module: &'r Arc<dyn Module>,
+    site_headers: &'r [caph_config::HeaderOp],
+    path_len: usize,
+    has_query: bool,
+    bodyful: bool,
+    head_only: bool,
+    keep_alive: bool,
+}
+
+/// Checks HTTP/1.1-specific module fast-path gates and delegates route lookup
+/// to [`try_fast_module`].
+fn try_h1_fast_module<'r, S: Stream>(
+    shutting_down: bool,
+    runtime: &'r Runtime,
+    client: &Client<S>,
+) -> Option<H1FastModuleMatch<'r>> {
+    if shutting_down {
+        return None;
+    }
+    let head = &client.head;
+    if head.version() != Version::Http11 || head.expect_continue() || head.method() == b"CONNECT" {
+        return None;
+    }
+    let raw_target = head.target();
+    let (path, _query) = split_canonical_origin(raw_target)?;
+    let raw_host = head.host()?;
+    let matched = try_fast_module(runtime, &client.info, path, raw_host)?;
+    let bodyful = match head.framing() {
+        Framing::None | Framing::Length(0) => false,
+        Framing::Length(_) | Framing::Chunked => {
+            if !matched.module.accepts_body() {
+                return None;
+            }
+            true
+        }
+        Framing::UntilClose => return None,
+    };
+    Some(H1FastModuleMatch {
+        module: matched.module,
+        site_headers: matched.site_headers,
+        path_len: path.len(),
+        has_query: path.len() < raw_target.len(),
+        bodyful,
+        head_only: head.method() == b"HEAD",
+        keep_alive: head.keep_alive(),
+    })
+}
+
+enum BodyReadError {
+    TooLarge,
+    SlowOrTimeout,
+    Malformed,
+}
+
+/// Reads a module request body through Caph's own [`Downstream`] / `h1::body`
+/// decoder, enforcing `max_bytes` (`413` on exceed), `Expect: 100-continue`
+/// (RFC 9110 section 10.1.1), and [`RateWatch`] slow-upload defense.
+async fn read_module_body<D: Downstream>(
+    client: &mut D,
+    max_bytes: usize,
+    timeouts: &ServerTimeouts,
+    out: &mut Vec<u8>,
+) -> Result<(), BodyReadError> {
+    if let Framing::Length(n) = client.head().framing()
+        && n > max_bytes as u64
+    {
+        return Err(BodyReadError::TooLarge);
+    }
+    if client.head().expect_continue() && client.continue_100().await.is_err() {
+        return Err(BodyReadError::Malformed);
+    }
+    let mut rate = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
+    let idle = timeouts.body_idle;
+    out.clear();
+    loop {
+        match client.try_next() {
+            Ok(Next::Data(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(BodyReadError::TooLarge);
+                }
+                rate.credit_bytes(chunk.len());
+                out.extend_from_slice(chunk);
+            }
+            Ok(Next::End) => return Ok(()),
+            Ok(Next::Wait) => {
+                let wait = rate.next_wait(idle);
+                let started = rate.is_enabled().then(Instant::now);
+                match client.fill(wait).await {
+                    Ok(()) => {
+                        if let Some(started) = started
+                            && !rate.charge(started.elapsed())
+                        {
+                            client.mark_aborted_slow();
+                            return Err(BodyReadError::SlowOrTimeout);
+                        }
+                    }
+                    Err(e) => {
+                        if e.timed_out {
+                            if rate.is_enabled() {
+                                client.mark_aborted_slow();
+                            }
+                            return Err(BodyReadError::SlowOrTimeout);
+                        }
+                        return Err(BodyReadError::Malformed);
+                    }
+                }
+            }
+            Err(_) => return Err(BodyReadError::Malformed),
+        }
+    }
+}
+
+/// Formats a complete HTTP/1.1 module response (head + optional body) into
+/// `out` with zero heap allocation when `out` has capacity.
+fn format_h1_module_response(
+    out: &mut Vec<u8>,
+    resp: &ModuleResponse,
+    site_headers: &[caph_config::HeaderOp],
+    alt_svc_h1: &[u8],
+    head_only: bool,
+    keep_alive: bool,
+) {
+    out.clear();
+    let status = module::sanitize_status(resp.status);
+    if status == 200 {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+    } else {
+        caph_http::h1::write::status_line(out, status, b"");
+    }
+    let date_line = caph_codec::time::http_date_header_line();
+    out.extend_from_slice(&date_line);
+
+    let content_type = module::valid_content_type(resp.content_type)
+        .map(|ct| (&b"Content-Type"[..], crate::headers::trim_ows(ct)));
+    let extra = resp
+        .extra_headers
+        .iter()
+        .filter(|(name, value)| module::is_valid_module_header(name, value))
+        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)));
+    crate::headers::apply_static_response_rules(
+        content_type.into_iter().chain(extra),
+        site_headers,
+        |name, value| caph_http::h1::write::header(out, name, value),
+    );
+
+    if !alt_svc_h1.is_empty() {
+        out.extend_from_slice(alt_svc_h1);
+    }
+    if !keep_alive {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    // RFC 9110 section 8.6: 204 and 304 must never carry Content-Length or a body.
+    let no_content_status = matches!(status, 204 | 304);
+    if !no_content_status {
+        caph_http::h1::write::content_length(out, resp.body.len() as u64);
+    }
+    caph_http::h1::write::end_head(out);
+    if !head_only && !no_content_status && !resp.body.is_empty() {
+        out.extend_from_slice(&resp.body);
+    }
+}
+
+/// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
+/// worker-local scratch buffers and flushes the response in one write.
+async fn serve_h1_fast_module<S: Stream>(
+    client: &mut Client<S>,
+    matched: H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    timeouts: &ServerTimeouts,
+) -> io::Result<bool> {
+    let mut scratch_guard = PooledModuleScratch::take();
+    let scratch = &mut *scratch_guard;
+    if matched.bodyful {
+        if let Err(err) = read_module_body(
+            client,
+            matched.module.max_body_bytes(),
+            timeouts,
+            &mut scratch.req_body,
+        )
+        .await
+        {
+            let status = match err {
+                BodyReadError::TooLarge => 413,
+                BodyReadError::SlowOrTimeout => 408,
+                BodyReadError::Malformed => 400,
+            };
+            let vars = RequestVars {
+                path: "/",
+                query: None,
+                host: "",
+                scheme: client.info.scheme(),
+                remote_host: "",
+            };
+            let _ = local::send(
+                client,
+                &Local::error(status, None),
+                matched.site_headers,
+                &vars,
+                false,
+            )
+            .await;
+            return Ok(false);
+        }
+    } else {
+        scratch.req_body.clear();
+    }
+
+    let raw_target = client.head.target();
+    let path = &raw_target[..matched.path_len];
+    let query = if matched.has_query {
+        &raw_target[matched.path_len + 1..]
+    } else {
+        b""
+    };
+    scratch.resp.reset();
+    let req = ModuleRequest {
+        method: client.head.method(),
+        path,
+        query,
+        headers: ModuleHeaders::Head(&client.head),
+        body: &scratch.req_body,
+        scheme: client.info.scheme(),
+        port: client.info.port,
+        remote: client.info.peer,
+    };
+    matched.module.handle(&req, &mut scratch.resp);
+    format_h1_module_response(
+        &mut scratch.wire,
+        &scratch.resp,
+        matched.site_headers,
+        alt_svc_h1,
+        matched.head_only,
+        matched.keep_alive,
+    );
+    client
+        .send_fast_wire(&scratch.wire, matched.keep_alive, timeouts.body_idle)
+        .await?;
+    Ok(matched.keep_alive)
+}
+
+/// General `Handler::Module` execution path for `serve_request` (covers
+/// `accessLog on`, `rateLimit`, `encode`, `HTTP/1.0`, `Expect: 100-continue`,
+/// non-canonical targets, rewrites, and HTTP/2 or HTTP/3 requests carrying a
+/// body or requiring request headers).
+async fn serve_module_slow<D: Downstream>(
+    client: &mut D,
+    module: &Arc<dyn Module>,
+    req: &RequestBuf,
+    site: &caph_config::Site,
+    scheme: &'static str,
+    timeouts: &ServerTimeouts,
+    mut keep_alive: bool,
+) -> io::Result<Outcome> {
+    let mut scratch_guard = PooledModuleScratch::take();
+    let scratch = &mut *scratch_guard;
+    if module.accepts_body() {
+        if let Err(err) = read_module_body(
+            client,
+            module.max_body_bytes(),
+            timeouts,
+            &mut scratch.req_body,
+        )
+        .await
+        {
+            let status = match err {
+                BodyReadError::TooLarge => 413,
+                BodyReadError::SlowOrTimeout => 408,
+                BodyReadError::Malformed => 400,
+            };
+            let vars = req.vars(scheme);
+            let bytes_out = local::send(
+                client,
+                &Local::error(status, None),
+                &site.response_headers,
+                &vars,
+                false,
+            )
+            .await?;
+            return Ok(Outcome {
+                status,
+                bytes_out,
+                keep_alive: false,
+                upstream: None,
+            });
+        }
+    } else {
+        keep_alive = keep_alive && client.discard_body().await;
+        scratch.req_body.clear();
+    }
+
+    scratch.resp.reset();
+    let mod_req = ModuleRequest {
+        method: client.head().method(),
+        path: req.path(),
+        query: req.query().map_or(b"", str::as_bytes),
+        headers: ModuleHeaders::Head(client.head()),
+        body: &scratch.req_body,
+        scheme,
+        port: client.info().port,
+        remote: client.info().peer,
+    };
+    module.handle(&mod_req, &mut scratch.resp);
+
+    let status = module::sanitize_status(scratch.resp.status);
+    let content_type =
+        module::valid_content_type(scratch.resp.content_type).map(crate::headers::trim_ows);
+    let extra_headers: Vec<(&[u8], &[u8])> = scratch
+        .resp
+        .extra_headers
+        .iter()
+        .filter(|(name, value)| module::is_valid_module_header(name, value))
+        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)))
+        .collect();
+    let vars = req.vars(scheme);
+    let local = Local {
+        status,
+        body: &scratch.resp.body,
+        content_type,
+        headers: &extra_headers,
+        encode: site.encode.as_ref(),
+        raw_body: true,
+        ..Local::default()
+    };
+    let bytes_out = local::send(client, &local, &site.response_headers, &vars, keep_alive).await?;
+    Ok(Outcome {
+        status,
+        bytes_out,
+        keep_alive,
+        upstream: None,
+    })
 }
 
 /// Routes one request and runs its handler, whatever protocol it came on.
@@ -1419,7 +1843,10 @@ pub async fn serve_request<D: Downstream>(
                 };
                 return forward::proxy(client, spec, proxy, &request).await;
             }
-            handler @ (Handler::Respond { .. } | Handler::Files(_) | Handler::Redirect { .. })
+            handler @ (Handler::Respond { .. }
+            | Handler::Files(_)
+            | Handler::Redirect { .. }
+            | Handler::Module(_))
                 if client.is_extended_connect() =>
             {
                 // RFC 8441 section 4 / RFC 9220: only a proxy route can open a
@@ -1489,6 +1916,21 @@ pub async fn serve_request<D: Downstream>(
                 };
                 return respond_local(client, &local, &site.response_headers, &vars, keep_alive)
                     .await;
+            }
+            Handler::Module(_) => {
+                let module = runtime
+                    .module(site_index, route_index)
+                    .expect("every module route is resolved at build time");
+                return Box::pin(serve_module_slow(
+                    client,
+                    module,
+                    &req,
+                    site,
+                    scheme,
+                    &config.global.timeouts,
+                    keep_alive,
+                ))
+                .await;
             }
         }
     }

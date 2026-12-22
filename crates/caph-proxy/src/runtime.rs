@@ -8,24 +8,27 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use caph_acme::{Manager, Settings, Storage};
 use caph_cache::Cache;
 use caph_config::{CacheSpec, Config, Handler, SiteTls, UpstreamAddr};
+use caph_obs::tasks::Heartbeat;
 use caph_tls::{CertStore, Certs};
-use rustls::ServerConfig;
+use rustls::{ServerConfig, server::ProducesTickets, sign::CertifiedKey};
 use tokio::sync::watch;
 
 use crate::{
     admission::Admission,
     checks::{Check, Checks},
+    module::{Module, ModuleRegistry},
     ratelimit::{RateLimiter, RateLimiters},
     upconn::TlsTarget,
     upstream::{Registry, Upstream},
@@ -35,6 +38,36 @@ use crate::{
 /// static file caches never collide across distinct servers running on the same
 /// thread (for example in tests or embedded callers).
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Filesystem stamp used by [`watch_tls_files`] to detect on-disk replacement
+/// of `tls cert.pem key.pem` files (atomic rename, symlink swap, or in-place
+/// rewrite).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn read_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+/// Per-site, per-route pre-resolved module table built at config load/reload.
+type ResolvedModules = Vec<Vec<Option<Arc<dyn Module>>>>;
 
 pub struct Runtime {
     pub config: Config,
@@ -47,10 +80,15 @@ pub struct Runtime {
     pub loaded_at: SystemTime,
     /// `proxies[site][route]` is `Some` for proxy routes.
     proxies: Vec<Vec<Option<ProxyRuntime>>>,
+    /// `modules[site][route]` is `Some` for module routes, pre-resolved at build time.
+    modules: ResolvedModules,
     /// `caches[site]` is `Some` for sites with `cache`.
     caches: Vec<Option<Arc<Cache>>>,
     /// `rate_limits[site][rule]` mirrors `config.sites[site].rate_limits[rule]`.
     rate_limits: Vec<Box<[Arc<RateLimiter>]>>,
+    /// Per-site `(cert_stamp, key_stamp)` snapshot captured when this
+    /// generation loaded `SiteTls::Files` from disk.
+    tls_file_stamps: Vec<Option<(FileStamp, FileStamp)>>,
     shutdown: watch::Receiver<bool>,
     reloads: watch::Receiver<u64>,
 }
@@ -84,12 +122,23 @@ impl Runtime {
         self.proxies.get(site)?.get(route)?.as_ref()
     }
 
+    pub fn module(&self, site: usize, route: usize) -> Option<&Arc<dyn Module>> {
+        self.modules.get(site)?.get(route)?.as_ref()
+    }
+
     pub fn cache(&self, site: usize) -> Option<&Cache> {
         self.caches.get(site)?.as_deref()
     }
 
     pub fn rate_limits(&self, site: usize) -> &[Arc<RateLimiter>] {
         self.rate_limits.get(site).map_or(&[], Box::as_ref)
+    }
+
+    pub(crate) fn has_tls_files(&self) -> bool {
+        self.config
+            .sites
+            .iter()
+            .any(|s| matches!(s.tls, Some(SiteTls::Files { .. })))
     }
 
     pub(crate) fn shared_cache(&self, site: usize) -> Option<Arc<Cache>> {
@@ -153,13 +202,57 @@ impl Caches {
     }
 }
 
+/// Dedicated per-port TLS state for HTTPS ports whose sites all use
+/// `SiteTls::Files`. Persisted across reloads (updating [`Self::certs`] in
+/// place) and constructed with the process-wide shared session ticketer so TLS
+/// 1.3 session tickets stay valid across reloads and workers.
+pub struct PortTls {
+    pub certs: Arc<CertStore>,
+    pub tls: Arc<ServerConfig>,
+    pub quic_tls: Arc<ServerConfig>,
+}
+
+impl PortTls {
+    fn new(certs: Certs, ticketer: &Arc<dyn ProducesTickets>) -> Result<Arc<PortTls>, String> {
+        let store = Arc::new(CertStore::new());
+        store.replace_files(certs);
+        let tls = caph_tls::config::server_config_with_ticketer(
+            Arc::clone(&store),
+            &[b"h2", b"http/1.1"],
+            Arc::clone(ticketer),
+        )
+        .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let quic_tls = caph_tls::config::quic_server_config_with_ticketer(
+            Arc::clone(&store),
+            Arc::clone(ticketer),
+        )
+        .map_err(|e| format!("QUIC TLS setup failed: {e}"))?;
+        Ok(Arc::new(PortTls {
+            certs: store,
+            tls,
+            quic_tls,
+        }))
+    }
+}
+
+/// Reload-serialized state keeping [`Shared::reload`] and [`watch_tls_files`]
+/// strictly ordered against one another.
+struct ReloadState {
+    /// Currently live `SiteTls::Files` certified keys, indexed by site index in
+    /// the current [`Runtime`].
+    file_certs: Vec<Option<Arc<CertifiedKey>>>,
+}
+
 pub struct Shared {
     current: RwLock<Arc<Runtime>>,
     instance: u64,
     generation: AtomicU64,
-    /// Serializes concurrent [`Shared::reload`] transactions so published
-    /// generations are strictly unique and monotonically increasing.
-    reload_lock: Mutex<()>,
+    /// Serializes concurrent [`Shared::reload`] transactions and
+    /// [`watch_tls_files`] swaps so published generations and live certs stay
+    /// strictly consistent.
+    reload_state: Mutex<ReloadState>,
+    /// In-process module handlers registered at startup.
+    modules: ModuleRegistry,
     pub upstreams: Arc<Registry>,
     /// Active health checks; the binary runs [`Checks::run`].
     pub checks: Arc<Checks>,
@@ -168,6 +261,12 @@ pub struct Shared {
     /// Per-visitor HTTP request rate limiters, preserved across reloads while
     /// a rule's site, path matcher, and rate spec stay unchanged.
     pub rate_limits: Arc<RateLimiters>,
+    /// Process-wide TLS session ticketer shared across global and per-port
+    /// [`ServerConfig`] instances.
+    ticketer: Arc<dyn ProducesTickets>,
+    /// Dedicated TLS stores/configs for HTTPS ports whose sites all use
+    /// `SiteTls::Files`, isolated per port and persisted across reloads.
+    port_tls: RwLock<HashMap<u16, Arc<PortTls>>>,
     /// Certificates by SNI name; reloads swap its contents.
     pub certs: Arc<CertStore>,
     /// One TLS config for the process lifetime, so session tickets survive reloads.
@@ -205,18 +304,45 @@ pub struct ReloadOutcome {
 }
 
 impl Shared {
-    /// Builds the live state, loading every site's certificate.
+    /// Builds the live state, loading every site's certificate, with no
+    /// registered module handlers.
     pub fn new(config: Config) -> Result<Arc<Shared>, String> {
+        Self::new_with_modules(config, ModuleRegistry::new())
+    }
+
+    /// Builds the live state, resolving every `Handler::Module` route against
+    /// `modules` and loading every site's certificate.
+    pub fn new_with_modules(
+        config: Config,
+        modules: ModuleRegistry,
+    ) -> Result<Arc<Shared>, String> {
+        let resolved_modules = resolve_modules(&config, &modules)?;
+        let loaded_certs = load_all_certificates(&config)?;
+        let upstream_tls = load_upstream_tls(&config)?;
+        let ticketer = caph_tls::config::shared_ticketer()
+            .map_err(|e| format!("TLS ticketer setup failed: {e}"))?;
+
+        let certs = Arc::new(CertStore::new());
+        certs.replace_files(loaded_certs.global_files);
+        let tls = caph_tls::config::server_config_with_ticketer(
+            Arc::clone(&certs),
+            &[b"h2", b"http/1.1"],
+            Arc::clone(&ticketer),
+        )
+        .map_err(|e| format!("TLS setup failed: {e}"))?;
+        let quic_tls = caph_tls::config::quic_server_config_with_ticketer(
+            Arc::clone(&certs),
+            Arc::clone(&ticketer),
+        )
+        .map_err(|e| format!("QUIC TLS setup failed: {e}"))?;
+
+        let mut port_tls_map = HashMap::with_capacity(loaded_certs.port_files.len());
+        for (port, port_certs) in loaded_certs.port_files {
+            port_tls_map.insert(port, PortTls::new(port_certs, &ticketer)?);
+        }
+
         caph_obs::log::set_access_log(config.global.access_log);
         let upstreams = Arc::new(Registry::default());
-        let certs = Arc::new(CertStore::new());
-        let (files, certificate_warnings) = load_certificates(&config)?;
-        let upstream_tls = load_upstream_tls(&config)?;
-        certs.replace_files(files);
-        let tls = caph_tls::config::server_config(Arc::clone(&certs), &[b"h2", b"http/1.1"])
-            .map_err(|e| format!("TLS setup failed: {e}"))?;
-        let quic_tls = caph_tls::config::quic_server_config(Arc::clone(&certs))
-            .map_err(|e| format!("QUIC TLS setup failed: {e}"))?;
         let acme = Manager::new(Arc::clone(&certs));
         configure_acme(&acme, &config);
         let checks = Arc::new(Checks::default());
@@ -230,7 +356,9 @@ impl Shared {
             instance,
             1,
             (&upstreams, &checks, &caches, &rate_limits),
-            certificate_warnings,
+            resolved_modules,
+            loaded_certs.stamps,
+            loaded_certs.warnings,
             &upstream_tls,
             shutdown.subscribe(),
             reloads.subscribe(),
@@ -239,11 +367,16 @@ impl Shared {
             current: RwLock::new(runtime),
             instance,
             generation: AtomicU64::new(1),
-            reload_lock: Mutex::new(()),
+            reload_state: Mutex::new(ReloadState {
+                file_certs: loaded_certs.site_certs,
+            }),
+            modules,
             upstreams,
             checks,
             caches,
             rate_limits,
+            ticketer,
+            port_tls: RwLock::new(port_tls_map),
             certs,
             tls,
             quic_tls,
@@ -272,15 +405,70 @@ impl Shared {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The TCP TLS `ServerConfig` for `port`: its dedicated per-port config
+    /// when every site on `port` uses `SiteTls::Files`, or the shared global
+    /// config otherwise (ACME-managed or mixed ports).
+    pub fn tls_for_port(&self, port: u16) -> Arc<ServerConfig> {
+        if let Some(entry) = self
+            .port_tls
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&port)
+        {
+            return Arc::clone(&entry.tls);
+        }
+        Arc::clone(&self.tls)
+    }
+
+    /// The QUIC / HTTP/3 TLS `ServerConfig` for `port`.
+    pub fn quic_tls_for_port(&self, port: u16) -> Arc<ServerConfig> {
+        if let Some(entry) = self
+            .port_tls
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&port)
+        {
+            return Arc::clone(&entry.quic_tls);
+        }
+        Arc::clone(&self.quic_tls)
+    }
+
+    /// The `CertStore` serving `port` (used for SNI-vs-Host checks and status).
+    pub fn certs_for_port(&self, port: u16) -> Arc<CertStore> {
+        if let Some(entry) = self
+            .port_tls
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&port)
+        {
+            return Arc::clone(&entry.certs);
+        }
+        Arc::clone(&self.certs)
+    }
+
     /// Swaps in a new, already validated config. In flight requests finish on
     /// their snapshot; keep alive connections switch on their next request.
-    /// Upstream pools survive for addresses still in use. Certificates are
-    /// loaded first, so a missing or mismatched key rejects the whole reload
-    /// and the running config keeps serving.
+    /// Upstream pools survive for addresses still in use. Modules and
+    /// certificates are validated and loaded first, so an unknown module or a
+    /// missing/mismatched key rejects the whole reload and the running config
+    /// keeps serving.
     pub fn reload(&self, config: Config) -> Result<u64, String> {
-        let _reload = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (certs, certificate_warnings) = load_certificates(&config)?;
+        let mut reload_state = self.reload_state.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved_modules = resolve_modules(&config, &self.modules)?;
+        let loaded_certs = load_all_certificates(&config)?;
         let upstream_tls = load_upstream_tls(&config)?;
+
+        // Prepare any newly added files-only ports before mutating live state.
+        let mut new_port_tls = HashMap::new();
+        {
+            let existing = self.port_tls.read().unwrap_or_else(|p| p.into_inner());
+            for &port in loaded_certs.port_files.keys() {
+                if !existing.contains_key(&port) {
+                    new_port_tls.insert(port, PortTls::new(Certs::default(), &self.ticketer)?);
+                }
+            }
+        }
+
         caph_obs::log::set_access_log(config.global.access_log);
         configure_acme(&self.acme, &config);
         let generation = self.generation() + 1;
@@ -294,14 +482,31 @@ impl Shared {
                 &self.caches,
                 &self.rate_limits,
             ),
-            certificate_warnings,
+            resolved_modules,
+            loaded_certs.stamps,
+            loaded_certs.warnings,
             &upstream_tls,
             self.shutdown.subscribe(),
             self.reloads.subscribe(),
         );
-        self.certs.replace_files(certs);
+
+        // Update existing per-port stores in place (preserving TLS 1.3 session
+        // tickets across reloads), attach new ports, and drop removed ones.
+        {
+            let mut port_map = self.port_tls.write().unwrap_or_else(|p| p.into_inner());
+            port_map.retain(|port, _| loaded_certs.port_files.contains_key(port));
+            port_map.extend(new_port_tls);
+            for (port, port_certs) in loaded_certs.port_files {
+                if let Some(entry) = port_map.get(&port) {
+                    entry.certs.replace_files(port_certs);
+                }
+            }
+        }
+        self.certs.replace_files(loaded_certs.global_files);
+        reload_state.file_certs = loaded_certs.site_certs;
+
         // Publish the new generation and wake reload watchers while holding
-        // `current.write()` (and `reload_lock`) so (1) published generations
+        // `current.write()` (and `reload_state`) so (1) published generations
         // are strictly unique and monotonic, (2) woken watchers like `dns::run`
         // always read the new runtime once the lock drops, and (3) old
         // generation cache hooks already observe `reloads > old_gen` before any
@@ -384,19 +589,142 @@ impl Shared {
     }
 }
 
-/// Every HTTPS site's certificate, under each name the site serves.
-/// Loads and checks every `tls` file (`caph_tls::files`): a certificate
-/// that does not cover its site's names, or has expired, fails the load.
-/// Returns the certificates and the warnings worth a look.
-pub fn load_certificates(config: &Config) -> Result<(Certs, Vec<String>), String> {
-    let mut certs = Certs::default();
+/// Resolves every `Handler::Module` route in `config` against `registry`.
+fn resolve_modules(config: &Config, registry: &ModuleRegistry) -> Result<ResolvedModules, String> {
+    config
+        .sites
+        .iter()
+        .map(|site| {
+            site.routes
+                .iter()
+                .map(|route| match &route.handler {
+                    Handler::Module(name) => registry.get(name).map(Some).ok_or_else(|| {
+                        format!(
+                            "site {}: unknown module `{name}` (not registered)",
+                            site.name
+                        )
+                    }),
+                    _ => Ok(None),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Result of loading every `SiteTls::Files` site in a [`Config`].
+struct LoadedCertificates {
+    global_files: Certs,
+    port_files: HashMap<u16, Certs>,
+    site_certs: Vec<Option<Arc<CertifiedKey>>>,
+    stamps: Vec<Option<(FileStamp, FileStamp)>>,
+    warnings: Vec<String>,
+}
+
+/// Unique site indices served by `listener`, sorted ascending.
+fn listener_site_indices(listener: &caph_config::Listener) -> Vec<usize> {
+    let mut indices: Vec<usize> = listener
+        .hosts
+        .exact
+        .values()
+        .copied()
+        .chain(listener.hosts.wildcard.iter().map(|(_, s)| *s))
+        .chain(listener.hosts.any)
+        .collect();
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// Builds the global `Certs` table (for `shared.certs` / ACME / mixed ports)
+/// and per-port `Certs` tables for every HTTPS listener whose sites all use
+/// `SiteTls::Files`.
+fn build_cert_tables(
+    config: &Config,
+    site_certs: &[Option<Arc<CertifiedKey>>],
+) -> (Certs, HashMap<u16, Certs>) {
+    let mut port_files: HashMap<u16, Certs> = HashMap::new();
+    let mut non_per_port_sites: HashSet<usize> = HashSet::new();
+
+    for listener in &config.listeners {
+        if !listener.tls {
+            continue;
+        }
+        let site_indices = listener_site_indices(listener);
+        let all_files = !site_indices.is_empty()
+            && site_indices
+                .iter()
+                .all(|&i| matches!(config.sites[i].tls, Some(SiteTls::Files { .. })));
+        if !all_files {
+            non_per_port_sites.extend(site_indices);
+            continue;
+        }
+        let mut certs = Certs::default();
+        for site_idx in site_indices {
+            let Some(SiteTls::Files { fallback, .. }) = &config.sites[site_idx].tls else {
+                continue;
+            };
+            let Some(certified) = site_certs.get(site_idx).and_then(Option::as_ref) else {
+                continue;
+            };
+            for (host, &s) in &listener.hosts.exact {
+                if s == site_idx {
+                    certs.insert(host, Arc::clone(certified));
+                }
+            }
+            for (suffix, s) in &listener.hosts.wildcard {
+                if *s == site_idx {
+                    certs.insert(&format!("*{suffix}"), Arc::clone(certified));
+                }
+            }
+            if listener.hosts.any == Some(site_idx) {
+                for name in &config.sites[site_idx].tls_names {
+                    certs.insert(name, Arc::clone(certified));
+                }
+            }
+            if *fallback {
+                certs.set_default(Arc::clone(certified));
+            }
+        }
+        port_files.insert(listener.port, certs);
+    }
+
+    let mut global_files = Certs::default();
+    for (site_idx, site) in config.sites.iter().enumerate() {
+        let Some(SiteTls::Files { fallback, .. }) = &site.tls else {
+            continue;
+        };
+        let Some(certified) = site_certs.get(site_idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        for name in &site.tls_names {
+            global_files.insert(name, Arc::clone(certified));
+        }
+        // Only propagate `fallback` into the shared global store when the site
+        // lives on a non-files-only port so a files-only port's fallback never
+        // leaks onto an ACME-managed port.
+        if *fallback && non_per_port_sites.contains(&site_idx) {
+            global_files.set_default(Arc::clone(certified));
+        }
+    }
+
+    (global_files, port_files)
+}
+
+fn load_all_certificates(config: &Config) -> Result<LoadedCertificates, String> {
     let mut warnings = Vec::new();
     let mut verifier = caph_tls::files::Verifier::default();
     let now = SystemTime::now();
-    for site in &config.sites {
-        let Some(SiteTls::Files { cert, key }) = &site.tls else {
+    let mut site_certs = vec![None; config.sites.len()];
+    let mut stamps = vec![None; config.sites.len()];
+
+    for (site_idx, site) in config.sites.iter().enumerate() {
+        let Some(SiteTls::Files { cert, key, .. }) = &site.tls else {
             continue;
         };
+        // Capture filesystem stamps BEFORE reading so any concurrent edit that
+        // finishes after `load` is guaranteed to mismatch on the next watcher
+        // tick.
+        let stamp = read_file_stamp(cert).zip(read_file_stamp(key));
         let loaded = caph_tls::files::load(cert, key, &site.tls_names, now, &mut verifier)
             .map_err(|e| format!("site {}: {e}", site.name))?;
         warnings.extend(
@@ -405,11 +733,191 @@ pub fn load_certificates(config: &Config) -> Result<(Certs, Vec<String>), String
                 .into_iter()
                 .map(|w| format!("site {}: {w}", site.name)),
         );
-        for name in &site.tls_names {
-            certs.insert(name, Arc::clone(&loaded.certified));
+        site_certs[site_idx] = Some(loaded.certified);
+        stamps[site_idx] = stamp;
+    }
+
+    let (global_files, port_files) = build_cert_tables(config, &site_certs);
+    Ok(LoadedCertificates {
+        global_files,
+        port_files,
+        site_certs,
+        stamps,
+        warnings,
+    })
+}
+
+/// Every HTTPS site's certificate, under each name the site serves.
+/// Loads and checks every `tls` file (`caph_tls::files`): a certificate
+/// that does not cover its site's names, or has expired, fails the load.
+/// Returns the certificates and the warnings worth a look.
+pub fn load_certificates(config: &Config) -> Result<(Certs, Vec<String>), String> {
+    let mut loaded = load_all_certificates(config)?;
+    if loaded.global_files.default_cert().is_none() {
+        for (site_idx, site) in config.sites.iter().enumerate() {
+            if matches!(site.tls, Some(SiteTls::Files { fallback: true, .. }))
+                && let Some(certified) = loaded.site_certs[site_idx].as_ref()
+            {
+                loaded.global_files.set_default(Arc::clone(certified));
+            }
         }
     }
-    Ok((certs, warnings))
+    Ok((loaded.global_files, loaded.warnings))
+}
+
+/// Watches configured `SiteTls::Files` certificate and key files on disk and
+/// hot-reloads them without dropping connections or requiring SIGHUP.
+///
+/// Wakes every 1 second (cancel-safe on `shared.shutdown_signal()`), checking
+/// `(dev, ino, len, mtime, ctime)` for every file-based TLS site in the active
+/// config. When any file changes, re-validates via [`caph_tls::files::load`]
+/// off the async runtime and atomically publishes via [`CertStore::replace_files`]
+/// on every affected port store (and `shared.certs`). If a replacement file is
+/// mid-write, corrupt, mismatched, or expired, logs a warning and keeps serving
+/// the previous live certificate without advancing the cached stamp so the next
+/// tick retries automatically.
+pub async fn watch_tls_files(shared: Arc<Shared>, beat: Heartbeat) {
+    let mut shutdown = shared.shutdown_signal();
+    let mut runtime = shared.current();
+    let mut active_stamps = runtime.tls_file_stamps.clone();
+    loop {
+        beat.beat();
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        let sleep = tokio::time::sleep(Duration::from_secs(1));
+        let shut = async {
+            loop {
+                if *shutdown.borrow_and_update() {
+                    return;
+                }
+                if shutdown.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        if matches!(
+            caph_http::io::race(shut, sleep).await,
+            caph_http::io::Either::Left(())
+        ) {
+            return;
+        }
+        beat.beat();
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+            active_stamps = runtime.tls_file_stamps.clone();
+        }
+        if !runtime.has_tls_files() {
+            continue;
+        }
+        let shared_bg = Arc::clone(&shared);
+        let runtime_bg = Arc::clone(&runtime);
+        let stamps_bg = active_stamps.clone();
+        if let Ok(updated) = tokio::task::spawn_blocking(move || {
+            poll_and_reload_tls_files(&shared_bg, &runtime_bg, stamps_bg)
+        })
+        .await
+        {
+            active_stamps = updated;
+        }
+    }
+}
+
+fn poll_and_reload_tls_files(
+    shared: &Shared,
+    runtime: &Runtime,
+    mut active_stamps: Vec<Option<(FileStamp, FileStamp)>>,
+) -> Vec<Option<(FileStamp, FileStamp)>> {
+    let config = &runtime.config;
+    if active_stamps.len() != config.sites.len() {
+        active_stamps = runtime.tls_file_stamps.clone();
+    }
+
+    let mut changed: Vec<(usize, Option<(FileStamp, FileStamp)>)> = Vec::new();
+    for (site_idx, site) in config.sites.iter().enumerate() {
+        let Some(SiteTls::Files { cert, key, .. }) = &site.tls else {
+            continue;
+        };
+        let cur = read_file_stamp(cert).zip(read_file_stamp(key));
+        if cur != active_stamps[site_idx] || cur.is_none() {
+            changed.push((site_idx, cur));
+        }
+    }
+    if changed.is_empty() {
+        return active_stamps;
+    }
+
+    let mut verifier = caph_tls::files::Verifier::default();
+    let now = SystemTime::now();
+    let mut reloaded: Vec<(usize, Arc<CertifiedKey>, (FileStamp, FileStamp))> = Vec::new();
+    for (site_idx, cur_stamp) in changed {
+        let site = &config.sites[site_idx];
+        let Some(SiteTls::Files { cert, key, .. }) = &site.tls else {
+            continue;
+        };
+        let Some(stamp) = cur_stamp else {
+            caph_obs::warn!(
+                "tls file reload skipped for site {}: certificate or key file unavailable; keeping live certificate",
+                site.name
+            );
+            continue;
+        };
+        match caph_tls::files::load(cert, key, &site.tls_names, now, &mut verifier) {
+            Ok(loaded) => {
+                for warning in loaded.warnings {
+                    caph_obs::warn!("tls file reload warning for site {}: {warning}", site.name);
+                }
+                reloaded.push((site_idx, loaded.certified, stamp));
+            }
+            Err(e) => {
+                caph_obs::warn!(
+                    "tls file reload failed for site {}, keeping live certificate: {e}",
+                    site.name
+                );
+            }
+        }
+    }
+
+    if reloaded.is_empty() {
+        return active_stamps;
+    }
+
+    let mut reload_state = shared
+        .reload_state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if shared.generation() != runtime.generation {
+        // A full config reload raced ahead of us; do not overwrite its certs.
+        return active_stamps;
+    }
+    for (site_idx, certified, _) in &reloaded {
+        if let Some(slot) = reload_state.file_certs.get_mut(*site_idx) {
+            *slot = Some(Arc::clone(certified));
+        }
+    }
+    let (global_files, port_files) = build_cert_tables(config, &reload_state.file_certs);
+    {
+        let port_map = shared.port_tls.read().unwrap_or_else(|p| p.into_inner());
+        for (port, port_certs) in port_files {
+            if let Some(entry) = port_map.get(&port) {
+                entry.certs.replace_files(port_certs);
+            }
+        }
+    }
+    shared.certs.replace_files(global_files);
+    drop(reload_state);
+
+    for (site_idx, _, stamp) in reloaded {
+        active_stamps[site_idx] = Some(stamp);
+        caph_obs::info!(
+            "reloaded TLS certificate files for site {}",
+            config.sites[site_idx].name
+        );
+    }
+    active_stamps
 }
 
 /// The TLS settings of every `https://` upstream, loaded before the config
@@ -477,6 +985,8 @@ fn build(
     instance: u64,
     generation: u64,
     (registry, checks, caches, rate_limits): (&Registry, &Checks, &Caches, &RateLimiters),
+    modules: ResolvedModules,
+    tls_file_stamps: Vec<Option<(FileStamp, FileStamp)>>,
     certificate_warnings: Vec<String>,
     upstream_tls: &HashMap<UpstreamAddr, Arc<TlsTarget>>,
     shutdown: watch::Receiver<bool>,
@@ -580,8 +1090,10 @@ fn build(
             warnings,
             loaded_at: SystemTime::now(),
             proxies,
+            modules,
             caches: site_caches,
             rate_limits: site_rate_limits,
+            tls_file_stamps,
             shutdown,
             reloads,
         }

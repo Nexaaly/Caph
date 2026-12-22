@@ -51,7 +51,7 @@ fuzz_target!(|data: &[u8]| {
                             sid,
                             (
                                 req.method.as_bytes(),
-                                req.path.to_vec(),
+                                req.raw_target.to_vec(),
                                 req.authority.to_vec(),
                             ),
                         );

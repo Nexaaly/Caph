@@ -41,6 +41,7 @@ pub fn compile_site(site: &SiteBlock) -> Result<Site, ConfigError> {
                 tls = Some(tls_files(d)?);
             }
             "files" => routes.push(files(d)?),
+            "module" => routes.push(module(d)?),
             "encode" => {
                 if encode.is_some() {
                     return Err(ConfigError::at(
@@ -131,18 +132,75 @@ fn encode(d: &Directive) -> Result<Encode, ConfigError> {
     Ok(settings)
 }
 
-/// `tls cert.pem key.pem`: certificate chain and private key in PEM files.
+/// `tls cert.pem key.pem [fallback]`: certificate chain and private key in PEM files.
 fn tls_files(d: &Directive) -> Result<SiteTls, ConfigError> {
+    if d.block.is_some() {
+        return Err(ConfigError::at(&d.name.pos, "`tls` does not take a block")
+            .with_hint("like: tls /etc/caph/example.pem /etc/caph/example.key"));
+    }
     match d.args.as_slice() {
         [cert, key] => Ok(SiteTls::Files {
             cert: cert.text.clone().into(),
             key: key.text.clone().into(),
+            fallback: false,
         }),
-        _ => Err(
-            ConfigError::at(&d.name.pos, "`tls` takes a certificate file and a key file")
-                .with_hint("like: tls /etc/caph/example.pem /etc/caph/example.key"),
-        ),
+        [cert, key, opt] if opt.text == "fallback" => Ok(SiteTls::Files {
+            cert: cert.text.clone().into(),
+            key: key.text.clone().into(),
+            fallback: true,
+        }),
+        [_, _, opt] => Err(ConfigError::at(
+            &opt.pos,
+            format!("unknown `tls` option `{}`", opt.text),
+        )
+        .with_hint("the only optional third argument is `fallback`")),
+        _ => Err(ConfigError::at(
+            &d.name.pos,
+            "`tls` takes a certificate file, a key file, and an optional `fallback`",
+        )
+        .with_hint("like: tls /etc/caph/example.pem /etc/caph/example.key [fallback]")),
     }
+}
+
+/// `module [paths...] <name>`: delegates matching requests to a named module handler.
+fn module(d: &Directive) -> Result<Route, ConfigError> {
+    if d.block.is_some() {
+        return Err(
+            ConfigError::at(&d.name.pos, "`module` does not take a block")
+                .with_hint("like: module /api/* my_handler"),
+        );
+    }
+    let (paths, rest) = split_paths(&d.args);
+    let name = match rest {
+        [name] => name,
+        [] => {
+            return Err(ConfigError::at(&d.name.pos, "`module` needs a module name")
+                .with_hint("like: module my_handler, or module /api/* my_handler"));
+        }
+        [_, extra, ..] => {
+            return Err(ConfigError::at(
+                &extra.pos,
+                "`module` takes one module name after any path patterns",
+            )
+            .with_hint("like: module /api/* /v2/* my_handler"));
+        }
+    };
+    if name.text.is_empty()
+        || !name
+            .text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            ConfigError::at(&name.pos, format!("invalid module name `{}`", name.text))
+                .with_hint("use ASCII letters, digits, underscores, or hyphens, like `my_handler`"),
+        );
+    }
+    Ok(Route {
+        paths: matcher(paths)?,
+        handler: Handler::Module(name.text.clone()),
+        pos: d.name.pos.clone(),
+    })
 }
 
 /// Leading unquoted arguments that look like path patterns (`/...` or `*...`).
@@ -735,5 +793,175 @@ mod tests {
             &s.routes[1].handler,
             Handler::Respond { status: 418, .. }
         ));
+    }
+
+    #[test]
+    fn module_forms() {
+        let s = site(
+            "  module /api/* api_handler\n\
+             module /health /ready *.json health-check_2\n\
+             module fallback_mod\n",
+        )
+        .unwrap();
+        assert_eq!(s.routes.len(), 3);
+
+        assert!(matches!(&s.routes[0].handler, Handler::Module(name) if name == "api_handler"));
+        assert!(s.routes[0].paths.matches(b"/api/v1"));
+        assert!(!s.routes[0].paths.matches(b"/other"));
+
+        assert!(matches!(&s.routes[1].handler, Handler::Module(name) if name == "health-check_2"));
+        assert!(s.routes[1].paths.matches(b"/health"));
+        assert!(s.routes[1].paths.matches(b"/ready"));
+        assert!(s.routes[1].paths.matches(b"/data/item.json"));
+        assert!(!s.routes[1].paths.matches(b"/health/extra"));
+
+        assert!(matches!(&s.routes[2].handler, Handler::Module(name) if name == "fallback_mod"));
+        assert!(s.routes[2].paths.is_any());
+
+        for (line, msg_needle, hint_needle) in [
+            ("  module", "needs a module name", "module my_handler"),
+            (
+                "  module /api/*",
+                "needs a module name",
+                "module my_handler",
+            ),
+            (
+                "  module /api/* /v2/*",
+                "needs a module name",
+                "module my_handler",
+            ),
+            (
+                "  module first second",
+                "takes one module name",
+                "module /api/* /v2/* my_handler",
+            ),
+            (
+                "  module /api/* first second",
+                "takes one module name",
+                "module /api/* /v2/* my_handler",
+            ),
+            (
+                "  module /api/* first /extra",
+                "takes one module name",
+                "module /api/* /v2/* my_handler",
+            ),
+            (
+                "  module my_mod {\n  }",
+                "does not take a block",
+                "module /api/* my_handler",
+            ),
+            (
+                "  module /api/* my_mod {\n    opt 1\n  }",
+                "does not take a block",
+                "module /api/* my_handler",
+            ),
+            (
+                "  module \"\"",
+                "invalid module name",
+                "ASCII letters, digits",
+            ),
+            (
+                "  module /api/* \"bad name\"",
+                "invalid module name",
+                "ASCII letters, digits",
+            ),
+            (
+                "  module foo.bar",
+                "invalid module name",
+                "ASCII letters, digits",
+            ),
+            (
+                "  module foo@bar",
+                "invalid module name",
+                "ASCII letters, digits",
+            ),
+            (
+                "  module \"/api/*\"",
+                "invalid module name",
+                "ASCII letters, digits",
+            ),
+            (
+                "  module \"café\"",
+                "invalid module name",
+                "ASCII letters, digits",
+            ),
+            (
+                "  module /a/*/b valid_name",
+                "unsupported path pattern",
+                "/exact, /prefix/* or *.suffix",
+            ),
+        ] {
+            let err = site(line).unwrap_err();
+            assert!(
+                err.message.contains(msg_needle),
+                "expected `{msg_needle}` for `{line}`, got: {err}"
+            );
+            assert!(
+                err.hint.as_deref().is_some_and(|h| h.contains(hint_needle)),
+                "expected hint `{hint_needle}` for `{line}`, got: {err}"
+            );
+        }
+
+        // Typo suggestion recommends `module`.
+        let err = site("  modul my_handler").unwrap_err();
+        assert_eq!(err.hint.as_deref(), Some("did you mean `module`?"));
+    }
+
+    #[test]
+    fn tls_files_and_fallback_forms() {
+        let cfg = load_str(
+            "Caphfile",
+            "a.test {\n  tls /etc/caph/a.pem /etc/caph/a.key\n}\n\
+             b.test {\n  tls /etc/caph/b.pem /etc/caph/b.key fallback\n}\n",
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.sites[0].tls,
+            Some(SiteTls::Files {
+                cert: "/etc/caph/a.pem".into(),
+                key: "/etc/caph/a.key".into(),
+                fallback: false,
+            })
+        );
+        assert_eq!(
+            cfg.sites[1].tls,
+            Some(SiteTls::Files {
+                cert: "/etc/caph/b.pem".into(),
+                key: "/etc/caph/b.key".into(),
+                fallback: true,
+            })
+        );
+
+        for (body, msg_needle, hint_needle) in [
+            ("  tls", "takes a certificate file", "fallback"),
+            ("  tls only.pem", "takes a certificate file", "fallback"),
+            (
+                "  tls a.pem a.key default",
+                "unknown `tls` option `default`",
+                "`fallback`",
+            ),
+            (
+                "  tls a.pem a.key fallback extra",
+                "takes a certificate file",
+                "fallback",
+            ),
+            (
+                "  tls a.pem a.key {\n  }",
+                "does not take a block",
+                "tls /etc/caph/example.pem",
+            ),
+        ] {
+            let err =
+                load_str("Caphfile", &format!("a.test {{\n{body}\n}}\n"), &|_| None).unwrap_err();
+            assert!(
+                err.message.contains(msg_needle),
+                "expected `{msg_needle}` for `{body}`, got: {err}"
+            );
+            assert!(
+                err.hint.as_deref().is_some_and(|h| h.contains(hint_needle)),
+                "expected hint `{hint_needle}` for `{body}`, got: {err}"
+            );
+        }
     }
 }

@@ -179,6 +179,10 @@ fn shadowed_routes_are_warned_about() {
     )
     .unwrap();
     assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    // A `module` route shadows later routes matching the same paths.
+    let c = config("http://a.com {\n  module /api/* api_mod\n  reply /api/ping ok\n}\n").unwrap();
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    assert_eq!(c.warnings[0].pos.line, 3);
 }
 
 #[test]

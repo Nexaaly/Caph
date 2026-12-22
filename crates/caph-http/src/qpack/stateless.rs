@@ -182,6 +182,86 @@ fn encode_date_qpack_at(seconds: i64) -> ([u8; 40], usize) {
     }
 }
 
+/// RFC 9114 section 4.2.2 per-field overhead in bytes.
+const FIELD_OVERHEAD: usize = 32;
+
+/// Encodes a complete stateless QPACK response field section (starting with
+/// [`STATELESS_PREFIX`]) into `out` without clearing `out`: `:status`,
+/// optional `content-type`, optional `content-length`, `extra` headers (with
+/// connection-specific fields stripped and OWS trimmed), and the thread-local
+/// 1-second cached `date` header.
+///
+/// Allocates nothing when `out` has capacity. Skips `content-length` for `1xx`
+/// and `204` responses per RFC 9110 section 8.6. Returns the RFC 9114 section
+/// 4.2.2 decoded field-section size so callers can enforce
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+pub fn encode_stateless_response_section<'f>(
+    status: u16,
+    content_type: Option<&[u8]>,
+    content_length: Option<usize>,
+    extra: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    out: &mut Vec<u8>,
+) -> usize {
+    out.extend_from_slice(&STATELESS_PREFIX);
+    encode_stateless_status(status, out);
+    let mut status_buf = [0u8; 5];
+    let status_len = format_status(status, &mut status_buf).len();
+    let mut section_size = 7usize + status_len + FIELD_OVERHEAD; // ":status"
+
+    if let Some(ct) = content_type {
+        let ct = crate::h1::head::trim_ows(ct);
+        encode_stateless_field(b"content-type", ct, false, out);
+        section_size = section_size.saturating_add(12 + ct.len() + FIELD_OVERHEAD);
+    }
+    if status >= 200
+        && status != 204
+        && let Some(len) = content_length
+    {
+        let mut len_buf = [0u8; 20];
+        let len_bytes = format_decimal(len, &mut len_buf);
+        encode_stateless_field(b"content-length", len_bytes, false, out);
+        section_size = section_size.saturating_add(14 + len_bytes.len() + FIELD_OVERHEAD);
+    }
+    for (name, value) in extra {
+        if connection_specific(name) {
+            continue;
+        }
+        let value = crate::h1::head::trim_ows(value);
+        encode_stateless_field(name, value, false, out);
+        section_size = section_size.saturating_add(name.len() + value.len() + FIELD_OVERHEAD);
+    }
+    let (date_buf, date_len) = http_date_qpack_field();
+    out.extend_from_slice(&date_buf[..date_len]);
+    // "date" (4) + 29-byte IMF-fixdate + 32 = 65.
+    section_size.saturating_add(4 + 29 + FIELD_OVERHEAD)
+}
+
+#[inline]
+fn connection_specific(name: &[u8]) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
+        7 => name.eq_ignore_ascii_case(b"upgrade"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"http2-settings"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn format_decimal(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
 fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
     if (100..=999).contains(&status) {
         buf[0] = b'0' + (status / 100) as u8;
@@ -622,5 +702,67 @@ mod tests {
             assert_eq!(pairs[0].1.len(), 29);
             assert!(pairs[0].1.ends_with(b" GMT"));
         }
+    }
+
+    #[test]
+    fn stateless_response_section_round_trips_and_reports_exact_section_size() {
+        let mut buf = Vec::with_capacity(256);
+        let cap = buf.capacity();
+        let reported_size = encode_stateless_response_section(
+            200,
+            Some(b" application/json "),
+            Some(128),
+            [
+                (&b"Cache-Control"[..], &b" public, max-age=60 "[..]),
+                (b"Connection", b"close"),
+                (b"Transfer-Encoding", b"chunked"),
+                (b"TE", b"trailers"),
+                (b"X-Mod", b"json"),
+            ],
+            &mut buf,
+        );
+        assert_eq!(
+            buf.capacity(),
+            cap,
+            "zero reallocation within pre-sized buf"
+        );
+        assert_eq!(&buf[..2], &STATELESS_PREFIX);
+        assert_strictly_stateless_fields(&buf[2..]);
+
+        let mut list = FieldList::default();
+        decode(&buf, reported_size, &mut list).expect("exact reported size must decode");
+        assert_eq!(
+            decode(&buf, reported_size - 1, &mut FieldList::default()),
+            Err(super::super::QpackError::TooLarge),
+            "reported_size must match RFC 9114 section 4.2.2 accounting to the byte"
+        );
+        let pairs: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(pairs.len(), 6);
+        assert_eq!(
+            pairs[..5],
+            [
+                (&b":status"[..], &b"200"[..]),
+                (b"content-type", b"application/json"),
+                (b"content-length", b"128"),
+                (b"cache-control", b"public, max-age=60"),
+                (b"x-mod", b"json"),
+            ]
+        );
+        assert_eq!(pairs[5].0, b"date");
+        assert_eq!(pairs[5].1.len(), 29);
+
+        // 204 skips content-length per RFC 9110 section 8.6.
+        buf.clear();
+        let size_204 =
+            encode_stateless_response_section(204, None, Some(0), std::iter::empty(), &mut buf);
+        decode(&buf, size_204, &mut list).expect("204 section size exact");
+        assert_eq!(
+            decode(&buf, size_204 - 1, &mut FieldList::default()),
+            Err(super::super::QpackError::TooLarge)
+        );
+        let pairs204: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(pairs204.len(), 2);
+        assert_eq!(pairs204[0], (&b":status"[..], &b"204"[..]));
+        assert_eq!(pairs204[1].0, b"date");
     }
 }

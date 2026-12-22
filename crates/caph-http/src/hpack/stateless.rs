@@ -160,6 +160,87 @@ fn encode_date_hpack_at(seconds: i64) -> ([u8; 40], usize) {
     }
 }
 
+/// Encodes a complete stateless HPACK response header block (`:status`,
+/// optional `content-type`, optional `content-length`, `extra` headers with
+/// connection-specific fields stripped and OWS trimmed, and the thread-local
+/// 1-second cached `date` header) into `out` without clearing `out`.
+///
+/// Allocates nothing when `out` has capacity. Skips `content-length` for `1xx`
+/// and `204` responses per RFC 9110 section 8.6.
+pub fn encode_stateless_response_block<'f>(
+    status: u16,
+    content_type: Option<&[u8]>,
+    content_length: Option<usize>,
+    extra: impl IntoIterator<Item = (&'f [u8], &'f [u8])>,
+    out: &mut Vec<u8>,
+) {
+    encode_stateless_status(status, out);
+    if let Some(ct) = content_type {
+        encode_stateless_field(b"content-type", trim_ows(ct), false, out);
+    }
+    if status >= 200
+        && status != 204
+        && let Some(len) = content_length
+    {
+        let mut len_buf = [0u8; 20];
+        let len_bytes = format_decimal(len, &mut len_buf);
+        encode_stateless_field(b"content-length", len_bytes, false, out);
+    }
+    for (name, value) in extra {
+        if connection_specific(name) {
+            continue;
+        }
+        encode_stateless_field(name, trim_ows(value), false, out);
+    }
+    let (date_buf, date_len) = http_date_hpack_field();
+    out.extend_from_slice(&date_buf[..date_len]);
+}
+
+#[inline]
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let Some(&b) = value.first() {
+        if b == b' ' || b == b'\t' {
+            value = &value[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = value.last() {
+        if b == b' ' || b == b'\t' {
+            value = &value[..value.len() - 1];
+        } else {
+            break;
+        }
+    }
+    value
+}
+
+#[inline]
+fn connection_specific(name: &[u8]) -> bool {
+    match name.len() {
+        2 => name.eq_ignore_ascii_case(b"te"),
+        7 => name.eq_ignore_ascii_case(b"upgrade"),
+        10 => name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive"),
+        14 => name.eq_ignore_ascii_case(b"http2-settings"),
+        16 => name.eq_ignore_ascii_case(b"proxy-connection"),
+        17 => name.eq_ignore_ascii_case(b"transfer-encoding"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn format_decimal(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
 fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
     if (100..=999).contains(&status) {
         buf[0] = b'0' + (status / 100) as u8;
@@ -566,5 +647,59 @@ mod tests {
                 "dynamic table divergence at step {i}"
             );
         }
+    }
+
+    #[test]
+    fn stateless_response_block_encodes_dynamic_headers_and_strips_hop_by_hop() {
+        let mut buf = Vec::with_capacity(256);
+        let cap = buf.capacity();
+        encode_stateless_response_block(
+            200,
+            Some(b" application/json "),
+            Some(42),
+            [
+                (&b"Cache-Control"[..], &b" no-store "[..]),
+                (b"Connection", b"keep-alive"),
+                (b"Transfer-Encoding", b"chunked"),
+                (b"TE", b"trailers"),
+                (b"X-Mod", b"add"),
+            ],
+            &mut buf,
+        );
+        assert_eq!(
+            buf.capacity(),
+            cap,
+            "zero reallocation within pre-sized buf"
+        );
+        assert_strictly_stateless(&buf);
+
+        let mut dec = Decoder::new(4096);
+        let mut list = FieldList::default();
+        dec.decode(&buf, 64 * 1024, &mut list).unwrap();
+        let pairs: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(pairs.len(), 6);
+        assert_eq!(
+            pairs[..5],
+            [
+                (&b":status"[..], &b"200"[..]),
+                (b"content-type", b"application/json"),
+                (b"content-length", b"42"),
+                (b"cache-control", b"no-store"),
+                (b"x-mod", b"add"),
+            ]
+        );
+        assert_eq!(pairs[5].0, b"date");
+        assert_eq!(pairs[5].1.len(), 29);
+        assert!(dec.table().is_empty());
+
+        // 204 omits content-length per RFC 9110 section 8.6.
+        buf.clear();
+        encode_stateless_response_block(204, None, Some(0), std::iter::empty(), &mut buf);
+        assert_strictly_stateless(&buf);
+        dec.decode(&buf, 64 * 1024, &mut list).unwrap();
+        let pairs204: Vec<(&[u8], &[u8])> = list.iter().collect();
+        assert_eq!(pairs204.len(), 2);
+        assert_eq!(pairs204[0], (&b":status"[..], &b"204"[..]));
+        assert_eq!(pairs204[1].0, b"date");
     }
 }

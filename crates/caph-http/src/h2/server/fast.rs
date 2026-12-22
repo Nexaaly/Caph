@@ -19,7 +19,7 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use super::{ClosedBy, Connection, OUTPUT_HIGH_WATER, Stream};
-use crate::{h2::frame, hpack::FieldList};
+use crate::hpack::FieldList;
 
 /// Request methods eligible for the inline HTTP/2 static fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,14 +48,46 @@ impl FastH2Method {
 /// Borrowed view of a validated RFC 9113 `GET`/`HEAD` request with
 /// `END_STREAM`, sliced directly from the connection's reusable HPACK
 /// [`FieldList`] with zero allocation.
+///
+/// `:path` is validated and split via [`crate::uri::split_canonical_origin`]
+/// into canonical origin-form [`Self::path`] and RFC 3986 [`Self::query`]
+/// slices without heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastH2Request<'a> {
     pub stream_id: u32,
     pub method: FastH2Method,
+    /// Full raw `:path` target (`path` or `path?query`), guaranteed canonical
+    /// ASCII origin-form via [`crate::uri::split_canonical_origin`].
+    pub raw_target: &'a [u8],
+    /// Canonical origin-form path component (without `?query`, starts with `/`).
     pub path: &'a [u8],
+    /// Canonical RFC 3986 query component after `?` (empty when absent or
+    /// trailing `?`).
+    pub query: &'a [u8],
     pub authority: &'a [u8],
     pub scheme: &'a [u8],
     pub accept_encoding: Option<&'a [u8]>,
+}
+
+impl<'a> FastH2Request<'a> {
+    /// True when the request method is `HEAD` (responses carry no body).
+    #[inline]
+    pub const fn is_head(&self) -> bool {
+        self.method.is_head()
+    }
+
+    /// Wire bytes of the request method (`b"GET"` or `b"HEAD"`).
+    #[inline]
+    pub const fn method_bytes(&self) -> &'static [u8] {
+        self.method.as_bytes()
+    }
+
+    /// True when the raw `:path` target contained a `?` query delimiter
+    /// (including an empty trailing `?`).
+    #[inline]
+    pub const fn has_query(&self) -> bool {
+        self.path.len() < self.raw_target.len()
+    }
 }
 
 /// Inline responder passed to the [`Connection::recv_with_fast_path`] callback.
@@ -118,14 +150,7 @@ impl<'a> FastH2Responder<'a> {
             return false;
         }
 
-        let max_frame = self.conn.peer_max_frame.max(1);
-        // Up to 6 bytes for two 5-bit HPACK dynamic table size updates (<= 4096).
-        let header_bytes = blocks
-            .iter()
-            .fold(6usize, |acc, b| acc.saturating_add(b.len()));
-        let header_frames = header_bytes.max(1).div_ceil(max_frame);
-        let headers_wire =
-            header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN));
+        let headers_wire = self.conn.preencoded_headers_wire_len(blocks);
 
         // Enforce OUTPUT_HIGH_WATER for EVERY inline response (HEAD, empty GET,
         // direct body, and queued fallback) before writing any bytes to `out`.
@@ -151,10 +176,7 @@ impl<'a> FastH2Responder<'a> {
         };
 
         let body_len = bytes.len() as i64;
-        let data_frames = bytes.len().div_ceil(max_frame);
-        let data_wire = bytes
-            .len()
-            .saturating_add(data_frames.saturating_mul(frame::HEADER_LEN));
+        let data_wire = self.conn.data_wire_len(bytes.len());
         let total_wire = headers_wire.saturating_add(data_wire);
 
         if self.conn.ready.is_empty()
@@ -164,15 +186,8 @@ impl<'a> FastH2Responder<'a> {
         {
             self.conn
                 .write_preencoded_headers(self.stream_id, blocks, false);
-            let mut chunks = bytes.chunks(max_frame).peekable();
-            while let Some(chunk) = chunks.next() {
-                frame::data(
-                    &mut self.conn.out,
-                    self.stream_id,
-                    chunk,
-                    chunks.peek().is_none(),
-                );
-            }
+            self.conn
+                .write_data_frames_end_stream(self.stream_id, &bytes);
             self.conn.send_window -= body_len;
             self.direct_bytes = bytes.len();
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
@@ -210,6 +225,71 @@ impl<'a> FastH2Responder<'a> {
             && self.conn.queue_end(self.stream_id, std::iter::empty());
         debug_assert!(ok);
         ok
+    }
+
+    /// Answers the stream inline with pre-encoded stateless HPACK header
+    /// `blocks` and a borrowed `body` slice, with zero `Arc` or `Vec`
+    /// allocations.
+    ///
+    /// - Always flushes pending encoder dynamic table size updates at byte 0
+    ///   of the `HEADERS` field block (RFC 7541 sections 4.2 and 6.3).
+    /// - For `HEAD` requests (or empty `body` on `GET`), sets `END_STREAM` on
+    ///   `HEADERS` and emits no `DATA` frames.
+    /// - For non-empty `GET` bodies, succeeds when no other streams are queued
+    ///   (`ready.is_empty()`), `body.len()` fits in both the peer's stream
+    ///   initial window and connection send window, and total wire bytes fit
+    ///   within `OUTPUT_HIGH_WATER` (splitting across multiple `DATA` frames
+    ///   when `body.len() > peer_max_frame`).
+    /// - Returns `false` without mutating connection output or stream state
+    ///   when ineligible so the caller can fall back seamlessly to
+    ///   [`FastH2Responder::send_preencoded`] or the normal slow path.
+    pub fn send_preencoded_inline(&mut self, blocks: &[&[u8]], body: &[u8]) -> bool {
+        if self.handled {
+            return false;
+        }
+
+        let payload: &[u8] = match self.method {
+            FastH2Method::Head => &[],
+            FastH2Method::Get => body,
+        };
+        let headers_wire = self.conn.preencoded_headers_wire_len(blocks);
+        let data_wire = self.conn.data_wire_len(payload.len());
+        let total_wire = headers_wire.saturating_add(data_wire);
+
+        if self.conn.pending_output_len().saturating_add(total_wire) > OUTPUT_HIGH_WATER {
+            if self.conn.pending_output_len() > OUTPUT_HIGH_WATER / 2 {
+                self.conn.output_paused = true;
+            }
+            return false;
+        }
+
+        if payload.is_empty() {
+            self.handled = true;
+            self.conn
+                .write_preencoded_headers(self.stream_id, blocks, true);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        }
+
+        let Ok(body_len) = i64::try_from(payload.len()) else {
+            return false;
+        };
+        if !self.conn.ready.is_empty()
+            || body_len > self.conn.peer_window
+            || body_len > self.conn.send_window
+        {
+            return false;
+        }
+
+        self.handled = true;
+        self.conn
+            .write_preencoded_headers(self.stream_id, blocks, false);
+        self.conn
+            .write_data_frames_end_stream(self.stream_id, payload);
+        self.conn.send_window -= body_len;
+        self.direct_bytes = payload.len();
+        self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+        true
     }
 }
 
@@ -307,7 +387,7 @@ pub fn validate_fast_request<'a>(
     let mut method: Option<FastH2Method> = None;
     let mut scheme: Option<&'a [u8]> = None;
     let mut authority: Option<&'a [u8]> = None;
-    let mut path: Option<&'a [u8]> = None;
+    let mut target: Option<(&'a [u8], &'a [u8], &'a [u8])> = None;
     let mut host: Option<&'a [u8]> = None;
     let mut accept_encoding: Option<&'a [u8]> = None;
     let mut regular = false;
@@ -350,15 +430,12 @@ pub fn validate_fast_request<'a>(
                     }
                 }
                 b"path" => {
-                    // RFC 9113 section 8.3.1: non-empty origin-form `:path`.
-                    if value.is_empty()
-                        || value.len() > MAX_FAST_TARGET_BYTES
-                        || !value.starts_with(b"/")
-                        || !value.iter().all(|&b| (0x21..=0x7e).contains(&b))
-                    {
+                    // RFC 9113 section 8.3.1: non-empty canonical origin-form `:path`.
+                    if value.len() > MAX_FAST_TARGET_BYTES {
                         return None;
                     }
-                    if path.replace(value).is_some() {
+                    let (split_path, split_query) = crate::uri::split_canonical_origin(value)?;
+                    if target.replace((value, split_path, split_query)).is_some() {
                         return None;
                     }
                 }
@@ -435,7 +512,7 @@ pub fn validate_fast_request<'a>(
 
     let method = method?;
     let scheme = scheme?;
-    let path = path?;
+    let (raw_target, path, query) = target?;
     let authority = match (authority, host) {
         (Some(auth), Some(h)) => {
             if !crate::h1::head::same_authority(h, auth, Some(scheme)) {
@@ -455,7 +532,7 @@ pub fn validate_fast_request<'a>(
         .as_bytes()
         .len()
         .saturating_add(1)
-        .saturating_add(path.len())
+        .saturating_add(raw_target.len())
         .saturating_add(11)
         .saturating_add(8)
         .saturating_add(authority.len())
@@ -468,7 +545,9 @@ pub fn validate_fast_request<'a>(
     Some(FastH2Request {
         stream_id,
         method,
+        raw_target,
         path,
+        query,
         authority,
         scheme,
         accept_encoding,
@@ -478,6 +557,7 @@ pub fn validate_fast_request<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::h2::frame;
 
     #[test]
     fn char_class_helpers_match_h1_head_for_every_byte() {
@@ -764,6 +844,56 @@ mod tests {
                 ],
                 false,
             ),
+            (
+                "canonical query string accepted and split",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/add?a=13&b=42"),
+                ],
+                true,
+            ),
+            (
+                "empty trailing query accepted",
+                &[
+                    (b":method", b"HEAD"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/json?"),
+                ],
+                true,
+            ),
+            (
+                "dot segment path bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/a/../b?x=1"),
+                ],
+                false,
+            ),
+            (
+                "percent encoded query bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/add?a=%20"),
+                ],
+                false,
+            ),
+            (
+                "fragment in query bails",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"a.test"),
+                    (b":path", b"/add?a=1#frag"),
+                ],
+                false,
+            ),
         ];
 
         let mut scratch = Vec::new();
@@ -775,9 +905,18 @@ mod tests {
                 let slow = to_http1(&list, true, true, &mut scratch).unwrap_or_else(|e| {
                     panic!("to_http1 rejected fast-accepted case {label}: {e:?}")
                 });
-                assert_eq!(slow.head.method(), req.method.as_bytes(), "{label}");
-                assert_eq!(slow.head.target(), req.path, "{label}");
+                assert_eq!(slow.head.method(), req.method_bytes(), "{label}");
+                assert_eq!(slow.head.target(), req.raw_target, "{label}");
                 assert_eq!(slow.head.host(), Some(req.authority), "{label}");
+                let parsed = crate::uri::parse_target_ref(slow.head.target()).expect("canonical");
+                assert!(parsed.is_canonical(), "{label}");
+                assert_eq!(parsed.path(), req.path, "{label}");
+                assert_eq!(
+                    parsed.query().unwrap_or("").as_bytes(),
+                    req.query,
+                    "{label}"
+                );
+                assert_eq!(parsed.query().is_some(), req.has_query(), "{label}");
                 assert!(
                     matches!(slow.head.framing(), Framing::None | Framing::Length(0)),
                     "{label}"
@@ -924,5 +1063,131 @@ mod tests {
         }
         assert!(rest.is_empty());
         assert_eq!(completed_streams, TOTAL);
+    }
+
+    #[test]
+    fn pipelined_inline_json_burst_enforces_output_high_water_and_completes() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, Event, PREFACE, frame::FrameHeader},
+            hpack::{Decoder, Encoder, encode_stateless_response_block},
+        };
+
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut client_dec = Decoder::new(4096);
+        let now = Instant::now();
+
+        let body = vec![b'j'; 512];
+        let mut hdr = Vec::with_capacity(128);
+        encode_stateless_response_block(
+            200,
+            Some(b"application/json"),
+            Some(body.len()),
+            std::iter::empty(),
+            &mut hdr,
+        );
+
+        let mut input = PREFACE.to_vec();
+        // Grant large stream and connection windows so OUTPUT_HIGH_WATER is the bound.
+        frame::settings(
+            &mut input,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+        );
+        frame::window_update(&mut input, 0, 2 * 1024 * 1024);
+
+        const TOTAL: u32 = 1200;
+        for i in 0..TOTAL {
+            let sid = 1 + i * 2;
+            let path = format!("/add?a={i}&b=1");
+            let mut block = Vec::new();
+            client_enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"api.test"),
+                    (b":path", path.as_bytes()),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            frame::headers(&mut input, sid, &block, true, 16_384);
+        }
+
+        let mut offset = 0usize;
+        let mut batches = 0u32;
+        let mut inline_hits = 0u32;
+        let mut fallback_hits = 0u32;
+        let mut wire_buf = Vec::new();
+
+        while offset < input.len() {
+            batches += 1;
+            assert!(batches < 200, "inline burst must make steady progress");
+            let used = conn.recv_with_fast_path(&input[offset..], now, |req, resp| {
+                assert_eq!(req.path, b"/add");
+                assert!(req.has_query());
+                if resp.send_preencoded_inline(&[&hdr], &body) {
+                    inline_hits += 1;
+                }
+            });
+            assert!(used > 0);
+            offset += used;
+            assert!(
+                conn.output_slice().len() <= OUTPUT_HIGH_WATER,
+                "inline JSON burst exceeded OUTPUT_HIGH_WATER: {} > {}",
+                conn.output_slice().len(),
+                OUTPUT_HIGH_WATER
+            );
+
+            while let Some(ev) = conn.poll_event() {
+                if let Event::Request { stream, .. } = ev {
+                    fallback_hits += 1;
+                    assert!(conn.send_preencoded_response(stream, &[&hdr], false));
+                    assert!(conn.queue_data(stream, body.clone()));
+                    assert!(conn.queue_end(stream, std::iter::empty()));
+                    conn.app_done(stream);
+                }
+            }
+            conn.flush();
+            wire_buf.extend_from_slice(conn.output_slice());
+            conn.advance_output(conn.output_slice().len());
+            assert!(conn.wants_read());
+        }
+
+        assert!(
+            batches > 2,
+            "expected multiple backpressure batches, got {batches}"
+        );
+        assert_eq!(inline_hits + fallback_hits, TOTAL);
+        assert!(
+            fallback_hits <= batches,
+            "at most one boundary fallback per batch"
+        );
+        assert_eq!(conn.active_streams(), 0);
+        assert!(conn.failure().is_none());
+
+        let mut rest = wire_buf.as_slice();
+        let mut headers_seen = 0u32;
+        let mut data_bytes = 0usize;
+        while rest.len() >= frame::HEADER_LEN {
+            let hdr_frame = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + hdr_frame.length as usize;
+            let payload = &rest[frame::HEADER_LEN..end];
+            rest = &rest[end..];
+            match hdr_frame.kind {
+                frame::HEADERS => {
+                    let mut list = FieldList::default();
+                    client_dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                    assert_eq!(list.iter().next(), Some((&b":status"[..], &b"200"[..])));
+                    headers_seen += 1;
+                }
+                frame::DATA => data_bytes += payload.len(),
+                _ => {}
+            }
+        }
+        assert!(rest.is_empty());
+        assert_eq!(headers_seen, TOTAL);
+        assert_eq!(data_bytes, TOTAL as usize * body.len());
     }
 }

@@ -15,12 +15,14 @@ use caph_files::{Conditions, FileIdentity, Outcome as FileOutcome};
 use caph_http::h1::{Limits, RequestHead};
 
 use super::{
-    CHUNK, FileCacheKey, FileRequest, MAX_TOMBSTONES, OwnedBody, REVALIDATE_INTERVAL,
+    BUFFER_COMPRESS_LIMIT, FileCacheKey, FileRequest, H1_LARGE_CHUNK, H1_SINGLE_WRITE_LIMIT,
+    INITIAL_STREAM_CHUNK, MAX_STREAM_CHUNK, MAX_TOMBSTONES, OwnedBody, REVALIDATE_INTERVAL,
     cache::{
         CacheHit, CacheLookup, CacheQuery, ENTRY_FIXED_OVERHEAD, FileCache, RevalidateGuard,
         SidecarState, TombstoneKey, current_cache, invalidate_cache, lock_cache, lookup_cache_at,
         update_cache, worker_cache_budget,
     },
+    h1_static_chunk_size,
     resolve::{
         BlockingResult, LoadedFile, OwnedConditions, ResolveInput, SelectedRep, read_range_into,
         resolve_and_maybe_read, resolve_and_maybe_read_with_hook,
@@ -89,6 +91,7 @@ struct MockDownstream {
     chunk_lens: Vec<usize>,
     shared_calls: usize,
     stall_after: Option<usize>,
+    write_delay: Option<Duration>,
     hook: Option<(usize, Box<dyn FnOnce() + Send>)>,
     ended: bool,
 }
@@ -114,6 +117,7 @@ impl MockDownstream {
             chunk_lens: Vec::new(),
             shared_calls: 0,
             stall_after: None,
+            write_delay: None,
             hook: None,
             ended: false,
         }
@@ -139,6 +143,9 @@ impl BodySink for MockDownstream {
         let chunk_index = self.chunk_lens.len();
         if self.stall_after.is_some_and(|n| chunk_index >= n) {
             return std::future::pending().await;
+        }
+        if let Some(delay) = self.write_delay {
+            tokio::time::sleep(delay).await;
         }
         self.chunk_ptrs.push(bytes.as_ptr() as usize);
         self.chunk_lens.push(bytes.len());
@@ -380,7 +387,8 @@ fn sample_loaded(
 fn identity_stream_reuses_single_buffer_across_large_file_exact_eof_and_ranges() {
     block_on(async {
         let dir = TempDir::new("identity");
-        let full_len = 3 * CHUNK + 137;
+        let ramp = INITIAL_STREAM_CHUNK + 2 * INITIAL_STREAM_CHUNK;
+        let full_len = ramp + 3 * MAX_STREAM_CHUNK + 137;
         let data = pattern_bytes(full_len);
         let path = dir.write("large.bin", &data);
         let file = Arc::new(std::fs::File::open(&path).unwrap());
@@ -397,10 +405,21 @@ fn identity_stream_reuses_single_buffer_across_large_file_exact_eof_and_ranges()
         .unwrap();
         assert_eq!(sent, full_len as u64);
         assert_eq!(d.body, data);
-        assert_eq!(d.chunk_lens, vec![CHUNK, CHUNK, CHUNK, 137]);
-        assert!(d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(
+            d.chunk_lens,
+            vec![
+                INITIAL_STREAM_CHUNK,
+                2 * INITIAL_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+                137,
+            ]
+        );
+        // Once ramped to MAX_STREAM_CHUNK (chunk 2+), the buffer is reused without reallocating.
+        assert!(d.chunk_ptrs[2..].windows(2).all(|w| w[0] == w[1]));
 
-        let exact_len = 2 * CHUNK;
+        let exact_len = ramp + 2 * MAX_STREAM_CHUNK;
         let exact_path = dir.write("exact.bin", &data[..exact_len]);
         let exact_file = Arc::new(std::fs::File::open(&exact_path).unwrap());
         let mut d = MockDownstream::new(b"GET /exact.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
@@ -415,11 +434,19 @@ fn identity_stream_reuses_single_buffer_across_large_file_exact_eof_and_ranges()
         .unwrap();
         assert_eq!(sent, exact_len as u64);
         assert_eq!(d.body, &data[..exact_len]);
-        assert_eq!(d.chunk_lens, vec![CHUNK, CHUNK]);
-        assert_eq!(d.chunk_ptrs[0], d.chunk_ptrs[1]);
+        assert_eq!(
+            d.chunk_lens,
+            vec![
+                INITIAL_STREAM_CHUNK,
+                2 * INITIAL_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+            ]
+        );
+        assert_eq!(d.chunk_ptrs[2], d.chunk_ptrs[3]);
 
         let range_start = 12_345usize;
-        let range_end = range_start + 2 * CHUNK + 77;
+        let range_end = range_start + ramp + 2 * MAX_STREAM_CHUNK + 77;
         let mut d = MockDownstream::new(b"GET /large.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
         let sent = stream(
             &mut d,
@@ -432,13 +459,22 @@ fn identity_stream_reuses_single_buffer_across_large_file_exact_eof_and_ranges()
         .unwrap();
         assert_eq!(sent, (range_end - range_start) as u64);
         assert_eq!(d.body, &data[range_start..range_end]);
-        assert_eq!(d.chunk_lens, vec![CHUNK, CHUNK, 77]);
-        assert!(d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(
+            d.chunk_lens,
+            vec![
+                INITIAL_STREAM_CHUNK,
+                2 * INITIAL_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+                MAX_STREAM_CHUNK,
+                77,
+            ]
+        );
+        assert!(d.chunk_ptrs[2..].windows(2).all(|w| w[0] == w[1]));
 
         let mut small_buf = Vec::new();
         read_range_into(&file, 100, 150, &mut small_buf).unwrap();
         assert_eq!(small_buf, &data[100..250]);
-        assert!(small_buf.capacity() < CHUNK);
+        assert!(small_buf.capacity() < INITIAL_STREAM_CHUNK);
         let mut d = MockDownstream::new(b"GET /large.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
         let sent = stream(&mut d, Arc::clone(&file), 100, 250, Duration::from_secs(5))
             .await
@@ -446,25 +482,67 @@ fn identity_stream_reuses_single_buffer_across_large_file_exact_eof_and_ranges()
         assert_eq!(sent, 150);
         assert_eq!(d.body, &data[100..250]);
         assert_eq!(d.chunk_lens, vec![150]);
+
+        // Slow writes (>= 50 ms) keep the buffer at INITIAL_STREAM_CHUNK (16 KiB)
+        // and never reallocate upward.
+        let slow_len = 3 * INITIAL_STREAM_CHUNK + 500;
+        let mut slow_d = MockDownstream::new(b"GET /large.bin HTTP/1.1\r\nHost: app.test\r\n\r\n");
+        slow_d.write_delay = Some(Duration::from_millis(60));
+        let sent = stream(
+            &mut slow_d,
+            Arc::clone(&file),
+            0,
+            slow_len as u64,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, slow_len as u64);
+        assert_eq!(slow_d.body, &data[..slow_len]);
+        assert_eq!(
+            slow_d.chunk_lens,
+            vec![
+                INITIAL_STREAM_CHUNK,
+                INITIAL_STREAM_CHUNK,
+                INITIAL_STREAM_CHUNK,
+                500,
+            ]
+        );
+        assert!(slow_d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]));
     });
+}
+
+fn reference_adaptive_compress(coding: Coding, data: &[u8]) -> Vec<u8> {
+    let mut reference = encode::Stream::new(coding, Some(data.len() as u64));
+    let mut expected = Vec::new();
+    let mut chunk_size = INITIAL_STREAM_CHUNK;
+    let mut offset = 0usize;
+    loop {
+        let want = (data.len() - offset).min(chunk_size);
+        let done = offset + want == data.len();
+        let out = reference.write_chunk(&data[offset..offset + want], done);
+        if !out.is_empty() {
+            expected.extend_from_slice(out);
+            chunk_size = (chunk_size * 2).min(MAX_STREAM_CHUNK);
+        }
+        offset += want;
+        if done {
+            return expected;
+        }
+    }
 }
 
 #[test]
 fn compressed_stream_reuses_output_buffer_and_matches_reference_for_all_codings() {
     block_on(async {
         let dir = TempDir::new("compressed");
-        let len = 3 * CHUNK + 4096;
+        let len = 5 * MAX_STREAM_CHUNK + 4096;
         let data = compressible_bytes(len);
         let path = dir.write("big.html", &data);
         let file = Arc::new(std::fs::File::open(&path).unwrap());
 
         for coding in Coding::ALL {
-            let mut reference = encode::Stream::new(coding, Some(len as u64));
-            let mut expected = Vec::new();
-            for part in data.chunks(CHUNK) {
-                expected.extend_from_slice(reference.write(part));
-            }
-            expected.extend_from_slice(reference.finish());
+            let expected = reference_adaptive_compress(coding, &data);
 
             let mut d = MockDownstream::new(b"GET /big.html HTTP/1.1\r\nHost: app.test\r\n\r\n");
             let total = stream_compressed(
@@ -483,16 +561,11 @@ fn compressed_stream_reuses_output_buffer_and_matches_reference_for_all_codings(
             assert!(d.chunk_ptrs.windows(2).all(|w| w[0] == w[1]));
         }
 
-        let random = pseudo_random_bytes(3 * CHUNK + 512);
+        let random = pseudo_random_bytes(5 * MAX_STREAM_CHUNK + 512);
         let random_path = dir.write("random.txt", &random);
         let random_file = Arc::new(std::fs::File::open(&random_path).unwrap());
         for coding in [Coding::Gzip, Coding::Zstd] {
-            let mut reference = encode::Stream::new(coding, Some(random.len() as u64));
-            let mut expected = Vec::new();
-            for part in random.chunks(CHUNK) {
-                expected.extend_from_slice(reference.write(part));
-            }
-            expected.extend_from_slice(reference.finish());
+            let expected = reference_adaptive_compress(coding, &random);
 
             let mut d = MockDownstream::new(b"GET /random.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
             let total = stream_compressed(
@@ -507,6 +580,32 @@ fn compressed_stream_reuses_output_buffer_and_matches_reference_for_all_codings(
             assert_eq!(total, expected.len() as u64, "{coding:?}");
             assert_eq!(d.body, expected, "{coding:?} random parity");
         }
+
+        // Slow writes (>= 50 ms) keep stream_compressed at INITIAL_STREAM_CHUNK (16 KiB).
+        let slow_random = pseudo_random_bytes(3 * INITIAL_STREAM_CHUNK);
+        let slow_path = dir.write("slow_random.txt", &slow_random);
+        let slow_file = Arc::new(std::fs::File::open(&slow_path).unwrap());
+        let mut slow_ref = encode::Stream::new(Coding::Gzip, Some(slow_random.len() as u64));
+        let mut slow_expected = Vec::new();
+        for part in slow_random.chunks(INITIAL_STREAM_CHUNK) {
+            slow_expected.extend_from_slice(slow_ref.write(part));
+        }
+        slow_expected.extend_from_slice(slow_ref.finish());
+
+        let mut slow_d =
+            MockDownstream::new(b"GET /slow_random.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+        slow_d.write_delay = Some(Duration::from_millis(60));
+        let total = stream_compressed(
+            &mut slow_d,
+            Arc::clone(&slow_file),
+            slow_random.len() as u64,
+            Coding::Gzip,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(total, slow_expected.len() as u64);
+        assert_eq!(slow_d.body, slow_expected);
     });
 }
 
@@ -514,7 +613,7 @@ fn compressed_stream_reuses_output_buffer_and_matches_reference_for_all_codings(
 fn mid_read_truncation_returns_unexpected_eof_for_identity_and_compressed() {
     block_on(async {
         let dir = TempDir::new("truncate");
-        let full_len = 3 * CHUNK;
+        let full_len = 4 * MAX_STREAM_CHUNK;
         let data = compressible_bytes(full_len);
 
         let id_path = dir.write("id.bin", &data);
@@ -525,7 +624,7 @@ fn mid_read_truncation_returns_unexpected_eof_for_identity_and_compressed() {
             0,
             Box::new(move || {
                 let f = OpenOptions::new().write(true).open(&trunc_path).unwrap();
-                f.set_len(CHUNK as u64 + 100).unwrap();
+                f.set_len(INITIAL_STREAM_CHUNK as u64 + 100).unwrap();
             }),
         ));
         let err = stream(
@@ -547,7 +646,7 @@ fn mid_read_truncation_returns_unexpected_eof_for_identity_and_compressed() {
             0,
             Box::new(move || {
                 let f = OpenOptions::new().write(true).open(&trunc_path).unwrap();
-                f.set_len(CHUNK as u64 + 100).unwrap();
+                f.set_len(INITIAL_STREAM_CHUNK as u64 + 100).unwrap();
             }),
         ));
         let err = stream_compressed(
@@ -562,7 +661,8 @@ fn mid_read_truncation_returns_unexpected_eof_for_identity_and_compressed() {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
         let mut buf = vec![0xaa; 64];
-        let err = read_range_into(&id_file, CHUNK as u64, 256, &mut buf).unwrap_err();
+        let err =
+            read_range_into(&id_file, INITIAL_STREAM_CHUNK as u64, 256, &mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(buf.len(), 100);
     });
@@ -572,7 +672,7 @@ fn mid_read_truncation_returns_unexpected_eof_for_identity_and_compressed() {
 fn slow_reader_times_out_for_identity_and_compressed_streams() {
     block_on(async {
         let dir = TempDir::new("slow");
-        let full_len = 3 * CHUNK;
+        let full_len = 4 * MAX_STREAM_CHUNK;
         let data = compressible_bytes(full_len);
         let path = dir.write("slow.html", &data);
         let file = Arc::new(std::fs::File::open(&path).unwrap());
@@ -613,7 +713,7 @@ fn slow_reader_times_out_for_identity_and_compressed_streams() {
 fn serve_cancels_pre_reset_and_mid_transfer_compressed_streams_cleanly() {
     block_on(async {
         let dir = TempDir::new("cancel");
-        let big_len = 5 * CHUNK;
+        let big_len = BUFFER_COMPRESS_LIMIT as usize + 4 * MAX_STREAM_CHUNK;
         let data = compressible_bytes(big_len);
         dir.write("huge.html", &data);
 
@@ -2197,7 +2297,22 @@ fn cached_body_over_chunk_splits_on_h1_for_per_chunk_idle_and_stays_shared_on_h2
     block_on(async {
         let _reset = CacheResetGuard::new();
         let dir = TempDir::new("h1-chunk-idle");
-        // 350 KiB > CHUNK (256 KiB) and <= MAX_CACHED_FILE (512 KiB).
+        // Verify helper boundary: <= 64 KiB single write, > 64 KiB in 32 KiB chunks.
+        assert_eq!(h1_static_chunk_size(0), H1_SINGLE_WRITE_LIMIT);
+        assert_eq!(
+            h1_static_chunk_size(H1_SINGLE_WRITE_LIMIT),
+            H1_SINGLE_WRITE_LIMIT
+        );
+        assert_eq!(
+            h1_static_chunk_size(H1_SINGLE_WRITE_LIMIT + 1),
+            H1_LARGE_CHUNK
+        );
+
+        let exact_64k = pattern_bytes(H1_SINGLE_WRITE_LIMIT);
+        dir.write("exact64k.bin", &exact_64k);
+        let over_64k = pattern_bytes(H1_SINGLE_WRITE_LIMIT + 1);
+        dir.write("over64k.bin", &over_64k);
+        // 350 KiB > H1_SINGLE_WRITE_LIMIT (64 KiB) and <= MAX_CACHED_FILE (512 KiB).
         let len = 350 * 1024;
         let payload = pattern_bytes(len);
         dir.write("medium.bin", &payload);
@@ -2207,18 +2322,84 @@ fn cached_body_over_chunk_splits_on_h1_for_per_chunk_idle_and_stays_shared_on_h2
             try_files: Vec::new(),
             index: Vec::new(),
         };
+        let key = FileCacheKey {
+            instance: 50,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+
+        // Files <= 64 KiB go out in ONE single write on HTTP/1.1 (zero extra syscalls).
+        let vars_64k = RequestVars {
+            path: "/exact64k.bin",
+            query: None,
+            host: "app.test",
+            scheme: "https",
+            remote_host: "127.0.0.1",
+        };
+        let req_64k = FileRequest {
+            spec: &spec,
+            path: b"/exact64k.bin",
+            encoded: "/exact64k.bin",
+            query: None,
+            rules: &[],
+            vars: &vars_64k,
+            keep_alive: true,
+            idle: Duration::from_secs(5),
+            encode: None,
+            cache_key: Some(key),
+        };
+        for pass in ["cold", "warm"] {
+            let mut d = CaptureDownstream::with_protocol(
+                b"GET /exact64k.bin HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                Protocol::Http11,
+            );
+            let out = serve(&mut d, &req_64k).await.unwrap();
+            assert_eq!(out.status, 200, "{pass}");
+            assert_eq!(d.inner.body, exact_64k, "{pass}");
+            assert_eq!(d.inner.shared_calls, 1, "{pass} <= 64 KiB single write");
+            assert_eq!(d.inner.chunk_lens, vec![H1_SINGLE_WRITE_LIMIT], "{pass}");
+        }
+
+        // 64 KiB + 1 splits into 32 KiB chunks on HTTP/1.1.
+        let vars_over = RequestVars {
+            path: "/over64k.bin",
+            query: None,
+            host: "app.test",
+            scheme: "https",
+            remote_host: "127.0.0.1",
+        };
+        let req_over = FileRequest {
+            spec: &spec,
+            path: b"/over64k.bin",
+            encoded: "/over64k.bin",
+            query: None,
+            rules: &[],
+            vars: &vars_over,
+            keep_alive: true,
+            idle: Duration::from_secs(5),
+            encode: None,
+            cache_key: Some(key),
+        };
+        let mut d_over = CaptureDownstream::with_protocol(
+            b"GET /over64k.bin HTTP/1.1\r\nHost: app.test\r\n\r\n",
+            Protocol::Http11,
+        );
+        let out_over = serve(&mut d_over, &req_over).await.unwrap();
+        assert_eq!(out_over.status, 200);
+        assert_eq!(d_over.inner.body, over_64k);
+        assert_eq!(d_over.inner.shared_calls, 0);
+        assert_eq!(
+            d_over.inner.chunk_lens,
+            vec![H1_LARGE_CHUNK, H1_LARGE_CHUNK, 1]
+        );
+
         let vars = RequestVars {
             path: "/medium.bin",
             query: None,
             host: "app.test",
             scheme: "https",
             remote_host: "127.0.0.1",
-        };
-        let key = FileCacheKey {
-            instance: 50,
-            generation: 1,
-            site: 0,
-            route: 0,
         };
         let req = FileRequest {
             spec: &spec,
@@ -2233,7 +2414,9 @@ fn cached_body_over_chunk_splits_on_h1_for_per_chunk_idle_and_stays_shared_on_h2
             cache_key: Some(key),
         };
 
-        // Cold miss + warm hit over HTTP/1.1 both chunk at CHUNK (256 KiB).
+        // Cold miss + warm hit over HTTP/1.1 both chunk at H1_LARGE_CHUNK (32 KiB).
+        let expected_h1_chunks: Vec<usize> =
+            payload.chunks(H1_LARGE_CHUNK).map(<[u8]>::len).collect();
         for pass in ["cold", "warm"] {
             let mut d = CaptureDownstream::with_protocol(
                 b"GET /medium.bin HTTP/1.1\r\nHost: app.test\r\n\r\n",
@@ -2244,22 +2427,23 @@ fn cached_body_over_chunk_splits_on_h1_for_per_chunk_idle_and_stays_shared_on_h2
             assert_eq!(out.bytes_out, len as u64, "{pass}");
             assert_eq!(d.inner.body, payload, "{pass}");
             assert_eq!(
-                d.inner.chunk_lens,
-                vec![CHUNK, len - CHUNK],
-                "{pass} HTTP/1.1 must emit per-CHUNK slices"
+                d.inner.chunk_lens, expected_h1_chunks,
+                "{pass} HTTP/1.1 must emit 32 KiB H1_LARGE_CHUNK slices"
             );
         }
 
-        // Same cached entry over HTTP/2 uses one zero-copy `data_shared` call.
-        let mut d_h2 = CaptureDownstream::with_protocol(
-            b"GET /medium.bin HTTP/1.1\r\nHost: app.test\r\n\r\n",
-            Protocol::Http2,
-        );
-        let out_h2 = serve(&mut d_h2, &req).await.unwrap();
-        assert_eq!(out_h2.status, 200);
-        assert_eq!(d_h2.inner.body, payload);
-        assert_eq!(d_h2.inner.shared_calls, 1);
-        assert_eq!(d_h2.inner.chunk_lens, vec![len]);
+        // Same cached entry over HTTP/2 and HTTP/3 uses one zero-copy `data_shared` call.
+        for proto in [Protocol::Http2, Protocol::Http3] {
+            let mut d_mux = CaptureDownstream::with_protocol(
+                b"GET /medium.bin HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                proto,
+            );
+            let out_mux = serve(&mut d_mux, &req).await.unwrap();
+            assert_eq!(out_mux.status, 200, "{proto:?}");
+            assert_eq!(d_mux.inner.body, payload, "{proto:?}");
+            assert_eq!(d_mux.inner.shared_calls, 1, "{proto:?}");
+            assert_eq!(d_mux.inner.chunk_lens, vec![len], "{proto:?}");
+        }
     });
 }
 

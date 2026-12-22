@@ -24,6 +24,8 @@ pub struct Certs {
     exact: HashMap<String, Arc<CertifiedKey>>,
     /// `*.example.com` stored under `.example.com`.
     wildcard: HashMap<String, Arc<CertifiedKey>>,
+    /// Optional fallback certificate served to TLS clients that omit SNI.
+    default: Option<Arc<CertifiedKey>>,
 }
 
 impl Certs {
@@ -36,6 +38,16 @@ impl Certs {
         };
     }
 
+    /// Sets the certificate served to TLS clients that omit SNI.
+    pub fn set_default(&mut self, key: Arc<CertifiedKey>) {
+        self.default = Some(key);
+    }
+
+    /// The certificate served when a TLS client omits SNI, if configured.
+    pub fn default_cert(&self) -> Option<&Arc<CertifiedKey>> {
+        self.default.as_ref()
+    }
+
     /// Exact name first, then a wildcard covering exactly one extra label.
     pub fn get(&self, name: &str) -> Option<&Arc<CertifiedKey>> {
         let name = name.to_ascii_lowercase();
@@ -46,7 +58,7 @@ impl Certs {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.wildcard.is_empty()
+        self.exact.is_empty() && self.wildcard.is_empty() && self.default.is_none()
     }
 
     /// Every entry as `(name, certificate)`, wildcards as `*.suffix`.
@@ -71,6 +83,9 @@ impl Certs {
                 .iter()
                 .map(|(k, v)| (k.clone(), Arc::clone(v))),
         );
+        if let Some(d) = &other.default {
+            self.default = Some(Arc::clone(d));
+        }
     }
 }
 
@@ -122,14 +137,19 @@ impl CertStore {
 }
 
 impl ResolvesServerCert for CertStore {
-    /// No SNI, or a name we hold no certificate for, aborts the handshake:
-    /// serving some other site's certificate would only produce a warning page.
-    /// So does a downgraded retry ([`is_fallback`]).
+    /// A downgraded retry ([`is_fallback`]) is always refused. When SNI is
+    /// present, an exact or wildcard match is required; an unknown name aborts
+    /// the handshake rather than serving another site's certificate. When SNI
+    /// is omitted, the optional fallback certificate is served if configured,
+    /// otherwise the handshake aborts.
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         if is_fallback(client_hello.cipher_suites()) {
             return None;
         }
-        self.lookup(client_hello.server_name()?)
+        match client_hello.server_name() {
+            Some(name) => self.lookup(name),
+            None => self.served().default_cert().cloned(),
+        }
     }
 }
 
@@ -176,7 +196,95 @@ pub fn certified_key(
 
 #[cfg(test)]
 mod tests {
-    use rustls::CipherSuite;
+    use std::{io::Cursor, sync::Arc, time::Duration};
+
+    use rustls::{
+        CipherSuite, ClientConfig, ClientConnection, RootCertStore,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        server::{Acceptor, ResolvesServerCert},
+        sign::CertifiedKey,
+    };
+
+    use super::{CertStore, Certs, certified_key};
+    use crate::selfsigned;
+
+    fn make_cert(names: &[&str]) -> Arc<CertifiedKey> {
+        let issued = selfsigned::generate(names, Duration::from_secs(3600), &[]).unwrap();
+        certified_key(
+            vec![CertificateDer::from(issued.cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8)),
+        )
+        .unwrap()
+    }
+
+    /// Captures the ClientHello wire bytes emitted by rustls for an optional SNI.
+    fn rustls_client_hello(sni: Option<&str>) -> Vec<u8> {
+        let mut cfg = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        cfg.enable_sni = sni.is_some();
+        let server_name = ServerName::try_from(sni.unwrap_or("ignored.test").to_owned()).unwrap();
+        let mut conn = ClientConnection::new(Arc::new(cfg), server_name).unwrap();
+        let mut wire = Vec::new();
+        conn.write_tls(&mut wire).unwrap();
+        wire
+    }
+
+    /// Builds a TLS 1.2 ClientHello carrying the given cipher suites and optional SNI.
+    fn tls12_client_hello(suites: &[u16], sni: Option<&str>) -> Vec<u8> {
+        let mut extensions = Vec::new();
+        // signature_algorithms (0x000d): ecdsa_secp256r1_sha256 (0x0403)
+        extensions.extend_from_slice(&[0x00, 0x0d, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03]);
+        if let Some(name) = sni {
+            let name_bytes = name.as_bytes();
+            let list_len = (3 + name_bytes.len()) as u16;
+            let ext_len = 2 + list_len;
+            extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+            extensions.extend_from_slice(&ext_len.to_be_bytes());
+            extensions.extend_from_slice(&list_len.to_be_bytes());
+            extensions.push(0x00);
+            extensions.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
+            extensions.extend_from_slice(name_bytes);
+        }
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0x00); // session_id len
+        body.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
+        for &suite in suites {
+            body.extend_from_slice(&suite.to_be_bytes());
+        }
+        body.extend_from_slice(&[0x01, 0x00]); // compression_methods: null
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let body_len = body.len();
+        let mut handshake = Vec::with_capacity(4 + body_len);
+        handshake.push(0x01); // ClientHello
+        handshake.extend_from_slice(&[
+            ((body_len >> 16) & 0xff) as u8,
+            ((body_len >> 8) & 0xff) as u8,
+            (body_len & 0xff) as u8,
+        ]);
+        handshake.extend_from_slice(&body);
+
+        let mut record = Vec::with_capacity(5 + handshake.len());
+        record.extend_from_slice(&[0x16, 0x03, 0x01]);
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    fn resolve_wire(store: &CertStore, wire: &[u8]) -> Option<Arc<CertifiedKey>> {
+        let mut acceptor = Acceptor::default();
+        acceptor.read_tls(&mut Cursor::new(wire)).unwrap();
+        let accepted = acceptor.accept().unwrap().expect("complete ClientHello");
+        store.resolve(accepted.client_hello())
+    }
 
     #[test]
     fn a_downgraded_retry_is_refused_but_an_ordinary_hello_is_not() {
@@ -190,5 +298,111 @@ mod tests {
         );
         assert!(!super::is_fallback(&[tls12]), "an ordinary TLS 1.2 client");
         assert!(!super::is_fallback(&[tls13, tls12]));
+    }
+
+    #[test]
+    fn resolve_handles_no_sni_default_priority_and_fallback_scsv() {
+        let exact_cert = make_cert(&["exact.test"]);
+        let wild_cert = make_cert(&["*.wild.test"]);
+        let default_cert = make_cert(&["fallback.test"]);
+
+        // Without a default certificate, a ClientHello without SNI resolves to None.
+        let store = CertStore::new();
+        let mut certs = Certs::default();
+        certs.insert("exact.test", Arc::clone(&exact_cert));
+        certs.insert("*.wild.test", Arc::clone(&wild_cert));
+        assert!(certs.default_cert().is_none());
+        store.replace_files(certs);
+
+        let no_sni = rustls_client_hello(None);
+        assert!(
+            resolve_wire(&store, &no_sni).is_none(),
+            "no SNI must fail closed when no default is set"
+        );
+
+        // With a default certificate set, no SNI returns the default certificate.
+        let mut certs_with_default = Certs::default();
+        certs_with_default.insert("exact.test", Arc::clone(&exact_cert));
+        certs_with_default.insert("*.wild.test", Arc::clone(&wild_cert));
+        certs_with_default.set_default(Arc::clone(&default_cert));
+        assert!(Arc::ptr_eq(
+            certs_with_default.default_cert().unwrap(),
+            &default_cert
+        ));
+        store.replace_files(certs_with_default);
+
+        let resolved_no_sni = resolve_wire(&store, &no_sni).expect("default cert for no SNI");
+        assert!(Arc::ptr_eq(&resolved_no_sni, &default_cert));
+
+        // Exact and wildcard SNI still take priority over the default certificate.
+        let exact_hello = rustls_client_hello(Some("exact.test"));
+        let resolved_exact = resolve_wire(&store, &exact_hello).expect("exact SNI match");
+        assert!(Arc::ptr_eq(&resolved_exact, &exact_cert));
+
+        let wild_hello = rustls_client_hello(Some("sub.wild.test"));
+        let resolved_wild = resolve_wire(&store, &wild_hello).expect("wildcard SNI match");
+        assert!(Arc::ptr_eq(&resolved_wild, &wild_cert));
+
+        // Unknown SNI still returns None even when a default certificate is set.
+        let unknown_hello = rustls_client_hello(Some("unknown.test"));
+        assert!(
+            resolve_wire(&store, &unknown_hello).is_none(),
+            "unknown SNI must not fall back to the default certificate"
+        );
+
+        // TLS_FALLBACK_SCSV downgrade retries are still refused even when default is set.
+        let tls12_suite = u16::from(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+        let fallback_no_sni = tls12_client_hello(&[tls12_suite, 0x5600], None);
+        assert!(
+            resolve_wire(&store, &fallback_no_sni).is_none(),
+            "TLS_FALLBACK_SCSV without SNI must be refused even with default set"
+        );
+        let fallback_with_sni = tls12_client_hello(&[tls12_suite, 0x5600], Some("exact.test"));
+        assert!(
+            resolve_wire(&store, &fallback_with_sni).is_none(),
+            "TLS_FALLBACK_SCSV with valid SNI must be refused"
+        );
+        // Sanity check: an ordinary TLS 1.2 ClientHello without SCSV resolves the default.
+        let ordinary_tls12_no_sni = tls12_client_hello(&[tls12_suite], None);
+        let resolved_tls12 =
+            resolve_wire(&store, &ordinary_tls12_no_sni).expect("ordinary TLS 1.2");
+        assert!(Arc::ptr_eq(&resolved_tls12, &default_cert));
+    }
+
+    #[test]
+    fn certs_overlay_propagates_default_and_is_empty_accounts_for_default() {
+        let managed_default = make_cert(&["managed.test"]);
+        let file_default = make_cert(&["file.test"]);
+
+        let mut base = Certs::default();
+        assert!(base.is_empty());
+        base.set_default(Arc::clone(&managed_default));
+        assert!(!base.is_empty());
+
+        // Overlaying a table without a default preserves the existing default.
+        let empty = Certs::default();
+        base.overlay(&empty);
+        assert!(Arc::ptr_eq(base.default_cert().unwrap(), &managed_default));
+
+        // Overlaying a table with a default replaces it.
+        let mut files = Certs::default();
+        files.set_default(Arc::clone(&file_default));
+        base.overlay(&files);
+        assert!(Arc::ptr_eq(base.default_cert().unwrap(), &file_default));
+
+        // CertStore publishes the overlaid default from the files layer over managed.
+        let store = CertStore::new();
+        let mut managed = Certs::default();
+        managed.set_default(Arc::clone(&managed_default));
+        store.replace_managed(managed);
+        assert!(Arc::ptr_eq(
+            store.served().default_cert().unwrap(),
+            &managed_default
+        ));
+        store.replace_files(files);
+        assert!(Arc::ptr_eq(
+            store.served().default_cert().unwrap(),
+            &file_default
+        ));
     }
 }

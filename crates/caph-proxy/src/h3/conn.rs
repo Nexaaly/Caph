@@ -985,8 +985,9 @@ impl H3Conn {
 }
 
 /// Attempts to answer an RFC 9114 validated `GET`/`HEAD` request inline inside
-/// the worker reactor using `server::try_fast_static`, stateless QPACK
-/// `PrebuiltHeads`, and zero-copy `Connection::write_shared`.
+/// the worker reactor using `server::try_fast_static` (static files) or
+/// `server::try_fast_module` (`Handler::Module`), stateless QPACK, and direct
+/// QUIC stream writes.
 ///
 /// Returns `true` when answered inline, or `false` on any miss/gate so
 /// `recv_at_with_fast_path` emits the normal `Event::Request`.
@@ -1004,90 +1005,148 @@ fn try_serve_h3_fast(
     if quic.is_closing() {
         return false;
     }
-    let Some(mut hit) = crate::server::try_fast_static(
-        runtime,
-        info,
-        req.path,
-        req.authority,
-        req.method.is_head(),
-        true,
-        req.accept_encoding,
-        now,
-    ) else {
-        return false;
-    };
-    if peer_max_field_section
-        .is_some_and(|max| hit.h3_field_section_size() as u64 + DATE_FIELD_SECTION_SIZE > max)
+    if !req.has_query()
+        && let Some(mut hit) = crate::server::try_fast_static(
+            runtime,
+            info,
+            req.raw_target,
+            req.authority,
+            req.method.is_head(),
+            true,
+            req.accept_encoding,
+            now,
+        )
     {
-        return false;
+        if peer_max_field_section
+            .is_some_and(|max| hit.h3_field_section_size() as u64 + DATE_FIELD_SECTION_SIZE > max)
+        {
+            return false;
+        }
+
+        let body = (!req.method.is_head())
+            .then(|| hit.body.take())
+            .flatten()
+            .filter(|b| !b.is_empty());
+        let (date_buf, date_len) = caph_http::qpack::http_date_qpack_field();
+        let h3_head = hit.h3_head();
+        let field_section_len = caph_http::qpack::STATELESS_PREFIX.len() + h3_head.len() + date_len;
+        let (hdr_prefix, hdr_prefix_len) =
+            caph_http::h3::encode_headers_frame_prefix(field_section_len);
+        let headers_frame_len = hdr_prefix_len + field_section_len;
+
+        let (data_prefix, data_prefix_len) = match &body {
+            Some(b) => caph_http::h3::encode_data_frame_prefix(b.len()),
+            None => ([0u8; 10], 0),
+        };
+        let prefix_total = headers_frame_len + data_prefix_len;
+
+        let mut stack_buf = [0u8; 512];
+        let mut heap_buf = Vec::new();
+        let prefix: &[u8] = if prefix_total <= stack_buf.len() {
+            let mut pos = 0;
+            stack_buf[pos..pos + hdr_prefix_len].copy_from_slice(&hdr_prefix[..hdr_prefix_len]);
+            pos += hdr_prefix_len;
+            stack_buf[pos..pos + 2].copy_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+            pos += 2;
+            stack_buf[pos..pos + h3_head.len()].copy_from_slice(h3_head);
+            pos += h3_head.len();
+            stack_buf[pos..pos + date_len].copy_from_slice(&date_buf[..date_len]);
+            pos += date_len;
+            if data_prefix_len > 0 {
+                stack_buf[pos..pos + data_prefix_len]
+                    .copy_from_slice(&data_prefix[..data_prefix_len]);
+                pos += data_prefix_len;
+            }
+            debug_assert_eq!(pos, prefix_total);
+            &stack_buf[..pos]
+        } else {
+            heap_buf.reserve_exact(prefix_total);
+            heap_buf.extend_from_slice(&hdr_prefix[..hdr_prefix_len]);
+            heap_buf.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+            heap_buf.extend_from_slice(h3_head);
+            heap_buf.extend_from_slice(&date_buf[..date_len]);
+            if data_prefix_len > 0 {
+                heap_buf.extend_from_slice(&data_prefix[..data_prefix_len]);
+            }
+            &heap_buf
+        };
+
+        let written = match body {
+            Some(body) => match quic.write_shared(stream_id, prefix, body, true) {
+                Ok(n) => n,
+                Err(_) => return false,
+            },
+            None => {
+                let streams = quic.streams();
+                if !streams.write(stream_id, prefix) {
+                    return false;
+                }
+                streams.finish(stream_id);
+                prefix.len()
+            }
+        };
+
+        pending_bidi.insert(
+            stream_id,
+            PendingBidi {
+                buffered: written,
+                fin_sent: true,
+            },
+        );
+        return true;
     }
 
-    let body = (!req.method.is_head())
-        .then(|| hit.body.take())
-        .flatten()
-        .filter(|b| !b.is_empty());
-    let (date_buf, date_len) = caph_http::qpack::http_date_qpack_field();
-    let h3_head = hit.h3_head();
-    let field_section_len = caph_http::qpack::STATELESS_PREFIX.len() + h3_head.len() + date_len;
-    let (hdr_prefix, hdr_prefix_len) =
-        caph_http::h3::encode_headers_frame_prefix(field_section_len);
-    let headers_frame_len = hdr_prefix_len + field_section_len;
-
-    let (data_prefix, data_prefix_len) = match &body {
-        Some(b) => caph_http::h3::encode_data_frame_prefix(b.len()),
-        None => ([0u8; 10], 0),
+    let Some(matched) = crate::server::try_fast_module(runtime, info, req.path, req.authority)
+    else {
+        return false;
     };
-    let prefix_total = headers_frame_len + data_prefix_len;
-
-    let mut stack_buf = [0u8; 512];
-    let mut heap_buf = Vec::new();
-    let prefix: &[u8] = if prefix_total <= stack_buf.len() {
-        let mut pos = 0;
-        stack_buf[pos..pos + hdr_prefix_len].copy_from_slice(&hdr_prefix[..hdr_prefix_len]);
-        pos += hdr_prefix_len;
-        stack_buf[pos..pos + 2].copy_from_slice(&caph_http::qpack::STATELESS_PREFIX);
-        pos += 2;
-        stack_buf[pos..pos + h3_head.len()].copy_from_slice(h3_head);
-        pos += h3_head.len();
-        stack_buf[pos..pos + date_len].copy_from_slice(&date_buf[..date_len]);
-        pos += date_len;
-        if data_prefix_len > 0 {
-            stack_buf[pos..pos + data_prefix_len].copy_from_slice(&data_prefix[..data_prefix_len]);
-            pos += data_prefix_len;
-        }
-        debug_assert_eq!(pos, prefix_total);
-        &stack_buf[..pos]
-    } else {
-        heap_buf.reserve_exact(prefix_total);
-        heap_buf.extend_from_slice(&hdr_prefix[..hdr_prefix_len]);
-        heap_buf.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
-        heap_buf.extend_from_slice(h3_head);
-        heap_buf.extend_from_slice(&date_buf[..date_len]);
-        if data_prefix_len > 0 {
-            heap_buf.extend_from_slice(&data_prefix[..data_prefix_len]);
-        }
-        &heap_buf
+    if matched.module.needs_headers() {
+        return false;
+    }
+    let mut scratch_guard = crate::module::PooledModuleScratch::take();
+    let scratch = &mut *scratch_guard;
+    scratch.resp.reset();
+    let mod_req = crate::module::ModuleRequest {
+        method: req.method_bytes(),
+        path: req.path,
+        query: req.query,
+        headers: crate::module::ModuleHeaders::Empty,
+        body: &[],
+        scheme: info.scheme(),
+        port: info.port,
+        remote: info.peer,
     };
-
-    let written = match body {
-        Some(body) => match quic.write_shared(stream_id, prefix, body, true) {
-            Ok(n) => n,
-            Err(_) => return false,
-        },
-        None => {
-            let streams = quic.streams();
-            if !streams.write(stream_id, prefix) {
-                return false;
-            }
-            streams.finish(stream_id);
-            prefix.len()
-        }
-    };
-
+    matched.module.handle(&mod_req, &mut scratch.resp);
+    let status = crate::module::sanitize_status(scratch.resp.status);
+    if status == 304 {
+        return false;
+    }
+    scratch.wire.clear();
+    let field_section_size = crate::module::encode_h3_module_response(
+        &mut scratch.wire,
+        status,
+        &scratch.resp,
+        req.method.is_head(),
+        matched.site_headers,
+    );
+    if peer_max_field_section.is_some_and(|max| field_section_size as u64 > max) {
+        return false;
+    }
+    if scratch.wire.len() > SEND_BUFFER {
+        return false;
+    }
+    let streams = quic.streams();
+    if !streams.write(stream_id, &scratch.wire) {
+        return false;
+    }
+    streams.finish(stream_id);
+    let buffered = streams
+        .send_buffered(stream_id)
+        .unwrap_or(scratch.wire.len());
     pending_bidi.insert(
         stream_id,
         PendingBidi {
-            buffered: written,
+            buffered,
             fin_sent: true,
         },
     );

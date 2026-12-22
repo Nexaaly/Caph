@@ -61,10 +61,37 @@ use self::{
 };
 use crate::{downstream::Downstream, encode, forward::Outcome, headers, local::Local};
 
-/// Read size for streaming and per-chunk HTTP/1.1 idle timeout slices.
-const CHUNK: usize = 256 * 1024;
-/// Chunk size for per-chunk HTTP/1.1 idle timeouts on cached static fast-path bodies.
-pub(crate) const STATIC_CHUNK: usize = CHUNK;
+/// Maximum HTTP/1.x cached or buffered static body length sent in a single
+/// vectored/coalesced write with zero extra syscalls (covers `.br` sidecars and
+/// typical web assets).
+pub(crate) const H1_SINGLE_WRITE_LIMIT: usize = 64 * 1024;
+/// Chunk size for HTTP/1.x cached/buffered static bodies larger than
+/// [`H1_SINGLE_WRITE_LIMIT`], matching `DEFAULT_TCP_NOTSENT_LOWAT` (32 KiB) so
+/// slow readers hit TCP write backpressure after the first 32 KiB instead of
+/// inflating kernel `sk_wmem` or TLS ciphertext buffers.
+pub(crate) const H1_LARGE_CHUNK: usize = 32 * 1024;
+/// Initial streaming chunk size for uncached disk and compressed responses so
+/// tens of thousands of stalled slow readers hold at most 16 KiB of userspace
+/// buffer each.
+const INITIAL_STREAM_CHUNK: usize = 16 * 1024;
+/// Upper bound for adaptive streaming chunk growth once writes complete within
+/// [`STREAM_GROW_THRESHOLD`].
+const MAX_STREAM_CHUNK: usize = 64 * 1024;
+/// Write completion latency below which adaptive disk/compressed streaming
+/// grows its chunk size toward [`MAX_STREAM_CHUNK`].
+const STREAM_GROW_THRESHOLD: Duration = Duration::from_millis(50);
+
+/// Returns the HTTP/1.x chunk size for an in-memory static body of `body_len`
+/// bytes: bodies `<= 64 KiB` write in one shot, while larger bodies stream in
+/// `32 KiB` slices.
+#[inline]
+pub(crate) const fn h1_static_chunk_size(body_len: usize) -> usize {
+    if body_len > H1_SINGLE_WRITE_LIMIT {
+        H1_LARGE_CHUNK
+    } else {
+        H1_SINGLE_WRITE_LIMIT
+    }
+}
 /// Files up to this size are compressed in one piece, keeping Content-Length.
 const BUFFER_COMPRESS_LIMIT: u64 = 1024 * 1024;
 /// Largest file body (uncompressed or precompressed sidecar) kept in the

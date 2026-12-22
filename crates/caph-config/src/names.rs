@@ -53,6 +53,7 @@ impl Keywords {
 pub(crate) const SITE: Keywords = Keywords(&[
     ("reverseProxy", "proxy"),
     ("serveFiles", "files"),
+    ("module", "module"),
     ("reply", "respond"),
     ("compress", "encode"),
     ("redirect", "redirect"),

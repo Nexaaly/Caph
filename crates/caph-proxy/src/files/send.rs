@@ -1,16 +1,23 @@
 //! Static file HTTP response emission: pre-header body verification,
-//! cache-hit and cache-miss writers, per-chunk HTTP/1.1 idle timeouts for
-//! cached bodies larger than [`CHUNK`], and streaming disk/compressed readers.
+//! cache-hit and cache-miss writers, per-chunk HTTP/1.x writes for large
+//! cached bodies (`> 64 KiB` in `32 KiB` slices), and adaptively sized
+//! streaming disk/compressed readers (`16 KiB` up to `64 KiB`).
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use caph_config::Coding;
 use caph_files::Outcome as FileOutcome;
 use caph_http::io::timeout;
 
 use super::{
-    BUFFER_COMPRESS_LIMIT, CHUNK, FileRequest, OwnedBody,
+    BUFFER_COMPRESS_LIMIT, FileRequest, H1_SINGLE_WRITE_LIMIT, INITIAL_STREAM_CHUNK,
+    MAX_STREAM_CHUNK, OwnedBody, STREAM_GROW_THRESHOLD,
     cache::{CacheHit, CachedPayload},
+    h1_static_chunk_size,
     resolve::{LoadedFile, SelectedRep, read_range_into},
 };
 use crate::{
@@ -43,10 +50,11 @@ fn verify_body_source(body: &OwnedBody, total_len: u64, start: u64, end: u64) ->
 ///
 /// - On HTTP/2 and HTTP/3, full slices go through zero-copy
 ///   [`Downstream::data_shared`].
-/// - On HTTP/1.x, slices up to [`CHUNK`] (256 KiB) go out in one write
-///   (coalescing or vectored with the response head), while larger slices
-///   (`> CHUNK`, up to `MAX_CACHED_FILE`) are sent in [`CHUNK`] pieces so each
-///   256 KiB slice receives its own `idle` timeout just like disk streaming.
+/// - On HTTP/1.x, slices up to [`H1_SINGLE_WRITE_LIMIT`] (64 KiB) go out in one
+///   write (coalesced or vectored with the response head), while larger slices
+///   (`> 64 KiB`, up to `MAX_CACHED_FILE`) are sent in `32 KiB`
+///   ([`H1_LARGE_CHUNK`](super::H1_LARGE_CHUNK)) pieces so `TCP_NOTSENT_LOWAT`
+///   and `RateWatch` take effect promptly on slow readers.
 async fn send_memory_body<D: Downstream>(
     d: &mut D,
     bytes: Arc<[u8]>,
@@ -61,12 +69,17 @@ async fn send_memory_body<D: Downstream>(
     let end_idx = end as usize;
     let total = end - start;
     let is_h1 = matches!(d.protocol(), Protocol::Http10 | Protocol::Http11);
-    if start_idx == 0 && end_idx == bytes.len() && (!is_h1 || bytes.len() <= CHUNK) {
+    if start_idx == 0 && end_idx == bytes.len() && (!is_h1 || bytes.len() <= H1_SINGLE_WRITE_LIMIT)
+    {
         timeout(idle, d.data_shared(bytes)).await??;
         return Ok(total);
     }
     let slice = &bytes[start_idx..end_idx];
-    let chunk_size = if is_h1 { CHUNK } else { slice.len() };
+    let chunk_size = if is_h1 {
+        h1_static_chunk_size(slice.len())
+    } else {
+        slice.len()
+    };
     for part in slice.chunks(chunk_size) {
         timeout(idle, d.data(part)).await??;
     }
@@ -367,7 +380,11 @@ async fn send_buffered_slice<D: Downstream>(
         return Ok(0);
     }
     let is_h1 = matches!(d.protocol(), Protocol::Http10 | Protocol::Http11);
-    let chunk_size = if is_h1 { CHUNK } else { bytes.len() };
+    let chunk_size = if is_h1 {
+        h1_static_chunk_size(bytes.len())
+    } else {
+        bytes.len()
+    };
     for part in bytes.chunks(chunk_size) {
         timeout(idle, d.data(part)).await??;
     }
@@ -645,8 +662,10 @@ async fn send_file_head<D: Downstream>(
 }
 
 /// Compresses and sends a large file in pieces; reading and compressing both
-/// happen on a blocking thread, reusing one read buffer and the encoder's own
-/// output buffer across chunks.
+/// happen on a blocking thread, starting with an [`INITIAL_STREAM_CHUNK`]
+/// (16 KiB) read buffer so stalled slow readers hold minimal userspace memory
+/// and growing adaptively up to [`MAX_STREAM_CHUNK`] (64 KiB) when writes
+/// complete within [`STREAM_GROW_THRESHOLD`] (50 ms).
 pub(super) async fn stream_compressed<D: Downstream>(
     d: &mut D,
     file: Arc<std::fs::File>,
@@ -655,12 +674,13 @@ pub(super) async fn stream_compressed<D: Downstream>(
     idle: Duration,
 ) -> io::Result<u64> {
     let mut compressor = encode::Stream::new(coding, Some(len));
-    let mut read_buf = vec![0u8; len.min(CHUNK as u64) as usize];
+    let mut chunk_size = INITIAL_STREAM_CHUNK;
+    let mut read_buf = vec![0u8; len.min(chunk_size as u64) as usize];
     let mut offset = 0u64;
     let mut total = 0u64;
     loop {
         let reader = Arc::clone(&file);
-        let want = (len - offset).min(CHUNK as u64) as usize;
+        let want = (len - offset).min(chunk_size as u64) as usize;
         let done = offset + want as u64 == len;
         let (back, buf) = tokio::task::spawn_blocking(move || {
             read_range_into(&reader, offset, want, &mut read_buf)?;
@@ -675,9 +695,15 @@ pub(super) async fn stream_compressed<D: Downstream>(
         let out = compressor.output();
         if !out.is_empty() {
             total += out.len() as u64;
+            let write_started = (chunk_size < MAX_STREAM_CHUNK).then(Instant::now);
             tokio::time::timeout(idle, d.data(out))
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))??;
+            if let Some(started) = write_started
+                && started.elapsed() < STREAM_GROW_THRESHOLD
+            {
+                chunk_size = (chunk_size * 2).min(MAX_STREAM_CHUNK);
+            }
         }
         if done {
             return Ok(total);
@@ -685,8 +711,10 @@ pub(super) async fn stream_compressed<D: Downstream>(
     }
 }
 
-/// Sends `file[start..end]`, reusing a single buffer capped to
-/// `(end - start).min(CHUNK)` across chunks.
+/// Sends `file[start..end]`, starting with an [`INITIAL_STREAM_CHUNK`] (16 KiB)
+/// buffer so stalled slow readers hold minimal userspace memory and growing
+/// adaptively up to [`MAX_STREAM_CHUNK`] (64 KiB) when writes complete within
+/// [`STREAM_GROW_THRESHOLD`] (50 ms).
 pub(super) async fn stream<D: Downstream>(
     d: &mut D,
     file: Arc<std::fs::File>,
@@ -695,9 +723,10 @@ pub(super) async fn stream<D: Downstream>(
     idle: Duration,
 ) -> io::Result<u64> {
     let mut offset = start;
-    let mut buf = vec![0u8; (end - start).min(CHUNK as u64) as usize];
+    let mut chunk_size = INITIAL_STREAM_CHUNK;
+    let mut buf = vec![0u8; (end - start).min(chunk_size as u64) as usize];
     while offset < end {
-        let want = (end - offset).min(CHUNK as u64) as usize;
+        let want = (end - offset).min(chunk_size as u64) as usize;
         let reader = Arc::clone(&file);
         // A file truncated underneath us cannot meet the promised length, so
         // the error ends the connection rather than desynchronizing it.
@@ -708,9 +737,15 @@ pub(super) async fn stream<D: Downstream>(
         .await
         .map_err(io::Error::other)??;
         offset += buf.len() as u64;
+        let write_started = (chunk_size < MAX_STREAM_CHUNK).then(Instant::now);
         tokio::time::timeout(idle, d.data(&buf))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "client stopped reading"))??;
+        if let Some(started) = write_started
+            && started.elapsed() < STREAM_GROW_THRESHOLD
+        {
+            chunk_size = (chunk_size * 2).min(MAX_STREAM_CHUNK);
+        }
     }
     Ok(end - start)
 }

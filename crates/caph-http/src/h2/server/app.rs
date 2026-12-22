@@ -107,6 +107,113 @@ impl Connection {
         true
     }
 
+    /// Attempts to send a complete pre-encoded stateless HPACK response
+    /// (`blocks` concatenated) and borrowed `body` inline on open stream
+    /// `stream_id` with zero `Arc` or `Vec` allocations.
+    ///
+    /// Return values:
+    /// - `Ok(Some(data_bytes))`: the full response (`HEADERS` with pending
+    ///   HPACK dynamic table size updates flushed at byte 0, plus any `DATA`
+    ///   frames split by `peer_max_frame` with `END_STREAM` on the final frame)
+    ///   was written straight to the connection output buffer, `data_bytes` was
+    ///   deducted from both the stream and connection send windows, and
+    ///   RFC 9113 stream-close accounting ran. `data_bytes` is `0` when
+    ///   `head_only || body.is_empty()`, and `body.len()` otherwise (matching
+    ///   [`super::FastH2Responder::direct_data_bytes`]).
+    /// - `Ok(None)`: the stream is open and valid, but cannot be written inline
+    ///   right now because `body.len()` exceeds either the stream or connection
+    ///   send window, or writing the frames would exceed `OUTPUT_HIGH_WATER`.
+    ///   No bytes were written and no stream, window, or HPACK table state was
+    ///   mutated, so the caller can fall back cleanly to
+    ///   [`Connection::send_preencoded_response`] + queued body data.
+    /// - `Err(ErrorCode::StreamClosed)`: the connection has failed, or
+    ///   `stream_id` is unknown, reset, or closed for sending.
+    /// - `Err(ErrorCode::Protocol)`: a final response was already sent on
+    ///   `stream_id`.
+    ///
+    /// Caller invariant: `blocks` must contain only stateless HPACK
+    /// instructions (see [`Connection::send_preencoded_response`]).
+    pub fn send_preencoded_inline(
+        &mut self,
+        stream_id: u32,
+        blocks: &[&[u8]],
+        body: &[u8],
+        head_only: bool,
+    ) -> Result<Option<usize>, ErrorCode> {
+        let Some(stream) = self.sendable(stream_id) else {
+            return Err(ErrorCode::StreamClosed);
+        };
+        if stream.responded {
+            return Err(ErrorCode::Protocol);
+        }
+        let stream_window = stream.send_window;
+
+        let payload: &[u8] = if head_only { &[] } else { body };
+        let headers_wire = self.preencoded_headers_wire_len(blocks);
+        let data_wire = self.data_wire_len(payload.len());
+        let total_wire = headers_wire.saturating_add(data_wire);
+
+        if self.pending_output_len().saturating_add(total_wire) > OUTPUT_HIGH_WATER {
+            if self.pending_output_len() > OUTPUT_HIGH_WATER / 2 {
+                self.output_paused = true;
+            }
+            return Ok(None);
+        }
+
+        if payload.is_empty() {
+            self.streams
+                .get_mut(&stream_id)
+                .expect("checked sendable")
+                .responded = true;
+            self.write_preencoded_headers(stream_id, blocks, true);
+            self.ended(stream_id);
+            return Ok(Some(0));
+        }
+
+        let Ok(body_len) = i64::try_from(payload.len()) else {
+            return Ok(None);
+        };
+        if body_len > stream_window || body_len > self.send_window {
+            return Ok(None);
+        }
+
+        let stream = self.streams.get_mut(&stream_id).expect("checked sendable");
+        stream.responded = true;
+        stream.send_window -= body_len;
+        self.send_window -= body_len;
+        self.write_preencoded_headers(stream_id, blocks, false);
+        self.write_data_frames_end_stream(stream_id, payload);
+        self.ended(stream_id);
+        Ok(Some(payload.len()))
+    }
+
+    pub(super) fn preencoded_headers_wire_len(&self, blocks: &[&[u8]]) -> usize {
+        let max_frame = self.peer_max_frame.max(1);
+        // Up to 6 bytes for two 5-bit HPACK dynamic table size updates (<= 4096).
+        let header_bytes = blocks
+            .iter()
+            .fold(6usize, |acc, b| acc.saturating_add(b.len()));
+        let header_frames = header_bytes.max(1).div_ceil(max_frame);
+        header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN))
+    }
+
+    pub(super) fn data_wire_len(&self, payload_len: usize) -> usize {
+        if payload_len == 0 {
+            return 0;
+        }
+        let max_frame = self.peer_max_frame.max(1);
+        let data_frames = payload_len.div_ceil(max_frame);
+        payload_len.saturating_add(data_frames.saturating_mul(frame::HEADER_LEN))
+    }
+
+    pub(super) fn write_data_frames_end_stream(&mut self, stream_id: u32, payload: &[u8]) {
+        let max_frame = self.peer_max_frame.max(1);
+        let mut chunks = payload.chunks(max_frame).peekable();
+        while let Some(chunk) = chunks.next() {
+            frame::data(&mut self.out, stream_id, chunk, chunks.peek().is_none());
+        }
+    }
+
     pub(super) fn write_preencoded_headers(&mut self, id: u32, blocks: &[&[u8]], end_stream: bool) {
         self.block.clear();
         // RFC 7541 sections 4.2 and 6.3: emit any pending table size updates

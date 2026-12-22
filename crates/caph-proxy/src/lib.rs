@@ -1,6 +1,8 @@
 //! The proxy engine: accept connections, route requests, forward them.
 //!
 //! - [`listeners`]: the bound sockets per port, reconciled on reload.
+//! - [`local`]: responses we generate (`respond`, `redirect`, errors).
+//! - [`module`]: in-process Rust request handler modules (`module`).
 //! - [`server`]: accept loops, the per-connection keep-alive loop, routing.
 //! - [`admission`]: caps on open client connections, in total and per client.
 //! - [`ratelimit`]: per-visitor HTTP request rate limiting (`rateLimit`).
@@ -51,6 +53,7 @@ pub mod health;
 mod idle;
 pub mod listeners;
 pub mod local;
+pub mod module;
 pub mod mux;
 mod mux_io;
 pub mod pump;
@@ -67,5 +70,6 @@ pub mod workers;
 
 pub use idle::parked;
 pub use listeners::{Listeners, bind};
-pub use runtime::Shared;
+pub use module::{Module, ModuleHeaders, ModuleRegistry, ModuleRequest, ModuleResponse};
+pub use runtime::{PortTls, Shared, watch_tls_files};
 pub use server::{accept_loop, serve_connection};

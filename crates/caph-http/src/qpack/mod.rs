@@ -23,7 +23,8 @@ mod tables;
 use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
 
 pub use stateless::{
-    STATELESS_PREFIX, encode_stateless_field, encode_stateless_status, http_date_qpack_field,
+    STATELESS_PREFIX, encode_stateless_field, encode_stateless_response_section,
+    encode_stateless_status, http_date_qpack_field,
 };
 pub use tables::STATIC;
 

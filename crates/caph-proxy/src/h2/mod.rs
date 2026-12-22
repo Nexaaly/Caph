@@ -35,9 +35,10 @@ use crate::{
     conn::Stream,
     downstream::{ConnInfo, Downstream, Protocol},
     headers,
+    module::{self, ModuleHeaders, ModuleRequest, PooledModuleScratch},
     mux::{Command, H2Payload, MuxStream, Shared},
     runtime::{Runtime, Shared as Server},
-    server::{ConnGuard, log_access, serve_request, try_fast_static},
+    server::{ConnGuard, log_access, serve_request, try_fast_module, try_fast_static},
     slow::RateWatch,
 };
 
@@ -314,26 +315,76 @@ impl<S: Stream> Driver<S> {
             let alt_svc = &self.alt_svc_hpack;
             self.conn
                 .recv_with_fast_path(&self.input, now, |req, resp| {
-                    let Some(mut hit) = try_fast_static(
-                        runtime,
-                        info,
-                        req.path,
-                        req.authority,
-                        req.method.is_head(),
-                        true,
-                        req.accept_encoding,
-                        now,
-                    ) else {
+                    if !req.has_query()
+                        && let Some(mut hit) = try_fast_static(
+                            runtime,
+                            info,
+                            req.raw_target,
+                            req.authority,
+                            req.method.is_head(),
+                            true,
+                            req.accept_encoding,
+                            now,
+                        )
+                    {
+                        let (date_buf, date_len) = caph_http::hpack::http_date_hpack_field();
+                        let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
+                        let sent = if alt_svc.is_empty() {
+                            let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
+                            resp.send_preencoded(&blocks, body)
+                        } else {
+                            let blocks: [&[u8]; 3] =
+                                [hit.h2_head(), &date_buf[..date_len], alt_svc];
+                            resp.send_preencoded(&blocks, body)
+                        };
+                        if sent {
+                            fast_handled = true;
+                            fast_direct_bytes =
+                                fast_direct_bytes.saturating_add(resp.direct_data_bytes());
+                        }
+                        return;
+                    }
+                    let Some(matched) = try_fast_module(runtime, info, req.path, req.authority)
+                    else {
                         return;
                     };
-                    let (date_buf, date_len) = caph_http::hpack::http_date_hpack_field();
-                    let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
-                    let sent = if alt_svc.is_empty() {
-                        let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
-                        resp.send_preencoded(&blocks, body)
+                    if matched.module.needs_headers() {
+                        return;
+                    }
+                    let mut scratch_guard = PooledModuleScratch::take();
+                    let scratch = &mut *scratch_guard;
+                    scratch.resp.reset();
+                    let mod_req = ModuleRequest {
+                        method: req.method_bytes(),
+                        path: req.path,
+                        query: req.query,
+                        headers: ModuleHeaders::Empty,
+                        body: &[],
+                        scheme: info.scheme(),
+                        port: info.port,
+                        remote: info.peer,
+                    };
+                    matched.module.handle(&mod_req, &mut scratch.resp);
+                    let status = module::sanitize_status(scratch.resp.status);
+                    let no_content_status = matches!(status, 204 | 304);
+                    let content_length = (!no_content_status).then_some(scratch.resp.body.len());
+                    scratch.wire_headers.clear();
+                    module::encode_h2_module_headers(
+                        status,
+                        &scratch.resp,
+                        content_length,
+                        matched.site_headers,
+                        &mut scratch.wire_headers,
+                    );
+                    let body: &[u8] = if no_content_status {
+                        &[]
                     } else {
-                        let blocks: [&[u8]; 3] = [hit.h2_head(), &date_buf[..date_len], alt_svc];
-                        resp.send_preencoded(&blocks, body)
+                        &scratch.resp.body
+                    };
+                    let sent = if alt_svc.is_empty() {
+                        resp.send_preencoded_inline(&[&scratch.wire_headers], body)
+                    } else {
+                        resp.send_preencoded_inline(&[&scratch.wire_headers, alt_svc], body)
                     };
                     if sent {
                         fast_handled = true;

@@ -23,13 +23,20 @@ use crate::{
 pub struct Local<'a> {
     pub status: u16,
     pub body: &'a [u8],
+    /// Explicit `Content-Type` header value; when `None` and `!raw_body`,
+    /// non-empty local bodies default to `text/plain; charset=utf-8`.
+    pub content_type: Option<&'a [u8]>,
     pub location: Option<&'a str>,
     /// RFC 9209 error type, for example `connection_refused`.
     pub proxy_status: Option<&'a str>,
     /// Further fields, such as `Allow` on a 405.
     pub headers: &'a [(&'a [u8], &'a [u8])],
-    /// The site's `encode` settings, for `respond` bodies.
+    /// The site's `encode` settings, for `respond` and `module` bodies.
     pub encode: Option<&'a Encode>,
+    /// When `true` (used by `module` handlers), preserve an explicit empty
+    /// body on `4xx`/`5xx` and omit the default `text/plain` `Content-Type`
+    /// when `content_type` is `None`.
+    pub raw_body: bool,
 }
 
 impl<'a> Local<'a> {
@@ -51,12 +58,22 @@ pub async fn send<D: Downstream>(
     keep_alive: bool,
 ) -> io::Result<u64> {
     let default_body;
-    let mut body = if local.body.is_empty() && local.status >= 400 {
+    let mut body = if !local.raw_body && local.body.is_empty() && local.status >= 400 {
         default_body = format!("{} {}\n", local.status, status::reason(local.status));
         default_body.as_bytes()
     } else {
         local.body
     };
+    let explicit_ct = local.content_type.or_else(|| {
+        (!local.raw_body && !body.is_empty()).then_some(&b"text/plain; charset=utf-8"[..])
+    });
+    let encode_ct = explicit_ct.or_else(|| {
+        local
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(b"content-type"))
+            .map(|(_, v)| *v)
+    });
     let decision = encode::decide(
         local.encode,
         encode::RequestInfo {
@@ -66,7 +83,7 @@ pub async fn send<D: Downstream>(
         },
         encode::ResponseInfo {
             status: local.status,
-            content_type: (!body.is_empty()).then_some(&b"text/plain; charset=utf-8"[..]),
+            content_type: encode_ct,
             content_encoding: None,
             cache_control: None,
             length: Some(body.len() as u64),
@@ -85,7 +102,7 @@ pub async fn send<D: Downstream>(
         // need no allocated field vector, and the order stays the same.
         let fields: [Option<(&[u8], &[u8])>; 4] = [
             Some((b"Date", &date[..])),
-            (!body.is_empty()).then_some((b"Content-Type", b"text/plain; charset=utf-8")),
+            explicit_ct.map(|ct| (&b"Content-Type"[..], ct)),
             local
                 .location
                 .map(|value| (&b"Location"[..], value.as_bytes())),

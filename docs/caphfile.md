@@ -64,8 +64,8 @@ Plain HTTP ports speak HTTP/1.1 only (no cleartext HTTP/2).
 
 ## Routing rule
 
-Inside a site, directives that answer requests (`reverseProxy`, `serveFiles`, `reply`,
-`redirect`) and `rewrite` are tried **in the order written**. The first one
+Inside a site, directives that answer requests (`reverseProxy`, `serveFiles`,
+`module`, `reply`, `redirect`) and `rewrite` are tried **in the order written**. The first one
 whose paths match answers; `rewrite` changes the path and routing continues
 with the next line. No match gives 404. `rateLimit` rules run on the canonical
 path before routing, and run again after any `rewrite` that moves the request
@@ -338,6 +338,23 @@ the root; any before it are path patterns.
   to save per request encoding CPU (roughly 60 bytes larger on typical
   responses).
 
+### module
+
+```
+module [paths...] <name>
+```
+
+Delegates matching requests to a named handler registered in the server binary.
+Any leading arguments are path patterns (`/exact`, `/prefix/*`, `*.suffix`),
+and the last argument is the module identifier. Omit path patterns to match
+every path on the site.
+
+The module name must be non empty and use only ASCII letters, digits,
+underscores, or hyphens (`[A-Za-z0-9_-]+`). `module` takes no block body and
+runs in normal file order alongside `reverseProxy`, `serveFiles`, `reply`,
+`redirect`, and `rewrite`. Site rules such as `rateLimit`, `responseHeader`,
+and `compress` apply to module routes just like other routes.
+
 ### reply
 
 ```
@@ -541,7 +558,7 @@ could be intercepted. Nothing to configure, and it is careful:
 ### tls
 
 ```
-tls <certificate.pem> <key.pem>
+tls <certificate.pem> <key.pem> [fallback]
 ```
 
 Serves the site's HTTPS names with a certificate chain (leaf first) and its
@@ -560,12 +577,22 @@ unless [`dnsValidation`](#dns-validation-dnsvalidation) is set. HTTPS sites on I
 refused by `caph check`: clients send no server name (SNI) for an IP
 address (RFC 6066 section 3), so no handshake could pick a certificate.
 
+While Caph runs, it also watches configured `tls` certificate and key files on
+disk and reloads them automatically when an external tool replaces them, with
+no manual reload and no dropped connections. Every automatic reload runs the
+same checks before swapping certificates in; if a file on disk is unreadable,
+incomplete, or invalid, Caph logs the problem and keeps serving the current
+certificate until valid files are in place.
+
 Clients are matched to a certificate by SNI: the exact name first, then a
-wildcard covering one label. A handshake with no SNI, or a name no site holds
-a certificate for, is refused. A request whose `Host` belongs to a site with
-a different certificate than the one negotiated gets `421 Misdirected
-Request` (RFC 9110 section 15.5.20), so a browser reconnects instead of
-reusing the wrong connection.
+wildcard covering one label. A handshake with a name no site holds a
+certificate for is always refused. A handshake with no SNI is also refused by
+default; add `fallback` after the key file to serve that site's certificate to
+TLS clients that omit SNI. Downgraded retries carrying `TLS_FALLBACK_SCSV`
+remain refused even when `fallback` is set. A request whose `Host` belongs to
+a site with a different certificate than the one negotiated gets `421
+Misdirected Request` (RFC 9110 section 15.5.20), so a browser reconnects
+instead of reusing the wrong connection.
 
 TLS 1.3 and 1.2 only, with the X25519MLKEM768 post-quantum key exchange
 preferred, session tickets rotated automatically, and 0-RTT off.

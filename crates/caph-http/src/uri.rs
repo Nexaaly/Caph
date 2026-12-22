@@ -249,6 +249,15 @@ fn canonical_origin(raw: &[u8]) -> Option<(&str, usize)> {
     Some((text, path_len))
 }
 
+/// Returns `true` when `raw` is already a canonical queryless ASCII
+/// origin-form path (starts with `/`, no `?`, `#`, `%`, `;`, `\`, `//`, `/.`,
+/// spaces, controls, or non-ASCII bytes) without ever allocating or falling
+/// back to [`parse_target_slow`].
+#[inline]
+pub fn is_canonical_origin_no_query(raw: &[u8]) -> bool {
+    matches!(canonical_origin(raw), Some((text, path_len)) if path_len == text.len())
+}
+
 /// Parses a request target, borrowing directly from `raw` with zero heap
 /// allocations when `raw` is already canonical origin-form.
 pub fn parse_target_ref(raw: &[u8]) -> Result<ParsedTarget<'_>, UriError> {

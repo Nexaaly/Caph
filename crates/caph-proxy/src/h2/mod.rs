@@ -394,7 +394,10 @@ impl<S: Stream> Driver<S> {
             }
 
             // Write everything we can; a peer that stopped reading makes us
-            // stop reading too (`wants_read`).
+            // stop reading too (`wants_read`). Capture `read_paused` before
+            // advancing output so the drain that releases `output_paused` still
+            // credits `wrote_bytes` to `write_watch`.
+            let read_paused = !self.conn.wants_read();
             let mut wrote_bytes = 0usize;
             while !self.conn.output_slice().is_empty() {
                 match Pin::new(&mut self.io).poll_write(cx, self.conn.output_slice()) {
@@ -444,8 +447,11 @@ impl<S: Stream> Driver<S> {
                 let stalled = !out_empty || flush_pending || pending_flow;
                 // Credit real stream flow-control drains when flow-controlled so
                 // PING ACKs cannot reset or top up the slow-read meter; when
-                // socket-backpressured, credit bytes written to the transport.
-                let progress_bytes = if pending_flow {
+                // socket-backpressured (or paused under `OUTPUT_HIGH_WATER`
+                // hysteresis, where no new frames or PINGs are read and a
+                // peer's `WINDOW_UPDATE` waits behind the pause), credit bytes
+                // written to the transport.
+                let progress_bytes = if pending_flow && !read_paused {
                     drained_bytes
                 } else {
                     wrote_bytes
@@ -2232,6 +2238,193 @@ mod tests {
                     break;
                 }
                 assert!(tokio::time::Instant::now() < wait_s3);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!saw_goaway);
+            assert_eq!(bodies[&3].0, slow_body);
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly on EOF")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn inline_h2_slow_honest_client_survives_output_pause_with_window_blocked_stream() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        fn encode_req(enc: &mut Encoder, stream: u32, method: &[u8], path: &[u8]) -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], method),
+                    (b":scheme", b"http"),
+                    (b":authority", b"app.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-h2-fast-pause-slow-honest-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let slow_body = vec![b'S'; 64 * 1024];
+            std::fs::write(dir.join("empty.txt"), b"").unwrap();
+            std::fs::write(dir.join("slow.bin"), &slow_body).unwrap();
+
+            let big_csp = "default-src 'self'; ".repeat(64);
+            let big_csp = big_csp.trim();
+            // 200ms grace/idle with `minBodyRate 8KiB/s`: draining 256 KiB -> 128 KiB
+            // at ~300 KiB/s (12 KiB every 40ms) takes ~440ms (>2x grace). Crediting
+            // `wrote_bytes` while `read_paused` keeps this honest client alive until
+            // `WINDOW_UPDATE` behind the pause is read.
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 200ms\n    minBodyRate 8KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  \
+                   header Content-Security-Policy \"{big_csp}\"\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12355".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            let mut bodies: BTreeMap<u32, (Vec<u8>, bool)> = BTreeMap::new();
+            let mut saw_goaway = false;
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         bodies: &mut BTreeMap<u32, (Vec<u8>, bool)>,
+                         saw_goaway: &mut bool| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = bodies.entry(hdr.stream).or_default();
+                            if hdr.has(frame::END_STREAM) {
+                                entry.1 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = bodies.entry(hdr.stream).or_default();
+                            entry.0.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                entry.1 = true;
+                            }
+                        }
+                        frame::GOAWAY => *saw_goaway = true,
+                        _ => {}
+                    }
+                }
+            };
+
+            // 1. Warm `/empty.txt` on stream 1 and set 16 KiB initial stream window.
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 16 * 1024)]);
+            frame::window_update(&mut init, 0, 2 * 1024 * 1024);
+            init.extend_from_slice(&encode_req(&mut enc, 1, b"GET", b"/empty.txt"));
+            peer.push_input(&init);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                if bodies.get(&1).is_some_and(|e| e.1) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // 2. Open stream 3 for `/slow.bin` (64 KiB): drains 16 KiB then blocks
+            // at 0 stream window (`pending_flow == true`).
+            peer.push_input(&encode_req(&mut enc, 3, b"GET", b"/slow.bin"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                if bodies.get(&3).is_some_and(|e| e.0.len() == 16 * 1024) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(!bodies[&3].1);
+
+            // 3. Freeze writes, push 300 pipelined HEADs (~400 KiB output -> trips
+            // `output_paused`) followed by `WINDOW_UPDATE(3)` sitting behind the pause.
+            peer.set_write_budget(Some(0));
+            const HEADS: u32 = 300;
+            let mut burst = Vec::with_capacity(HEADS as usize * 16 + 16);
+            for i in 0..HEADS {
+                burst.extend_from_slice(&encode_req(&mut enc, 5 + i * 2, b"HEAD", b"/empty.txt"));
+            }
+            frame::window_update(&mut burst, 3, 256 * 1024);
+            peer.push_input(&burst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // 4. Drain slowly at 12 KiB per 40ms (~300 KiB/s >> 8 KiB/s minBodyRate)
+            // for 12 steps (480ms > 2.4x the 200ms stall grace) so output crosses
+            // 256 KiB -> 128 KiB hysteresis slowly while stream 3 stays blocked.
+            for step in 0..12 {
+                peer.set_write_budget(Some(12 * 1024));
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                assert!(
+                    !saw_goaway,
+                    "slow honest client draining paused output must not get GOAWAY (step {step})"
+                );
+            }
+
+            // 5. Release full write speed and verify stream 3 + all 300 HEADs finish cleanly!
+            peer.set_write_budget(None);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            let expected_done = 2 + HEADS as usize;
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut bodies, &mut saw_goaway);
+                if bodies.values().filter(|e| e.1).count() >= expected_done {
+                    break;
+                }
+                assert!(!saw_goaway, "must finish without GOAWAY");
+                assert!(tokio::time::Instant::now() < dl);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert!(!saw_goaway);

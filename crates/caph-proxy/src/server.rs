@@ -1055,20 +1055,11 @@ fn prepare_request<D: Downstream>(
 }
 
 /// Fast-path check for a canonical queryless ASCII origin-form path, reusing
-/// [`parse_target_ref`] so path safety rules can never drift from `caph_http::uri`.
-///
-/// Accepts ONLY `ParsedTarget::Canonical` with no query (`path_len == raw.len()`):
-/// starts with `/`, contains no `?`, `#`, `%`, `;`, `\`, `//`, `/.` (blocking
-/// `.`, `..`, hidden dotfiles, and `/.well-known/acme-challenge/`), spaces,
-/// controls, or non-ASCII bytes.
+/// [`caph_http::uri::is_canonical_origin_no_query`] so path safety rules can
+/// never drift from `caph_http::uri` and non-canonical paths never allocate
+/// before falling back to [`prepare_request`].
 pub(crate) fn canonical_static_path(raw: &[u8]) -> Option<&[u8]> {
-    match parse_target_ref(raw).ok()? {
-        ParsedTarget::Canonical {
-            raw: text,
-            path_len,
-        } if path_len == text.len() => Some(text.as_bytes()),
-        _ => None,
-    }
+    caph_http::uri::is_canonical_origin_no_query(raw).then_some(raw)
 }
 
 /// Shared zero-allocation static fast-path router and cache lookup used by both

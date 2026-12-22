@@ -196,8 +196,11 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    task, `Driver::poll` drives `Connection::recv_with_fast_path`: eligible cached static `GET` or `HEAD`
    hits write straight to the connection via `FastH2Responder::send_preencoded` from `PrebuiltHeads`,
    `http_date_hpack_field`, and per connection stateless HPACK `Alt-Svc`, recording `last_fast_activity` so
-   active connections do not idle out. Every miss or gated request falls through to `Event::Request` and the
-   full slow path below.
+   active connections do not idle out. Frame intake pauses at frame boundaries once pending output crosses
+   `OUTPUT_HIGH_WATER` (256 KiB) and resumes once writes drain to half that mark (128 KiB), with
+   `Driver::poll` tracking `buffered_input_ready` to drain remaining buffered frames without waiting for
+   another socket read. Every miss or gated request falls through to `Event::Request` and the full slow
+   path below.
 3. Each request runs as its own task over `caph-proxy/src/mux.rs::MuxStream`, which implements
    `Downstream`; `serve_request` and every handler are the HTTP/1.1 ones. Request body chunks reach the task
    through a shared queue, and their flow-control window returns as the handler consumes them. Response data

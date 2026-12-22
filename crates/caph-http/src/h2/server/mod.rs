@@ -443,21 +443,31 @@ impl Connection {
                 .any(|stream| stream.send_open && stream.closed_by.is_none() && stream.has_output())
     }
 
-    /// Consumes as many complete frames of `input` as there are; returns the
-    /// bytes used. Keep the rest and call again with more.
+    /// Consumes complete frames from `input` while [`Connection::wants_read`]
+    /// holds; returns the bytes used.
+    ///
+    /// Intake pauses at a frame boundary once pending output reaches
+    /// `OUTPUT_HIGH_WATER` (or `output_paused` trips, resuming once pending
+    /// output drains to `OUTPUT_HIGH_WATER / 2`), so callers must preserve
+    /// `&input[used..]` and call again once [`Connection::wants_read`] becomes
+    /// `true` without waiting for another socket read.
     pub fn recv(&mut self, input: &[u8], now: Instant) -> usize {
         self.recv_inner(input, now, &mut fast::NoFastPath)
     }
 
-    /// Consumes as many complete frames of `input` as there are, invoking
-    /// `on_fast` inline for each new `GET`/`HEAD` request with `END_STREAM`
-    /// that passes full RFC 9113 sections 8.2 and 8.3 validation and carries
-    /// no conditional, range, expectation, or repeated `accept-encoding` fields.
+    /// Consumes complete frames from `input` while [`Connection::wants_read`]
+    /// holds, invoking `on_fast` inline for each new `GET`/`HEAD` request with
+    /// `END_STREAM` that passes full RFC 9113 sections 8.2 and 8.3 validation
+    /// and carries no conditional, range, expectation, or repeated
+    /// `accept-encoding` fields.
     ///
     /// When `on_fast` answers via [`FastH2Responder::send_preencoded`], the
     /// response is written or queued inline and no [`Event::Request`] is
     /// emitted; otherwise the request falls through seamlessly to the normal
-    /// HTTP/1.1 rebuild and [`Event::Request`] path.
+    /// HTTP/1.1 rebuild and [`Event::Request`] path. Like [`Connection::recv`],
+    /// intake pauses at a frame boundary under `OUTPUT_HIGH_WATER` backpressure
+    /// (resuming at `OUTPUT_HIGH_WATER / 2`), so callers must keep
+    /// `&input[used..]` and resume once [`Connection::wants_read`] is `true`.
     pub fn recv_with_fast_path<F>(&mut self, input: &[u8], now: Instant, on_fast: F) -> usize
     where
         F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),

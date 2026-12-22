@@ -518,3 +518,344 @@ fn upgrade_closes_parked_sockets_without_waiting_for_grace() {
     }
     assert!(request(&mut TcpStream::connect(("127.0.0.1", server.port)).unwrap()).is_ok());
 }
+
+fn free_tcp_udp_port() -> u16 {
+    for _ in 0..64 {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free TCP+UDP port found");
+}
+
+fn udp_probe_version_negotiation(port: u16) {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut probe = vec![0u8; 1200];
+    probe[0] = 0xc0;
+    probe[1..5].copy_from_slice(&0x0a0a_0a0au32.to_be_bytes());
+    probe[5] = 8;
+    probe[6..14].copy_from_slice(&[0x11; 8]);
+    probe[14] = 8;
+    probe[15..23].copy_from_slice(&[0x22; 8]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reply = [0u8; 256];
+    while Instant::now() < deadline {
+        sock.send_to(&probe, ("127.0.0.1", port)).unwrap();
+        if let Ok((n, _)) = sock.recv_from(&mut reply)
+            && n >= 7
+            && reply[1..5] == [0, 0, 0, 0]
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    panic!("QUIC UDP port {port} did not answer Version Negotiation");
+}
+
+fn curl_has_http3() -> bool {
+    Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("HTTP3"))
+}
+
+fn curl_http3_get(port: u16, cert: &Path, path: &str) -> String {
+    let output = Command::new("curl")
+        .args([
+            "--http3-only",
+            "-sS",
+            "--cacert",
+            cert.to_str().unwrap(),
+            "--resolve",
+            &format!("localhost:{port}:127.0.0.1"),
+            "-w",
+            "\n%{http_version}",
+            &format!("https://localhost:{port}{path}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "curl --http3-only failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn tls_and_http3_v2_handover_double_upgrade_and_failed_upgrade_recovery() {
+    let dir = std::env::temp_dir().join(format!(
+        "caph-upgrade-h3-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let issued =
+        caph_tls::selfsigned::generate(&["localhost"], Duration::from_secs(3600), &[]).unwrap();
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    fs::write(
+        &cert,
+        caph_codec::base64::pem("CERTIFICATE", &issued.cert_der),
+    )
+    .unwrap();
+    fs::write(
+        &key,
+        caph_codec::base64::pem("PRIVATE KEY", &issued.key_pkcs8),
+    )
+    .unwrap();
+
+    let tls_port = free_tcp_udp_port();
+    let mut http_port = free_port();
+    while http_port == tls_port {
+        http_port = free_port();
+    }
+    let config = dir.join("Caphfile");
+    let caphfile = format!(
+        "{{\n  admin {d}/admin.sock\n  http_port {http_port}\n  https_port {tls_port}\n  timeouts {{\n    grace 2s\n  }}\n}}\n\
+         https://localhost:{tls_port} {{\n  tls {d}/cert.pem {d}/key.pem\n  respond /hello \"h3-ok\"\n}}\n",
+        d = dir.display()
+    );
+    fs::write(&config, caphfile).unwrap();
+
+    let old = Command::new(BINARY)
+        .arg("run")
+        .arg("--config")
+        .arg(&config)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut server = Server {
+        dir,
+        config,
+        port: tls_port,
+        old,
+        replacement: None,
+    };
+    server.wait_status();
+
+    let status0 = server.status().unwrap();
+    assert!(
+        status0.contains(&format!("http3 :{tls_port} w0")),
+        "per-worker QUIC reactor task must be registered: {status0}"
+    );
+    udp_probe_version_negotiation(tls_port);
+    let has_h3_curl = curl_has_http3();
+    if has_h3_curl {
+        assert_eq!(curl_http3_get(tls_port, &cert, "/hello"), "h3-ok\n3");
+    }
+
+    // Failed replacement check must leave the parent's QUIC/H3 serving intact.
+    let bad_script = server.dir.join("bad-check");
+    fs::write(&bad_script, "#!/bin/sh\nexit 17\n").unwrap();
+    fs::set_permissions(&bad_script, fs::Permissions::from_mode(0o755)).unwrap();
+    let failed = server.upgrade(Some(&bad_script));
+    assert!(!failed.status.success());
+    assert_eq!(pid(&server.status().unwrap()), server.old.id());
+    udp_probe_version_negotiation(tls_port);
+    if has_h3_curl {
+        assert_eq!(curl_http3_get(tls_port, &cert, "/hello"), "h3-ok\n3");
+    }
+
+    // V2 -> V2 live upgrade #1: all per-worker SO_REUSEPORT UDP sockets hand over.
+    let up1 = server.upgrade(None);
+    assert!(
+        up1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up1.stderr)
+    );
+    let pid1 = pid(&String::from_utf8_lossy(&up1.stdout));
+    server.replacement = Some(pid1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while server.old.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(server.old.try_wait().unwrap().is_some(), "parent exited");
+    let status1 = server.status().expect("replacement 1 status");
+    assert_eq!(pid(&status1), pid1);
+    assert!(
+        status1.contains(&format!("http3 :{tls_port} w0")),
+        "replacement 1 must run per-worker QUIC reactors: {status1}"
+    );
+    udp_probe_version_negotiation(tls_port);
+    if has_h3_curl {
+        assert_eq!(curl_http3_get(tls_port, &cert, "/hello"), "h3-ok\n3");
+    }
+
+    // V2 -> V2 live upgrade #2: a process that adopted V2 UDP sockets hands them on again.
+    let up2 = server.upgrade(None);
+    assert!(
+        up2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up2.stderr)
+    );
+    let pid2 = pid(&String::from_utf8_lossy(&up2.stdout));
+    server.replacement = Some(pid2);
+    wait_exit(pid1);
+    assert!(!alive(pid1), "replacement 1 exited");
+    let status2 = server.status().expect("replacement 2 status");
+    assert_eq!(pid(&status2), pid2);
+    assert!(status2.contains(&format!("http3 :{tls_port} w0")));
+    udp_probe_version_negotiation(tls_port);
+    if has_h3_curl {
+        assert_eq!(curl_http3_get(tls_port, &cert, "/hello"), "h3-ok\n3");
+    }
+}
+
+#[test]
+fn non_utf8_env_var_does_not_panic_startup_or_chunked_handover() {
+    use std::{
+        ffi::OsStr,
+        os::{
+            fd::AsRawFd,
+            unix::{ffi::OsStrExt, net::UnixListener, process::CommandExt},
+        },
+    };
+
+    let bad_val = OsStr::from_bytes(b"bad\xff\xfeutf8");
+    let bad_key = OsStr::from_bytes(b"NON_UTF8_KEY_\xff");
+
+    // 1. Ordinary `caph run` startup with unrelated non-UTF-8 env key & value
+    //    and NO handover manifest must start and serve without panicking.
+    let dir1 = std::env::temp_dir().join(format!(
+        "caph-nonutf8-plain-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    fs::create_dir_all(&dir1).unwrap();
+    let port1 = free_port();
+    let config1 = dir1.join("Caphfile");
+    fs::write(
+        &config1,
+        format!(
+            "{{\n  admin {}/admin.sock\n}}\nhttp://localhost:{port1} {{\n  respond \"ok\"\n}}\n",
+            dir1.display()
+        ),
+    )
+    .unwrap();
+    let old1 = Command::new(BINARY)
+        .arg("run")
+        .arg("--config")
+        .arg(&config1)
+        .env("UNRELATED_NON_UTF8", bad_val)
+        .env(bad_key, bad_val)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let server1 = Server {
+        dir: dir1,
+        config: config1,
+        port: port1,
+        old: old1,
+        replacement: None,
+    };
+    server1.wait_status();
+    let mut stream = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+    assert!(request(&mut stream).unwrap());
+    drop(server1);
+
+    // 2. Startup with a valid 2-chunk V2 handover manifest AND unrelated
+    //    non-UTF-8 env vars must decode both chunks cleanly, signal ready,
+    //    activate, and serve over the inherited socket.
+    let dir2 = std::env::temp_dir().join(format!(
+        "caph-nonutf8-chunked-{}-{}",
+        std::process::id(),
+        free_port()
+    ));
+    fs::create_dir_all(&dir2).unwrap();
+    let port2 = free_port();
+    let config2 = dir2.join("Caphfile");
+    let admin_path = dir2.join("admin.sock");
+    fs::write(
+        &config2,
+        format!(
+            "{{\n  admin {}\n}}\nhttp://localhost:{port2} {{\n  respond \"ok\"\n}}\n",
+            admin_path.display()
+        ),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tcp_std = rt.block_on(async {
+        caph_proxy::listeners::bind(port2)
+            .unwrap()
+            .into_std()
+            .unwrap()
+    });
+    let admin_listener = UnixListener::bind(&admin_path).unwrap();
+    let (ready_read, ready_write) = caph_sys::handover_pipe().unwrap();
+    let (activate_read, activate_write) = caph_sys::handover_pipe().unwrap();
+    let fds = vec![
+        admin_listener.as_raw_fd(),
+        ready_write.as_raw_fd(),
+        activate_read.as_raw_fd(),
+        tcp_std.as_raw_fd(),
+    ];
+    let chunk0 = format!(
+        "2|chunks=2|1|{}|{}|{}",
+        admin_listener.as_raw_fd(),
+        ready_write.as_raw_fd(),
+        activate_read.as_raw_fd()
+    );
+    let chunk1 = format!("t0,{port2},{}", tcp_std.as_raw_fd());
+
+    let mut cmd = Command::new(BINARY);
+    cmd.arg("run")
+        .arg("--config")
+        .arg(&config2)
+        .env("CAPH_HANDOVER_V1", chunk0)
+        .env("CAPH_HANDOVER_V1_1", chunk1)
+        .env("UNRELATED_NON_UTF8", bad_val)
+        .env(bad_key, bad_val)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: runs post-fork / pre-exec and only clears FD_CLOEXEC via fcntl on
+    // our preallocated descriptor list in the child process.
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &fds {
+                caph_sys::inherit_fd(fd)?;
+            }
+            Ok(())
+        });
+    }
+    let child2 = cmd.spawn().unwrap();
+    drop(ready_write);
+    drop(activate_read);
+    drop(tcp_std);
+    drop(admin_listener);
+    let server2 = Server {
+        dir: dir2,
+        config: config2,
+        port: port2,
+        old: child2,
+        replacement: None,
+    };
+
+    let mut ready_file = fs::File::from(ready_read);
+    let mut activate_file = fs::File::from(activate_write);
+    let mut byte = [0u8; 1];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match ready_file.read(&mut byte) {
+            Ok(1) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            other => panic!("child did not signal ready on chunked handover: {other:?}"),
+        }
+    }
+    assert_eq!(byte[0], b'R');
+    activate_file.write_all(b"A").unwrap();
+
+    server2.wait_status();
+    let mut stream2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+    assert!(request(&mut stream2).unwrap());
+}

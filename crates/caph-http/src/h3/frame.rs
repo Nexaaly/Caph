@@ -47,6 +47,59 @@ pub fn write_header(out: &mut Vec<u8>, ty: u64, len: usize) {
     write_varint(out, len as u64);
 }
 
+/// Encodes an HTTP/3 frame prefix whose 1-byte type is `ty < 64` and QUIC
+/// variable-length payload length is `payload_len` into a stack buffer with
+/// zero heap allocation (RFC 9114 section 7.1, RFC 9000 section 16).
+const fn encode_short_frame_prefix(ty: u8, payload_len: usize) -> ([u8; 10], usize) {
+    let mut buf = [0u8; 10];
+    buf[0] = ty;
+    let value = payload_len as u64;
+    debug_assert!(value < (1u64 << 62));
+    if value < 64 {
+        buf[1] = value as u8;
+        (buf, 2)
+    } else if value < 16_384 {
+        let b = ((value as u16) | 0x4000).to_be_bytes();
+        buf[1] = b[0];
+        buf[2] = b[1];
+        (buf, 3)
+    } else if value < 1_073_741_824 {
+        let b = ((value as u32) | 0x8000_0000).to_be_bytes();
+        buf[1] = b[0];
+        buf[2] = b[1];
+        buf[3] = b[2];
+        buf[4] = b[3];
+        (buf, 5)
+    } else {
+        let b = (value | 0xc000_0000_0000_0000).to_be_bytes();
+        buf[1] = b[0];
+        buf[2] = b[1];
+        buf[3] = b[2];
+        buf[4] = b[3];
+        buf[5] = b[4];
+        buf[6] = b[5];
+        buf[7] = b[6];
+        buf[8] = b[7];
+        (buf, 9)
+    }
+}
+
+/// Encodes an HTTP/3 `HEADERS` frame prefix (frame type `0x01` + QUIC varint
+/// `payload_len`) into a stack buffer with zero heap allocation (RFC 9114
+/// section 7.2.2).
+#[inline]
+pub const fn encode_headers_frame_prefix(payload_len: usize) -> ([u8; 10], usize) {
+    encode_short_frame_prefix(kind::HEADERS as u8, payload_len)
+}
+
+/// Encodes an HTTP/3 `DATA` frame prefix (frame type `0x00` + QUIC varint
+/// `payload_len`) into a stack buffer with zero heap allocation (RFC 9114
+/// section 7.2.1).
+#[inline]
+pub const fn encode_data_frame_prefix(payload_len: usize) -> ([u8; 10], usize) {
+    encode_short_frame_prefix(kind::DATA as u8, payload_len)
+}
+
 /// A HEADERS frame around an encoded field section.
 pub fn write_headers(out: &mut Vec<u8>, field_section: &[u8]) {
     write_header(out, kind::HEADERS, field_section.len());
@@ -254,5 +307,64 @@ mod tests {
         assert_eq!(single_varint(&[0x40, 0x10]), Ok(16));
         assert!(single_varint(&[0x10, 0x00]).is_err());
         assert!(single_varint(&[]).is_err());
+    }
+
+    #[test]
+    fn stack_frame_prefix_encoders_match_write_header_across_varint_widths() {
+        let mut lens: Vec<usize> = vec![
+            0,
+            1,
+            63,
+            64,
+            127,
+            16_383,
+            16_384,
+            65_535,
+            1_073_741_823,
+            1_073_741_824,
+        ];
+        #[cfg(target_pointer_width = "64")]
+        lens.push((1usize << 34) + 7);
+
+        for len in lens {
+            let (hbuf, hlen) = encode_headers_frame_prefix(len);
+            let mut h_expected = Vec::new();
+            write_header(&mut h_expected, kind::HEADERS, len);
+            assert_eq!(&hbuf[..hlen], h_expected.as_slice(), "HEADERS len={len}");
+            let (ty, a) = read_varint(&hbuf[..hlen]).unwrap();
+            let (decoded_len, b) = read_varint(&hbuf[a..hlen]).unwrap();
+            assert_eq!((ty, decoded_len, a + b), (kind::HEADERS, len as u64, hlen));
+
+            let (dbuf, dlen) = encode_data_frame_prefix(len);
+            let mut d_expected = Vec::new();
+            write_header(&mut d_expected, kind::DATA, len);
+            assert_eq!(&dbuf[..dlen], d_expected.as_slice(), "DATA len={len}");
+            let (ty, a) = read_varint(&dbuf[..dlen]).unwrap();
+            let (decoded_len, b) = read_varint(&dbuf[a..dlen]).unwrap();
+            assert_eq!((ty, decoded_len, a + b), (kind::DATA, len as u64, dlen));
+        }
+
+        // Verify a complete HEADERS + DATA sequence built with stack prefixes
+        // parses cleanly through FrameReader.
+        let (hbuf, hlen) = encode_headers_frame_prefix(2);
+        let (dbuf, dlen) = encode_data_frame_prefix(5);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&hbuf[..hlen]);
+        wire.extend_from_slice(&[0x00, 0x00]);
+        wire.extend_from_slice(&dbuf[..dlen]);
+        wire.extend_from_slice(b"hello");
+        let mut reader = FrameReader::default();
+        reader.push(&wire);
+        assert_eq!(
+            items(&mut reader),
+            [
+                Item::Frame {
+                    ty: kind::HEADERS,
+                    payload: vec![0x00, 0x00],
+                },
+                Item::Data(b"hello".to_vec()),
+            ]
+        );
+        assert!(reader.at_boundary());
     }
 }

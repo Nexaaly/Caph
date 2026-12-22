@@ -7,7 +7,8 @@ use rustls::quic::KeyChange;
 
 use super::{
     CidEvent, Close, Connection, Issued, MAX_ACK_DELAY, MAX_CRYPTO_BUFFER, MAX_ISSUED_CIDS,
-    MAX_PEER_IDLE, MAX_RETIRE_PENDING, State,
+    MAX_PEER_IDLE, MAX_RETIRE_PENDING, MIN_DATAGRAM_SIZE, PMTU_TARGET_V4, PMTU_TARGET_V6,
+    PmtuState, State,
 };
 use crate::{
     cid::{self, LOCAL_CID_LEN},
@@ -64,7 +65,8 @@ impl Connection {
                 datagram_len,
                 now,
             ) {
-                self.trace.record(
+                self.trace.record_at(
+                    now,
                     "protocol error code={a:x} frame={b:x}",
                     error.code,
                     error.frame_type,
@@ -110,8 +112,12 @@ impl Connection {
                 return Ok(());
             };
             if opened == Opened::Updated {
-                self.trace
-                    .record("key update by peer (phase {a})", u64::from(keys.phase()), 0);
+                self.trace.record_at(
+                    now,
+                    "key update by peer (phase {a})",
+                    u64::from(keys.phase()),
+                    0,
+                );
                 // RFC 9001 section 6.5: keep the old key about 3 PTO.
                 self.previous_keys_until = Some(now + 3 * self.recovery.pto());
             }
@@ -125,8 +131,12 @@ impl Connection {
                 return Ok(());
             };
             let Some(len) = crypto::open(packet, &unmasked, &*keys.remote.packet) else {
-                self.trace
-                    .record("drop: does not decrypt, space={a}", space.index() as u64, 0);
+                self.trace.record_at(
+                    now,
+                    "drop: does not decrypt, space={a}",
+                    space.index() as u64,
+                    0,
+                );
                 return Ok(());
             };
             (unmasked, len)
@@ -136,11 +146,12 @@ impl Connection {
         }
         let pn = unmasked.pn;
         if self.spaces[space.index()].is_duplicate(pn) {
-            self.trace.record("drop: duplicate pn={a}", pn, 0);
+            self.trace.record_at(now, "drop: duplicate pn={a}", pn, 0);
             return Ok(());
         }
         self.stats.packets_received += 1;
-        self.trace.record(
+        self.trace.record_at(
+            now,
             match space {
                 Space::Initial => "rx Initial pn={a} len={b}",
                 Space::Handshake => "rx Handshake pn={a} len={b}",
@@ -193,7 +204,7 @@ impl Connection {
         self.reset_idle_deadline(now);
         self.idle_restart_on_send = true;
         if remote != self.remote && !probing && is_largest {
-            self.migrate(remote, datagram_len);
+            self.migrate(remote, datagram_len, now);
         }
         Ok(())
     }
@@ -201,17 +212,34 @@ impl Connection {
     /// Section 9.3: the client's address changed (a NAT rebinding, since
     /// we disabled active migration). Validate the new path before sending
     /// much to it, crediting the triggering datagram's bytes (section 8.1).
-    fn migrate(&mut self, remote: SocketAddr, received: u64) {
+    fn migrate(&mut self, remote: SocketAddr, received: u64, now: Instant) {
         let port_only = remote.ip() == self.remote.ip();
-        self.trace.record(
+        self.trace.record_at(
+            now,
             "path change to port {a} (same IP: {b})",
             u64::from(remote.port()),
             u64::from(port_only),
         );
         self.remote = remote;
         if !port_only {
-            // Section 9.4: a new path gets fresh congestion and RTT state.
+            // Section 9.4 & 14.3: a new path gets fresh congestion, RTT, and PMTU state.
+            let peer_max = self
+                .peer_params
+                .as_ref()
+                .map_or(MIN_DATAGRAM_SIZE, |p| p.max_udp_payload_size as usize);
+            self.max_datagram_size = self
+                .config
+                .max_datagram_size
+                .max(MIN_DATAGRAM_SIZE)
+                .min(peer_max);
+            // Retire any outstanding PMTU probe before resetting path state so
+            // its bytes are not stranded in the new path's `bytes_in_flight`.
+            self.retire_pmtu_probe();
             self.recovery.reset_path(self.max_datagram_size as u64);
+            if self.pmtu != PmtuState::Disabled {
+                self.pmtu = PmtuState::Waiting;
+            }
+            self.pmtu_blackhole_ptos = 0;
         }
         self.amplification = Some((received, 0));
         self.prev_path_challenge = None;
@@ -227,7 +255,7 @@ impl Connection {
         frame: Frame<'_>,
         now: Instant,
     ) -> Result<(), TransportError> {
-        self.trace_frame(&frame);
+        self.trace_frame(&frame, now);
         match frame {
             Frame::Padding | Frame::Ping | Frame::DataBlocked(_) | Frame::StreamsBlocked { .. } => {
             }
@@ -241,14 +269,37 @@ impl Connection {
                     .on_ack(space, &ack, exponent, self.handshake_complete, now)
                     .map_err(|e| e.with_frame(kind::ACK))?;
                 for packet in &outcome.acked {
+                    if space == Space::Data {
+                        if packet.size > MIN_DATAGRAM_SIZE as u64 {
+                            self.pmtu_blackhole_ptos = 0;
+                        }
+                        self.on_pmtu_probe_acked(packet.pn, now);
+                    }
                     for frame in &packet.frames {
                         self.on_frame_acked(space, frame);
                     }
                 }
+                if space == Space::Data
+                    && self.state == State::Established
+                    && !outcome.acked.is_empty()
+                {
+                    let ready_to_probe = matches!(self.pmtu, PmtuState::Waiting)
+                        || matches!(self.pmtu, PmtuState::Cooldown { reprobe_at } if now >= reprobe_at);
+                    if ready_to_probe {
+                        self.start_pmtu_probing();
+                    }
+                }
                 self.stats.packets_lost += outcome.lost.len() as u64;
                 for packet in &outcome.lost {
-                    self.trace
-                        .record("lost pn={a} space={b}", packet.pn, space.index() as u64);
+                    self.trace.record_at(
+                        now,
+                        "lost pn={a} space={b}",
+                        packet.pn,
+                        space.index() as u64,
+                    );
+                    if space == Space::Data {
+                        self.on_pmtu_probe_lost(packet.pn);
+                    }
                     for frame in &packet.frames {
                         self.on_frame_lost(space, frame);
                     }
@@ -337,7 +388,7 @@ impl Connection {
     }
 
     /// Records the frames worth seeing in a failure's trace (not PADDING).
-    fn trace_frame(&mut self, frame: &Frame<'_>) {
+    fn trace_frame(&mut self, frame: &Frame<'_>, now: Instant) {
         let (what, a, b) = match *frame {
             Frame::Padding => return,
             Frame::Ping => ("  PING", 0, 0),
@@ -392,7 +443,46 @@ impl Connection {
                 frame_type,
             ),
         };
-        self.trace.record(what, a, b);
+        self.trace.record_at(now, what, a, b);
+    }
+
+    fn start_pmtu_probing(&mut self) {
+        let base_target = match self.remote.ip().to_canonical() {
+            std::net::IpAddr::V4(_) => PMTU_TARGET_V4,
+            std::net::IpAddr::V6(_) => PMTU_TARGET_V6,
+        };
+        let peer_max = self
+            .peer_params
+            .as_ref()
+            .map_or(MIN_DATAGRAM_SIZE, |p| p.max_udp_payload_size as usize);
+        let target = base_target.min(peer_max);
+        if target > self.max_datagram_size {
+            self.pmtu = PmtuState::Probing {
+                target,
+                sent: 0,
+                in_flight_pn: None,
+                probe_deadline: None,
+            };
+        } else {
+            self.pmtu = PmtuState::Done;
+        }
+    }
+
+    fn on_pmtu_probe_acked(&mut self, pn: u64, now: Instant) {
+        if let PmtuState::Probing {
+            target,
+            in_flight_pn: Some(probe_pn),
+            ..
+        } = self.pmtu
+            && pn == probe_pn
+        {
+            self.max_datagram_size = target;
+            self.recovery.set_max_datagram_size(target as u64);
+            self.pmtu = PmtuState::Done;
+            self.pmtu_blackhole_ptos = 0;
+            self.trace
+                .record_at(now, "pmtu raised to {a} pn={b}", target as u64, pn);
+        }
     }
 
     pub(super) fn on_frame_acked(&mut self, space: Space, frame: &SentFrame) {
@@ -556,7 +646,8 @@ impl Connection {
     /// RFC 9001 section 4.1.2: a server's handshake is confirmed when it
     /// completes.
     fn on_handshake_complete(&mut self, now: Instant) {
-        self.trace.record(
+        self.trace.record_at(
+            now,
             "handshake complete after {a}ms",
             self.age(now).as_millis() as u64,
             0,
@@ -582,7 +673,12 @@ impl Connection {
     }
 
     fn issue_cid(&mut self) {
-        let id = cid::generate();
+        let id = loop {
+            let candidate = cid::generate_with(self.cid_mint);
+            if !self.issued.iter().any(|i| i.id == candidate) {
+                break candidate;
+            }
+        };
         self.issued.push(Issued {
             sequence: self.next_cid_sequence,
             id,

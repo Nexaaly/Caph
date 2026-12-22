@@ -65,21 +65,34 @@ impl Default for Trace {
 
 impl Trace {
     pub fn new() -> Trace {
+        Trace::new_at(Instant::now())
+    }
+
+    /// Creates a flight recorder anchored at a caller-supplied timestamp,
+    /// avoiding a clock read on connection creation.
+    pub fn new_at(start: Instant) -> Trace {
         Trace {
-            start: Instant::now(),
+            start,
             events: Box::new([EMPTY; CAPACITY]),
             total: 0,
         }
     }
 
-    /// Records one event. `what` names it and may show the two values as
-    /// `{a}` and `{b}` (decimal) or `{a:x}` and `{b:x}` (hex, for error
-    /// codes), for example `"rx 1-RTT pn={a} len={b}"`.
+    /// Records one event at `Instant::now()`. `what` names it and may show
+    /// the two values as `{a}` and `{b}` (decimal) or `{a:x}` and `{b:x}`
+    /// (hex, for error codes), for example `"rx 1-RTT pn={a} len={b}"`.
     #[inline]
     pub fn record(&mut self, what: &'static str, a: u64, b: u64) {
+        self.record_at(Instant::now(), what, a, b);
+    }
+
+    /// Records one event using a caller-supplied timestamp `now`, avoiding a
+    /// clock read on hot paths where `now` is already in scope.
+    #[inline]
+    pub fn record_at(&mut self, now: Instant, what: &'static str, a: u64, b: u64) {
         let slot = (self.total % CAPACITY as u64) as usize;
         self.events[slot] = Event {
-            micros: self.start.elapsed().as_micros() as u64,
+            micros: now.saturating_duration_since(self.start).as_micros() as u64,
             what,
             a,
             b,
@@ -313,5 +326,23 @@ mod tests {
             .unwrap();
         assert_eq!(row.count, 10);
         assert!(!row.ours);
+    }
+
+    #[test]
+    fn record_at_uses_supplied_timestamps_and_saturates() {
+        let t0 = Instant::now();
+        let mut trace = Trace::new_at(t0);
+        trace.record_at(t0 + Duration::from_micros(1_250), "rx pn={a}", 7, 0);
+        trace.record_at(t0 + Duration::from_millis(12), "tx pn={a} len={b}", 8, 1200);
+        // Earlier timestamp than start saturates to +0.000ms rather than panicking.
+        if let Some(before) = t0.checked_sub(Duration::from_millis(5)) {
+            trace.record_at(before, "early", 0, 0);
+        }
+        let rendered = trace.render();
+        assert!(rendered.contains("+    1.250ms rx pn=7"), "{rendered}");
+        assert!(
+            rendered.contains("+   12.000ms tx pn=8 len=1200"),
+            "{rendered}"
+        );
     }
 }

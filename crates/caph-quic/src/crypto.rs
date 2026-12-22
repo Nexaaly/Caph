@@ -13,7 +13,7 @@ use rustls::{
     quic::{HeaderProtectionKey, Keys, PacketKey, PacketKeySet, Secrets, Version},
 };
 
-use crate::packet::decode_packet_number;
+use crate::{buf::WriteBuf, packet::decode_packet_number};
 
 /// Every AEAD usable with QUIC has a 16-byte tag.
 pub const TAG_LEN: usize = 16;
@@ -47,16 +47,32 @@ pub fn seal(
     packet: &dyn PacketKey,
     header: &dyn HeaderProtectionKey,
 ) {
+    seal_to(buf, start, pn_at, header_end, pn, packet, header);
+}
+
+pub(crate) fn seal_to(
+    buf: &mut impl WriteBuf,
+    start: usize,
+    pn_at: usize,
+    header_end: usize,
+    pn: u64,
+    packet: &dyn PacketKey,
+    header: &dyn HeaderProtectionKey,
+) {
     debug_assert!(buf.len() - pn_at >= MIN_PAYLOAD_WITH_PN);
-    let (head, payload) = buf.split_at_mut(header_end);
-    let tag = packet
-        .encrypt_in_place(pn, &head[start..], payload)
-        .expect("QUIC payloads are within AEAD limits");
+    let tag = {
+        let slice = buf.as_mut_slice();
+        let (head, payload) = slice.split_at_mut(header_end);
+        packet
+            .encrypt_in_place(pn, &head[start..], payload)
+            .expect("QUIC payloads are within AEAD limits")
+    };
     buf.extend_from_slice(tag.as_ref());
-    let sample: [u8; SAMPLE_LEN] = buf[pn_at + 4..pn_at + 4 + SAMPLE_LEN]
+    let slice = buf.as_mut_slice();
+    let sample: [u8; SAMPLE_LEN] = slice[pn_at + 4..pn_at + 4 + SAMPLE_LEN]
         .try_into()
         .expect("sample");
-    let (first, rest) = buf[start..].split_first_mut().expect("header");
+    let (first, rest) = slice[start..].split_first_mut().expect("header");
     header
         .encrypt_in_place(
             &sample,
@@ -199,7 +215,18 @@ impl OneRttKeys {
         header_end: usize,
         pn: u64,
     ) {
-        seal(
+        self.seal_to(buf, start, pn_at, header_end, pn);
+    }
+
+    pub(crate) fn seal_to(
+        &mut self,
+        buf: &mut impl WriteBuf,
+        start: usize,
+        pn_at: usize,
+        header_end: usize,
+        pn: u64,
+    ) {
+        seal_to(
             buf,
             start,
             pn_at,

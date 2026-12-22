@@ -1062,8 +1062,9 @@ pub(crate) fn canonical_static_path(raw: &[u8]) -> Option<&[u8]> {
     caph_http::uri::is_canonical_origin_no_query(raw).then_some(raw)
 }
 
-/// Shared zero-allocation static fast-path router and cache lookup used by both
-/// HTTP/1.1 (`server.rs`) and inline HTTP/2 (`h2/mod.rs`).
+/// Shared zero-allocation static fast-path router and cache lookup used by
+/// HTTP/1.1 (`server.rs`), inline HTTP/2 (`h2/mod.rs`), and inline HTTP/3
+/// (`h3/`).
 ///
 /// Enforces every routing, host/port/SNI, rate-limit, access-log, static-header,
 /// and disk-following cache gate. Any ineligible condition or cache miss returns

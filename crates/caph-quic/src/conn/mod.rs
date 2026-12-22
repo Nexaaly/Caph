@@ -34,9 +34,11 @@ use aws_lc_rs::hmac;
 use caph_obs::trace::Trace;
 use rustls::quic::{self as tls_quic, Version};
 
+pub use self::send::{GsoTransmit, MAX_GSO_BYTES, MAX_GSO_SEGMENTS};
 use self::space::PacketSpace;
+pub use crate::streams::WriteError;
 use crate::{
-    cid,
+    cid::{self, CidMint},
     crypto::{self, OneRttKeys},
     error::TransportError,
     packet::ConnectionId,
@@ -49,6 +51,20 @@ use crate::{
 const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 /// Section 14: every path carries 1200-byte datagrams.
 pub const MIN_DATAGRAM_SIZE: usize = 1200;
+/// Largest UDP payload we advertise in transport parameters (`0x03`), matching
+/// the 4 KiB per-slot RX slab so compliant peers never truncate packets.
+pub const MAX_UDP_PAYLOAD_SIZE: u64 = 4096;
+/// RFC 8899 DPLPMTUD target UDP payload for IPv4 paths.
+pub const PMTU_TARGET_V4: usize = 1452;
+/// RFC 8899 DPLPMTUD target UDP payload for IPv6 paths.
+pub const PMTU_TARGET_V6: usize = 1432;
+/// Maximum number of RFC 8899 DPLPMTUD probe datagrams sent per path.
+pub(super) const PMTU_MAX_PROBES: u8 = 2;
+/// RFC 8899 section 4.3: consecutive 1-RTT PTOs with unacked large packets
+/// before dropping back to [`MIN_DATAGRAM_SIZE`].
+pub(super) const PMTU_BLACKHOLE_PTO_THRESHOLD: u8 = 2;
+/// Cooldown after a PMTU blackhole drop before attempting to probe again.
+pub(super) const PMTU_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(60);
 /// CRYPTO data buffered beyond what TLS consumed (section 7.5).
 const MAX_CRYPTO_BUFFER: u64 = 64 << 10;
 /// How many connection IDs we keep issued at once.
@@ -163,6 +179,29 @@ pub enum CidEvent {
     Retired(ConnectionId),
 }
 
+/// RFC 8899 DPLPMTUD probe state for the current network path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PmtuState {
+    /// Waiting for `State::Established` and the first 1-RTT ACK confirming the path.
+    Waiting,
+    /// Probing `target` (up to [`PMTU_MAX_PROBES`] attempts). `probe_deadline`
+    /// gives standalone `pmtu_probe: true` probes a reliable retry timeout
+    /// independent of `ack_eliciting_in_flight` PTO accounting.
+    Probing {
+        target: usize,
+        sent: u8,
+        in_flight_pn: Option<u64>,
+        probe_deadline: Option<Instant>,
+    },
+    /// Target confirmed or probe budget exhausted on this path.
+    Done,
+    /// Blackhole detected (RFC 8899 section 4.3): clamped back to
+    /// [`MIN_DATAGRAM_SIZE`] until `reprobe_at` before trying to raise again.
+    Cooldown { reprobe_at: Instant },
+    /// Permanently disabled after [`Connection::on_emsgsize`].
+    Disabled,
+}
+
 pub struct Connection {
     config: Arc<Config>,
     tls: tls_quic::ServerConnection,
@@ -194,6 +233,7 @@ pub struct Connection {
     issued: Vec<Issued>,
     next_cid_sequence: u64,
     cid_events: Vec<CidEvent>,
+    cid_mint: Option<CidMint>,
     /// The DCID of the packet being processed.
     current_dcid: ConnectionId,
     /// The client's connection IDs by sequence number, and which we use.
@@ -206,6 +246,10 @@ pub struct Connection {
     recovery: Recovery,
     streams: Streams,
     max_datagram_size: usize,
+    pmtu: PmtuState,
+    /// Consecutive 1-RTT PTOs while unacked large (> 1200 B) packets are in
+    /// flight without any large packet ACK (RFC 8899 section 4.3).
+    pmtu_blackhole_ptos: u8,
 
     remote: SocketAddr,
     /// While the path is unvalidated: bytes received and sent on it, for
@@ -308,7 +352,7 @@ impl Connection {
             retry_source_connection_id: retry_scid,
             stateless_reset_token: Some(cid::reset_token(&config.reset_key, &local_cid)),
             max_idle_timeout: config.idle_timeout.as_millis() as u64,
-            max_udp_payload_size: 65_527,
+            max_udp_payload_size: MAX_UDP_PAYLOAD_SIZE,
             active_connection_id_limit: 2,
             // We would not validate a new path for a client that moved on
             // purpose; NAT rebinding is still handled.
@@ -329,9 +373,9 @@ impl Connection {
         let initial_dcid = retry_scid.unwrap_or(original_dcid);
         spaces[0].keys = Some(crypto::initial_keys(initial_dcid.as_slice()));
         let max_datagram_size = config.max_datagram_size.max(MIN_DATAGRAM_SIZE);
-        let mut trace = Trace::new();
+        let mut trace = Trace::new_at(now);
         if retry_scid.is_some() {
-            trace.record("accepted after Retry", 0, 0);
+            trace.record_at(now, "accepted after Retry", 0, 0);
         }
         Ok(Connection {
             tls,
@@ -356,6 +400,7 @@ impl Connection {
             }],
             next_cid_sequence: 1,
             cid_events: Vec::new(),
+            cid_mint: None,
             current_dcid: local_cid,
             remote_cids: BTreeMap::from([(0, client_scid)]),
             remote_cid: (0, client_scid),
@@ -365,6 +410,8 @@ impl Connection {
             recovery: Recovery::new(max_datagram_size as u64),
             streams: Streams::new(config.limits),
             max_datagram_size,
+            pmtu: PmtuState::Waiting,
+            pmtu_blackhole_ptos: 0,
             remote,
             // RFC 9000 section 8.1: a valid Retry token already proved the
             // client's return address, lifting the 3x anti-amplification cap.
@@ -492,6 +539,68 @@ impl Connection {
         &mut self.streams
     }
 
+    /// Configures a worker CID stamper so future `NEW_CONNECTION_ID` frames
+    /// carry this worker's tag (builder form).
+    pub fn with_cid_mint(mut self, cid_mint: Option<CidMint>) -> Connection {
+        self.cid_mint = cid_mint;
+        self
+    }
+
+    /// Sets or clears the worker CID stamper used by `issue_cid`.
+    pub fn set_cid_mint(&mut self, cid_mint: Option<CidMint>) {
+        self.cid_mint = cid_mint;
+    }
+
+    /// The worker CID stamper configured on this connection, if any.
+    pub fn cid_mint(&self) -> Option<CidMint> {
+        self.cid_mint
+    }
+
+    /// Buffers `prefix` followed by zero-copy shared `body` on stream `id`,
+    /// optionally finishing the stream's send half (`fin`).
+    pub fn write_shared(
+        &mut self,
+        id: u64,
+        prefix: &[u8],
+        body: Arc<[u8]>,
+        fin: bool,
+    ) -> Result<usize, WriteError> {
+        if self.is_closing() {
+            return Err(WriteError::ConnectionClosed);
+        }
+        self.streams.write_shared(id, prefix, body, fin)
+    }
+
+    /// Current maximum UDP payload size for outbound datagrams on this path.
+    pub fn max_datagram_size(&self) -> usize {
+        self.max_datagram_size
+    }
+
+    /// Retires any outstanding standalone PMTU probe from recovery tracking,
+    /// releasing its `bytes_in_flight` once before leaving [`PmtuState::Probing`].
+    pub(super) fn retire_pmtu_probe(&mut self) {
+        if let PmtuState::Probing {
+            in_flight_pn: Some(pn),
+            ..
+        } = self.pmtu
+        {
+            self.recovery.forget_packet(Space::Data, pn);
+        }
+    }
+
+    /// Reacts to a kernel `EMSGSIZE` send failure by immediately clamping
+    /// `max_datagram_size` back to [`MIN_DATAGRAM_SIZE`], retiring any
+    /// outstanding PMTU probe so its reserved `bytes_in_flight` are freed, and
+    /// permanently disabling further DPLPMTUD probes on this connection.
+    pub fn on_emsgsize(&mut self) {
+        self.retire_pmtu_probe();
+        self.max_datagram_size = MIN_DATAGRAM_SIZE;
+        self.recovery
+            .set_max_datagram_size(MIN_DATAGRAM_SIZE as u64);
+        self.pmtu = PmtuState::Disabled;
+        self.pmtu_blackhole_ptos = 0;
+    }
+
     /// Connection IDs issued or retired since the last call.
     pub fn take_cid_events(&mut self) -> Vec<CidEvent> {
         std::mem::take(&mut self.cid_events)
@@ -532,7 +641,8 @@ impl Connection {
         if self.is_closing() {
             return;
         }
-        self.trace.record(
+        self.trace.record_at(
+            now,
             if close.application {
                 "close (ours, application) code={a:x}"
             } else {
@@ -551,7 +661,8 @@ impl Connection {
 
     /// Section 10.2.2: the peer closed; stay silent while it drains.
     fn start_draining(&mut self, close: Close, now: Instant) {
-        self.trace.record(
+        self.trace.record_at(
+            now,
             if close.application {
                 "close (peer, application) code={a:x}"
             } else {
@@ -626,7 +737,8 @@ impl Connection {
     /// handshake completion. Returns `true` when closed.
     pub(super) fn expire_handshake_if_due(&mut self, now: Instant) -> bool {
         if self.handshake_deadline().is_some_and(|d| now >= d) {
-            self.trace.record(
+            self.trace.record_at(
+                now,
                 "handshake timeout after {a}ms",
                 self.age(now).as_millis() as u64,
                 0,
@@ -636,6 +748,13 @@ impl Connection {
             return true;
         }
         false
+    }
+
+    fn pmtu_probe_timer(&self) -> Option<Instant> {
+        match self.pmtu {
+            PmtuState::Probing { probe_deadline, .. } => probe_deadline,
+            _ => None,
+        }
     }
 
     /// When the connection next needs [`Connection::handle_timeout`].
@@ -659,6 +778,7 @@ impl Connection {
                         .min()
                 })
                 .flatten(),
+            self.pmtu_probe_timer(),
             self.pacing_until,
             self.previous_keys_until,
         ];
@@ -681,7 +801,8 @@ impl Connection {
         }
         if now >= self.idle_deadline {
             // Section 10.1: an idle connection closes silently.
-            self.trace.record(
+            self.trace.record_at(
+                now,
                 "idle timeout after {a}ms",
                 self.idle_period().as_millis() as u64,
                 0,
@@ -699,6 +820,17 @@ impl Connection {
         if self.pacing_until.is_some_and(|at| at <= now) {
             self.pacing_until = None;
         }
+        if let PmtuState::Probing {
+            in_flight_pn: Some(probe_pn),
+            probe_deadline: Some(deadline),
+            ..
+        } = self.pmtu
+            && now >= deadline
+        {
+            self.trace
+                .record_at(now, "pmtu probe timeout pn={a}", probe_pn, 0);
+            self.on_pmtu_probe_lost(probe_pn);
+        }
         let loss_timer = self
             .recovery
             .timer(self.handshake_complete, self.amplification_blocked());
@@ -713,11 +845,15 @@ impl Connection {
             Some(Timeout::Lost(space, packets)) => {
                 self.stats.packets_lost += packets.len() as u64;
                 for packet in packets {
-                    self.trace.record(
+                    self.trace.record_at(
+                        now,
                         "lost (timer) pn={a} space={b}",
                         packet.pn,
                         space.index() as u64,
                     );
+                    if space == Space::Data {
+                        self.on_pmtu_probe_lost(packet.pn);
+                    }
                     for frame in &packet.frames {
                         self.on_frame_lost(space, frame);
                     }
@@ -725,17 +861,69 @@ impl Connection {
             }
             Some(Timeout::Probe(space)) => {
                 self.trace
-                    .record("PTO probe space={a}", space.index() as u64, 0);
+                    .record_at(now, "PTO probe space={a}", space.index() as u64, 0);
                 // RFC 9002 section 6.2.4: repeat the oldest data in probes.
                 for frame in self.recovery.probe_frames(space, 2) {
                     self.on_frame_lost(space, &frame);
                 }
                 if space == Space::Data {
                     self.refresh_path_challenge();
+                    // RFC 8899 section 4.3: detect path MTU blackholes without
+                    // relying solely on ICMP. After consecutive 1-RTT PTOs with
+                    // unacked large (> 1200 B) packets in flight, drop back to
+                    // MIN_DATAGRAM_SIZE before sending the PTO probes.
+                    if self.max_datagram_size > MIN_DATAGRAM_SIZE
+                        && self
+                            .recovery
+                            .has_large_in_flight(Space::Data, MIN_DATAGRAM_SIZE as u64)
+                    {
+                        self.pmtu_blackhole_ptos = self.pmtu_blackhole_ptos.saturating_add(1);
+                        if self.pmtu_blackhole_ptos >= PMTU_BLACKHOLE_PTO_THRESHOLD {
+                            self.max_datagram_size = MIN_DATAGRAM_SIZE;
+                            self.recovery
+                                .set_max_datagram_size(MIN_DATAGRAM_SIZE as u64);
+                            self.pmtu_blackhole_ptos = 0;
+                            if self.pmtu != PmtuState::Disabled {
+                                self.retire_pmtu_probe();
+                                self.pmtu = PmtuState::Cooldown {
+                                    reprobe_at: now + PMTU_BLACKHOLE_COOLDOWN,
+                                };
+                            }
+                            self.trace.record_at(
+                                now,
+                                "pmtu blackhole detected; clamped to {a}",
+                                MIN_DATAGRAM_SIZE as u64,
+                                0,
+                            );
+                        }
+                    }
                 }
                 self.spaces[space.index()].probes = 2;
             }
             None => {}
+        }
+    }
+
+    pub(super) fn on_pmtu_probe_lost(&mut self, pn: u64) {
+        if let PmtuState::Probing {
+            target,
+            sent,
+            in_flight_pn: Some(probe_pn),
+            ..
+        } = self.pmtu
+            && pn == probe_pn
+        {
+            self.recovery.forget_packet(Space::Data, probe_pn);
+            if sent >= PMTU_MAX_PROBES {
+                self.pmtu = PmtuState::Done;
+            } else {
+                self.pmtu = PmtuState::Probing {
+                    target,
+                    sent,
+                    in_flight_pn: None,
+                    probe_deadline: None,
+                };
+            }
         }
     }
 }

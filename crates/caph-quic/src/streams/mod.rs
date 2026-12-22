@@ -11,18 +11,65 @@
 mod recv;
 mod send;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 pub use recv::{Read, ReadChunk, Reassembly, RecvStream};
-pub use send::{Chunk, SendStream};
+pub use send::{Chunk, SendStream, WriteError};
 
 use crate::{
+    buf::WriteBuf,
     error::{TransportError, code},
     frame,
     params::TransportParams,
-    recovery::SentFrame,
+    recovery::{SentFrame, SentFrames},
     varint,
 };
+
+pub(crate) trait FrameSink {
+    fn push(&mut self, frame: SentFrame);
+}
+
+impl FrameSink for Vec<SentFrame> {
+    #[inline]
+    fn push(&mut self, frame: SentFrame) {
+        Vec::push(self, frame);
+    }
+}
+
+impl FrameSink for SentFrames {
+    #[inline]
+    fn push(&mut self, frame: SentFrame) {
+        SentFrames::push(self, frame);
+    }
+}
+
+/// Largest STREAM payload `len` such that
+/// `frame::stream_overhead(id, offset, len) + len <= avail`, or `None` if not
+/// even a 0-byte frame (bare FIN) fits.
+#[inline]
+fn max_stream_payload(avail: usize, id: u64, offset: u64) -> Option<usize> {
+    let fixed = 1 + varint::size(id) + if offset > 0 { varint::size(offset) } else { 0 };
+    let rem = avail.checked_sub(fixed)?;
+    if rem == 0 {
+        return None;
+    }
+    let len = if rem <= 64 {
+        rem - 1
+    } else if rem == 65 {
+        63
+    } else if rem <= 16_385 {
+        rem - 2
+    } else if rem <= 16_387 {
+        16_383
+    } else {
+        (rem - 4).min(1_073_741_823)
+    };
+    debug_assert!(frame::stream_overhead(id, offset, len) + len <= avail);
+    Some(len)
+}
 
 pub fn is_client_initiated(id: u64) -> bool {
     id & 1 == 0
@@ -287,6 +334,12 @@ impl Streams {
         (!stream.is_finished()).then(|| buffer.saturating_sub(stream.buffered()))
     }
 
+    /// Unacknowledged and unsent bytes currently buffered on `id` (including
+    /// after `finish()`, until QUIC retires the stream on final ACK).
+    pub fn send_buffered(&self, id: u64) -> Option<usize> {
+        self.send.get(&id).map(SendStream::buffered)
+    }
+
     /// Buffers `data`; the caller checked [`Streams::send_room`].
     pub fn write(&mut self, id: u64, data: &[u8]) -> bool {
         let Some(stream) = self.send.get_mut(&id).filter(|s| !s.is_finished()) else {
@@ -295,6 +348,23 @@ impl Streams {
         stream.write(data);
         self.enqueue(id);
         true
+    }
+
+    /// Buffers `prefix` followed by zero-copy shared `body`, optionally
+    /// finishing the stream's send half (`fin`). Returns total bytes queued.
+    pub fn write_shared(
+        &mut self,
+        id: u64,
+        prefix: &[u8],
+        body: Arc<[u8]>,
+        fin: bool,
+    ) -> Result<usize, WriteError> {
+        let Some(stream) = self.send.get_mut(&id) else {
+            return Err(WriteError::UnknownStream);
+        };
+        let written = stream.write_shared(prefix, body, fin)?;
+        self.enqueue(id);
+        Ok(written)
     }
 
     pub fn finish(&mut self, id: u64) {
@@ -683,52 +753,78 @@ impl Streams {
     /// Appends control frames, then stream data round robin, while they fit
     /// in `limit` bytes of `out`. Records what was written in `sent`.
     pub fn write_frames(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<SentFrame>) {
-        let fits = |out: &Vec<u8>, n: usize| out.len() + n <= limit;
-        if self.max_data_update && fits(out, 9) {
-            frame::write_max_data(out, self.recv_max_data);
+        self.write_frames_to(out, limit, sent);
+    }
+
+    /// Like [`Streams::write_frames`], recording sent frames into an inline
+    /// [`SentFrames`] without per-packet heap allocation.
+    pub fn write_frames_inline(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut SentFrames) {
+        self.write_frames_to(out, limit, sent);
+    }
+
+    pub(crate) fn write_frames_to(
+        &mut self,
+        out: &mut impl WriteBuf,
+        limit: usize,
+        sent: &mut impl FrameSink,
+    ) {
+        let fits = |len: usize, n: usize| len + n <= limit;
+        if self.max_data_update && fits(out.len(), 9) {
+            frame::write_max_data_to(out, self.recv_max_data);
             sent.push(SentFrame::MaxData);
             self.max_data_update = false;
         }
         for (bidi, remote) in [(true, &mut self.remote_bidi), (false, &mut self.remote_uni)] {
-            if remote.update && fits(out, 9) {
-                frame::write_max_streams(out, bidi, remote.max);
+            if remote.update && fits(out.len(), 9) {
+                frame::write_max_streams_to(out, bidi, remote.max);
                 sent.push(SentFrame::MaxStreams { bidi });
                 remote.update = false;
             }
         }
-        for id in self.max_stream_data.clone() {
-            if !fits(out, 17) {
-                break;
-            }
-            self.max_stream_data.remove(&id);
-            if let Some(stream) = self.recv.get(&id) {
-                frame::write_max_stream_data(out, id, stream.max_data());
-                sent.push(SentFrame::MaxStreamData { id });
+        if !self.max_stream_data.is_empty() {
+            for id in self.max_stream_data.clone() {
+                if !fits(out.len(), 17) {
+                    break;
+                }
+                self.max_stream_data.remove(&id);
+                if let Some(stream) = self.recv.get(&id) {
+                    frame::write_max_stream_data_to(out, id, stream.max_data());
+                    sent.push(SentFrame::MaxStreamData { id });
+                }
             }
         }
-        for (id, error) in self.stop_sending.clone() {
-            if !fits(out, 17) {
-                break;
+        if !self.stop_sending.is_empty() {
+            for (id, error) in self.stop_sending.clone() {
+                if !fits(out.len(), 17) {
+                    break;
+                }
+                self.stop_sending.remove(&id);
+                frame::write_stop_sending_to(out, id, error);
+                sent.push(SentFrame::StopSending { id, error });
             }
-            self.stop_sending.remove(&id);
-            frame::write_stop_sending(out, id, error);
-            sent.push(SentFrame::StopSending { id, error });
         }
-        for id in self.resets.clone() {
-            if !fits(out, 25) {
-                break;
-            }
-            self.resets.remove(&id);
-            if let Some(reset) = self.send.get_mut(&id).and_then(SendStream::reset_state) {
-                frame::write_reset_stream(out, id, reset.error, reset.final_size);
-                reset.sent = true;
-                sent.push(SentFrame::ResetStream { id });
+        if !self.resets.is_empty() {
+            for id in self.resets.clone() {
+                if !fits(out.len(), 25) {
+                    break;
+                }
+                self.resets.remove(&id);
+                if let Some(reset) = self.send.get_mut(&id).and_then(SendStream::reset_state) {
+                    frame::write_reset_stream_to(out, id, reset.error, reset.final_size);
+                    reset.sent = true;
+                    sent.push(SentFrame::ResetStream { id });
+                }
             }
         }
         self.write_stream_data(out, limit, sent);
     }
 
-    fn write_stream_data(&mut self, out: &mut Vec<u8>, limit: usize, sent: &mut Vec<SentFrame>) {
+    fn write_stream_data(
+        &mut self,
+        out: &mut impl WriteBuf,
+        limit: usize,
+        sent: &mut impl FrameSink,
+    ) {
         let mut rounds = self.queue.len();
         while rounds > 0 {
             rounds -= 1;
@@ -742,11 +838,22 @@ impl Streams {
             if let Some(max) = stream.take_blocked()
                 && out.len() + 17 <= limit
             {
-                frame::write_stream_data_blocked(out, id, max);
+                frame::write_stream_data_blocked_to(out, id, max);
             }
-            // Room for the header with a 2-byte length, then data.
-            let header = 1 + varint::size(id) + 8 + 2;
-            let room = limit.saturating_sub(out.len() + header);
+            let avail = limit.saturating_sub(out.len());
+            let Some(offset) = stream.next_offset() else {
+                stream.queued = false;
+                continue;
+            };
+            let Some(room) = max_stream_payload(avail, id, offset) else {
+                if stream.has_data(credit) {
+                    stream.queued = true;
+                    self.queue.push_front(id);
+                    break;
+                }
+                stream.queued = false;
+                continue;
+            };
             let chunk = stream.next_chunk(room, credit);
             let Some(chunk) = chunk.filter(|c| c.len > 0 || c.fin) else {
                 stream.queued = false;
@@ -758,16 +865,14 @@ impl Streams {
                 }
                 continue;
             };
-            // Verify exact frame size (a bare FIN when `room == 0` can still
-            // exceed `limit` if `out` is within `header` bytes of `limit`).
             let exact = frame::stream_overhead(id, chunk.offset, chunk.len) + chunk.len;
             if out.len() + exact > limit {
                 stream.queued = true;
                 self.queue.push_front(id);
                 break;
             }
-            frame::write_stream_header(out, id, chunk.offset, chunk.len, chunk.fin);
-            stream.copy(chunk, out);
+            frame::write_stream_header_to(out, id, chunk.offset, chunk.len, chunk.fin);
+            stream.copy_to(chunk, out);
             let new = stream.on_sent(chunk);
             self.send_used += new;
             sent.push(SentFrame::Stream {
@@ -788,7 +893,7 @@ impl Streams {
             && out.len() + 9 <= limit
         {
             self.data_blocked_at = Some(self.send_max_data);
-            frame::write_data_blocked(out, self.send_max_data);
+            frame::write_data_blocked_to(out, self.send_max_data);
         }
     }
 }
@@ -1298,5 +1403,71 @@ mod tests {
             s.writable.len()
         );
         assert!(s.readable.is_empty());
+    }
+
+    #[test]
+    fn streams_write_shared_handles_unknown_finished_flow_control_and_ack_release() {
+        let mut s = streams();
+        let body: Arc<[u8]> = Arc::from(vec![b'Z'; 1500]);
+        assert_eq!(
+            s.write_shared(0, b"hdr", Arc::clone(&body), true),
+            Err(WriteError::UnknownStream)
+        );
+        s.on_stream(0, 0, b"GET", true).unwrap();
+        let mut rbuf = [0u8; 8];
+        assert_eq!(
+            s.read_chunk(0, &mut rbuf),
+            Some(ReadChunk::Data { len: 3, fin: true })
+        );
+        assert_eq!(
+            s.write_shared(0, b"HDR:", Arc::clone(&body), true),
+            Ok(1504)
+        );
+        assert_eq!(Arc::strong_count(&body), 2);
+        assert_eq!(
+            s.write_shared(0, b"dup", Arc::clone(&body), false),
+            Err(WriteError::Finished)
+        );
+
+        // Connection and stream initial windows are 1000 B: first flight sends
+        // 1000 B, emits STREAM_DATA_BLOCKED / DATA_BLOCKED, then resumes on updates.
+        let mut received = Vec::new();
+        let mut all_sent = Vec::new();
+        let mut out = Vec::new();
+        let mut sent = SentFrames::new();
+        s.write_frames_inline(&mut out, 1200, &mut sent);
+        for f in frames(&out) {
+            if let Frame::Stream { data, .. } = f {
+                received.extend_from_slice(data);
+            }
+        }
+        all_sent.extend_from_slice(&sent);
+        assert_eq!(received.len(), 1000);
+        assert_eq!(Arc::strong_count(&body), 2);
+
+        // Grant more stream and connection flow control credit.
+        s.on_max_stream_data(0, 4096).unwrap();
+        s.on_max_data(4096);
+        out.clear();
+        let mut sent2 = SentFrames::new();
+        s.write_frames_inline(&mut out, 1200, &mut sent2);
+        let mut got_fin = false;
+        for f in frames(&out) {
+            if let Frame::Stream { data, fin, .. } = f {
+                received.extend_from_slice(data);
+                got_fin |= fin;
+            }
+        }
+        all_sent.extend_from_slice(&sent2);
+        assert!(got_fin);
+        assert_eq!(&received[..4], b"HDR:");
+        assert_eq!(&received[4..], &body[..]);
+
+        // ACK all sent frames -> stream closes and drops the shared Arc.
+        for frame in &all_sent {
+            s.on_frame_acked(frame);
+        }
+        assert_eq!(Arc::strong_count(&body), 1);
+        assert_eq!(s.take_closed(), [0]);
     }
 }

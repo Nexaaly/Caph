@@ -21,6 +21,12 @@ use std::{
 use caph_proxy::listeners::InheritedSockets;
 
 const ENV: &str = "CAPH_HANDOVER_V1";
+/// Maximum value length for each handover environment variable chunk (half of
+/// Linux's 128 KiB per-string `MAX_ARG_STRLEN` limit, leaving ample headroom
+/// for the variable name, `=`, and NUL terminator).
+const MAX_ENV_CHUNK: usize = 65_536;
+/// Sanity upper bound on chunk count accepted from `chunks=<M>`.
+const MAX_ENV_CHUNKS: usize = 1024;
 const READY: u8 = b'R';
 const ACTIVATE: u8 = b'A';
 /// Longest the parent waits for the replacement's `check --offline`.
@@ -31,7 +37,9 @@ const MAX_CHECK_STDERR: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketKind {
     Tcp(usize),
-    Udp,
+    Udp(usize),
+    /// Legacy Handover V1 single non-`SO_REUSEPORT` UDP descriptor.
+    UdpLegacy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,26 +59,141 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn format_entry(socket: &SocketFd) -> String {
+        let kind = match socket.kind {
+            SocketKind::Tcp(i) => format!("t{i}"),
+            SocketKind::Udp(i) => format!("u{i}"),
+            SocketKind::UdpLegacy => "u".into(),
+        };
+        format!("{kind},{},{}", socket.port, socket.fd)
+    }
+
     fn encode(&self) -> String {
         let mut out = format!(
-            "1|{}|{}|{}|{}",
+            "2|{}|{}|{}|{}",
             self.workers, self.admin, self.ready, self.activate
         );
         for socket in &self.sockets {
-            let kind = match socket.kind {
-                SocketKind::Tcp(i) => format!("t{i}"),
-                SocketKind::Udp => "u".into(),
-            };
-            out.push_str(&format!("|{kind},{},{}", socket.port, socket.fd));
+            out.push('|');
+            out.push_str(&Self::format_entry(socket));
         }
         out
     }
 
+    /// Encodes the manifest into one environment variable (`CAPH_HANDOVER_V1`)
+    /// when it fits in [`MAX_ENV_CHUNK`], or splits it at newline boundaries
+    /// across `CAPH_HANDOVER_V1`, `CAPH_HANDOVER_V1_1`, ...,
+    /// `CAPH_HANDOVER_V1_{M-1}` so large deployments never exceed Linux's
+    /// 128 KiB per-string `execve` limit (`E2BIG`).
+    fn encode_env(&self) -> Vec<(String, String)> {
+        let single = self.encode();
+        if single.len() <= MAX_ENV_CHUNK {
+            return vec![(ENV.to_owned(), single)];
+        }
+        let header_suffix = format!(
+            "|{}|{}|{}|{}",
+            self.workers, self.admin, self.ready, self.activate
+        );
+        // Reserve room for `2|chunks=<M>` (up to 4 digits -> 13 bytes).
+        let reserved_header_len = "2|chunks=9999".len() + header_suffix.len();
+        let mut bodies: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut limit = MAX_ENV_CHUNK - reserved_header_len;
+        for socket in &self.sockets {
+            let entry = Self::format_entry(socket);
+            let needed = if current.is_empty() {
+                if bodies.is_empty() {
+                    1 + entry.len() // leading '\n' after header in chunk 0
+                } else {
+                    entry.len()
+                }
+            } else {
+                1 + entry.len()
+            };
+            if !current.is_empty() && current.len() + needed > limit {
+                bodies.push(std::mem::take(&mut current));
+                limit = MAX_ENV_CHUNK;
+            }
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(&entry);
+        }
+        if !current.is_empty() || bodies.is_empty() {
+            bodies.push(current);
+        }
+        let chunk_count = bodies.len();
+        let mut vars = Vec::with_capacity(chunk_count);
+        for (idx, body) in bodies.into_iter().enumerate() {
+            if idx == 0 {
+                let mut val = format!("2|chunks={chunk_count}{header_suffix}");
+                if !body.is_empty() {
+                    val.push('\n');
+                    val.push_str(&body);
+                }
+                debug_assert!(val.len() <= MAX_ENV_CHUNK);
+                vars.push((ENV.to_owned(), val));
+            } else {
+                debug_assert!(body.len() <= MAX_ENV_CHUNK);
+                vars.push((format!("{ENV}_{idx}"), body));
+            }
+        }
+        vars
+    }
+
+    fn decode_env<F>(mut get: F) -> Result<Option<Self>, &'static str>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let Some(first) = get(ENV) else {
+            return Ok(None);
+        };
+        if let Some(rest) = first.strip_prefix("2|chunks=") {
+            let (header_line, first_entries) = match rest.split_once('\n') {
+                Some((h, e)) => (h, e),
+                None => (rest, ""),
+            };
+            let (chunks_str, header_tail) = header_line
+                .split_once('|')
+                .ok_or("bad chunked handover header")?;
+            let chunk_count: usize = chunks_str.parse().map_err(|_| "bad handover chunk count")?;
+            if !(2..=MAX_ENV_CHUNKS).contains(&chunk_count) {
+                return Err("invalid handover chunk count");
+            }
+            let mut combined = format!("2|{header_tail}");
+            let mut append_entries = |chunk: &str| -> Result<(), &'static str> {
+                for line in chunk.split('\n') {
+                    if line.is_empty() {
+                        return Err("empty handover chunk line");
+                    }
+                    combined.push('|');
+                    combined.push_str(line);
+                }
+                Ok(())
+            };
+            if !first_entries.is_empty() {
+                append_entries(first_entries)?;
+            }
+            for idx in 1..chunk_count {
+                let name = format!("{ENV}_{idx}");
+                let chunk = get(&name).ok_or("missing handover manifest chunk")?;
+                if chunk.is_empty() {
+                    return Err("empty handover manifest chunk");
+                }
+                append_entries(&chunk)?;
+            }
+            return Self::decode(&combined).map(Some);
+        }
+        Self::decode(&first).map(Some)
+    }
+
     fn decode(raw: &str) -> Result<Self, &'static str> {
         let mut parts = raw.split('|');
-        if parts.next() != Some("1") {
-            return Err("unsupported handover version");
-        }
+        let allow_worker_udp = match parts.next() {
+            Some("1") => false,
+            Some("2") => true,
+            _ => return Err("unsupported handover version"),
+        };
         let workers = parts
             .next()
             .ok_or("missing worker count")?
@@ -95,7 +218,13 @@ impl Manifest {
             let port = port.parse().map_err(|_| "bad socket port")?;
             let fd = parse_fd(Some(fd))?;
             let kind = if kind == "u" {
-                SocketKind::Udp
+                SocketKind::UdpLegacy
+            } else if allow_worker_udp && let Some(index) = kind.strip_prefix('u') {
+                let index = index.parse().map_err(|_| "bad worker index")?;
+                if index >= workers {
+                    return Err("worker index out of range");
+                }
+                SocketKind::Udp(index)
             } else if let Some(index) = kind.strip_prefix('t') {
                 let index = index.parse().map_err(|_| "bad worker index")?;
                 if index >= workers {
@@ -141,12 +270,38 @@ pub struct Received {
 /// Consume the manifest before Tokio registers inherited sockets. The
 /// manifest is internal process state, not a user Caphfile setting.
 pub fn receive() -> Result<Option<Received>, String> {
-    let Ok(raw) = std::env::var(ENV) else {
+    let mut to_remove = Vec::new();
+    let decoded = Manifest::decode_env(|name| {
+        let val = std::env::var(name).ok();
+        if val.is_some() {
+            to_remove.push(name.to_owned());
+        }
+        val
+    });
+    // Also scrub any trailing `CAPH_HANDOVER_V1_<k>` variables if decoding
+    // stopped early on a malformed header or missing chunk. Use `vars_os()`
+    // and inspect keys only so unrelated non-UTF-8 environment entries never
+    // panic server startup.
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else {
+            continue;
+        };
+        if key == ENV
+            || key
+                .strip_prefix(ENV)
+                .and_then(|s| s.strip_prefix('_'))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            to_remove.push(key.to_owned());
+        }
+    }
+    for key in to_remove {
+        // SAFETY: startup has one thread, and no other thread reads these variables.
+        unsafe { std::env::remove_var(key) };
+    }
+    let Some(manifest) = decoded.map_err(str::to_owned)? else {
         return Ok(None);
     };
-    // SAFETY: startup has one thread, and no other thread reads this variable.
-    unsafe { std::env::remove_var(ENV) };
-    let manifest = Manifest::decode(&raw).map_err(str::to_owned)?;
     for fd in std::iter::once(manifest.admin)
         .chain(std::iter::once(manifest.ready))
         .chain(std::iter::once(manifest.activate))
@@ -163,7 +318,8 @@ pub fn receive() -> Result<Option<Received>, String> {
         let fd = unsafe { OwnedFd::from_raw_fd(socket.fd) };
         match socket.kind {
             SocketKind::Tcp(index) => tcp.push((socket.port, index, fd)),
-            SocketKind::Udp => udp.push((socket.port, fd)),
+            SocketKind::Udp(index) => udp.push((socket.port, Some(index), fd)),
+            SocketKind::UdpLegacy => udp.push((socket.port, None, fd)),
         }
     }
     // SAFETY: admin and pipe descriptors were validated as unique inherited fds.
@@ -375,8 +531,10 @@ pub fn start(
         .arg("run")
         .arg("--config")
         .arg(config)
-        .env(ENV, manifest.encode())
         .env_remove("WATCHDOG_PID");
+    for (key, value) in manifest.encode_env() {
+        command.env(key, value);
+    }
     // SAFETY: the closure runs after fork and before exec, calls only fcntl
     // on a preallocated fd list, and changes flags in the child alone.
     unsafe {
@@ -532,18 +690,56 @@ mod tests {
                 },
                 SocketFd {
                     port: 443,
-                    kind: SocketKind::Udp,
+                    kind: SocketKind::Udp(0),
                     fd: 13,
+                },
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::Udp(1),
+                    fd: 15,
                 },
             ],
         };
-        assert_eq!(Manifest::decode(&manifest.encode()), Ok(manifest));
+        let encoded = manifest.encode();
+        assert!(
+            encoded.starts_with("2|"),
+            "must emit Handover V2: {encoded}"
+        );
+        assert_eq!(Manifest::decode(&encoded), Ok(manifest));
+
+        // Rolling upgrade from legacy Handover V1 (`u,{port},{fd}`) decodes cleanly.
+        let v1 = Manifest::decode("1|2|9|10|14|t0,443,11|t1,443,12|u,443,13").unwrap();
+        assert_eq!(v1.workers, 2);
+        assert_eq!(
+            v1.sockets,
+            vec![
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::Tcp(0),
+                    fd: 11,
+                },
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::Tcp(1),
+                    fd: 12,
+                },
+                SocketFd {
+                    port: 443,
+                    kind: SocketKind::UdpLegacy,
+                    fd: 13,
+                },
+            ]
+        );
     }
 
     #[test]
     fn rejects_ambiguous_descriptors() {
         assert!(Manifest::decode("1|2|9|10|14|t0,80,11|u,80,11").is_err());
         assert!(Manifest::decode("1|2|9|10|14|t2,80,11").is_err());
+        assert!(Manifest::decode("1|2|9|10|14|u0,443,11").is_err());
+        assert!(Manifest::decode("2|2|9|10|14|u2,443,11").is_err());
+        assert!(Manifest::decode("2|2|9|10|14|t0,443,11|u0,443,11").is_err());
+        assert!(Manifest::decode("3|2|9|10|14").is_err());
         assert!(Manifest::decode("1|0|9|10|14").is_err());
         assert!(Manifest::decode("1|2|9|9|14").is_err());
     }
@@ -630,5 +826,97 @@ mod tests {
             pending.child.try_wait().unwrap().is_some(),
             "child must be killed and reaped on invalid ready byte"
         );
+    }
+
+    #[test]
+    fn large_v2_manifest_chunks_under_64k_and_round_trips() {
+        // 64 workers x 100 TLS ports x 2 (TCP + UDP) = 12,800 socket entries (>160 KiB).
+        let mut sockets = Vec::with_capacity(12_800);
+        let mut fd = 100;
+        for port in 20_000u16..20_100 {
+            for worker in 0..64 {
+                sockets.push(SocketFd {
+                    port,
+                    kind: SocketKind::Tcp(worker),
+                    fd,
+                });
+                fd += 1;
+                sockets.push(SocketFd {
+                    port,
+                    kind: SocketKind::Udp(worker),
+                    fd,
+                });
+                fd += 1;
+            }
+        }
+        assert_eq!(sockets.len(), 12_800);
+        let manifest = Manifest {
+            workers: 64,
+            admin: 9,
+            ready: 10,
+            activate: 11,
+            sockets,
+        };
+        assert!(
+            manifest.encode().len() > 160_000,
+            "single-string form must exceed Linux's 128 KiB MAX_ARG_STRLEN"
+        );
+
+        let env_vars = manifest.encode_env();
+        assert!(env_vars.len() >= 3, "must split into multiple chunks");
+        assert_eq!(env_vars[0].0, ENV);
+        for (idx, (k, v)) in env_vars.iter().enumerate() {
+            if idx > 0 {
+                assert_eq!(k, &format!("{ENV}_{idx}"));
+            }
+            assert!(
+                v.len() <= MAX_ENV_CHUNK,
+                "chunk {k} exceeded 64 KiB: {} B",
+                v.len()
+            );
+            assert!(
+                k.len() + 1 + v.len() + 1 < 131_072,
+                "env entry must stay well below Linux MAX_ARG_STRLEN"
+            );
+        }
+
+        let map: std::collections::HashMap<String, String> = env_vars.iter().cloned().collect();
+        let decoded = Manifest::decode_env(|k| map.get(k).cloned())
+            .expect("chunked manifest decodes")
+            .expect("manifest present");
+        assert_eq!(decoded, manifest);
+
+        // Missing chunk fails closed.
+        let mut incomplete = map.clone();
+        incomplete.remove(&format!("{ENV}_1"));
+        assert!(Manifest::decode_env(|k| incomplete.get(k).cloned()).is_err());
+
+        // Invalid chunk counts fail closed.
+        assert!(
+            Manifest::decode_env(|k| (k == ENV).then(|| "2|chunks=1|2|9|10|11".into())).is_err()
+        );
+        assert!(
+            Manifest::decode_env(|k| (k == ENV).then(|| "2|chunks=0|2|9|10|11".into())).is_err()
+        );
+        assert!(
+            Manifest::decode_env(|k| (k == ENV).then(|| "2|chunks=9999|2|9|10|11".into())).is_err()
+        );
+
+        // Small manifests stay on the single CAPH_HANDOVER_V1 variable.
+        let small = Manifest {
+            workers: 2,
+            admin: 9,
+            ready: 10,
+            activate: 11,
+            sockets: vec![SocketFd {
+                port: 443,
+                kind: SocketKind::Tcp(0),
+                fd: 12,
+            }],
+        };
+        let small_env = small.encode_env();
+        assert_eq!(small_env.len(), 1);
+        assert_eq!(small_env[0].0, ENV);
+        assert!(small_env[0].1.starts_with("2|2|9|10|11|"));
     }
 }

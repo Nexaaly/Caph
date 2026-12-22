@@ -2,6 +2,8 @@
 //! the first byte give the length (1, 2, 4 or 8 bytes), the rest is the
 //! value in network byte order, up to 2^62 - 1.
 
+use crate::buf::WriteBuf;
+
 /// The largest value a varint can carry.
 pub const MAX: u64 = (1 << 62) - 1;
 
@@ -29,6 +31,11 @@ pub fn size(value: u64) -> usize {
 
 /// Appends `value` in its shortest encoding.
 pub fn write(out: &mut Vec<u8>, value: u64) {
+    write_to(out, value);
+}
+
+#[inline]
+pub(crate) fn write_to(out: &mut impl WriteBuf, value: u64) {
     debug_assert!(value <= MAX);
     match size(value) {
         1 => out.push(value as u8),

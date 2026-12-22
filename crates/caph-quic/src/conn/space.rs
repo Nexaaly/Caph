@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rustls::quic::Keys;
 
 use crate::{
+    buf::WriteBuf,
     frame,
     ranges::RangeSet,
     recovery::Space,
@@ -124,29 +125,38 @@ impl PacketSpace {
         !self.received.is_empty() && (self.unacked_eliciting > 0 || self.ack_now)
     }
 
-    /// Appends an ACK frame; returns the largest acknowledged.
-    pub fn write_ack(
+    /// Appends an ACK frame carrying as many of the newest ACK ranges as fit
+    /// within `max_bytes`; returns `Some(largest)` and clears pending ACK
+    /// state if at least the newest range fit, or `None` if `max_bytes` was
+    /// too small for even one range.
+    pub fn write_ack_capped(
         &mut self,
-        out: &mut Vec<u8>,
+        out: &mut impl WriteBuf,
         ack_delay_exponent: u32,
         now: Instant,
+        max_bytes: usize,
     ) -> Option<u64> {
-        let (largest, at) = self.largest?;
+        let (_, at) = self.largest?;
         let delay = if self.space == Space::Data {
             (now.saturating_duration_since(at).as_micros() as u64) >> ack_delay_exponent
         } else {
             0
         };
-        frame::write_ack(out, &self.received, delay);
+        let largest = frame::write_ack_capped_to(out, &self.received, delay, max_bytes)?;
         self.unacked_eliciting = 0;
         self.ack_now = false;
         self.ack_deadline = None;
         Some(largest)
     }
 
-    /// Bytes an ACK frame would take at most.
-    pub fn ack_size(&self) -> usize {
-        1 + 8 + 8 + 8 + 8 + self.received.len() * 16
+    #[cfg(test)]
+    pub fn write_ack(
+        &mut self,
+        out: &mut impl WriteBuf,
+        ack_delay_exponent: u32,
+        now: Instant,
+    ) -> Option<u64> {
+        self.write_ack_capped(out, ack_delay_exponent, now, usize::MAX)
     }
 
     /// Crypto data (new or lost) waiting to be sent.

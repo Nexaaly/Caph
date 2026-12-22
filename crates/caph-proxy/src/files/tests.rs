@@ -2900,6 +2900,30 @@ fn prebuilt_heads_match_slow_path_stay_stateless_and_account_exact_bytes() {
         assert!(pairs.contains(&(&b"content-length"[..], len_s.as_bytes())));
         assert!(!pairs.iter().any(|(n, _)| *n == b"last-modified"));
         assert_eq!(pairs.iter().filter(|(n, _)| *n == b"date").count(), 1);
+
+        // Verify H3 head is strictly stateless QPACK and decodes identically
+        // to H2 (plus exact RFC 9114 section 4.2.2 uncompressed field-section size).
+        let (date_qpack, date_qpack_len) = caph_http::qpack::http_date_qpack_field();
+        let mut h3_wire = Vec::new();
+        h3_wire.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+        h3_wire.extend_from_slice(heads.h3());
+        h3_wire.extend_from_slice(&date_qpack[..date_qpack_len]);
+        let mut qlist = FieldList::default();
+        caph_http::qpack::decode(&h3_wire, 64 * 1024, &mut qlist).unwrap();
+        let qpairs: Vec<(&[u8], &[u8])> = qlist.iter().collect();
+        assert_eq!(qpairs.len(), pairs.len());
+        for (hp, qp) in pairs.iter().zip(qpairs.iter()) {
+            assert_eq!(hp.0, qp.0, "H2 and H3 field names must match");
+            if hp.0 != b"date" {
+                assert_eq!(hp.1, qp.1, "H2 and H3 field values must match");
+            }
+        }
+        let expected_h3_size: usize = qpairs
+            .iter()
+            .filter(|(n, _)| *n != b"date")
+            .map(|(n, v)| n.len() + v.len() + 32)
+            .sum();
+        assert_eq!(heads.h3_field_section_size(), expected_h3_size);
     }
 
     // Verify exact `bytes_used` / `total_bytes` accounting across identity + sidecar
@@ -2971,7 +2995,10 @@ fn prebuilt_heads_match_slow_path_stay_stateless_and_account_exact_bytes() {
         let heads = e.identity_heads.as_ref().unwrap();
         assert_eq!(
             heads.heap_bytes(),
-            heads.h1().len() + heads.h2().len() + super::cache::ARC_ALLOC_OVERHEAD
+            heads.h1().len()
+                + heads.h2().len()
+                + heads.h3().len()
+                + super::cache::ARC_ALLOC_OVERHEAD
         );
         let expected: usize = c.entries.values().map(|x| x.bytes_used).sum();
         assert_eq!(c.total_bytes, expected);

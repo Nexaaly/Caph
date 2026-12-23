@@ -530,6 +530,7 @@ impl<S: Stream> Client<S> {
     }
 
     /// Arms a fresh per-response sustained write rate watch from `timeouts`.
+    #[cfg(test)]
     pub(crate) fn configure_write_watch(&mut self, timeouts: &ServerTimeouts) {
         self.refresh_write_watch_template(0, timeouts);
         self.write_watch = self.write_watch_template;

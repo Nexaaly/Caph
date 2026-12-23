@@ -1165,8 +1165,9 @@ const TARGET_BIT_PCHAR: u8 = 2;
 const TARGET_BIT_QCHAR: u8 = 4;
 
 /// Single-table byte classifier for request-target validation and conservative
-/// canonical origin-form detection (strictly matching `uri::CANONICAL_PCHAR`
-/// and `uri::CANONICAL_QUERY_BYTE`).
+/// canonical origin-form detection, derived directly from
+/// [`crate::uri::CANONICAL_PCHAR`] and [`crate::uri::CANONICAL_QUERY_BYTE`] so
+/// the byte tables can never drift.
 const TARGET_BYTE_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut b = 0usize;
@@ -1176,28 +1177,10 @@ const TARGET_BYTE_CLASS: [u8; 256] = {
         if matches!(c, 0x21..=0x7e) {
             bits |= TARGET_BIT_VCHAR;
         }
-        let pchar = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b'='
-                    | b':'
-                    | b'@'
-            );
-        if pchar {
-            bits |= TARGET_BIT_PCHAR | TARGET_BIT_QCHAR;
-        } else if matches!(c, b';' | b'/' | b'?') {
+        if crate::uri::CANONICAL_PCHAR[b] {
+            bits |= TARGET_BIT_PCHAR;
+        }
+        if crate::uri::CANONICAL_QUERY_BYTE[b] {
             bits |= TARGET_BIT_QCHAR;
         }
         table[b] = bits;
@@ -1412,6 +1395,33 @@ mod tests {
         match request(text) {
             Err(e) => assert_eq!(e.status, status, "{text:?}: {}", e.reason),
             Ok(_) => panic!("accepted {text:?}"),
+        }
+    }
+
+    #[test]
+    fn target_byte_class_matches_uri_canonical_tables() {
+        for b in 0u8..=255 {
+            let cls = TARGET_BYTE_CLASS[b as usize];
+            assert_eq!(
+                (cls & TARGET_BIT_VCHAR) != 0,
+                (0x21..=0x7e).contains(&b),
+                "VCHAR mismatch for 0x{b:02x}"
+            );
+            assert_eq!(
+                (cls & TARGET_BIT_PCHAR) != 0,
+                crate::uri::CANONICAL_PCHAR[b as usize],
+                "PCHAR mismatch for 0x{b:02x}"
+            );
+            assert_eq!(
+                (cls & TARGET_BIT_PCHAR) != 0,
+                crate::uri::is_canonical_pchar(b),
+                "is_canonical_pchar mismatch for 0x{b:02x}"
+            );
+            assert_eq!(
+                (cls & TARGET_BIT_QCHAR) != 0,
+                crate::uri::CANONICAL_QUERY_BYTE[b as usize],
+                "QCHAR mismatch for 0x{b:02x}"
+            );
         }
     }
 

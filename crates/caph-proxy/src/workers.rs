@@ -35,7 +35,9 @@ use tokio::{
 };
 
 use crate::{
+    admission::Admitted,
     runtime::Shared,
+    server::ConnGuard,
     tls_admission::{TLS_HANDSHAKE_MAX, TLS_PENDING_MAX, TlsAdmission, TlsPendingPermit},
 };
 
@@ -114,6 +116,12 @@ impl Drop for ActiveConnGuard {
 /// One accepted TCP connection transferred at admission time (strictly one
 /// hop maximum) from a loaded worker to a less loaded peer worker before TLS,
 /// HTTP/2, or HTTP/1.1 connection state is created.
+///
+/// General admission (`admitted`) and process/worker connection accounting
+/// (`conn`, which owns the target's `WorkerConnGuard`) are acquired on the
+/// accepting worker BEFORE handoff so queued sockets immediately obey
+/// `max_connections` / `max_connections_per_ip` and survive graceful shutdown
+/// (`SIGTERM` / `caph upgrade`) drain loops.
 pub(crate) struct HandedOffConn {
     pub(crate) shared: Arc<Shared>,
     pub(crate) stream: std::net::TcpStream,
@@ -122,7 +130,8 @@ pub(crate) struct HandedOffConn {
     pub(crate) local_port: u16,
     pub(crate) is_tls: bool,
     pub(crate) accepted_at: Instant,
-    pub(crate) worker_guard: WorkerConnGuard,
+    pub(crate) admitted: Admitted,
+    pub(crate) conn: ConnGuard,
     pub(crate) tls_permit: Option<TlsPendingPermit>,
 }
 
@@ -175,11 +184,24 @@ impl WorkerSlot {
     }
 
     #[inline]
+    pub(crate) fn has_handoff_capacity(&self) -> bool {
+        self.handoff_tx.capacity() > 0
+    }
+
+    #[inline]
+    pub(crate) fn try_reserve(
+        &self,
+    ) -> Result<mpsc::Permit<'_, HandedOffConn>, mpsc::error::TrySendError<()>> {
+        self.handoff_tx.try_reserve()
+    }
+
+    #[cfg(test)]
+    #[inline]
     pub(crate) fn try_send(
         &self,
         conn: HandedOffConn,
-    ) -> Result<(), mpsc::error::TrySendError<HandedOffConn>> {
-        self.handoff_tx.try_send(conn)
+    ) -> Result<(), Box<mpsc::error::TrySendError<HandedOffConn>>> {
+        self.handoff_tx.try_send(conn).map_err(Box::new)
     }
 
     /// Reserves one live TCP connection slot on this worker and returns its
@@ -263,7 +285,7 @@ impl WorkerBalance {
                 continue;
             }
             let slot = &self.slots[idx];
-            if slot.is_closed() {
+            if slot.is_closed() || !slot.has_handoff_capacity() {
                 continue;
             }
             if is_tls && slot.tls_admission.available_pending() == 0 {
@@ -944,12 +966,15 @@ mod tests {
             let _w0b = bal.slot(0).acquire_conn();
             let _w0c = bal.slot(0).acquire_conn();
             let mut cursor = 1usize;
+            let caps = shared.admission.caps(&shared.current().config.global);
 
             // 1. First TLS handoff succeeds and fills worker 1's cap=1 channel.
             let _c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
             let (s1, p1) = listener.accept().await.unwrap();
             let local_p1 = adm0.try_acquire_pending().unwrap();
             assert_eq!(adm0.available_pending(), 2);
+            let adm_g1 = shared.admission.admit(p1.ip(), caps, false).unwrap();
+            let conn_g1 = ConnGuard::new(Arc::clone(&shared));
             let res1 = test_try_handoff_accepted(
                 &bal,
                 0,
@@ -960,7 +985,11 @@ mod tests {
                 8443,
                 addr.port(),
                 true,
+                Instant::now(),
+                adm_g1,
+                conn_g1,
                 Some(local_p1),
+                None,
             );
             assert!(matches!(res1, TestHandoffResult::HandedOff));
             assert_eq!(
@@ -969,14 +998,18 @@ mod tests {
                 "successful handoff must release source temporary TLS pending permit immediately"
             );
             assert_eq!(bal.slot(1).active_conns(), 1);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 1);
+            assert_eq!(shared.admission.open(), 1);
             assert_eq!(adm1.available_pending(), 1);
 
-            // 2. Second TLS handoff hits TrySendError::Full on worker 1:
-            //    must restore target active_conns and target TLS permit and
-            //    return ServeLocal with source's local permit intact.
+            // 2. Second TLS handoff sees worker 1's channel full (`capacity == 0`):
+            //    skips worker 1 before `into_std()` and returns ServeLocal with
+            //    source's local permit, admitted, and conn intact.
             let _c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
             let (s2, p2) = listener.accept().await.unwrap();
             let local_p2 = adm0.try_acquire_pending().unwrap();
+            let adm_g2 = shared.admission.admit(p2.ip(), caps, false).unwrap();
+            let conn_g2 = ConnGuard::new(Arc::clone(&shared));
             let res2 = test_try_handoff_accepted(
                 &bal,
                 0,
@@ -987,11 +1020,17 @@ mod tests {
                 8443,
                 addr.port(),
                 true,
+                Instant::now(),
+                adm_g2,
+                conn_g2,
                 Some(local_p2),
+                None,
             );
             match res2 {
                 TestHandoffResult::ServeLocal {
                     stream,
+                    admitted,
+                    conn,
                     local_tls_permit,
                 } => {
                     assert!(local_tls_permit.is_some());
@@ -1000,6 +1039,8 @@ mod tests {
                     assert_eq!(adm0.available_pending(), 2);
                     drop(stream);
                     drop(local_tls_permit);
+                    drop(conn);
+                    drop(admitted);
                 }
                 _ => panic!("expected ServeLocal fallback on Full handoff channel"),
             }
@@ -1007,9 +1048,11 @@ mod tests {
             assert_eq!(bal.slot(1).active_conns(), 1);
             assert_eq!(adm1.available_pending(), 1);
 
-            // 3. Plain handoff hitting Full also restores target active_conns cleanly.
+            // 3. Plain handoff with Full channel also returns ServeLocal cleanly.
             let _c3 = tokio::net::TcpStream::connect(addr).await.unwrap();
             let (s3, p3) = listener.accept().await.unwrap();
+            let adm_g3 = shared.admission.admit(p3.ip(), caps, false).unwrap();
+            let conn_g3 = ConnGuard::new(Arc::clone(&shared));
             let res3 = test_try_handoff_accepted(
                 &bal,
                 0,
@@ -1020,22 +1063,31 @@ mod tests {
                 8080,
                 addr.port(),
                 false,
+                Instant::now(),
+                adm_g3,
+                conn_g3,
+                None,
                 None,
             );
             assert!(matches!(res3, TestHandoffResult::ServeLocal { .. }));
+            drop(res3);
             assert_eq!(bal.slot(1).active_conns(), 1);
 
             // 4. Close worker 1 receiver and drain the queued message:
-            //    all counts and TLS permits return cleanly to baseline.
+            //    all counts, ConnGuards, Admitted, and TLS permits return cleanly.
             rx1.close();
             let queued = rx1.try_recv().unwrap();
             drop(queued);
             assert_eq!(bal.slot(1).active_conns(), 0);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
             assert_eq!(adm1.available_pending(), 2);
 
             let _c4 = tokio::net::TcpStream::connect(addr).await.unwrap();
             let (s4, p4) = listener.accept().await.unwrap();
             let local_p4 = adm0.try_acquire_pending().unwrap();
+            let adm_g4 = shared.admission.admit(p4.ip(), caps, false).unwrap();
+            let conn_g4 = ConnGuard::new(Arc::clone(&shared));
             let res4 = test_try_handoff_accepted(
                 &bal,
                 0,
@@ -1046,13 +1098,19 @@ mod tests {
                 8443,
                 addr.port(),
                 true,
+                Instant::now(),
+                adm_g4,
+                conn_g4,
                 Some(local_p4),
+                None,
             );
             assert!(matches!(res4, TestHandoffResult::ServeLocal { .. }));
             drop(res4);
             assert_eq!(adm0.available_pending(), 3);
             assert_eq!(adm1.available_pending(), 2);
             assert_eq!(bal.slot(1).active_conns(), 0);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
         });
     }
 
@@ -1310,7 +1368,8 @@ mod tests {
             }
 
             // 2. 12 silent sockets: 8 admitted across 4 workers (timeout at 150ms)
-            //    and 4 refused by max_connections_per_ip = 8 after handoff.
+            //    and 4 refused by max_connections_per_ip = 8 on the accepting worker
+            //    before handoff.
             {
                 let mut socks = Vec::new();
                 for _ in 0..12 {
@@ -1394,6 +1453,7 @@ mod tests {
             assert_eq!(workers.active_conns_snapshot(), vec![0, 5]);
 
             // Plain handed off socket injected directly into worker 1.
+            let caps = shared.admission.caps(&shared.current().config.global);
             let plain_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let plain_addr = plain_listener.local_addr().unwrap();
             let mut plain_client = tokio::net::TcpStream::connect(plain_addr).await.unwrap();
@@ -1408,7 +1468,14 @@ mod tests {
                     local_port: plain_port,
                     is_tls: false,
                     accepted_at: Instant::now(),
-                    worker_guard: bal.slot(1).acquire_conn(),
+                    admitted: shared
+                        .admission
+                        .admit(plain_peer.ip(), caps, false)
+                        .unwrap(),
+                    conn: ConnGuard::with_worker(
+                        Arc::clone(&shared),
+                        Some(bal.slot(1).acquire_conn()),
+                    ),
                     tls_permit: None,
                 })
                 .unwrap();
@@ -1459,7 +1526,11 @@ mod tests {
                     local_port: tls_port,
                     is_tls: true,
                     accepted_at: Instant::now(),
-                    worker_guard: bal.slot(1).acquire_conn(),
+                    admitted: shared.admission.admit(tls_peer.ip(), caps, false).unwrap(),
+                    conn: ConnGuard::with_worker(
+                        Arc::clone(&shared),
+                        Some(bal.slot(1).acquire_conn()),
+                    ),
                     tls_permit: Some(tls_permit),
                 })
                 .unwrap();
@@ -1634,6 +1705,7 @@ mod tests {
         let (s2, p2) = l.accept().unwrap();
         s2.set_nonblocking(true).unwrap();
 
+        let caps = shared.admission.caps(&shared.current().config.global);
         let tls_permit = balance
             .slot(1)
             .tls_admission()
@@ -1649,7 +1721,11 @@ mod tests {
                 local_port: 8080,
                 is_tls: false,
                 accepted_at: Instant::now(),
-                worker_guard: balance.slot(1).acquire_conn(),
+                admitted: shared.admission.admit(p1.ip(), caps, false).unwrap(),
+                conn: ConnGuard::with_worker(
+                    Arc::clone(&shared),
+                    Some(balance.slot(1).acquire_conn()),
+                ),
                 tls_permit: None,
             })
             .unwrap();
@@ -1663,12 +1739,18 @@ mod tests {
                 local_port: 8443,
                 is_tls: true,
                 accepted_at: Instant::now(),
-                worker_guard: balance.slot(1).acquire_conn(),
+                admitted: shared.admission.admit(p2.ip(), caps, false).unwrap(),
+                conn: ConnGuard::with_worker(
+                    Arc::clone(&shared),
+                    Some(balance.slot(1).acquire_conn()),
+                ),
                 tls_permit: Some(tls_permit),
             })
             .unwrap();
 
         assert_eq!(balance.slot(1).active_conns(), 2);
+        assert_eq!(shared.connections.load(Ordering::Relaxed), 2);
+        assert_eq!(shared.admission.open(), 2);
         assert_eq!(balance.slot(1).tls_admission().in_flight_pending(), 1);
 
         // Signal stop via `Workers::drop` FIRST while worker 1 is still blocked
@@ -1683,6 +1765,262 @@ mod tests {
 
         assert!(balance.slot(1).is_closed());
         assert_eq!(balance.slot(1).active_conns(), 0);
+        assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.admission.open(), 0);
         assert_eq!(balance.slot(1).tls_admission().in_flight_pending(), 0);
+    }
+
+    #[test]
+    fn select_handoff_target_skips_full_channel_and_try_reserve_avoids_into_std_rollback() {
+        use std::os::fd::AsRawFd;
+
+        use crate::server::{TestHandoffResult, test_try_handoff_accepted};
+
+        block_on(async {
+            let shared = shared_with_worker_id(
+                "{\n  access_log off\n}\nhttp://localhost:8080 {\n  respond \"ok\"\n}\n",
+            );
+            let caps = shared.admission.caps(&shared.current().config.global);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let (tx0, _rx0) = mpsc::channel(1);
+            let (tx1, _rx1) = mpsc::channel(1);
+            let (tx2, mut rx2) = mpsc::channel(1);
+            let bal = WorkerBalance::new(vec![
+                Arc::new(WorkerSlot::new(
+                    Arc::new(TlsAdmission::with_limits(4, 2)),
+                    tx0,
+                )),
+                Arc::new(WorkerSlot::new(
+                    Arc::new(TlsAdmission::with_limits(4, 2)),
+                    tx1,
+                )),
+                Arc::new(WorkerSlot::new(
+                    Arc::new(TlsAdmission::with_limits(4, 2)),
+                    tx2,
+                )),
+            ]);
+
+            // Worker 0 load = 4, worker 1 load = 1 (channel FULL), worker 2 load = 2 (channel OPEN).
+            let _w0: Vec<_> = (0..4).map(|_| bal.slot(0).acquire_conn()).collect();
+            let _w1 = bal.slot(1).acquire_conn();
+            let _w2a = bal.slot(2).acquire_conn();
+            let _w2b = bal.slot(2).acquire_conn();
+
+            // Hold the only slot on worker 1 so `capacity() == 0`.
+            let _hold_w1 = bal.slot(1).try_reserve().unwrap();
+            assert!(!bal.slot(1).has_handoff_capacity());
+            assert!(bal.slot(2).has_handoff_capacity());
+
+            // Must skip full worker 1 (load 1) and choose open worker 2 (load 2).
+            assert_eq!(bal.select_handoff_target(0, 1, false), Some(2));
+            assert_eq!(bal.select_handoff_target(0, 1, true), Some(2));
+
+            // If worker 2's TLS pending is full while channel is open, `try_reserve`
+            // succeeds and then drops cleanly on `ServeLocal` without calling `into_std`.
+            let _p2: Vec<_> = (0..4)
+                .map(|_| bal.slot(2).tls_admission().try_acquire_pending().unwrap())
+                .collect();
+            assert_eq!(bal.select_handoff_target(0, 1, true), None);
+            assert!(bal.slot(2).has_handoff_capacity());
+            drop(_p2);
+
+            // Handoff to worker 2 fills worker 2's channel; next attempt sees both
+            // peers full and falls back locally without `into_std()` / `from_std()`.
+            let mut cursor = 1usize;
+            let _c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s1, p1) = listener.accept().await.unwrap();
+            let res1 = test_try_handoff_accepted(
+                &bal,
+                0,
+                &mut cursor,
+                &shared,
+                s1,
+                p1,
+                8080,
+                addr.port(),
+                false,
+                Instant::now(),
+                shared.admission.admit(p1.ip(), caps, false).unwrap(),
+                ConnGuard::new(Arc::clone(&shared)),
+                None,
+                None,
+            );
+            assert!(matches!(res1, TestHandoffResult::HandedOff));
+            assert!(!bal.slot(2).has_handoff_capacity());
+
+            let _c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s2, p2) = listener.accept().await.unwrap();
+            let fd_before = s2.as_raw_fd();
+            let res2 = test_try_handoff_accepted(
+                &bal,
+                0,
+                &mut cursor,
+                &shared,
+                s2,
+                p2,
+                8080,
+                addr.port(),
+                false,
+                Instant::now(),
+                shared.admission.admit(p2.ip(), caps, false).unwrap(),
+                ConnGuard::new(Arc::clone(&shared)),
+                None,
+                None,
+            );
+            match res2 {
+                TestHandoffResult::ServeLocal {
+                    stream,
+                    admitted,
+                    conn,
+                    local_tls_permit,
+                } => {
+                    assert_eq!(stream.as_raw_fd(), fd_before);
+                    assert!(local_tls_permit.is_none());
+                    drop((stream, conn, admitted));
+                }
+                _ => panic!("expected ServeLocal when all peer channels are full"),
+            }
+
+            // Drain worker 2's queued handoff and confirm zero leaks.
+            let queued = rx2.try_recv().unwrap();
+            drop(queued);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn pre_handoff_admission_counts_queued_handoffs_rejects_before_handoff_and_survives_shutdown() {
+        block_on(async {
+            let port = free_port();
+            let shared = shared_with_worker_id(&format!(
+                "{{\n  access_log off\n  max_connections_per_ip 2\n}}\n\
+                 http://localhost:{port} {{\n  module /who who\n}}\n"
+            ));
+            let workers = Arc::new(Workers::start(2).unwrap());
+            let stop = attach_single_worker_listener(&workers, 0, &shared, port, false).await;
+
+            // Pause worker 1's event loop so sockets handed off to worker 1 sit
+            // queued in `handoff_rx` while we inspect admission / connection counts
+            // and trigger `shared.begin_shutdown()`.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            workers.handles().nth(1).unwrap().spawn(async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // Socket 1 stays local on worker 0; Socket 2 hands off to blocked worker 1.
+            let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            assert!(
+                wait_until(Duration::from_secs(1), || {
+                    workers.active_conns_snapshot() == vec![1, 0]
+                })
+                .await
+            );
+            let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            assert!(
+                wait_until(Duration::from_secs(1), || {
+                    workers.active_conns_snapshot() == vec![1, 1]
+                })
+                .await,
+                "second socket must hand off to worker 1 while worker 1 is blocked"
+            );
+
+            // Queued handoff MUST ALREADY be counted in `shared.connections` and
+            // `shared.admission.open()` before worker 1 drains `handoff_rx`.
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 2);
+            assert_eq!(shared.admission.open(), 2);
+
+            // Sockets 3 and 4 exceed `max_connections_per_ip 2` and MUST be
+            // refused on accepting worker 0 BEFORE handoff (never touching worker 1).
+            let c3 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let c4 = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            assert!(
+                wait_until(Duration::from_secs(1), || {
+                    shared.admission.stats().refused_per_client >= 2
+                })
+                .await,
+                "excess sockets must be refused immediately on the accepting worker"
+            );
+            assert_eq!(workers.active_conns_snapshot(), vec![1, 1]);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 2);
+            assert_eq!(shared.admission.open(), 2);
+            drop((c3, c4));
+
+            // Trigger graceful shutdown (`SIGTERM` / `caph upgrade`) WHILE Socket 2
+            // is STILL sitting unread in worker 1's `handoff_rx`.
+            shared.begin_shutdown();
+            assert_eq!(
+                shared.connections.load(Ordering::Relaxed),
+                2,
+                "shutdown drain loop must still see queued handoffs in shared.connections"
+            );
+
+            // Write request on queued Socket 2 and unblock worker 1: it MUST be
+            // served cleanly with `Connection: close` rather than dropped unread.
+            caph_http::io::write_all(&mut c2, b"GET /who HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = release_tx.send(());
+
+            let mut resp2 = Vec::new();
+            while tokio::time::timeout(
+                Duration::from_secs(2),
+                caph_http::io::read_buf(&mut c2, &mut resp2),
+            )
+            .await
+            .expect("queued handoff must be served and closed cleanly after begin_shutdown")
+            .unwrap()
+                > 0
+            {}
+            let text2 = String::from_utf8_lossy(&resp2);
+            assert!(
+                text2.starts_with("HTTP/1.1 200")
+                    && text2.to_ascii_lowercase().contains("connection: close")
+                    && text2.ends_with("\r\n\r\n1"),
+                "expected 200 Connection: close from worker 1 on queued handoff, got: {text2:?}"
+            );
+            drop(c2);
+
+            // Socket 1 also finishes cleanly with Connection: close.
+            caph_http::io::write_all(&mut c1, b"GET /who HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp1 = Vec::new();
+            while tokio::time::timeout(
+                Duration::from_secs(2),
+                caph_http::io::read_buf(&mut c1, &mut resp1),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+                > 0
+            {}
+            assert!(String::from_utf8_lossy(&resp1).ends_with("\r\n\r\n0"));
+            drop(c1);
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    workers.active_conns_snapshot() == vec![0, 0]
+                        && shared.connections.load(Ordering::Relaxed) == 0
+                        && shared.admission.open() == 0
+                })
+                .await,
+                "all counts must return to zero after graceful drain"
+            );
+            stop.send_replace(true);
+        });
     }
 }

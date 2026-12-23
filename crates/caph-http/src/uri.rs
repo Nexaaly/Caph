@@ -173,7 +173,7 @@ impl ParsedTarget<'_> {
 /// (and `/`, which is handled separately). Every `true` entry is 7-bit ASCII
 /// that passes decode, dot-segment removal (when not `.` immediately after `/`),
 /// re-encoding, and parameter stripping unchanged.
-const CANONICAL_PCHAR: [bool; 256] = {
+pub(crate) const CANONICAL_PCHAR: [bool; 256] = {
     let mut table = [false; 256];
     let mut b = 0usize;
     while b < 256 {
@@ -201,6 +201,13 @@ const CANONICAL_PCHAR: [bool; 256] = {
     }
     table
 };
+
+/// Returns `true` when `b` is an RFC 3986 section 3.3 `pchar` byte excluding
+/// `%` and `;` (matching [`CANONICAL_PCHAR`]).
+#[inline]
+pub const fn is_canonical_pchar(b: u8) -> bool {
+    CANONICAL_PCHAR[b as usize]
+}
 
 /// Fast-path scan for an already-canonical ASCII origin-form target.
 ///
@@ -253,7 +260,7 @@ fn canonical_origin(raw: &[u8]) -> Option<(&str, usize)> {
 /// percent-encoding (`%`). Every `true` entry is 7-bit visible ASCII (`unreserved
 /// / sub-delims / ":" / "@" / "/" / "?"`) that passes through `parse_target_ref`
 /// unchanged as part of a canonical origin-form query.
-const CANONICAL_QUERY_BYTE: [bool; 256] = {
+pub(crate) const CANONICAL_QUERY_BYTE: [bool; 256] = {
     let mut table = [false; 256];
     let mut b = 0usize;
     while b < 256 {

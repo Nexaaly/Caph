@@ -521,6 +521,35 @@ const BYPASS_ALPHA_NUM: u64 = 1;
 const BYPASS_ALPHA_DEN: u64 = 1;
 const BYPASS_MAX_HEAD_AGE: u32 = 16;
 
+/// Unwind safe RAII guard activating a batch scoped timestamp on
+/// `Connection::trace` for one [`Connection::recv_inner`] call so frame
+/// decoding and inline fast path responses share `now` without calling
+/// `Instant::now()` per frame.
+struct BatchTraceGuard<'a> {
+    conn: &'a mut Connection,
+    was_active: bool,
+}
+
+impl<'a> BatchTraceGuard<'a> {
+    #[inline]
+    fn enter(conn: &'a mut Connection, now: Instant) -> Self {
+        let was_active = conn.trace.batch_active();
+        if !was_active {
+            let _ = conn.trace.set_batch_now(now);
+        }
+        Self { conn, was_active }
+    }
+}
+
+impl Drop for BatchTraceGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.was_active {
+            self.conn.trace.clear_batch_now();
+        }
+    }
+}
+
 pub struct Connection {
     config: Config,
     phase: Phase,
@@ -869,6 +898,16 @@ impl Connection {
     }
 
     fn recv_inner<H: fast::FastHook>(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+        fast_path: &mut H,
+    ) -> usize {
+        let guard = BatchTraceGuard::enter(self, now);
+        guard.conn.recv_frames(input, now, fast_path)
+    }
+
+    fn recv_frames<H: fast::FastHook>(
         &mut self,
         input: &[u8],
         now: Instant,

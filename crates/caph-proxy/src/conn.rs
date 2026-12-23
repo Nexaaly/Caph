@@ -121,8 +121,9 @@ pub struct Client<S> {
     write_watch: RateWatch,
     /// Cap passed to `RateWatch::next_wait` on write backpressure.
     write_idle: Duration,
-    /// Lazily allocated stall timer reused across backpressure cycles on this
-    /// connection so keep-alive responses do not reallocate per `EAGAIN`.
+    /// Lazily allocated timer reused across write backpressure stalls and idle
+    /// head waits on this connection so keep alive loops do not reallocate a
+    /// `Sleep` box on every suspend.
     stall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Set ONLY on confirmed slow-attack aborts so connection teardown applies
     /// `SO_LINGER(1, 0)` RST and skips graceful `SHUTDOWN_TIMEOUT`.
@@ -225,38 +226,56 @@ async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io:
     .await
 }
 
-/// Like [`lazy_timeout`], but also reports elapsed wait time only when the
-/// future actually suspended (`Poll::Pending`), incurring zero clock reads and
-/// zero timer allocations when the socket is already ready. Keeps stack state
-/// to a single pointer (`8` bytes) so `serve_plain` futures stay compact.
-async fn lazy_timeout_elapsed<F: std::future::Future>(
+/// Awaits `future` bounded by `limit`, reusing `sleep` on `Poll::Pending` and
+/// reporting the remaining timeout budget on `Poll::Ready`.
+///
+/// Fast `Poll::Ready` completions incur zero clock reads, zero timer
+/// allocations, and zero timer wheel registrations. Keeps stack state to one
+/// `bool` so `serve_plain` futures stay compact and warmed keep alive
+/// connections avoid allocating a `Sleep` box on every idle gap.
+async fn lazy_timeout_remaining_with_sleep<F: std::future::Future>(
     limit: Duration,
+    sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
     future: F,
-) -> Result<(F::Output, Option<Duration>), ()> {
+) -> Result<(F::Output, Duration), ()> {
     use std::{
         future::{Future, poll_fn},
         task::Poll,
     };
     const MAX_SPAN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
     let mut future = std::pin::pin!(future);
-    let mut state: Option<Box<(Instant, Pin<Box<tokio::time::Sleep>>)>> = None;
+    let mut armed = false;
     poll_fn(|cx| {
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
-            let elapsed = state.as_ref().map(|s| s.0.elapsed());
-            return Poll::Ready(Ok((value, elapsed)));
+            let left = if armed {
+                sleep.as_ref().map_or(Duration::ZERO, |t| {
+                    t.deadline()
+                        .saturating_duration_since(tokio::time::Instant::now())
+                })
+            } else {
+                limit
+            };
+            return Poll::Ready(Ok((value, left)));
         }
         if limit.is_zero() {
             return Poll::Ready(Err(()));
         }
-        let timer = &mut state
-            .get_or_insert_with(|| {
-                let started = Instant::now();
-                let now = tokio::time::Instant::now();
-                let deadline = now.checked_add(limit).unwrap_or_else(|| now + MAX_SPAN);
-                Box::new((started, Box::pin(tokio::time::sleep_until(deadline))))
-            })
-            .1;
-        if timer.as_mut().poll(cx).is_ready() {
+        if !armed {
+            let now = tokio::time::Instant::now();
+            let deadline = now.checked_add(limit).unwrap_or_else(|| now + MAX_SPAN);
+            match sleep.as_mut() {
+                Some(timer) => timer.as_mut().reset(deadline),
+                None => *sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+            armed = true;
+        }
+        if sleep
+            .as_mut()
+            .expect("timer armed")
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+        {
             return Poll::Ready(Err(()));
         }
         Poll::Pending
@@ -734,17 +753,25 @@ impl<S: Stream> Client<S> {
                 self.body_chunk = None;
                 self.trim_out();
                 self.trim_head();
-                let elapsed = match lazy_timeout_elapsed(wait, read_ready(&mut self.stream)).await {
-                    Ok((Ok(()), elapsed)) => elapsed,
+                let left = match lazy_timeout_remaining_with_sleep(
+                    wait,
+                    &mut self.stall_sleep,
+                    read_ready(&mut self.stream),
+                )
+                .await
+                {
+                    Ok((Ok(()), left)) => left,
                     Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
                 };
-                let left = match elapsed {
-                    Some(d) => wait.saturating_sub(d),
-                    None => wait,
-                };
-                match lazy_timeout(left, self.buf.read_from(&mut self.stream)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return HeadRead::Closed,
-                    Ok(Ok(_)) => {
+                match lazy_timeout_remaining_with_sleep(
+                    left,
+                    &mut self.stall_sleep,
+                    self.buf.read_from(&mut self.stream),
+                )
+                .await
+                {
+                    Ok((Ok(0), _)) | Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
+                    Ok((Ok(_), _)) => {
                         started_reading = true;
                     }
                 }

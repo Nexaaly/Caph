@@ -3004,3 +3004,101 @@ fn credit_aware_non_poisoning_scheduler_and_batched_drained_prevent_starvation()
     assert!(rest.is_empty());
     assert_eq!(decoded_headers, 5);
 }
+
+#[test]
+fn recv_with_fast_path_clears_batch_trace_on_normal_error_and_panic() {
+    // 1. Normal inline fast path: both rx and tx trace entries use the batch
+    // timestamp and batch mode is cleared before returning.
+    let mut client = Client::new();
+    client.output();
+    assert!(!client.conn.trace().batch_active());
+
+    let batch_now = client.conn.trace().start() + Duration::from_millis(123);
+    let block = client.block(&get_fields("/batch-trace"));
+    let mut wire = Vec::new();
+    frame::write_header(
+        &mut wire,
+        block.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        1,
+    );
+    wire.extend_from_slice(&block);
+
+    let mut answered = false;
+    let used = client
+        .conn
+        .recv_with_fast_path(&wire, batch_now, |_req, resp| {
+            answered = resp.send_dynamic_headers(200, &[], Some(b"ok"));
+        });
+    assert_eq!(used, wire.len());
+    assert!(answered);
+    assert!(
+        !client.conn.trace().batch_active(),
+        "batch trace must be cleared after normal recv_with_fast_path"
+    );
+    let rendered = client.conn.trace().render();
+    assert!(
+        rendered.contains("+  123.000ms rx HEADERS stream=1"),
+        "rx frame trace should reuse batch_now:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("+  123.000ms tx HEADERS stream=1 status=200"),
+        "inline tx response trace should reuse batch_now:\n{rendered}"
+    );
+
+    // 2. Panic inside on_fast callback: guard Drop still clears batch trace.
+    let block_panic = client.block(&get_fields("/panic-trace"));
+    let mut wire_panic = Vec::new();
+    frame::write_header(
+        &mut wire_panic,
+        block_panic.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        3,
+    );
+    wire_panic.extend_from_slice(&block_panic);
+
+    let panic_now = client.conn.trace().start() + Duration::from_millis(234);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = client
+            .conn
+            .recv_with_fast_path(&wire_panic, panic_now, |_req, _resp| {
+                panic!("simulated inline handler panic");
+            });
+    }));
+    assert!(caught.is_err());
+    assert!(
+        !client.conn.trace().batch_active(),
+        "batch trace must be cleared when recv_with_fast_path unwinds"
+    );
+
+    // 3. Protocol error early return: oversized frame fails connection and
+    // still clears batch trace while stamping GOAWAY with batch_now.
+    let mut bad_frame = Vec::new();
+    frame::write_header(
+        &mut bad_frame,
+        (MIN_FRAME_SIZE + 1) as usize,
+        frame::DATA,
+        0,
+        5,
+    );
+    let err_now = client.conn.trace().start() + Duration::from_millis(345);
+    let used_err = client
+        .conn
+        .recv_with_fast_path(&bad_frame, err_now, |_req, _resp| {});
+    assert_eq!(used_err, bad_frame.len());
+    assert!(matches!(
+        client.conn.failure(),
+        Some((ErrorCode::FrameSize, _))
+    ));
+    assert!(
+        !client.conn.trace().batch_active(),
+        "batch trace must be cleared after protocol error in recv_with_fast_path"
+    );
+    let err_rendered = client.conn.trace().render();
+    assert!(
+        err_rendered.contains("+  345.000ms tx GOAWAY"),
+        "error GOAWAY trace should reuse batch_now:\n{err_rendered}"
+    );
+}

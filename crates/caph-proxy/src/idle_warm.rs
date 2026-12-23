@@ -35,6 +35,7 @@ struct Warm {
     conn: ConnGuard,
     peer: SocketAddr,
     port: u16,
+    local_port: u16,
     deadline: Instant,
     cool_at: Instant,
     // Whether it also holds a disarmed registration in the registry epoll.
@@ -139,6 +140,7 @@ fn readable_now(stream: &TcpStream, waker: &Waker) -> bool {
 }
 
 impl Registry {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn park_warm(
         self: &Arc<Self>,
         stream: TcpStream,
@@ -146,6 +148,7 @@ impl Registry {
         conn: ConnGuard,
         peer: SocketAddr,
         port: u16,
+        local_port: u16,
         park: Park,
     ) {
         let mut warm = self.warm.lock().unwrap();
@@ -163,6 +166,7 @@ impl Registry {
             conn,
             peer,
             port,
+            local_port,
             deadline: park.deadline,
             cool_at: Instant::now() + WARM_FOR,
             cold: park.cold,
@@ -221,6 +225,7 @@ impl Registry {
                 entry.stream,
                 entry.peer,
                 entry.port,
+                entry.local_port,
                 entry.admitted,
                 entry.conn,
                 resumed,
@@ -250,6 +255,7 @@ impl Registry {
                     entry.conn,
                     entry.peer,
                     entry.port,
+                    entry.local_port,
                     park,
                 );
             }

@@ -12,9 +12,15 @@
 //! (`upstream::Upstream::checkout` uses [`current`]). Control work (ACME,
 //! the admin socket, the watchdog, QUIC) stays on the main runtime.
 
-use std::{cell::Cell, io, thread, time::Duration};
+use std::{cell::Cell, io, sync::Arc, thread, time::Duration};
 
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::{
+    net::TcpListener,
+    runtime::Handle,
+    sync::{mpsc, oneshot, watch},
+};
+
+use crate::runtime::Shared;
 
 /// Blocking threads allowed per worker runtime, avoiding tokio's 512 default
 /// multiplying across every core.
@@ -22,9 +28,20 @@ const MAX_BLOCKING_THREADS: usize = 64;
 /// Bound how long worker teardown waits on stuck `spawn_blocking` tasks so
 /// shutdown cannot hang past the process grace window.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-worker active non-parked connection watermark above which HTTP/1.1
+/// responses cleanly shed keep-alive (`Connection: close`, RFC 9112 section
+/// 9.6) so adversarial active floods self-bound both scheduler queue depth and
+/// RSS without dropping legitimate requests.
+///
+/// Well above normal high-concurrency benchmark profiles (~64 conns/worker on
+/// 64 cores) and completely unaffected by parked idle connections (`idle::park`
+/// releases the active guard before parking, preserving `connections-1m`).
+pub(crate) const KEEP_ALIVE_SHED_WATERMARK: usize = 4_096;
 
 thread_local! {
     static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    static ACTIVE_CONNS: Cell<usize> = const { Cell::new(0) };
+    static SHED_WATERMARK: Cell<usize> = const { Cell::new(KEEP_ALIVE_SHED_WATERMARK) };
 }
 
 /// The worker running on this thread, if any.
@@ -32,8 +49,72 @@ pub fn current() -> Option<usize> {
     INDEX.with(Cell::get)
 }
 
+/// Active non-parked HTTP/1.1 connection tasks currently running on this
+/// worker thread (`0` outside a worker thread).
+#[inline]
+pub(crate) fn active_conns() -> usize {
+    ACTIVE_CONNS.with(Cell::get)
+}
+
+/// Whether this worker's active non-parked connection count currently exceeds
+/// its keep-alive shedding watermark.
+#[inline]
+pub(crate) fn should_shed_keep_alive() -> bool {
+    ACTIVE_CONNS.with(Cell::get) > SHED_WATERMARK.with(Cell::get)
+}
+
+/// RAII guard tracking one active (non-parked) HTTP/1.1 connection task on the
+/// current `current_thread` worker runtime. Dropping it when the connection
+/// closes or parks into [`crate::idle`] immediately decrements the worker's
+/// active count.
+pub(crate) struct ActiveConnGuard(bool);
+
+impl ActiveConnGuard {
+    #[inline]
+    pub(crate) fn enter() -> ActiveConnGuard {
+        let on_worker = INDEX.with(Cell::get).is_some();
+        if on_worker {
+            ACTIVE_CONNS.with(|c| c.set(c.get().saturating_add(1)));
+        }
+        ActiveConnGuard(on_worker)
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_CONNS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+}
+
+/// Specification for one TCP listening socket driven directly inside a
+/// worker's `block_on` root future.
+pub(crate) struct WorkerListenerSpec {
+    pub(crate) id: u64,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) listener: Arc<TcpListener>,
+    pub(crate) port: u16,
+    pub(crate) tls: bool,
+    pub(crate) stop: watch::Receiver<bool>,
+}
+
+/// Control messages delivered to a worker's `block_on` root accept poller.
+pub(crate) enum WorkerCmd {
+    AddListener {
+        spec: WorkerListenerSpec,
+        ready: oneshot::Sender<()>,
+    },
+    RemoveListener {
+        id: u64,
+        done: Option<oneshot::Sender<()>>,
+    },
+}
+
 struct Worker {
     handle: Handle,
+    cmd: mpsc::UnboundedSender<WorkerCmd>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -48,6 +129,7 @@ impl Workers {
         let mut workers = Vec::with_capacity(count);
         for index in 0..count {
             let (ready, handle) = std::sync::mpsc::channel();
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
             let (stop, stopped) = oneshot::channel::<()>();
             let thread = thread::Builder::new()
                 .name(format!("caph-w{index}"))
@@ -64,13 +146,19 @@ impl Workers {
                         }
                     };
                     INDEX.with(|i| i.set(Some(index)));
+                    ACTIVE_CONNS.with(|c| c.set(0));
+                    SHED_WATERMARK.with(|w| w.set(KEEP_ALIVE_SHED_WATERMARK));
                     let _ = ready.send(Ok(runtime.handle().clone()));
-                    // Spawned tasks run while this waits; bounded teardown
-                    // afterwards cancels async tasks and refuses to block
-                    // forever on stuck blocking threads.
-                    runtime.block_on(async {
-                        let _ = stopped.await;
-                    });
+                    // Drive worker TCP accept loops directly inside the
+                    // `block_on` root future so Tokio `current_thread` polls
+                    // them every `event_interval` (61 tasks) ahead of
+                    // `core.tasks`, preventing accept FIFO starvation under
+                    // heavy connection floods. Bounded teardown afterwards
+                    // cancels async tasks and refuses to block forever on
+                    // stuck blocking threads.
+                    runtime.block_on(crate::server::run_worker_accept_root(
+                        index, cmd_rx, stopped,
+                    ));
                     runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
                 })?;
             let handle = handle
@@ -78,6 +166,7 @@ impl Workers {
                 .map_err(|_| io::Error::other("worker thread died at start"))??;
             workers.push(Worker {
                 handle,
+                cmd: cmd_tx,
                 stop: Some(stop),
                 thread: Some(thread),
             });
@@ -102,6 +191,13 @@ impl Workers {
     /// Each worker's runtime, in index order.
     pub fn handles(&self) -> impl Iterator<Item = &Handle> {
         self.workers.iter().map(|w| &w.handle)
+    }
+
+    /// Sends a control command to worker `index`'s root accept future.
+    pub(crate) fn send_cmd(&self, index: usize, cmd: WorkerCmd) -> bool {
+        self.workers
+            .get(index)
+            .is_some_and(|w| w.cmd.send(cmd).is_ok())
     }
 }
 
@@ -171,5 +267,47 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "worker teardown hung for {elapsed:?} waiting on spawn_blocking"
         );
+    }
+
+    #[test]
+    fn active_conn_guard_tracks_per_worker_count_and_sheds_above_watermark() {
+        assert_eq!(active_conns(), 0, "non-worker thread tracks zero");
+        assert!(!should_shed_keep_alive());
+        let outside = ActiveConnGuard::enter();
+        assert_eq!(
+            active_conns(),
+            0,
+            "outside worker thread does not increment"
+        );
+        drop(outside);
+
+        let workers = Workers::start(1).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        workers.handles().next().unwrap().spawn(async move {
+            assert_eq!(active_conns(), 0);
+            assert!(!should_shed_keep_alive());
+
+            let mut guards = Vec::with_capacity(KEEP_ALIVE_SHED_WATERMARK + 1);
+            for _ in 0..KEEP_ALIVE_SHED_WATERMARK {
+                guards.push(ActiveConnGuard::enter());
+            }
+            let at_watermark = (active_conns(), should_shed_keep_alive());
+
+            guards.push(ActiveConnGuard::enter());
+            let above_watermark = (active_conns(), should_shed_keep_alive());
+
+            guards.pop();
+            let back_at_watermark = (active_conns(), should_shed_keep_alive());
+
+            drop(guards);
+            let after_drop = (active_conns(), should_shed_keep_alive());
+            tx.send((at_watermark, above_watermark, back_at_watermark, after_drop))
+                .unwrap();
+        });
+        let (at, above, back, after) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(at, (KEEP_ALIVE_SHED_WATERMARK, false));
+        assert_eq!(above, (KEEP_ALIVE_SHED_WATERMARK + 1, true));
+        assert_eq!(back, (KEEP_ALIVE_SHED_WATERMARK, false));
+        assert_eq!(after, (0, false));
     }
 }

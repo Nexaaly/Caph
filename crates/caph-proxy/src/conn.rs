@@ -81,6 +81,11 @@ const OUT_INIT_CAP: usize = 1024;
 /// Upper bound retained in `Client::out` across idle boundaries when a large
 /// response head temporarily grows it.
 const OUT_MAX_CAP: usize = 4096;
+/// Maximum request head size whose `RequestHead` backing buffer is retained
+/// across keep-alive idle boundaries. Larger heads (e.g. 6 to 64 KiB
+/// adversarial headers) reset `self.head` at the next idle boundary so tens of
+/// thousands of keep-alive tasks do not pin large header buffers.
+const HEAD_MAX_RETAIN_BYTES: usize = 4096;
 
 /// Adds `timeout` to `now` without panicking on extreme durations.
 pub(crate) fn deadline_after(now: Instant, timeout: Duration) -> Instant {
@@ -121,6 +126,9 @@ pub struct Client<S> {
     /// mid-response so subsequent reads or writes fail closed and never
     /// desynchronize keep-alive framing.
     closed: bool,
+    /// True when the last parsed head exceeded `HEAD_MAX_RETAIN_BYTES`, so
+    /// the next idle boundary releases its oversized `RequestHead` buffer.
+    oversized_head: bool,
 }
 
 pub enum HeadRead {
@@ -243,6 +251,7 @@ impl<S: Stream> Client<S> {
             stall_sleep: None,
             aborted_slow: false,
             closed: false,
+            oversized_head: false,
         }
     }
 
@@ -295,6 +304,41 @@ impl<S: Stream> Client<S> {
         if self.out.capacity() > OUT_MAX_CAP {
             self.out.shrink_to(OUT_INIT_CAP);
         }
+    }
+
+    #[inline]
+    fn trim_head(&mut self) {
+        if self.oversized_head {
+            self.reset_oversized_head();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_oversized_head(&mut self) {
+        self.head = RequestHead::new();
+        self.oversized_head = false;
+    }
+
+    /// Finalizes a freshly parsed request head, releasing `self.buf`
+    /// immediately when empty and either bodyless or grown past `POOLED` so
+    /// slow writes or queued tasks never pin 16 to 32 KiB receive buffers.
+    #[inline]
+    fn finish_parsed_head(&mut self, consumed: usize) {
+        self.buf.consume(consumed);
+        let framing = self.head.framing();
+        if self.buf.is_empty()
+            && (matches!(framing, Framing::None | Framing::Length(0))
+                || self.buf.capacity() > caph_http::buf::POOLED)
+        {
+            self.buf.release();
+        }
+        self.oversized_head = consumed > HEAD_MAX_RETAIN_BYTES;
+        self.body = Decoder::new(framing);
+        self.body_chunk = None;
+        self.body_eof = false;
+        self.continue_sent = false;
+        self.head_pending = false;
     }
 
     /// Writes a preformatted HTTP/1.x static response head and optional body
@@ -373,8 +417,7 @@ impl<S: Stream> Client<S> {
                 Ok(())
             }
         } else {
-            self.write_overflow_head_and_first(head_slices, first_body, idle)
-                .await
+            Box::pin(self.write_overflow_head_and_first(head_slices, first_body, idle)).await
         };
         if let Err(e) = first_res {
             self.mark_write_error(&e);
@@ -456,12 +499,7 @@ impl<S: Stream> Client<S> {
         }
         match self.head.parse(self.buf.as_slice(), limits) {
             Ok(Some(consumed)) => {
-                self.buf.consume(consumed);
-                self.body = Decoder::new(self.head.framing());
-                self.body_chunk = None;
-                self.body_eof = false;
-                self.continue_sent = false;
-                self.head_pending = false;
+                self.finish_parsed_head(consumed);
                 Some(HeadRead::Ready)
             }
             Ok(None) => None,
@@ -515,12 +553,7 @@ impl<S: Stream> Client<S> {
         loop {
             match self.head.parse(self.buf.as_slice(), limits) {
                 Ok(Some(consumed)) => {
-                    self.buf.consume(consumed);
-                    self.body = Decoder::new(self.head.framing());
-                    self.body_chunk = None;
-                    self.body_eof = false;
-                    self.continue_sent = false;
-                    self.head_pending = false;
+                    self.finish_parsed_head(consumed);
                     return HeadRead::Ready;
                 }
                 Ok(None) => {}
@@ -537,6 +570,7 @@ impl<S: Stream> Client<S> {
                 self.buf.release();
                 self.body_chunk = None;
                 self.trim_out();
+                self.trim_head();
                 // One boundary and one timer cover readiness and the first
                 // read; neither restarts it. Readiness can be spurious, so a
                 // read still pending at the boundary consumed nothing: park.
@@ -579,6 +613,7 @@ impl<S: Stream> Client<S> {
                 self.buf.release();
                 self.body_chunk = None;
                 self.trim_out();
+                self.trim_head();
                 match tokio::time::timeout(wait, read_ready(&mut self.stream)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) | Err(_) => return HeadRead::Closed,
@@ -1053,6 +1088,8 @@ impl<S: Stream> Downstream for Client<S> {
         self.body_chunk = None;
         self.out = Vec::new();
         self.stall_sleep = None;
+        self.head = RequestHead::new();
+        self.oversized_head = false;
         if !early_client.is_empty() {
             timed(
                 tokio::time::timeout(idle, async {
@@ -1491,7 +1528,11 @@ mod tests {
                 client.try_buffered_head(&Limits::default()),
                 Some(HeadRead::Ready)
             ));
-            assert!(client.buf.capacity() > 0);
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "empty bodyless head releases recv buffer immediately"
+            );
             client
                 .start(
                     &ResponseStart {
@@ -1521,6 +1562,42 @@ mod tests {
             assert_eq!(copied, Some(11));
             assert_eq!(client.buf.capacity(), 0, "recv buffer released for tunnel");
             assert_eq!(client.out.capacity(), 0, "out buffer released for tunnel");
+
+            // Early client bytes trailing an upgrade head keep `buf` allocated
+            // until `tunnel` forwards them and releases the buffer.
+            let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            let mut req = &b"GET /ws HTTP/1.1\r\nHost: localhost\r\n\r\nCLIENT_EARLY"[..];
+            client.buf.read_from(&mut req).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            assert!(
+                client.buf.capacity() > 0,
+                "unread early bytes keep recv buf"
+            );
+            let peer_read = tokio::spawn(async move {
+                let mut got = Vec::new();
+                while caph_http::io::read_buf(&mut peer, &mut got).await.unwrap() > 0 {
+                    if got.len() >= b"CLIENT_EARLY".len() {
+                        break;
+                    }
+                }
+                got
+            });
+            client
+                .tunnel(&mut upstream, Vec::new(), Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(peer_read.await.unwrap(), b"CLIENT_EARLY");
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "tunnel must release recv buf after forwarding early client bytes"
+            );
 
             // Stalled client write during pre-relay tunnel setup must time out.
             let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2598,6 +2675,123 @@ mod tests {
             assert_eq!(
                 c300_fast.stream.written.len(),
                 head_300k.len() + body_300k.len()
+            );
+        });
+    }
+
+    #[test]
+    fn oversized_recv_buf_and_head_are_released_after_large_head_requests() {
+        struct SliceReadStream {
+            chunks: std::collections::VecDeque<Vec<u8>>,
+        }
+        impl ReadReady for SliceReadStream {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncRead for SliceReadStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if let Some(mut chunk) = self.chunks.pop_front() {
+                    let n = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.chunks.push_front(chunk.split_off(n));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for SliceReadStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Stream for SliceReadStream {}
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let limits = Limits::default();
+            let timeouts = ServerTimeouts::default();
+
+            // 1. Oversized (> 16 KiB) bodyless GET grows RecvBuf past POOLED
+            //    (to 32 KiB) during read, then releases RecvBuf immediately
+            //    after head.parse and resets oversized RequestHead on next idle.
+            let big_val = "a".repeat(18 * 1024);
+            let req = format!("GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: {big_val}\r\n\r\n");
+            let mut client = Client::new(
+                SliceReadStream {
+                    chunks: std::collections::VecDeque::from([
+                        req.as_bytes()[..9000].to_vec(),
+                        req.as_bytes()[9000..].to_vec(),
+                    ]),
+                },
+                test_info(),
+            );
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "empty oversized RecvBuf must be released immediately after head.parse"
+            );
+            assert!(client.oversized_head, "large head flagged for idle reset");
+            assert_eq!(
+                client.head.header(b"x-big").map(<[u8]>::len),
+                Some(18 * 1024)
+            );
+
+            // Transitioning into the next idle wait (EOF) resets oversized head.
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Closed
+            ));
+            assert!(
+                !client.oversized_head,
+                "oversized RequestHead must reset at idle boundary"
+            );
+
+            // 2. Oversized head with Content-Length > 0 whose body has not
+            //    arrived yet (buf is empty and capacity > POOLED) also releases
+            //    the 32 KiB RecvBuf right after head.parse instead of pinning it.
+            let post = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nX-Big: {big_val}\r\n\r\n"
+            );
+            let mut post_client = Client::new(
+                SliceReadStream {
+                    chunks: std::collections::VecDeque::from([
+                        post.as_bytes()[..9000].to_vec(),
+                        post.as_bytes()[9000..].to_vec(),
+                    ]),
+                },
+                test_info(),
+            );
+            assert!(matches!(
+                post_client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(
+                post_client.buf.capacity(),
+                0,
+                "oversized (> POOLED) empty RecvBuf must release even before body arrives"
             );
         });
     }

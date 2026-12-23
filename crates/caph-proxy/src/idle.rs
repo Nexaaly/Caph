@@ -46,12 +46,13 @@ struct Idle {
     port: u16,
 }
 
-/// Cold parked entries paired with their RAII connection guards, so dropping
-/// the registry or unwinding during wake always decrements `Shared::connections`.
+/// Cold parked entries paired with their RAII connection guards and cached
+/// local listening port, so dropping the registry or unwinding during wake
+/// always decrements `Shared::connections` and resuming skips `getsockname`.
 #[derive(Default)]
 struct ColdPool {
     store: Store,
-    guards: Vec<Option<ConnGuard>>,
+    guards: Vec<Option<(ConnGuard, u16)>>,
 }
 
 impl ColdPool {
@@ -59,25 +60,25 @@ impl ColdPool {
         self.store.insert(entry)
     }
 
-    fn put_guard(&mut self, index: u32, conn: ConnGuard) {
+    fn put_guard(&mut self, index: u32, conn: ConnGuard, local_port: u16) {
         let slot = index as usize;
         if slot >= self.guards.len() {
             self.guards.resize_with(slot + 1, || None);
         }
         debug_assert!(self.guards[slot].is_none());
-        self.guards[slot] = Some(conn);
+        self.guards[slot] = Some((conn, local_port));
     }
 
     fn remove_unarmed(&mut self, index: u32) -> Option<Idle> {
         self.store.remove(index)
     }
 
-    fn remove(&mut self, index: u32) -> Option<(Idle, ConnGuard)> {
+    fn remove(&mut self, index: u32) -> Option<(Idle, ConnGuard, u16)> {
         let entry = self.store.remove(index)?;
-        let conn = self.guards[index as usize]
+        let (conn, local_port) = self.guards[index as usize]
             .take()
             .expect("occupied cold slot has a connection guard");
-        Some((entry, conn))
+        Some((entry, conn, local_port))
     }
 
     fn first(&self) -> Option<(u32, u64)> {
@@ -129,11 +130,13 @@ pub(crate) struct Park {
     pub(crate) warm: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn park(
     stream: TcpStream,
     shared: Arc<Shared>,
     peer: SocketAddr,
     port: u16,
+    local_port: u16,
     admitted: Admitted,
     conn: ConnGuard,
     park: Park,
@@ -191,11 +194,11 @@ pub(crate) fn park(
                 .checked_duration_since(Instant::now())
                 .is_some_and(|left| left >= WARM_FOR);
         if warm {
-            registry.park_warm(stream, admitted, conn, peer, port, park);
+            registry.park_warm(stream, admitted, conn, peer, port, local_port, park);
             return;
         }
         if let Ok(stream) = stream.into_std() {
-            registry.park_cold(stream, admitted, conn, peer, port, park);
+            registry.park_cold(stream, admitted, conn, peer, port, local_port, park);
         }
     });
 }
@@ -228,6 +231,7 @@ impl Registry {
         self.epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn park_cold(
         &self,
         stream: std::net::TcpStream,
@@ -235,6 +239,7 @@ impl Registry {
         conn: ConnGuard,
         _peer: SocketAddr,
         port: u16,
+        local_port: u16,
         park: Park,
     ) {
         let duration = park.deadline.saturating_duration_since(self.epoch);
@@ -275,7 +280,7 @@ impl Registry {
             drop(idle.remove_unarmed(index));
             return;
         }
-        idle.put_guard(index, conn);
+        idle.put_guard(index, conn, local_port);
         if idle.first().is_some_and(|(first, _)| first == index) {
             // Usually the first park into an empty registry: with one idle
             // timeout, later parks have later deadlines.
@@ -301,11 +306,13 @@ impl Registry {
     }
 
     /// Starts an active task for a resumed socket.
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
         port: u16,
+        local_port: u16,
         admitted: Admitted,
         conn: ConnGuard,
         resumed: crate::server::Resumed,
@@ -320,6 +327,7 @@ impl Registry {
                 stream,
                 peer,
                 port,
+                local_port,
                 admitted,
                 conn,
                 Some(resumed),
@@ -467,7 +475,7 @@ impl Registry {
                     }
                     let drained = count < events.len();
                     for event in &events[..count] {
-                        if let Some((entry, conn)) = idle.remove(event.token() as u32) {
+                        if let Some((entry, conn, local_port)) = idle.remove(event.token() as u32) {
                             #[cfg(feature = "idle-profile")]
                             let trace = self.profile.wake(event.token() as u32, {
                                 let mut byte = [0];
@@ -480,9 +488,9 @@ impl Registry {
                             // The one-shot event disarmed the registration; it
                             // stays for the next park (re-armed, not re-added).
                             #[cfg(feature = "idle-profile")]
-                            ready.push((entry, conn, trace));
+                            ready.push((entry, conn, local_port, trace));
                             #[cfg(not(feature = "idle-profile"))]
-                            ready.push((entry, conn));
+                            ready.push((entry, conn, local_port));
                         }
                     }
                     // A short batch emptied the ready list; a later event
@@ -507,9 +515,9 @@ impl Registry {
             }
             for item in ready.drain(..) {
                 #[cfg(feature = "idle-profile")]
-                let (entry, conn, trace) = item;
+                let (entry, conn, local_port, trace) = item;
                 #[cfg(not(feature = "idle-profile"))]
-                let (entry, conn) = item;
+                let (entry, conn, local_port) = item;
                 if self.shared.is_shutting_down() || entry.deadline <= self.now() {
                     drop((entry, conn));
                     continue;
@@ -565,6 +573,7 @@ impl Registry {
                                     stream,
                                     peer,
                                     port,
+                                    local_port,
                                     admitted,
                                     conn,
                                     Some(resumed),
@@ -573,7 +582,15 @@ impl Registry {
                             }));
                         }
                         #[cfg(not(feature = "idle-profile"))]
-                        self.spawn(stream, peer, entry.port, entry.admitted, conn, resumed);
+                        self.spawn(
+                            stream,
+                            peer,
+                            entry.port,
+                            local_port,
+                            entry.admitted,
+                            conn,
+                            resumed,
+                        );
                     }
                     Err(e) => {
                         caph_obs::warn!("idle socket re-registration failed: {e}");
@@ -665,6 +682,7 @@ mod tests {
                 conn1,
                 peer1,
                 8080,
+                8080,
                 Park {
                     deadline: Instant::now() + WARM_FOR + Duration::from_secs(10),
                     cold: false,
@@ -681,6 +699,7 @@ mod tests {
                 adm2,
                 conn2,
                 peer2,
+                8080,
                 8080,
                 Park {
                     deadline: Instant::now() + Duration::from_secs(10),
@@ -729,6 +748,7 @@ mod tests {
                 conn1,
                 peer1,
                 8080,
+                8080,
                 Park {
                     deadline: Instant::now() + WARM_FOR + Duration::from_secs(10),
                     cold: false,
@@ -745,6 +765,7 @@ mod tests {
                 adm2,
                 conn2,
                 peer2,
+                8080,
                 8080,
                 Park {
                     deadline: Instant::now() + Duration::from_secs(10),

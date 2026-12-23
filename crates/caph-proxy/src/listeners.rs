@@ -12,21 +12,28 @@ use std::{
     io,
     net::{Ipv6Addr, SocketAddr},
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use tokio::{
     net::{TcpListener, TcpSocket},
-    sync::watch,
+    sync::{oneshot, watch},
 };
 
 use crate::{
     runtime::Shared,
     server::accept_on,
     supervise::{LOOP_BUDGET, Supervised, supervise_stoppable},
-    workers::Workers,
+    workers::{WorkerCmd, WorkerListenerSpec, Workers},
 };
+
+/// Monotonic identifier for worker-root TCP listener registrations so multiple
+/// `Listeners` instances sharing one `Arc<Workers>` never collide.
+static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Binds `[::]:port` accepting both IPv4 and IPv6.
 pub fn bind(port: u16) -> io::Result<TcpListener> {
@@ -102,6 +109,17 @@ fn bind_quic_workers(port: u16, workers: &Workers) -> io::Result<Vec<Arc<tokio::
         .collect()
 }
 
+/// Active TCP accept loop ownership for one listening port.
+enum ActiveTcp {
+    /// Non-worker mode (`Listeners::default()`, tests): supervised tasks on the
+    /// caller's runtime.
+    Supervised(Vec<Supervised>),
+    /// Worker mode (`Listeners::with_workers`): listeners polled directly from
+    /// each worker runtime's `block_on` root future, identified by
+    /// `(worker_index, listener_id)`.
+    Workers(Vec<(usize, u64)>),
+}
+
 /// One running port: its bound TCP sockets, the mode it serves, its stop
 /// switch, TCP accept loops, and for TLS ports the per-worker QUIC UDP sockets
 /// and reactors on the same port.
@@ -110,7 +128,7 @@ struct Active {
     /// One per worker, or one without workers.
     listeners: Vec<Arc<TcpListener>>,
     stop: watch::Sender<bool>,
-    tcp: Vec<Supervised>,
+    tcp: ActiveTcp,
     quic: Vec<Supervised>,
     udp: Vec<Arc<tokio::net::UdpSocket>>,
     /// True when serving a legacy Handover V1 single non-`SO_REUSEPORT` UDP
@@ -321,15 +339,13 @@ impl Listeners {
                         prev.handover.send_replace(true);
                     }
                 }
-                // Drop `active.listeners` and wait for `accept_on` loops to
-                // exit (they do not drain connections; they stop immediately on
+                // Drop `active.listeners` and wait for accept loops to exit
+                // (they do not drain connections; they stop immediately on
                 // `stop`) so a rapid remove-and-readd reload never races its
                 // own TCP probe bind for `EADDRINUSE`.
                 drop(active.listeners);
                 let deadline = Instant::now() + Duration::from_secs(2);
-                for tcp in active.tcp {
-                    await_stop(tcp, deadline).await;
-                }
+                stop_tcp(self.workers.as_deref(), active.tcp, deadline).await;
             }
         }
         for (port, tls) in prepared.wanted.clone() {
@@ -365,9 +381,7 @@ impl Listeners {
                         }
                     }
                     active.udp.clear();
-                    for tcp in active.tcp {
-                        await_stop(tcp, deadline).await;
-                    }
+                    stop_tcp(self.workers.as_deref(), active.tcp, deadline).await;
                     active.listeners
                 }
                 None => prepared
@@ -378,7 +392,7 @@ impl Listeners {
             if tls {
                 self.stop_draining_udp(port).await;
             }
-            self.start(shared, port, tls, listeners, None);
+            self.start(shared, port, tls, listeners, None).await;
         }
     }
 
@@ -513,6 +527,7 @@ impl Listeners {
                 for (index, fd) in slots.into_iter().enumerate() {
                     let _runtime = workers.handles().nth(index).expect("worker index").enter();
                     let socket = std::net::TcpListener::from(fd.expect("validated socket set"));
+                    let _ = caph_sys::set_tcp_nodelay(socket.as_raw_fd(), true);
                     let _ = caph_sys::set_tcp_user_timeout(
                         socket.as_raw_fd(),
                         caph_sys::DEFAULT_TCP_USER_TIMEOUT,
@@ -561,7 +576,7 @@ impl Listeners {
         // No conversion or new-port bind remains that could fail after an
         // inherited accept loop begins serving requests.
         for (port, tls, sockets, udp_sockets) in prepared {
-            self.start(shared, port, tls, sockets, udp_sockets);
+            self.start(shared, port, tls, sockets, udp_sockets).await;
         }
         Ok(())
     }
@@ -600,16 +615,30 @@ impl Listeners {
         fds
     }
 
-    /// Stop accepting and wait until supervised TCP and QUIC receiver tasks
-    /// exit. QUIC connection state cannot move to the new process, so the
-    /// endpoint receivers return immediately instead of draining them.
+    /// Stop accepting and wait until TCP acceptors and supervised QUIC
+    /// receiver tasks exit. QUIC connection state cannot move to the new
+    /// process, so the endpoint receivers return immediately instead of
+    /// draining them.
     pub async fn stop_for_handover(&mut self) {
         let active = std::mem::take(&mut self.active);
         let draining = std::mem::take(&mut self.draining_udp);
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut worker_acks = Vec::new();
         for port in active.values() {
             port.stop.send_replace(true);
             port.quic_handover.send_replace(true);
+            if let ActiveTcp::Workers(entries) = &port.tcp
+                && let Some(workers) = self.workers.as_deref()
+            {
+                for &(worker_idx, id) in entries {
+                    let (tx, rx) = oneshot::channel();
+                    if workers
+                        .send_cmd(worker_idx, WorkerCmd::RemoveListener { id, done: Some(tx) })
+                    {
+                        worker_acks.push(rx);
+                    }
+                }
+            }
         }
         for d in draining.values() {
             d.handover.send_replace(true);
@@ -623,9 +652,15 @@ impl Listeners {
             for quic in port.quic {
                 await_stop(quic, deadline).await;
             }
-            for tcp in port.tcp {
-                await_stop(tcp, deadline).await;
+            if let ActiveTcp::Supervised(tasks) = port.tcp {
+                for tcp in tasks {
+                    await_stop(tcp, deadline).await;
+                }
             }
+        }
+        for ack in worker_acks {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, ack).await;
         }
     }
 
@@ -750,7 +785,7 @@ impl Listeners {
         }
     }
 
-    fn start(
+    async fn start(
         &mut self,
         shared: &Arc<Shared>,
         port: u16,
@@ -769,34 +804,56 @@ impl Listeners {
         } else {
             (Vec::new(), Vec::new(), false)
         };
-        let tcp = listeners
-            .iter()
-            .enumerate()
-            .map(|(i, listener)| {
-                let (shared, listener, stopped) =
-                    (Arc::clone(shared), Arc::clone(listener), stopped.clone());
-                let name = match &self.workers {
-                    Some(_) => format!("accept :{port} w{i}"),
-                    None => format!("accept :{port}"),
+        let tcp = if let Some(workers) = self.workers.as_deref() {
+            let mut entries = Vec::with_capacity(listeners.len());
+            let mut ready_rxs = Vec::with_capacity(listeners.len());
+            for (i, listener) in listeners.iter().enumerate() {
+                let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+                let (ready_tx, ready_rx) = oneshot::channel();
+                let spec = WorkerListenerSpec {
+                    id,
+                    shared: Arc::clone(shared),
+                    listener: Arc::clone(listener),
+                    port,
+                    tls,
+                    stop: stopped.clone(),
                 };
-                // On a worker, `supervise` spawns onto that worker's runtime.
-                let _runtime = self
-                    .workers
-                    .as_ref()
-                    .and_then(|workers| workers.handles().nth(i))
-                    .map(|handle| handle.enter());
-                supervise_stoppable(name, LOOP_BUDGET, move |beat| {
-                    accept_on(
-                        Arc::clone(&shared),
-                        Arc::clone(&listener),
-                        port,
-                        tls,
-                        stopped.clone(),
-                        beat,
-                    )
+                if workers.send_cmd(
+                    i,
+                    WorkerCmd::AddListener {
+                        spec,
+                        ready: ready_tx,
+                    },
+                ) {
+                    entries.push((i, id));
+                    ready_rxs.push(ready_rx);
+                }
+            }
+            for rx in ready_rxs {
+                let _ = rx.await;
+            }
+            ActiveTcp::Workers(entries)
+        } else {
+            let tasks = listeners
+                .iter()
+                .map(|listener| {
+                    let (shared, listener, stopped) =
+                        (Arc::clone(shared), Arc::clone(listener), stopped.clone());
+                    let name = format!("accept :{port}");
+                    supervise_stoppable(name, LOOP_BUDGET, move |beat| {
+                        accept_on(
+                            Arc::clone(&shared),
+                            Arc::clone(&listener),
+                            port,
+                            tls,
+                            stopped.clone(),
+                            beat,
+                        )
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            ActiveTcp::Supervised(tasks)
+        };
         self.active.insert(
             port,
             Active {
@@ -815,6 +872,14 @@ impl Listeners {
     pub fn stop_all(&mut self) {
         for active in self.active.values() {
             active.stop.send_replace(true);
+            if let ActiveTcp::Workers(entries) = &active.tcp
+                && let Some(workers) = self.workers.as_deref()
+            {
+                for &(worker_idx, id) in entries {
+                    let _ =
+                        workers.send_cmd(worker_idx, WorkerCmd::RemoveListener { id, done: None });
+                }
+            }
         }
         for draining in self.draining_udp.values() {
             draining.handover.send_replace(true);
@@ -827,6 +892,32 @@ impl Listeners {
 impl Drop for Listeners {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+async fn stop_tcp(workers: Option<&Workers>, tcp: ActiveTcp, deadline: Instant) {
+    match tcp {
+        ActiveTcp::Supervised(tasks) => {
+            for task in tasks {
+                await_stop(task, deadline).await;
+            }
+        }
+        ActiveTcp::Workers(entries) => {
+            let Some(workers) = workers else {
+                return;
+            };
+            let mut acks = Vec::with_capacity(entries.len());
+            for (worker_idx, id) in entries {
+                let (tx, rx) = oneshot::channel();
+                if workers.send_cmd(worker_idx, WorkerCmd::RemoveListener { id, done: Some(tx) }) {
+                    acks.push(rx);
+                }
+            }
+            for ack in acks {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let _ = tokio::time::timeout(remaining, ack).await;
+            }
+        }
     }
 }
 

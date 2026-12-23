@@ -16,16 +16,20 @@
 use std::{
     collections::HashMap,
     future::Future,
+    io::IoSlice,
+    panic::Location,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
+use caph_config::{HeaderAction, HeaderOp};
 use caph_http::{
-    h2::{Config, Connection, ErrorCode, Event},
+    h2::{Config, Connection, ErrorCode, Event, server::FastH2Responder},
     io::{Either, poll_read_buf, race, shutdown},
 };
+use caph_obs::trace::Trace;
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     time::Sleep,
@@ -114,7 +118,6 @@ pub(crate) async fn serve<S: Stream>(
         conn: Connection::new(Config::default()),
         input: Vec::with_capacity(32 * 1024),
         buffered_input_ready: false,
-        fast_drained_bytes: 0,
         commands,
         commands_tx,
         streams: HashMap::new(),
@@ -140,24 +143,7 @@ pub(crate) async fn serve<S: Stream>(
     };
     std::future::poll_fn(|cx| driver.poll(cx)).await;
     if let Some((error, location)) = driver.conn.failure() {
-        // Internal errors are ours; every other connection error answers
-        // something the client sent.
-        let blame = if error == ErrorCode::Internal {
-            caph_obs::trace::Blame::Ours
-        } else {
-            caph_obs::trace::Blame::Peer
-        };
-        let file = location
-            .file()
-            .rsplit('/')
-            .next()
-            .unwrap_or(location.file());
-        caph_obs::trace::anomaly(
-            blame,
-            &format!("h2: we sent GOAWAY {error} ({file}:{})", location.line()),
-            &format!("connection from {}", driver.info.remote),
-            Some(driver.conn.trace()),
-        );
+        report_connection_failure(error, location, &driver.info.remote, driver.conn.trace());
     }
     // Streams still running learn that the connection is gone.
     for shared in driver.streams.values() {
@@ -204,9 +190,6 @@ struct Driver<S> {
     /// True when `recv_with_fast_path`/`recv` paused mid-batch for output
     /// backpressure with complete frames still sitting in `self.input`.
     buffered_input_ready: bool,
-    /// Direct inline fast-path `DATA` bytes written straight to `self.conn.out`
-    /// without emitting `Event::Drained`, credited to `write_watch` on the next poll.
-    fast_drained_bytes: usize,
     commands: UnboundedReceiver<Command>,
     commands_tx: UnboundedSender<Command>,
     streams: HashMap<u32, Arc<Shared>>,
@@ -252,7 +235,220 @@ impl<S> Drop for Driver<S> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn report_connection_failure(
+    error: ErrorCode,
+    location: &'static Location<'static>,
+    remote: &str,
+    trace: &Trace,
+) {
+    // Internal errors are ours; every other connection error answers
+    // something the client sent.
+    let blame = if error == ErrorCode::Internal {
+        caph_obs::trace::Blame::Ours
+    } else {
+        caph_obs::trace::Blame::Peer
+    };
+    let file = location
+        .file()
+        .rsplit('/')
+        .next()
+        .unwrap_or(location.file());
+    caph_obs::trace::anomaly(
+        blame,
+        &format!("h2: we sent GOAWAY {error} ({file}:{})", location.line()),
+        &format!("connection from {remote}"),
+        Some(trace),
+    );
+}
+
+#[inline]
+fn format_decimal(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &buf[i..];
+        }
+    }
+}
+
+/// Computes effective `content-type` and `Default` (`?Name`) presence bitmask
+/// across `Date`, `Content-Type`, and validated module `extra_headers` against
+/// static `site_headers` (matching `module::prepare_static_module_headers`).
+#[inline]
+fn prepare_static_module_headers(
+    resp: &module::ModuleResponse,
+    site_headers: &[HeaderOp],
+) -> (Option<&'static [u8]>, u64) {
+    let ct = module::valid_content_type(resp.content_type);
+    if site_headers.is_empty() {
+        return (ct, 0);
+    }
+    let pass_ct = if ct.is_some() && headers::site_overrides(site_headers, b"content-type") {
+        None
+    } else {
+        ct
+    };
+    let mut present: u64 = 0;
+    headers::mark_default_present(site_headers, b"date", &mut present);
+    if pass_ct.is_some() {
+        headers::mark_default_present(site_headers, b"content-type", &mut present);
+    }
+    for (name, value) in &resp.extra_headers {
+        if module::is_valid_module_header(name, value)
+            && !headers::site_overrides(site_headers, name)
+        {
+            headers::mark_default_present(site_headers, name, &mut present);
+        }
+    }
+    (pass_ct, present)
+}
+
+/// Zero-allocation cloneable iterator over inline module response headers for
+/// dynamic HPACK encoding (`content-type`, `content-length`, validated
+/// `extra_headers`, static `site_headers`, and optional `alt-svc`).
+#[derive(Clone)]
+struct ModuleDynamicFields<'a> {
+    content_type: Option<&'a [u8]>,
+    content_length: Option<&'a [u8]>,
+    extra: &'a [(Vec<u8>, Vec<u8>)],
+    extra_idx: usize,
+    site_headers: &'a [HeaderOp],
+    site_idx: usize,
+    present: u64,
+    alt_svc: Option<&'a [u8]>,
+}
+
+impl<'a> Iterator for ModuleDynamicFields<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(ct) = self.content_type.take() {
+            return Some((b"content-type", ct));
+        }
+        if let Some(cl) = self.content_length.take() {
+            return Some((b"content-length", cl));
+        }
+        while let Some((name, value)) = self.extra.get(self.extra_idx) {
+            self.extra_idx += 1;
+            if module::is_valid_module_header(name, value)
+                && (self.site_headers.is_empty()
+                    || !headers::site_overrides(self.site_headers, name))
+            {
+                return Some((name.as_slice(), value.as_slice()));
+            }
+        }
+        while let Some(op) = self.site_headers.get(self.site_idx) {
+            let i = self.site_idx;
+            self.site_idx += 1;
+            let same = |other: &HeaderOp| other.name.eq_ignore_ascii_case(&op.name);
+            let skip = match op.action {
+                HeaderAction::Remove => true,
+                HeaderAction::Set => self.site_headers[i + 1..]
+                    .iter()
+                    .filter(|o| same(o))
+                    .any(|later| matches!(later.action, HeaderAction::Set | HeaderAction::Remove)),
+                HeaderAction::Add => false,
+                HeaderAction::Default => {
+                    i >= 64
+                        || (self.present & (1 << i)) != 0
+                        || self
+                            .site_headers
+                            .iter()
+                            .filter(|o| same(o))
+                            .any(|other| other.action != HeaderAction::Default)
+                        || self.site_headers[i + 1..].iter().any(same)
+                }
+            };
+            if !skip && let Some(literal) = op.value.as_literal() {
+                return Some((op.name.as_bytes(), literal.as_bytes()));
+            }
+        }
+        if let Some(alt_svc) = self.alt_svc.take() {
+            return Some((b"alt-svc", alt_svc));
+        }
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn send_fast_module_panic_500(
+    resp: &mut FastH2Responder<'_>,
+    head_only: bool,
+    site_headers: &[HeaderOp],
+    alt_svc_hpack: &[u8],
+) {
+    let err_body = b"500 Internal Server Error\n";
+    let err_resp = module::ModuleResponse {
+        status: 500,
+        content_type: Some(b"text/plain; charset=utf-8"),
+        extra_headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let mut err_hdr = Vec::with_capacity(64);
+    module::encode_h2_module_headers(
+        500,
+        &err_resp,
+        Some(err_body.len()),
+        site_headers,
+        &mut err_hdr,
+    );
+    let sent = if alt_svc_hpack.is_empty() {
+        resp.send_preencoded_inline(&[&err_hdr], err_body)
+    } else {
+        resp.send_preencoded_inline(&[&err_hdr, alt_svc_hpack], err_body)
+    };
+    if !sent {
+        let body_arc = (!head_only).then(|| Arc::<[u8]>::from(&err_body[..]));
+        if alt_svc_hpack.is_empty() {
+            resp.queue_preencoded(&[&err_hdr], body_arc);
+        } else {
+            resp.queue_preencoded(&[&err_hdr, alt_svc_hpack], body_arc);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn queue_fast_module_fallback<'f>(
+    resp: &mut FastH2Responder<'_>,
+    head_only: bool,
+    status: u16,
+    fields: ModuleDynamicFields<'f>,
+    date_epoch: i64,
+    body: &[u8],
+) {
+    // Never decline back to `Event::Request` after `Module::handle`
+    // ran: queue the already-produced response directly (allocating
+    // `Arc` only on this fallback) so `handle` executes at most once.
+    let shared_body = (!head_only && !body.is_empty()).then(|| Arc::<[u8]>::from(body));
+    resp.queue_dynamic_with_date(status, fields, Some(date_epoch), shared_body);
+}
+
+enum FlushOutcome {
+    Done,
+    Running {
+        wrote_bytes: usize,
+        out_empty: bool,
+        flush_pending: bool,
+    },
+}
+
+enum StallPoll {
+    Continue,
+    Aborted,
+    Close,
+}
+
 impl<S: Stream> Driver<S> {
+    #[cold]
+    #[inline(never)]
     fn abort_slow_connection(&mut self, already_failed: bool) {
         self.aborted_slow = true;
         self.write_stall_at = None;
@@ -263,6 +459,232 @@ impl<S: Stream> Driver<S> {
             self.conn.fail_connection(ErrorCode::EnhanceYourCalm);
         }
         self.abort_timer = Some(Box::pin(tokio::time::sleep(ABORT_FLUSH)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_runtime(&mut self) {
+        self.runtime = self.server.current();
+        self.seen_gen = self.runtime.generation;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_abort_timer(&mut self, cx: &mut Context<'_>) -> bool {
+        if let Some(timer) = self.abort_timer.as_mut()
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            self.force_linger_abort = true;
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn poll_write_stall(
+        &mut self,
+        cx: &mut Context<'_>,
+        out_empty: bool,
+        flush_pending: bool,
+        progress_bytes: usize,
+    ) -> StallPoll {
+        // RFC 9113 section 6.9 / 10.5: bound stalls and 1-byte
+        // WINDOW_UPDATE drips with sustained throughput metering
+        // (`RateWatch`), capped by `idle` / `SHUTDOWN_GRACE`.
+        let limit = if self.closing {
+            self.idle.min(SHUTDOWN_GRACE)
+        } else {
+            self.idle
+        };
+        if progress_bytes > 0 {
+            if let Some(started) = self.write_stall_at.take()
+                && !self.write_watch.charge(started.elapsed())
+            {
+                self.abort_slow_connection(false);
+                return StallPoll::Aborted;
+            }
+            self.write_watch.credit_bytes(progress_bytes);
+            let wait = self.write_watch.next_wait(limit);
+            self.write_stall_at = Some(Instant::now());
+            let next = tokio::time::Instant::now() + wait;
+            match self.write_timer.as_mut() {
+                Some(timer) => timer.as_mut().reset(next),
+                None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
+            }
+        } else if self.write_stall_at.is_none() {
+            let wait = self.write_watch.next_wait(limit);
+            self.write_stall_at = Some(Instant::now());
+            self.write_timer = Some(Box::pin(tokio::time::sleep(wait)));
+        }
+        if let Some(timer) = self.write_timer.as_mut()
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            if let Some(started) = self.write_stall_at.take() {
+                let _ = self.write_watch.charge(started.elapsed());
+            }
+            if self.closing {
+                if !out_empty || flush_pending {
+                    self.force_linger_abort = true;
+                }
+                return StallPoll::Close;
+            }
+            self.abort_slow_connection(false);
+            return StallPoll::Aborted;
+        }
+        StallPoll::Continue
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_peer_eof(&mut self) {
+        // RFC 8446 section 6.1 / RFC 9113 section 6.8: clean
+        // peer EOF (close_notify or TCP FIN) stops reading;
+        // cancel streams with incomplete request bodies, send
+        // GOAWAY, and keep driving completed requests and
+        // queued output until `is_finished()` or `eof_timer`.
+        self.eof = true;
+        self.closing = true;
+        self.write_stall_at = None;
+        self.write_timer = None;
+        self.partial_frame_started = None;
+        self.header_timer = None;
+        self.header_deadline = None;
+        self.eof_timer = Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
+        let incomplete: Vec<u32> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, shared)| {
+                let ended = shared
+                    .inbound
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ended;
+                (!ended).then_some(id)
+            })
+            .collect();
+        for id in incomplete {
+            if let Some(shared) = self.streams.get(&id) {
+                shared.reset(code(ErrorCode::Cancel));
+            }
+            self.conn.reset(id, ErrorCode::Cancel);
+        }
+        self.conn.shutdown_now();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expire_header_deadline(&mut self, now: Instant) {
+        let already_failed = self.conn.expire_continuation(now, self.read_header);
+        self.abort_slow_connection(already_failed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_idle_timeout(&mut self) -> bool {
+        let mut fired = false;
+        if !self.closing && !self.aborted_slow {
+            self.closing = true;
+            self.write_stall_at = None;
+            self.write_timer = None;
+            self.conn.shutdown_now();
+            fired = true;
+        }
+        self.idle_timer
+            .as_mut()
+            .reset(tokio::time::Instant::now() + self.idle);
+        fired
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_grace_timeout(&mut self) -> bool {
+        let mut fired = false;
+        if !self.closing && !self.aborted_slow {
+            self.closing = true;
+            self.write_stall_at = None;
+            self.write_timer = None;
+            self.conn.shutdown_now();
+            fired = true;
+        }
+        // Far in the future: it has done its job.
+        if let Some(timer) = self.grace_timer.as_mut() {
+            timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_secs(86_400));
+        }
+        fired
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_goaway(&self, code: ErrorCode) {
+        caph_obs::debug!("{} sent GOAWAY ({code})", self.info.remote);
+        // A client only sends an error in GOAWAY when it thinks we
+        // broke HTTP/2 (RFC 9113 section 5.4.1).
+        if !matches!(code, ErrorCode::NoError | ErrorCode::Cancel) {
+            caph_obs::trace::anomaly(
+                caph_obs::trace::Blame::Ours,
+                &format!("h2: peer sent GOAWAY {code}"),
+                &format!("connection from {}", self.info.remote),
+                Some(self.conn.trace()),
+            );
+        }
+    }
+
+    /// Writes pending HTTP/2 output segments via vectored transport writes
+    /// (coalescing inline headers and zero-copy shared `Arc<[u8]>` slices into
+    /// 16 KiB TLS records) and flushes buffered transport state when empty.
+    #[inline]
+    fn flush_output(&mut self, cx: &mut Context<'_>) -> FlushOutcome {
+        let mut wrote_bytes = 0usize;
+        while self.conn.has_buffered_output() {
+            let mut slices = [IoSlice::new(&[]); 16];
+            let count = self.conn.fill_output_slices(&mut slices);
+            if count == 0 {
+                break;
+            }
+            match Pin::new(&mut self.io).poll_write_vectored(cx, &slices[..count]) {
+                Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
+                    if self.aborted_slow {
+                        self.force_linger_abort = true;
+                    }
+                    return FlushOutcome::Done;
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.conn.advance_output(n);
+                    wrote_bytes += n;
+                }
+                Poll::Pending => break,
+            }
+        }
+        let out_empty = !self.conn.has_buffered_output();
+        let mut flush_pending = false;
+        if out_empty {
+            if S::NEEDS_FLUSH {
+                match Pin::new(&mut self.io).poll_flush(cx) {
+                    Poll::Ready(Err(_)) => {
+                        if self.aborted_slow {
+                            self.force_linger_abort = true;
+                        }
+                        return FlushOutcome::Done;
+                    }
+                    Poll::Ready(Ok(())) => {
+                        if self.conn.is_finished() {
+                            return FlushOutcome::Done;
+                        }
+                    }
+                    Poll::Pending => flush_pending = true,
+                }
+            } else if self.conn.is_finished() {
+                return FlushOutcome::Done;
+            }
+        }
+        FlushOutcome::Running {
+            wrote_bytes,
+            out_empty,
+            flush_pending,
+        }
     }
 
     fn next_header_deadline(&self) -> Option<Instant> {
@@ -296,8 +718,7 @@ impl<S: Stream> Driver<S> {
 
     fn process_input(&mut self, now: Instant) {
         if self.server.generation() != self.seen_gen {
-            self.runtime = self.server.current();
-            self.seen_gen = self.runtime.generation;
+            self.refresh_runtime();
         }
         if !self.shutting_down && self.shutdown_rx.has_changed().unwrap_or(true) {
             self.shutting_down = *self.shutdown_rx.borrow_and_update();
@@ -308,11 +729,17 @@ impl<S: Stream> Driver<S> {
             && !self.shutting_down
             && !self.runtime.config.global.access_log;
         let mut fast_handled = false;
-        let mut fast_direct_bytes = 0usize;
         let used = if fast_allowed {
             let runtime = &self.runtime;
             let info = &self.info;
-            let alt_svc = &self.alt_svc_hpack;
+            let alt_svc_hpack = &self.alt_svc_hpack;
+            let alt_svc_val = info
+                .alt_svc
+                .as_deref()
+                .map(|value| headers::trim_ows(value.as_bytes()));
+            let mut batch_date_epoch: Option<i64> = None;
+            let mut batch_static_date: Option<([u8; 40], usize)> = None;
+            let mut batch_scratch: Option<PooledModuleScratch> = None;
             self.conn
                 .recv_with_fast_path(&self.input, now, |req, resp| {
                     if !req.has_query()
@@ -327,20 +754,19 @@ impl<S: Stream> Driver<S> {
                             now,
                         )
                     {
-                        let (date_buf, date_len) = caph_http::hpack::http_date_hpack_field();
+                        let (date_buf, date_len) = *batch_static_date
+                            .get_or_insert_with(caph_http::hpack::http_date_hpack_field);
                         let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
-                        let sent = if alt_svc.is_empty() {
+                        let sent = if alt_svc_hpack.is_empty() {
                             let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
                             resp.send_preencoded(&blocks, body)
                         } else {
                             let blocks: [&[u8]; 3] =
-                                [hit.h2_head(), &date_buf[..date_len], alt_svc];
+                                [hit.h2_head(), &date_buf[..date_len], alt_svc_hpack];
                             resp.send_preencoded(&blocks, body)
                         };
                         if sent {
                             fast_handled = true;
-                            fast_direct_bytes =
-                                fast_direct_bytes.saturating_add(resp.direct_data_bytes());
                         }
                         return;
                     }
@@ -353,8 +779,6 @@ impl<S: Stream> Driver<S> {
                     {
                         return;
                     }
-                    let mut scratch_guard = PooledModuleScratch::take();
-                    scratch_guard.resp.reset();
                     let mod_req = ModuleRequest {
                         method: req.method_bytes(),
                         path: req.path,
@@ -368,97 +792,81 @@ impl<S: Stream> Driver<S> {
                         port: info.port,
                         remote: info.peer,
                     };
-                    if module::invoke_module(
-                        matched.module.as_ref(),
-                        &mod_req,
-                        &mut scratch_guard.resp,
-                        format_args!("h2 stream {} from {}", req.stream_id, info.remote),
-                        None,
-                    )
-                    .is_err()
-                    {
-                        scratch_guard.discard();
-                        let err_body = b"500 Internal Server Error\n";
-                        let err_resp = crate::module::ModuleResponse {
-                            status: 500,
-                            content_type: Some(b"text/plain; charset=utf-8"),
-                            extra_headers: Vec::new(),
-                            body: Vec::new(),
-                        };
-                        let mut err_hdr = Vec::with_capacity(64);
-                        module::encode_h2_module_headers(
-                            500,
-                            &err_resp,
-                            Some(err_body.len()),
-                            matched.site_headers,
-                            &mut err_hdr,
-                        );
-                        let sent = if alt_svc.is_empty() {
-                            resp.send_preencoded_inline(&[&err_hdr], err_body)
-                        } else {
-                            resp.send_preencoded_inline(&[&err_hdr, alt_svc], err_body)
-                        };
-                        if !sent {
-                            let body_arc =
-                                (!req.method.is_head()).then(|| Arc::<[u8]>::from(&err_body[..]));
-                            if alt_svc.is_empty() {
-                                resp.queue_preencoded(&[&err_hdr], body_arc);
-                            } else {
-                                resp.queue_preencoded(&[&err_hdr, alt_svc], body_arc);
-                            }
+                    let ok = {
+                        let scratch_guard =
+                            batch_scratch.get_or_insert_with(PooledModuleScratch::take);
+                        scratch_guard.resp.reset();
+                        module::invoke_module(
+                            matched.module.as_ref(),
+                            &mod_req,
+                            &mut scratch_guard.resp,
+                            format_args!("h2 stream {} from {}", req.stream_id, info.remote),
+                            None,
+                        )
+                        .is_ok()
+                    };
+                    if !ok {
+                        if let Some(tainted) = batch_scratch.take() {
+                            tainted.discard();
                         }
+                        send_fast_module_panic_500(
+                            resp,
+                            req.method.is_head(),
+                            matched.site_headers,
+                            alt_svc_hpack,
+                        );
                         fast_handled = true;
-                        fast_direct_bytes =
-                            fast_direct_bytes.saturating_add(resp.direct_data_bytes());
                         return;
                     }
-                    let scratch = &mut *scratch_guard;
-                    let status = module::sanitize_status(scratch.resp.status);
+                    let date_epoch =
+                        *batch_date_epoch.get_or_insert_with(caph_http::hpack::unix_seconds_now);
+                    let mod_resp = &batch_scratch
+                        .as_ref()
+                        .expect("batch scratch initialized")
+                        .resp;
+                    let status = module::sanitize_status(mod_resp.status);
                     // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
                     let no_content_status = matches!(status, 204 | 304);
                     let suppress_body = no_content_status || status == 205;
-                    let body: &[u8] = if suppress_body {
-                        &[]
-                    } else {
-                        &scratch.resp.body
-                    };
-                    let content_length = (!no_content_status).then_some(body.len());
-                    scratch.wire_headers.clear();
-                    module::encode_h2_module_headers(
-                        status,
-                        &scratch.resp,
+                    let body: &[u8] = if suppress_body { &[] } else { &mod_resp.body };
+                    let mut cl_buf = [0u8; 20];
+                    let content_length =
+                        (!no_content_status).then(|| format_decimal(body.len(), &mut cl_buf));
+                    let (pass_ct, present) =
+                        prepare_static_module_headers(mod_resp, matched.site_headers);
+                    let fields = ModuleDynamicFields {
+                        content_type: pass_ct,
                         content_length,
-                        matched.site_headers,
-                        &mut scratch.wire_headers,
-                    );
-                    let sent = if alt_svc.is_empty() {
-                        resp.send_preencoded_inline(&[&scratch.wire_headers], body)
-                    } else {
-                        resp.send_preencoded_inline(&[&scratch.wire_headers, alt_svc], body)
+                        extra: &mod_resp.extra_headers,
+                        extra_idx: 0,
+                        site_headers: matched.site_headers,
+                        site_idx: 0,
+                        present,
+                        alt_svc: alt_svc_val,
                     };
-                    if !sent {
-                        // Never decline back to `Event::Request` after `Module::handle`
-                        // ran: queue the already-produced response directly (allocating
-                        // `Arc` only on this fallback) so `handle` executes at most once.
-                        let shared_body = (!req.method.is_head() && !body.is_empty())
-                            .then(|| Arc::<[u8]>::from(body));
-                        if alt_svc.is_empty() {
-                            resp.queue_preencoded(&[&scratch.wire_headers], shared_body);
-                        } else {
-                            resp.queue_preencoded(&[&scratch.wire_headers, alt_svc], shared_body);
-                        }
+                    let body_opt = (!body.is_empty()).then_some(body);
+                    if !resp.send_dynamic_headers_with_date(
+                        status,
+                        fields.clone(),
+                        Some(date_epoch),
+                        body_opt,
+                    ) {
+                        queue_fast_module_fallback(
+                            resp,
+                            req.method.is_head(),
+                            status,
+                            fields,
+                            date_epoch,
+                            body,
+                        );
                     }
                     fast_handled = true;
-                    fast_direct_bytes = fast_direct_bytes.saturating_add(resp.direct_data_bytes());
                 })
         } else {
             self.conn.recv(&self.input, now)
         };
         if fast_handled {
             self.last_fast_activity = Some(now);
-        }
-        if fast_direct_bytes > 0 {
-            self.fast_drained_bytes = self.fast_drained_bytes.saturating_add(fast_direct_bytes);
         }
         self.input.drain(..used);
         if !self.conn.is_awaiting_preface() {
@@ -488,13 +896,17 @@ impl<S: Stream> Driver<S> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         loop {
             let mut progress = false;
-            let mut drained_bytes = std::mem::take(&mut self.fast_drained_bytes);
 
             while let Poll::Ready(Some(command)) = self.commands.poll_recv(cx) {
                 self.apply(command);
                 progress = true;
             }
-            self.conn.flush();
+            self.conn.flush_batched();
+            let direct_drained = self.conn.take_direct_drained();
+            if direct_drained > 0 {
+                progress = true;
+            }
+            let mut drained_bytes = direct_drained;
             while let Some(event) = self.conn.poll_event() {
                 if let Event::Drained { bytes, .. } = event {
                     drained_bytes += bytes;
@@ -508,48 +920,19 @@ impl<S: Stream> Driver<S> {
             // advancing output so the drain that releases `output_paused` still
             // credits `wrote_bytes` to `write_watch`.
             let read_paused = !self.conn.wants_read();
-            let mut wrote_bytes = 0usize;
-            while !self.conn.output_slice().is_empty() {
-                match Pin::new(&mut self.io).poll_write(cx, self.conn.output_slice()) {
-                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
-                        if self.aborted_slow {
-                            self.force_linger_abort = true;
-                        }
-                        return Poll::Ready(());
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        self.conn.advance_output(n);
-                        wrote_bytes += n;
-                    }
-                    Poll::Pending => break,
-                }
-            }
-            let out_empty = self.conn.output_slice().is_empty();
-            let mut flush_pending = false;
-            if out_empty {
-                match Pin::new(&mut self.io).poll_flush(cx) {
-                    Poll::Ready(Err(_)) => {
-                        if self.aborted_slow {
-                            self.force_linger_abort = true;
-                        }
-                        return Poll::Ready(());
-                    }
-                    Poll::Ready(Ok(())) => {
-                        if self.conn.is_finished() {
-                            return Poll::Ready(());
-                        }
-                    }
-                    Poll::Pending => flush_pending = true,
-                }
-            }
+            let (wrote_bytes, out_empty, flush_pending) = match self.flush_output(cx) {
+                FlushOutcome::Done => return Poll::Ready(()),
+                FlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty,
+                    flush_pending,
+                } => (wrote_bytes, out_empty, flush_pending),
+            };
             if wrote_bytes > 0 {
                 progress = true;
             }
             if self.aborted_slow {
-                if let Some(timer) = self.abort_timer.as_mut()
-                    && timer.as_mut().poll(cx).is_ready()
-                {
-                    self.force_linger_abort = true;
+                if self.poll_abort_timer(cx) {
                     return Poll::Ready(());
                 }
             } else {
@@ -581,50 +964,10 @@ impl<S: Stream> Driver<S> {
                         self.write_watch.reset();
                     }
                 } else {
-                    // RFC 9113 section 6.9 / 10.5: bound stalls and 1-byte
-                    // WINDOW_UPDATE drips with sustained throughput metering
-                    // (`RateWatch`), capped by `idle` / `SHUTDOWN_GRACE`.
-                    let limit = if self.closing {
-                        self.idle.min(SHUTDOWN_GRACE)
-                    } else {
-                        self.idle
-                    };
-                    if progress_bytes > 0 {
-                        if let Some(started) = self.write_stall_at.take()
-                            && !self.write_watch.charge(started.elapsed())
-                        {
-                            self.abort_slow_connection(false);
-                            continue;
-                        }
-                        self.write_watch.credit_bytes(progress_bytes);
-                        let wait = self.write_watch.next_wait(limit);
-                        self.write_stall_at = Some(Instant::now());
-                        let next = tokio::time::Instant::now() + wait;
-                        match self.write_timer.as_mut() {
-                            Some(timer) => timer.as_mut().reset(next),
-                            None => {
-                                self.write_timer = Some(Box::pin(tokio::time::sleep_until(next)))
-                            }
-                        }
-                    } else if self.write_stall_at.is_none() {
-                        let wait = self.write_watch.next_wait(limit);
-                        self.write_stall_at = Some(Instant::now());
-                        self.write_timer = Some(Box::pin(tokio::time::sleep(wait)));
-                    }
-                    if let Some(timer) = self.write_timer.as_mut()
-                        && timer.as_mut().poll(cx).is_ready()
-                    {
-                        if let Some(started) = self.write_stall_at.take() {
-                            let _ = self.write_watch.charge(started.elapsed());
-                        }
-                        if self.closing {
-                            if !out_empty || flush_pending {
-                                self.force_linger_abort = true;
-                            }
-                            return Poll::Ready(());
-                        }
-                        self.abort_slow_connection(false);
-                        continue;
+                    match self.poll_write_stall(cx, out_empty, flush_pending, progress_bytes) {
+                        StallPoll::Continue => {}
+                        StallPoll::Aborted => continue,
+                        StallPoll::Close => return Poll::Ready(()),
                     }
                 }
             }
@@ -642,39 +985,7 @@ impl<S: Stream> Driver<S> {
                 } else if !self.eof {
                     match poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input) {
                         Poll::Ready(Ok(0)) => {
-                            // RFC 8446 section 6.1 / RFC 9113 section 6.8: clean
-                            // peer EOF (close_notify or TCP FIN) stops reading;
-                            // cancel streams with incomplete request bodies, send
-                            // GOAWAY, and keep driving completed requests and
-                            // queued output until `is_finished()` or `eof_timer`.
-                            self.eof = true;
-                            self.closing = true;
-                            self.write_stall_at = None;
-                            self.write_timer = None;
-                            self.partial_frame_started = None;
-                            self.header_timer = None;
-                            self.header_deadline = None;
-                            self.eof_timer =
-                                Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
-                            let incomplete: Vec<u32> = self
-                                .streams
-                                .iter()
-                                .filter_map(|(&id, shared)| {
-                                    let ended = shared
-                                        .inbound
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .ended;
-                                    (!ended).then_some(id)
-                                })
-                                .collect();
-                            for id in incomplete {
-                                if let Some(shared) = self.streams.get(&id) {
-                                    shared.reset(code(ErrorCode::Cancel));
-                                }
-                                self.conn.reset(id, ErrorCode::Cancel);
-                            }
-                            self.conn.shutdown_now();
+                            self.handle_peer_eof();
                             progress = true;
                         }
                         Poll::Ready(Err(_)) => {
@@ -705,8 +1016,7 @@ impl<S: Stream> Driver<S> {
         if let Some(deadline) = self.next_header_deadline() {
             let now = Instant::now();
             if now >= deadline {
-                let already_failed = self.conn.expire_continuation(now, self.read_header);
-                self.abort_slow_connection(already_failed);
+                self.expire_header_deadline(now);
                 return true;
             }
             if self.header_deadline != Some(deadline) {
@@ -721,8 +1031,7 @@ impl<S: Stream> Driver<S> {
                 && timer.as_mut().poll(cx).is_ready()
             {
                 let fire_now = Instant::now().max(deadline);
-                let already_failed = self.conn.expire_continuation(fire_now, self.read_header);
-                self.abort_slow_connection(already_failed);
+                self.expire_header_deadline(fire_now);
                 return true;
             }
         } else {
@@ -746,16 +1055,7 @@ impl<S: Stream> Driver<S> {
                     fired = true;
                 }
             } else {
-                if !self.closing && !self.aborted_slow {
-                    self.closing = true;
-                    self.write_stall_at = None;
-                    self.write_timer = None;
-                    self.conn.shutdown_now();
-                    fired = true;
-                }
-                self.idle_timer
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + self.idle);
+                fired |= self.on_idle_timeout();
             }
         }
         if self.grace_timer.is_none() && self.shutdown_signal.as_mut().poll(cx).is_ready() {
@@ -766,17 +1066,7 @@ impl<S: Stream> Driver<S> {
         if let Some(timer) = self.grace_timer.as_mut()
             && timer.as_mut().poll(cx).is_ready()
         {
-            if !self.closing && !self.aborted_slow {
-                self.closing = true;
-                self.write_stall_at = None;
-                self.write_timer = None;
-                self.conn.shutdown_now();
-                fired = true;
-            }
-            // Far in the future: it has done its job.
-            timer
-                .as_mut()
-                .reset(tokio::time::Instant::now() + Duration::from_secs(86_400));
+            fired |= self.on_grace_timeout();
         }
         fired
     }
@@ -894,19 +1184,7 @@ impl<S: Stream> Driver<S> {
                     shared.drained.notify_one();
                 }
             }
-            Event::GoAway { code } => {
-                caph_obs::debug!("{} sent GOAWAY ({code})", self.info.remote);
-                // A client only sends an error in GOAWAY when it thinks we
-                // broke HTTP/2 (RFC 9113 section 5.4.1).
-                if !matches!(code, ErrorCode::NoError | ErrorCode::Cancel) {
-                    caph_obs::trace::anomaly(
-                        caph_obs::trace::Blame::Ours,
-                        &format!("h2: peer sent GOAWAY {code}"),
-                        &format!("connection from {}", self.info.remote),
-                        Some(self.conn.trace()),
-                    );
-                }
-            }
+            Event::GoAway { code } => self.dispatch_goaway(code),
         }
     }
 }
@@ -967,6 +1245,7 @@ mod tests {
         read_waker: Option<Waker>,
         written: Vec<u8>,
         max_write_slice: usize,
+        max_iovecs: usize,
         /// How many bytes `poll_write` may accept before returning `Pending`.
         write_budget: Option<usize>,
         write_waker: Option<Waker>,
@@ -1007,6 +1286,10 @@ mod tests {
         fn max_write_slice(&self) -> usize {
             self.0.lock().unwrap().max_write_slice
         }
+
+        fn max_iovecs(&self) -> usize {
+            self.0.lock().unwrap().max_iovecs
+        }
     }
 
     struct MockStream(Arc<Mutex<MockState>>);
@@ -1018,6 +1301,7 @@ mod tests {
             read_waker: None,
             written: Vec::new(),
             max_write_slice: 0,
+            max_iovecs: 0,
             write_budget,
             write_waker: None,
         }));
@@ -1067,6 +1351,43 @@ mod tests {
             };
             state.written.extend_from_slice(&buf[..allowed]);
             Poll::Ready(Ok(allowed))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            let total: usize = bufs.iter().map(|b| b.len()).sum();
+            state.max_write_slice = state.max_write_slice.max(total);
+            state.max_iovecs = state.max_iovecs.max(bufs.len());
+            let allowed = match state.write_budget {
+                None => total,
+                Some(0) => {
+                    state.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Some(ref mut left) => {
+                    let n = (*left).min(total);
+                    *left -= n;
+                    n
+                }
+            };
+            let mut rem = allowed;
+            for buf in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = rem.min(buf.len());
+                state.written.extend_from_slice(&buf[..take]);
+                rem -= take;
+            }
+            Poll::Ready(Ok(allowed))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -2539,6 +2860,247 @@ mod tests {
             }
             assert!(!saw_goaway);
             assert_eq!(bodies[&3].0, slow_body);
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly on EOF")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn inline_h2_dynamic_hpack_vectored_shared_and_batch_scratch_panic_recovery() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        use crate::module::{Module, ModuleRegistry, ModuleResponse};
+
+        struct OkMod;
+        impl Module for OkMod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.push_header(b"X-Good", b"yes");
+                resp.set_body(b"ok");
+            }
+        }
+
+        struct PanicMod;
+        impl Module for PanicMod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.push_header(b"X-Tainted", b"leak");
+                resp.set_body(b"tainted-body");
+                panic!("simulated mid-batch module panic");
+            }
+        }
+
+        fn encode_req(enc: &mut Encoder, stream: u32, path: &[u8]) -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"http"),
+                    (b":authority", b"app.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-vec-dyn-unit-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let asset: Vec<u8> = (0..24 * 1024usize).map(|i| (i * 31 % 251) as u8).collect();
+            std::fs::write(dir.join("asset.bin"), &asset).unwrap();
+
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 2s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  \
+                   header X-Site s1\n  \
+                   module /ok ok_mod\n  \
+                   module /panic panic_mod\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let mut reg = ModuleRegistry::new();
+            reg.register("ok_mod", Arc::new(OkMod));
+            reg.register("panic_mod", Arc::new(PanicMod));
+            let server = Server::new_with_modules(
+                caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12356".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            type StreamMap = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, usize, bool)>;
+            let mut responses: StreamMap = BTreeMap::new();
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         responses: &mut StreamMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.0 = list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                            entry.2 += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.3 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            entry.2 += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.3 = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            // Deliver ok + panic + 5 more ok streams in ONE single batch so
+            // batch-hoisted PooledModuleScratch must discard tainted state on
+            // stream 3 and re-take a clean scratch for streams 5..=13.
+            let mut batch = PREFACE.to_vec();
+            frame::settings(&mut batch, &[(setting::INITIAL_WINDOW_SIZE, 256 * 1024)]);
+            frame::window_update(&mut batch, 0, 1024 * 1024);
+            batch.extend_from_slice(&encode_req(&mut enc, 1, b"/ok"));
+            batch.extend_from_slice(&encode_req(&mut enc, 3, b"/panic"));
+            for sid in [5u32, 7, 9, 11, 13] {
+                batch.extend_from_slice(&encode_req(&mut enc, sid, b"/ok"));
+            }
+            peer.push_input(&batch);
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if [1u32, 3, 5, 7, 9, 11, 13]
+                    .iter()
+                    .all(|s| responses.get(s).is_some_and(|e| e.3))
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Stream 3 panicked: isolated 500 with site header and zero tainted fields.
+            let s3_hdrs = &responses[&3].0;
+            assert!(s3_hdrs.iter().any(|(n, v)| n == b":status" && v == b"500"));
+            assert!(s3_hdrs.iter().any(|(n, v)| n == b"x-site" && v == b"s1"));
+            assert!(!s3_hdrs.iter().any(|(n, _)| n == b"x-tainted"));
+            assert_eq!(responses[&3].1, b"500 Internal Server Error\n");
+
+            // Streams 1 and 5..=13 succeeded cleanly with zero taint and dynamic HPACK compression.
+            for sid in [1u32, 5, 7, 9, 11, 13] {
+                let (hdrs, body, _, _) = &responses[&sid];
+                assert!(hdrs.iter().any(|(n, v)| n == b":status" && v == b"200"));
+                assert!(
+                    hdrs.iter()
+                        .any(|(n, v)| n == b"content-type" && v == b"text/plain")
+                );
+                assert!(hdrs.iter().any(|(n, v)| n == b"x-good" && v == b"yes"));
+                assert!(hdrs.iter().any(|(n, v)| n == b"x-site" && v == b"s1"));
+                assert!(hdrs.iter().any(|(n, _)| n == b"date"));
+                assert!(!hdrs.iter().any(|(n, _)| n == b"x-tainted"));
+                assert_eq!(body.as_slice(), b"ok");
+            }
+            let first_wire = responses[&1].2;
+            let steady_wire = responses[&13].2;
+            assert!(
+                steady_wire < first_wire / 2,
+                "dynamic HPACK must shrink steady module wire bytes: first={first_wire} steady={steady_wire}"
+            );
+            // 9 B HEADERS hdr + 6 B indexed fields (:status, content-type, content-length, x-good, x-site, date) + 9 B DATA hdr + 2 B "ok" = 26 B.
+            assert_eq!(
+                steady_wire, 26,
+                "expected 26 B steady wire bytes, got {steady_wire}"
+            );
+
+            // Warm 24 KiB static asset (stream 15) then hit inline zero-copy shared path (stream 17)
+            // and confirm Driver::flush_output uses multi-slice poll_write_vectored bounded to 16 KiB.
+            peer.push_input(&encode_req(&mut enc, 15, b"/asset.bin"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if responses.get(&15).is_some_and(|e| e.3) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&15].1, asset);
+
+            peer.push_input(&encode_req(&mut enc, 17, b"/asset.bin"));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if responses.get(&17).is_some_and(|e| e.3) {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&17].1, asset);
+            assert!(
+                peer.max_iovecs() >= 2,
+                "expected vectored multi-slice write for shared static Arc body, got max_iovecs={}",
+                peer.max_iovecs()
+            );
+            assert!(
+                peer.max_write_slice() <= caph_http::h2::server::TLS_RECORD_CHUNK,
+                "expected vectored writes capped at TLS_RECORD_CHUNK (16 KiB), got {}",
+                peer.max_write_slice()
+            );
 
             peer.close_input();
             tokio::time::timeout(Duration::from_secs(2), driver)

@@ -294,6 +294,9 @@ impl RecvStream {
     /// (for `Reset`).
     #[inline]
     pub fn peek_chunk(&self) -> PeekChunk<'_> {
+        if self.stopped {
+            return PeekChunk::Blocked;
+        }
         if let Some(error) = self.reset {
             if self.reset_read {
                 return PeekChunk::Blocked;
@@ -329,6 +332,9 @@ impl RecvStream {
 
     /// Whether a read would return something other than `Blocked`.
     pub fn is_readable(&self) -> bool {
+        if self.stopped {
+            return false;
+        }
         if self.reset.is_some() {
             return !self.reset_read;
         }
@@ -606,5 +612,31 @@ mod tests {
         assert_eq!(s.take_reset(), Some(0x10c));
         assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
         assert!(s.is_done());
+    }
+
+    #[test]
+    fn stopped_stream_is_never_readable_and_peek_chunk_returns_blocked() {
+        // Stopped stream with 0-byte FIN (final_size == Some(0)) must stay Blocked / !is_readable.
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"", true).unwrap();
+        assert!(s.is_readable());
+        assert_eq!(
+            s.peek_chunk(),
+            PeekChunk::Data {
+                data: b"",
+                fin: true
+            }
+        );
+        s.stop();
+        assert!(!s.is_readable());
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
+
+        // Stopped stream with peer RESET_STREAM must also stay Blocked / !is_readable.
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"abc", false).unwrap();
+        s.stop();
+        s.on_reset(0x10c, 3).unwrap();
+        assert!(!s.is_readable());
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
     }
 }

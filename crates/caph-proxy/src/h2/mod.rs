@@ -633,13 +633,13 @@ impl<S: Stream> Driver<S> {
     }
 
     /// Writes pending HTTP/2 output segments via vectored transport writes
-    /// (coalescing inline headers and zero-copy shared `Arc<[u8]>` slices into
-    /// 16 KiB TLS records) and flushes buffered transport state when empty.
+    /// (flushing multiple 16 KiB TLS records per syscall without copying shared
+    /// `Arc<[u8]>` bodies) and flushes buffered transport state when empty.
     #[inline]
     fn flush_output(&mut self, cx: &mut Context<'_>) -> FlushOutcome {
         let mut wrote_bytes = 0usize;
         while self.conn.has_buffered_output() {
-            let mut slices = [IoSlice::new(&[]); 16];
+            let mut slices = [IoSlice::new(&[]); 32];
             let count = self.conn.fill_output_slices(&mut slices);
             if count == 0 {
                 break;
@@ -3092,13 +3092,18 @@ mod tests {
             }
             assert_eq!(responses[&17].1, asset);
             assert!(
-                peer.max_iovecs() >= 2,
-                "expected vectored multi-slice write for shared static Arc body, got max_iovecs={}",
+                peer.max_iovecs() >= 4,
+                "expected vectored multi slice write across HEADERS and multi record static body, got max_iovecs={}",
                 peer.max_iovecs()
             );
             assert!(
-                peer.max_write_slice() <= caph_http::h2::server::TLS_RECORD_CHUNK,
-                "expected vectored writes capped at TLS_RECORD_CHUNK (16 KiB), got {}",
+                peer.max_write_slice() > caph_http::h2::server::TLS_RECORD_CHUNK,
+                "expected multi record vectored write > 16 KiB in one syscall, got {}",
+                peer.max_write_slice()
+            );
+            assert!(
+                peer.max_write_slice() <= 256 * 1024,
+                "expected vectored write bounded at OUTPUT_HIGH_WATER (256 KiB), got {}",
                 peer.max_write_slice()
             );
 

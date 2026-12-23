@@ -1013,3 +1013,60 @@ fn encode_response_and_trailers_drop_te_http2_settings_and_trim_ows() {
         vec![(b"grpc-status".to_vec(), b"0".to_vec())]
     );
 }
+
+#[test]
+fn one_byte_data_frame_burst_coalesces_within_recv_and_flood_trips_excessive_load() {
+    let t0 = Instant::now();
+
+    // 1. Multiple adjacent 1-byte DATA frames within the junk burst coalesce
+    // into a single Event::Data per recv call with exact payload preservation.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let _ = events(&mut conn);
+    let mut burst = Vec::with_capacity(500 * 3);
+    for i in 0..500usize {
+        burst.extend_from_slice(&[kind::DATA as u8, 1, (i % 251) as u8]);
+    }
+    conn.recv_at(0, &burst, true, t0).unwrap();
+    let got = events(&mut conn);
+    assert_eq!(got.len(), 2, "expected coalesced Event::Data + Event::End");
+    match &got[0] {
+        Event::Data { stream: 0, data } => {
+            assert_eq!(data.len(), 500);
+            for (i, &b) in data.iter().enumerate() {
+                assert_eq!(b, (i % 251) as u8);
+            }
+        }
+        other => panic!("expected coalesced Event::Data, got {other:?}"),
+    }
+    assert!(matches!(&got[1], Event::End { stream: 0, .. }));
+
+    // 2. Thousands of 1-byte DATA frames in a single 64 KiB slice finish fast
+    // without quadratic draining and trip H3_EXCESSIVE_LOAD once JUNK_BURST is spent.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let mut flood = Vec::with_capacity(21_000 * 3);
+    for _ in 0..21_000 {
+        flood.extend_from_slice(&[kind::DATA as u8, 1, b'a']);
+    }
+    let err = conn.recv_at(0, &flood, false, t0).unwrap_err();
+    assert_eq!(err.code, code::EXCESSIVE_LOAD);
+
+    // 3. Normal 64+ byte DATA frames do NOT consume junk budget even in large bursts.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let _ = events(&mut conn);
+    let payload = vec![b'x'; 64];
+    let frame = data(&payload);
+    let mut bulk = Vec::with_capacity(2_000 * frame.len());
+    for _ in 0..2_000 {
+        bulk.extend_from_slice(&frame);
+    }
+    conn.recv_at(0, &bulk, true, t0).unwrap();
+    let got = events(&mut conn);
+    assert_eq!(got.len(), 2);
+    match &got[0] {
+        Event::Data { stream: 0, data } => assert_eq!(data.len(), 2_000 * 64),
+        other => panic!("expected coalesced Event::Data, got {other:?}"),
+    }
+}

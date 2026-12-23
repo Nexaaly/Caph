@@ -18,6 +18,9 @@ use crate::{
 const MAX_ACK_RANGES: usize = 32;
 /// Section 13.2.2: acknowledge at least every second ack-eliciting packet.
 const ACK_ELICITING_THRESHOLD: u32 = 2;
+/// RFC 9000 section 13.2.4: elicit an ACK with a PING after this many
+/// consecutive ACK only packets so received ACK ranges stay bounded.
+pub(super) const ACK_ONLY_PING_THRESHOLD: u32 = 16;
 
 pub(super) struct PacketSpace {
     pub space: Space,
@@ -30,11 +33,17 @@ pub(super) struct PacketSpace {
     /// Received packet numbers: the ranges we acknowledge, and duplicate
     /// detection (anything below the lowest range counts as a duplicate).
     received: RangeSet,
+    /// RFC 9000 section 13.2.4: stop acknowledging packet numbers strictly
+    /// below `ack_floor` once a packet carrying an ACK for `ack_floor - 1`
+    /// has been acknowledged by the peer.
+    ack_floor: u64,
     largest: Option<(u64, Instant)>,
     /// The largest ack-eliciting packet number received.
     largest_eliciting: Option<u64>,
     /// Ack-eliciting packets received since our last ACK.
     unacked_eliciting: u32,
+    /// Consecutive non ack eliciting (ACK only) packets sent in this space.
+    pub consecutive_ack_only: u32,
     ack_now: bool,
     ack_deadline: Option<Instant>,
     /// PTO probes to send (RFC 9002 section 6.2.4).
@@ -51,13 +60,21 @@ impl PacketSpace {
             crypto_send: SendStream::new(u64::MAX),
             next_pn: 0,
             received: RangeSet::new(),
+            ack_floor: 0,
             largest: None,
             largest_eliciting: None,
             unacked_eliciting: 0,
+            consecutive_ack_only: 0,
             ack_now: false,
             ack_deadline: None,
             probes: 0,
         }
+    }
+
+    /// RFC 9000 section 13.2.4: once a packet carrying an ACK frame is
+    /// acknowledged, stop acknowledging packets `<= largest`.
+    pub fn on_ack_acked(&mut self, largest: u64) {
+        self.ack_floor = self.ack_floor.max(largest.saturating_add(1));
     }
 
     pub fn largest_received(&self) -> Option<u64> {
@@ -142,7 +159,8 @@ impl PacketSpace {
         } else {
             0
         };
-        let largest = frame::write_ack_capped_to(out, &self.received, delay, max_bytes)?;
+        let largest =
+            frame::write_ack_capped_from_to(out, &self.received, delay, max_bytes, self.ack_floor)?;
         self.unacked_eliciting = 0;
         self.ack_now = false;
         self.ack_deadline = None;
@@ -170,7 +188,9 @@ impl PacketSpace {
         self.discarded = true;
         self.crypto_send = SendStream::new(u64::MAX);
         self.crypto_recv = Reassembly::default();
+        self.ack_floor = 0;
         self.unacked_eliciting = 0;
+        self.consecutive_ack_only = 0;
         self.ack_now = false;
         self.ack_deadline = None;
         self.probes = 0;
@@ -211,5 +231,29 @@ mod tests {
         );
         s.on_received(1, true, now, Duration::ZERO);
         assert!(s.ack_due(now));
+    }
+
+    #[test]
+    fn ack_floor_truncates_old_ranges_without_breaking_duplicate_detection() {
+        use crate::varint::Reader;
+
+        let now = Instant::now();
+        let delay = Duration::from_millis(25);
+        let mut s = PacketSpace::new(Space::Data);
+        for pn in [0u64, 1, 2, 4, 6, 8, 9] {
+            s.on_received(pn, true, now, delay);
+        }
+        // Peer acknowledged our ACK whose largest was 4 -> stop reporting <= 4.
+        s.on_ack_acked(4);
+        let mut out = Vec::new();
+        assert_eq!(s.write_ack(&mut out, 3, now), Some(9));
+        let frame::Frame::Ack(ack) = frame::parse(&mut Reader::new(&out)).unwrap() else {
+            panic!("expected ACK frame");
+        };
+        let ranges: Vec<_> = ack.ranges().collect();
+        assert_eq!(ranges, [8..=9, 6..=6]);
+        // Duplicate detection remains accurate: 3 and 5 were never received, 2 and 4 were.
+        assert!(s.is_duplicate(2) && s.is_duplicate(4));
+        assert!(!s.is_duplicate(3) && !s.is_duplicate(5));
     }
 }

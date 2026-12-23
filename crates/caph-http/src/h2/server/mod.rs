@@ -355,8 +355,9 @@ impl OutputQueue {
         }
     }
 
-    /// Populates `dst` with up to `TLS_RECORD_CHUNK` (16 KiB) bytes of pending
-    /// output slices for vectored TLS writes.
+    /// Populates `dst` with up to `dst.len()` [`IoSlice`] descriptors across
+    /// pending output segments (capped at `OUTPUT_HIGH_WATER` total bytes) for
+    /// multi record vectored TLS and TCP writes without copying shared bodies.
     fn fill_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
         if dst.is_empty() {
             return 0;
@@ -366,14 +367,14 @@ impl OutputQueue {
             if slice.is_empty() {
                 return 0;
             }
-            let take = slice.len().min(TLS_RECORD_CHUNK);
+            let take = slice.len().min(OUTPUT_HIGH_WATER);
             dst[0] = IoSlice::new(&slice[..take]);
             return 1;
         }
         let mut count = 0usize;
         let mut total = 0usize;
         for seg in &self.segments {
-            if count == dst.len() || total >= TLS_RECORD_CHUNK {
+            if count == dst.len() || total >= OUTPUT_HIGH_WATER {
                 break;
             }
             let slice: &'a [u8] = match seg {
@@ -383,7 +384,7 @@ impl OutputQueue {
             if slice.is_empty() {
                 continue;
             }
-            let take = slice.len().min(TLS_RECORD_CHUNK - total);
+            let take = slice.len().min(OUTPUT_HIGH_WATER - total);
             dst[count] = IoSlice::new(&slice[..take]);
             count += 1;
             total += take;
@@ -692,10 +693,12 @@ impl Connection {
         self.out.front_slice()
     }
 
-    /// Populates `dst` with [`IoSlice`] descriptors covering up to 16 KiB
-    /// ([`TLS_RECORD_CHUNK`]) of unwritten wire bytes without copying shared
-    /// `Arc<[u8]>` bodies. Returns the number of slices written into `dst`.
-    /// Pair with [`Connection::advance_output`] after `poll_write_vectored`.
+    /// Populates `dst` with up to `dst.len()` [`IoSlice`] descriptors across
+    /// pending output segments (up to `OUTPUT_HIGH_WATER` bytes) without copying
+    /// shared `Arc<[u8]>` bodies, allowing a single `poll_write_vectored` call
+    /// to flush multiple 16 KiB TLS records per syscall. Returns the number of
+    /// slices written into `dst`. Pair with [`Connection::advance_output`] after
+    /// `poll_write_vectored`.
     #[inline]
     pub fn fill_output_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
         self.out.fill_slices(dst)

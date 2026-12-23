@@ -39,6 +39,10 @@ use crate::{
 
 /// Request body bytes a spawned handler may hold unreleased before reading pauses.
 pub(super) const INBOUND_LIMIT: usize = 256 * 1024;
+/// Target chunk size when coalescing small inbound `DATA` events inside
+/// `Shared::inbound.chunks`, bounding `VecDeque` slot overhead under
+/// `INBOUND_LIMIT` regardless of peer frame granularity.
+const INBOUND_COALESCE_CHUNK: usize = 16 * 1024;
 /// Maximum contiguous peek slice fed into HTTP/3 per iteration so upload
 /// backpressure (`INBOUND_LIMIT`) remains granular without copying into a
 /// 64 KiB bounce buffer.
@@ -1002,13 +1006,19 @@ impl H3Conn {
                 Event::Data { stream, data } => {
                     if let Some(request) = self.requests.get_mut(&stream) {
                         request.inbound += data.len();
-                        request
+                        let mut inbound = request
                             .shared
                             .inbound
                             .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .chunks
-                            .push_back(data);
+                            .unwrap_or_else(|p| p.into_inner());
+                        if let Some(back) = inbound.chunks.back_mut()
+                            && back.len().saturating_add(data.len()) <= INBOUND_COALESCE_CHUNK
+                        {
+                            back.extend_from_slice(&data);
+                        } else {
+                            inbound.chunks.push_back(data);
+                        }
+                        drop(inbound);
                         request.shared.inbound_ready.notify_one();
                     }
                 }

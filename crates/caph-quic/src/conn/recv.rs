@@ -414,6 +414,11 @@ impl Connection {
                         })
                         .map_err(|e| e.with_frame(kind::ACK))?
                 };
+                if let Some(largest) = summary.acked_ack_largest
+                    && !self.spaces[space.index()].discarded
+                {
+                    self.spaces[space.index()].on_ack_acked(largest);
+                }
                 if let Some(pn) = pmtu_acked_pn {
                     self.on_pmtu_probe_acked(pn, now);
                 }
@@ -684,6 +689,19 @@ impl Connection {
             return Err(TransportError::new(
                 code::CRYPTO_ERROR + u64::from(alert),
                 "TLS handshake failed",
+            ));
+        }
+        // RFC 9001 section 8.2: reject draft only `0xffa5` ClientHello
+        // immediately after rustls checks TLS framing/version/ALPN (no alert)
+        // and BEFORE `drive_tls` can emit a HelloRetryRequest or ServerHello.
+        if space == Space::Initial
+            && self.initial_client_hello == InitialClientHello::MissingV1Params
+            && self.tls.alert().is_none()
+        {
+            return Err(TransportError::new(
+                code::CRYPTO_ERROR
+                    + u64::from(u8::from(rustls::AlertDescription::MissingExtension)),
+                "missing quic_transport_parameters extension",
             ));
         }
         self.drive_tls(now)?;

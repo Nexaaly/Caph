@@ -2645,11 +2645,13 @@ fn segmented_output_zero_copy_vectored_16k_tls_records_and_partial_advance() {
     assert!(client.conn.has_buffered_output());
 
     // Drain via fill_output_slices with mixed partial advances (simulating
-    // vectored TLS writes and partial socket drains).
+    // multi record vectored TLS writes and partial socket drains).
     let mut reassembled_wire = Vec::new();
     let mut saw_zero_copy_ptr = false;
-    let mut saw_exact_16k_chunk = false;
-    let partial_steps = [16_384usize, 7, 13, 509, 16_384, 4096, 16_384, 16_384];
+    let mut saw_multi_record_batch = false;
+    let initial_pending = client.conn.pending_output_len();
+    assert!(initial_pending > 2 * TLS_RECORD_CHUNK);
+    let partial_steps = [20_000usize, 7, 13, 509, 16_384, 4096, 16_384, 16_384];
     let mut step_idx = 0usize;
 
     while client.conn.has_buffered_output() {
@@ -2658,15 +2660,19 @@ fn segmented_output_zero_copy_vectored_16k_tls_records_and_partial_advance() {
         assert!(n_slices > 0);
         let chunk_bytes: usize = iov[..n_slices].iter().map(|s| s.len()).sum();
         assert!(
-            chunk_bytes <= TLS_RECORD_CHUNK,
-            "fill_output_slices must cap at 16 KiB TLS record chunk, got {chunk_bytes}"
+            chunk_bytes <= OUTPUT_HIGH_WATER,
+            "fill_output_slices must cap at OUTPUT_HIGH_WATER, got {chunk_bytes}"
         );
-        if client.conn.pending_output_len() >= TLS_RECORD_CHUNK {
+        if step_idx == 0 {
             assert_eq!(
-                chunk_bytes, TLS_RECORD_CHUNK,
-                "non-final vectored batch must coalesce to exact 16 KiB TLS record"
+                chunk_bytes, initial_pending,
+                "first fill_output_slices must span all pending segments across multiple 16 KiB records"
             );
-            saw_exact_16k_chunk = true;
+            assert!(
+                n_slices >= 4,
+                "expected multiple IoSlices across HEADERS and 3 DATA frames, got {n_slices}"
+            );
+            saw_multi_record_batch = true;
         }
         for s in &iov[..n_slices] {
             let ptr = s.as_ptr() as usize;
@@ -2693,8 +2699,8 @@ fn segmented_output_zero_copy_vectored_16k_tls_records_and_partial_advance() {
         "IoSlice must point directly into Arc<[u8]> without copying payload"
     );
     assert!(
-        saw_exact_16k_chunk,
-        "expected exact 16 KiB TLS-record-sized coalesced vectored batch"
+        saw_multi_record_batch,
+        "expected multi record vectored batch spanning > 16 KiB in a single fill_output_slices call"
     );
     assert!(client.conn.output_slice().is_empty());
 

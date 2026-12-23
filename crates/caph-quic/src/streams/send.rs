@@ -776,11 +776,18 @@ impl SendStream {
         }
     }
 
+    /// Whether a `STREAM_DATA_BLOCKED` frame is pending for the current limit.
+    pub fn has_blocked(&self) -> bool {
+        self.reset.is_none()
+            && self.next == self.max_data
+            && self.end() > self.next
+            && self.blocked_at != Some(self.max_data)
+    }
+
     /// Section 19.13: blocked by the peer's limit with data waiting; returns
     /// the limit once per limit value.
     pub fn take_blocked(&mut self) -> Option<u64> {
-        let blocked = self.reset.is_none() && self.next == self.max_data && self.end() > self.next;
-        if blocked && self.blocked_at != Some(self.max_data) {
+        if self.has_blocked() {
             self.blocked_at = Some(self.max_data);
             return Some(self.max_data);
         }

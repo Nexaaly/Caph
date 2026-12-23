@@ -288,7 +288,7 @@ impl Pacer {
             // `frac_q48` preserves sub-byte credit across frequent polls.
             let delta_q48 =
                 u128::from(elapsed_u64) * u128::from(rate_q48) + u128::from(self.frac_q48);
-            let whole = (delta_q48 >> RATE_FRAC_BITS) as u64;
+            let whole = (delta_q48 >> RATE_FRAC_BITS).min(u128::from(capacity)) as u64;
             let new_tokens = self.tokens.saturating_add(whole);
             if new_tokens >= capacity {
                 self.tokens = capacity;
@@ -636,5 +636,23 @@ mod tests {
         let _ = p.delay(1200, 200_000, Duration::from_secs(1), now);
         p.set_max_datagram_size(1452);
         assert_eq!(p.burst_capacity(200_000, Duration::from_secs(1)), 14_520);
+    }
+
+    #[test]
+    fn pacer_refill_saturates_when_delta_q48_exceeds_u64_whole_tokens() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(1200);
+        // cwnd = 13_107_200, srtt = 1 us gives exact rate = 16_384 B/ns (2^14 B/ns),
+        // so rate_q48 = 2^62. Over elapsed = 2^50 ns (~13 days), delta_q48 >> 48 == 2^64,
+        // which would truncate to 0 without saturating against capacity.
+        let cwnd = 13_107_200;
+        let srtt = Duration::from_micros(1);
+        let init = pacer.tokens();
+        pacer.on_sent(init);
+        let _ = pacer.delay(1200, cwnd, srtt, now);
+        assert_eq!(pacer.tokens(), 0);
+        let later = now + Duration::from_nanos(1u64 << 50);
+        assert_eq!(pacer.delay(1200, cwnd, srtt, later), None);
+        assert_eq!(pacer.tokens(), MAX_PACER_BURST);
     }
 }

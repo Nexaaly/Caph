@@ -599,6 +599,16 @@ impl Streams {
     }
 
     #[inline]
+    fn clear_readable(&mut self, idx: SlotIdx) {
+        if let Some(slot) = self.slots[idx as usize].as_mut()
+            && slot.flags & flags::READABLE != 0
+        {
+            slot.flags &= !flags::READABLE;
+            self.readable.clear(idx);
+        }
+    }
+
+    #[inline]
     fn mark_writable(&mut self, idx: SlotIdx) {
         if let Some(slot) = self.slots[idx as usize].as_mut()
             && slot.flags & flags::WRITABLE == 0
@@ -1091,7 +1101,7 @@ impl Streams {
                 .and_then(|s| s.send.as_mut())
             {
                 stream.reset(error);
-                stream.reset_state().is_some()
+                stream.reset_state().is_some_and(|r| !r.acked)
             } else {
                 false
             };
@@ -1122,6 +1132,7 @@ impl Streams {
         else {
             return;
         };
+        self.clear_readable(idx);
         if send_stop {
             self.mark_stop_sending(idx, error, true);
         }
@@ -1397,7 +1408,7 @@ impl Streams {
             .and_then(|s| s.send.as_mut())
         {
             stream.reset(error);
-            stream.reset_state().is_some()
+            stream.reset_state().is_some_and(|r| !r.acked)
         } else {
             false
         };
@@ -1635,7 +1646,7 @@ impl Streams {
                 && self.slots[h.idx as usize]
                     .as_ref()
                     .and_then(|s| s.send.as_ref())
-                    .is_some_and(|s| s.has_data(credit))
+                    .is_some_and(|s| s.has_data(credit) || s.has_blocked())
         })
     }
 
@@ -1721,7 +1732,9 @@ impl Streams {
         {
             if let Some(slot) = self.slots[idx as usize].as_mut() {
                 slot.flags &= !flags::RESET;
-                if let Some(reset) = slot.send.as_mut().and_then(SendStream::reset_state) {
+                if let Some(reset) = slot.send.as_mut().and_then(SendStream::reset_state)
+                    && !reset.acked
+                {
                     frame::write_reset_stream_to(out, slot.id, reset.error, reset.final_size);
                     reset.sent = true;
                     sent.push(SentFrame::ResetStream { id: slot.id });
@@ -1754,8 +1767,8 @@ impl Streams {
             let Some(stream) = slot.send.as_mut() else {
                 continue;
             };
-            if let Some(max) = stream.take_blocked()
-                && out.len() + 17 <= limit
+            if out.len() + 17 <= limit
+                && let Some(max) = stream.take_blocked()
             {
                 frame::write_stream_data_blocked_to(out, id, max);
             }
@@ -1765,7 +1778,7 @@ impl Streams {
                 continue;
             };
             let Some(room) = max_stream_payload(avail, id, offset) else {
-                if stream.has_data(credit) {
+                if stream.has_data(credit) || stream.has_blocked() {
                     stream.queued = true;
                     self.queue.push_front(handle);
                     break;
@@ -1776,7 +1789,7 @@ impl Streams {
             let chunk = stream.next_chunk(room, credit);
             let Some(chunk) = chunk.filter(|c| c.len > 0 || c.fin) else {
                 stream.queued = false;
-                if stream.has_data(credit) {
+                if stream.has_data(credit) || stream.has_blocked() {
                     // Blocked by packet space only: try again next packet.
                     stream.queued = true;
                     self.queue.push_front(handle);
@@ -1800,7 +1813,9 @@ impl Streams {
                 len: chunk.len as u64,
                 fin: chunk.fin,
             });
-            if stream.has_data(self.send_max_data.saturating_sub(self.send_used)) {
+            if stream.has_data(self.send_max_data.saturating_sub(self.send_used))
+                || stream.has_blocked()
+            {
                 self.queue.push_back(handle);
             } else {
                 stream.queued = false;
@@ -2558,5 +2573,96 @@ mod tests {
         let mut closed_ev = Vec::new();
         s.drain_closed_events(&mut closed_ev);
         assert!(closed_ev.iter().any(|c| c.id == 0 && c.acked_bytes == 0));
+    }
+
+    #[test]
+    fn stop_clears_readable_flag_and_blocks_peek_chunk_when_send_half_stays_open() {
+        let mut s = streams();
+        // Open bidi stream 0 with 0-byte FIN while send half stays open.
+        s.on_stream(0, 0, b"", true).unwrap();
+        assert!(s.is_readable(0));
+        assert_eq!(
+            s.peek_chunk(0),
+            Some(PeekChunk::Data {
+                data: b"",
+                fin: true
+            })
+        );
+        // Stop reading before draining readable set: flags::READABLE must clear.
+        s.stop(0, 0x10c);
+        assert!(!s.is_readable(0));
+        assert_eq!(s.peek_chunk(0), Some(PeekChunk::Blocked));
+        let mut readable = Vec::new();
+        s.drain_readable(&mut readable);
+        assert!(
+            readable.is_empty(),
+            "stop must clear flags::READABLE, got {readable:?}"
+        );
+    }
+
+    #[test]
+    fn stream_data_blocked_is_not_dropped_when_packet_lacks_17_bytes() {
+        let mut s = Streams::new(Limits::default());
+        s.set_peer_params(&TransportParams {
+            initial_max_streams_uni: 4,
+            initial_max_stream_data_bidi_local: 0,
+            initial_max_stream_data_uni: 1000,
+            initial_max_data: 1000,
+            ..TransportParams::default()
+        });
+        s.on_stream(0, 0, b"GET", true).unwrap();
+        assert!(s.write(0, b"blocked payload"));
+        assert!(s.wants_to_send());
+
+        // Packet with only 16 bytes free cannot fit STREAM_DATA_BLOCKED (17 B):
+        // must NOT consume blocked_at or drop the stream from the queue.
+        let mut out = vec![0u8; 10];
+        let mut sent = Vec::new();
+        s.write_frames(&mut out, 26, &mut sent);
+        assert_eq!(out.len(), 10);
+        assert!(s.wants_to_send());
+
+        // Next packet with plenty of space must emit STREAM_DATA_BLOCKED(0, 0) once.
+        out.clear();
+        s.write_frames(&mut out, 128, &mut sent);
+        assert_eq!(
+            frames(&out),
+            [Frame::StreamDataBlocked { id: 0, max: 0 }],
+            "STREAM_DATA_BLOCKED must survive tight packet space"
+        );
+        assert!(!s.wants_to_send());
+    }
+
+    #[test]
+    fn acked_reset_is_not_requeued_by_repeat_reset_or_stop_sending() {
+        let mut s = streams();
+        // Open bidi stream 0 with receive half kept open (no FIN).
+        s.on_stream(0, 0, b"POST", false).unwrap();
+        s.reset(0, 0x10c);
+        let mut out = Vec::new();
+        let mut sent = Vec::new();
+        s.write_frames(&mut out, 1200, &mut sent);
+        assert_eq!(
+            frames(&out),
+            [Frame::ResetStream {
+                id: 0,
+                error: 0x10c,
+                final_size: 0
+            }]
+        );
+        for f in &sent {
+            s.on_frame_acked(f);
+        }
+        // Receive half is still open so slot lives on, but send reset is ACKed.
+        assert!(s.take_closed().is_empty());
+
+        // Repeated reset() or peer STOP_SENDING must NOT re-queue RESET_STREAM.
+        s.reset(0, 0x10c);
+        s.on_stop_sending(0, 0x10c).unwrap();
+        assert!(!s.wants_to_send());
+        out.clear();
+        sent.clear();
+        s.write_frames(&mut out, 1200, &mut sent);
+        assert!(frames(&out).is_empty());
     }
 }

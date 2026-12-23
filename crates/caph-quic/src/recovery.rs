@@ -649,9 +649,15 @@ impl<'a> Iterator for PacketLedgerIter<'a> {
     }
 }
 
+/// Bounded ring capacity for recent non in flight ACK only packets
+/// `(sent_pn, ack_largest)` used for RFC 9000 section 13.2.4 ACK truncation.
+const ACK_ONLY_RING_CAP: usize = 64;
+
 #[derive(Default)]
 struct SpaceState {
     sent: PacketLedger,
+    /// Bounded ring of recent non in flight ACK only `(sent_pn, ack_largest)`.
+    ack_only: VecDeque<(u64, u64)>,
     largest_sent: Option<u64>,
     largest_acked: Option<u64>,
     last_ack_eliciting: Option<Instant>,
@@ -660,6 +666,14 @@ struct SpaceState {
 }
 
 impl SpaceState {
+    #[inline]
+    fn record_ack_only(&mut self, pn: u64, ack_largest: u64) {
+        if self.ack_only.len() == ACK_ONLY_RING_CAP {
+            self.ack_only.pop_front();
+        }
+        self.ack_only.push_back((pn, ack_largest));
+    }
+
     #[inline]
     fn forget(&mut self, packet: &SentPacket) {
         if packet.ack_eliciting && packet.in_flight && !packet.pmtu_probe {
@@ -682,6 +696,9 @@ pub enum PacketEvent {
 pub struct AckSummary {
     pub acked: usize,
     pub lost: usize,
+    /// Largest peer packet number carried in any newly acknowledged ACK frame
+    /// (in flight or ACK only), for RFC 9000 section 13.2.4 range truncation.
+    pub acked_ack_largest: Option<u64>,
 }
 
 /// What an ACK frame did.
@@ -764,10 +781,47 @@ impl Recovery {
         }
     }
 
+    /// Records a sent packet number without adding it to recovery tracking
+    /// (used for off path `PATH_RESPONSE` packets, RFC 9000 section 8.2.2, so a
+    /// peer ACK referencing that packet number is not rejected as unsent).
+    pub fn record_sent_pn(&mut self, space: Space, pn: u64) {
+        let state = &mut self.spaces[space.index()];
+        state.largest_sent = Some(state.largest_sent.map_or(pn, |l| l.max(pn)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ledger_pages(&self, space: Space) -> usize {
+        self.spaces[space.index()].sent.pages.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ledger_packets(&self, space: Space) -> usize {
+        self.spaces[space.index()].sent.iter().count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ack_only_len(&self, space: Space) -> usize {
+        self.spaces[space.index()].ack_only.len()
+    }
+
     /// A.5.
     pub fn on_packet_sent(&mut self, space: Space, packet: SentPacket) {
         let state = &mut self.spaces[space.index()];
         state.largest_sent = Some(state.largest_sent.map_or(packet.pn, |l| l.max(packet.pn)));
+        if !packet.in_flight && !packet.ack_eliciting {
+            // Non in flight ACK only packets never consume congestion window or
+            // pacer credit, never arm PTO or RTT samples, and never need
+            // retransmission on loss. Track only a small bounded ring of their
+            // `(pn, ack_largest)` pairs for RFC 9000 section 13.2.4 truncation
+            // so `PacketLedger` stays bounded when peers never ACK back.
+            if let Some(largest) = packet.frames.iter().find_map(|f| match *f {
+                SentFrame::Ack { largest } => Some(largest),
+                _ => None,
+            }) {
+                state.record_ack_only(packet.pn, largest);
+            }
+            return;
+        }
         if packet.in_flight {
             if packet.ack_eliciting && !packet.pmtu_probe {
                 state.last_ack_eliciting = Some(packet.time_sent);
@@ -823,6 +877,8 @@ impl Recovery {
         }
 
         let mut acked_count = 0usize;
+        let mut ack_only_acked = 0usize;
+        let mut acked_ack_largest: Option<u64> = None;
         let mut any_ack_eliciting = false;
         let mut largest_newly_acked_sent: Option<Instant> = None;
         let mut cc_inline = [(0u64, now); INLINE_CC_ACKED];
@@ -838,6 +894,12 @@ impl Recovery {
             any_ack_eliciting |= packet.ack_eliciting;
             if packet.pn == ack.largest {
                 largest_newly_acked_sent = Some(packet.time_sent);
+            }
+            for &frame in &packet.frames {
+                if let SentFrame::Ack { largest } = frame {
+                    acked_ack_largest =
+                        Some(acked_ack_largest.map_or(largest, |prev| prev.max(largest)));
+                }
             }
             if packet.in_flight {
                 if cc_inline_len < INLINE_CC_ACKED {
@@ -864,7 +926,25 @@ impl Recovery {
             }
         }
 
-        if acked_count == 0 {
+        if !state.ack_only.is_empty() {
+            let ranges = if spill_ranges.is_empty() {
+                &stack_ranges[..stack_len]
+            } else {
+                &spill_ranges[..]
+            };
+            state.ack_only.retain(|&(pn, ack_largest)| {
+                if ranges.iter().any(|&(start, end)| pn >= start && pn <= end) {
+                    ack_only_acked += 1;
+                    acked_ack_largest =
+                        Some(acked_ack_largest.map_or(ack_largest, |prev| prev.max(ack_largest)));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        if acked_count == 0 && ack_only_acked == 0 {
             return Ok(AckSummary::default());
         }
 
@@ -902,8 +982,9 @@ impl Recovery {
         // A server always considers its peer's address validated.
         self.pto_count = 0;
         Ok(AckSummary {
-            acked: acked_count,
+            acked: acked_count + ack_only_acked,
             lost: lost_count,
+            acked_ack_largest,
         })
     }
 
@@ -1004,6 +1085,12 @@ impl Recovery {
                 on_lost(packet);
             },
         );
+
+        if !state.ack_only.is_empty()
+            && let Some(pkt_thresh) = largest_acked.checked_sub(PACKET_THRESHOLD)
+        {
+            state.ack_only.retain(|&(pn, _)| pn > pkt_thresh);
+        }
 
         if let Some(sent) = last_loss {
             self.cc.on_congestion_event(sent, now);
@@ -1422,5 +1509,59 @@ mod tests {
         r.on_packet_sent(Space::Data, packet(200, at));
         assert_eq!(r.spaces[Space::Data.index()].sent.pages.len(), 1);
         assert!(r.spaces[Space::Data.index()].sent.spare.is_none());
+    }
+
+    #[test]
+    fn ack_only_packets_never_grow_ledger_and_record_sent_pn_allows_acks() {
+        let t0 = Instant::now();
+        let mut r = Recovery::new(1200);
+        for pn in 0..2_000u64 {
+            r.on_packet_sent(
+                Space::Data,
+                SentPacket {
+                    pn,
+                    time_sent: t0 + Duration::from_micros(pn * 100),
+                    size: 40,
+                    ack_eliciting: false,
+                    in_flight: false,
+                    pmtu_probe: false,
+                    frames: SentFrames::from_frame(SentFrame::Ack { largest: pn * 2 }),
+                },
+            );
+        }
+        assert_eq!(r.ledger_pages(Space::Data), 0);
+        assert_eq!(r.ledger_packets(Space::Data), 0);
+        assert_eq!(r.ack_only_len(Space::Data), ACK_ONLY_RING_CAP);
+        assert_eq!(r.cc.in_flight(), 0);
+
+        // ACKing a recent ACK-only packet succeeds, reports its acked_ack_largest,
+        // and does not corrupt RTT or cwnd.
+        let ack_bytes = ack_frame(&[1_999..2_000], 0);
+        let frame::Frame::Ack(ack) = frame::parse(&mut Reader::new(&ack_bytes)).unwrap() else {
+            panic!()
+        };
+        let cwnd_before = r.cc.window();
+        let summary = r
+            .on_ack_with(
+                Space::Data,
+                &ack,
+                3,
+                true,
+                t0 + Duration::from_secs(1),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(summary.acked, 1);
+        assert_eq!(summary.lost, 0);
+        assert_eq!(summary.acked_ack_largest, Some(1_999 * 2));
+        assert_eq!(r.cc.window(), cwnd_before);
+        assert_eq!(r.rtt.smoothed, INITIAL_RTT);
+
+        // ACKing an unsent pn above largest_sent is still rejected, while
+        // record_sent_pn advances largest_sent for off-path PATH_RESPONSE.
+        assert!(on_ack(&mut r, Space::Data, &ack_frame(&[2_000..2_001], 0), t0).is_err());
+        r.record_sent_pn(Space::Data, 2_000);
+        assert_eq!(r.ledger_pages(Space::Data), 0);
+        assert!(on_ack(&mut r, Space::Data, &ack_frame(&[2_000..2_001], 0), t0).is_ok());
     }
 }

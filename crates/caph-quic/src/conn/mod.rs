@@ -81,8 +81,9 @@ pub(super) const PMTU_MAX_PROBES: u8 = 2;
 pub(super) const PMTU_BLACKHOLE_PTO_THRESHOLD: u8 = 2;
 /// Cooldown after a PMTU blackhole drop before attempting to probe again.
 pub(super) const PMTU_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(60);
-/// CRYPTO data buffered beyond what TLS consumed (section 7.5).
-const MAX_CRYPTO_BUFFER: u64 = 64 << 10;
+/// CRYPTO data buffered beyond what TLS consumed (section 7.5): sized to fit a
+/// maximum 65,535 byte ClientHello body plus its 4 byte TLS handshake header.
+const MAX_CRYPTO_BUFFER: u64 = (64 << 10) + 4;
 /// How many connection IDs we keep issued at once.
 const MAX_ISSUED_CIDS: u64 = 4;
 /// Upper bound on queued RETIRE_CONNECTION_ID frames (RFC 9000 section 5.1.2).

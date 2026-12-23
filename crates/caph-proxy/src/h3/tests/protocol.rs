@@ -1661,3 +1661,74 @@ fn flush_outgoing_shared_chunk_handles_exact_room_boundaries_fin_and_single_drai
         }
     });
 }
+
+#[test]
+fn h3_small_inbound_data_coalesces_and_one_byte_flood_closes_excessive_load() {
+    run_rt(async {
+        // 1. Slow consumer receiving many small DATA frames across separate QUIC
+        // packets coalesces chunks under INBOUND_COALESCE_CHUNK instead of
+        // allocating one VecDeque entry per frame.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let _up_hold = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            // Hold upstream open without reading so handler buffers inbound body.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let route = format!("  proxy /upload {upstream}");
+        let mut h = Harness::with_window(&route, MockBatchSocket::new(false), 1 << 20, 1 << 20);
+        h.establish_h3().await;
+
+        let req = h3_headers(&[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "h3.test"),
+            (":path", "/upload"),
+        ]);
+        h.client.send_stream(0, &req, false);
+        h.pump().await;
+
+        // Park the request's inbound queue directly on the reactor by swapping in
+        // a detached Shared that is not drained, then feed 100 separate 100-byte
+        // DATA frames across 100 separate QUIC packets.
+        let parked = Arc::new(Shared::default());
+        h.conn_mut().requests.get_mut(&0).unwrap().shared = Arc::clone(&parked);
+
+        let mut frame_100 = Vec::new();
+        h3s::data_header(100, &mut frame_100);
+        frame_100.extend_from_slice(&[b'z'; 100]);
+        for _ in 0..100 {
+            h.client.send_stream(0, &frame_100, false);
+            h.pump().await;
+        }
+        {
+            let inbound = parked.inbound.lock().unwrap();
+            let total_bytes: usize = inbound.chunks.iter().map(Vec::len).sum();
+            assert_eq!(total_bytes, 10_000);
+            assert_eq!(
+                inbound.chunks.len(),
+                1,
+                "100 separate 100 B DATA frames must coalesce into one <= 16 KiB chunk, got {}",
+                inbound.chunks.len()
+            );
+        }
+
+        // 2. Sending thousands of 1-byte DATA frames in a single burst trips
+        // H3_EXCESSIVE_LOAD without stalling the reactor.
+        let mut h2 = Harness::with_window(&route, MockBatchSocket::new(false), 1 << 20, 1 << 20);
+        h2.establish_h3().await;
+        let mut flood = h3_headers(&[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "h3.test"),
+            (":path", "/upload"),
+        ]);
+        for _ in 0..2_000 {
+            flood.extend_from_slice(&[kind::DATA as u8, 1, b'a']);
+        }
+        h2.client.send_stream(0, &flood, false);
+        h2.pump().await;
+        assert_eq!(h2.client.closed, Some(code::EXCESSIVE_LOAD));
+    });
+}

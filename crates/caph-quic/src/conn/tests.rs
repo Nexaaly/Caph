@@ -2550,3 +2550,303 @@ fn client_hello_extension_scanner_validates_structure_and_extensions() {
     assert!(!client_hello_has_v1_transport_params(&bad_cs_odd));
     assert!(!client_hello_has_v1_transport_params(&bad_cm_empty));
 }
+
+#[test]
+fn ack_only_flood_keeps_packet_ledger_bounded_and_elicits_periodic_ping() {
+    use crate::recovery::Space;
+
+    let mut pair = Pair::new();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    // Finish handshake and any PMTU probes so server starts with empty Data ledger.
+    pair.run();
+    assert_eq!(pair.server.recovery.ledger_packets(Space::Data), 0);
+
+    // Send 1,024 skipping-PN client PINGs without ever sending an ACK back:
+    // every skipped PN forces an immediate server ACK in Data space.
+    let mut saw_periodic_ping = false;
+    let mut server_ping_pn: Option<u64> = None;
+    let mut last_server_pn = pair.client.received[2].max().unwrap_or(0);
+    let mut buf = Vec::new();
+    let mut client_pn = pair.client.next_pn[2] + 2;
+    for i in 0..1_024u64 {
+        let mut pkt = Vec::new();
+        let phase = pair.client.one_rtt.as_ref().unwrap().phase();
+        let pn_at =
+            packet::write_short_header(&mut pkt, &pair.client.dcid, false, phase, client_pn, 2);
+        let header_end = pkt.len();
+        frame::write_ping(&mut pkt);
+        pkt.resize(header_end + 32, 0);
+        pair.client
+            .one_rtt
+            .as_mut()
+            .unwrap()
+            .seal(&mut pkt, 0, pn_at, header_end, client_pn);
+        client_pn += 2; // skip a PN every packet to trigger immediate ACK
+        pair.server.handle_datagram(remote, &mut pkt, pair.now);
+
+        while pair.server.poll_transmit(pair.now, &mut buf).is_some() {
+            let Parsed::Packet(header) = packet::parse(&buf, cid::LOCAL_CID_LEN).unwrap() else {
+                panic!("expected 1-RTT packet");
+            };
+            let mut copy = buf.clone();
+            let keys = pair.client.one_rtt.as_mut().unwrap();
+            let unmasked = crypto::unmask(
+                &mut copy,
+                header.pn_offset,
+                Some(last_server_pn),
+                keys.header_remote(),
+            )
+            .unwrap();
+            let (len, _) = keys.open(&mut copy, &unmasked).unwrap();
+            last_server_pn = unmasked.pn;
+            let payload = &copy[unmasked.header_end..unmasked.header_end + len];
+            let mut r = Reader::new(payload);
+            while !r.is_empty() {
+                if matches!(frame::parse(&mut r).unwrap(), Frame::Ping) {
+                    saw_periodic_ping = true;
+                    server_ping_pn.get_or_insert(unmasked.pn);
+                }
+            }
+        }
+        // Ledger must stay bounded at <= 1 packet (the single unacked periodic PING),
+        // never growing with the 1,000+ ACK-only packets!
+        assert!(
+            pair.server.recovery.ledger_packets(Space::Data) <= 1,
+            "iteration {i}: PacketLedger grew to {} packets",
+            pair.server.recovery.ledger_packets(Space::Data)
+        );
+        assert!(pair.server.recovery.ledger_pages(Space::Data) <= 1);
+        assert!(pair.server.recovery.ack_only_len(Space::Data) <= 64);
+    }
+    assert!(
+        saw_periodic_ping,
+        "server must periodically bundle PING into ACK-only stream (RFC 9000 section 13.2.4)"
+    );
+
+    // Once client ACKs the periodic PING and latest ACK-only packet, ledger clears
+    // and the next server ACK truncates older peer ranges via ack_floor.
+    let ping_pn = server_ping_pn.unwrap();
+    let mut ack_set = RangeSet::new();
+    ack_set.insert(ping_pn..ping_pn + 1);
+    ack_set.insert(last_server_pn..last_server_pn + 1);
+    let mut pkt = Vec::new();
+    let phase = pair.client.one_rtt.as_ref().unwrap().phase();
+    let pn_at = packet::write_short_header(&mut pkt, &pair.client.dcid, false, phase, client_pn, 2);
+    let header_end = pkt.len();
+    frame::write_ack(&mut pkt, &ack_set, 0);
+    frame::write_ping(&mut pkt);
+    pkt.resize(header_end + 64, 0);
+    pair.client
+        .one_rtt
+        .as_mut()
+        .unwrap()
+        .seal(&mut pkt, 0, pn_at, header_end, client_pn);
+    pair.server.handle_datagram(remote, &mut pkt, pair.now);
+    assert_eq!(pair.server.recovery.ledger_packets(Space::Data), 0);
+    assert_eq!(pair.server.recovery.ledger_pages(Space::Data), 0);
+
+    // Next server ACK must only report ranges above the acknowledged ACK's largest.
+    assert!(pair.server.poll_transmit(pair.now, &mut buf).is_some());
+    let Parsed::Packet(header) = packet::parse(&buf, cid::LOCAL_CID_LEN).unwrap() else {
+        panic!("expected 1-RTT packet");
+    };
+    let mut copy = buf.clone();
+    let keys = pair.client.one_rtt.as_mut().unwrap();
+    let unmasked = crypto::unmask(
+        &mut copy,
+        header.pn_offset,
+        Some(last_server_pn),
+        keys.header_remote(),
+    )
+    .unwrap();
+    let (len, _) = keys.open(&mut copy, &unmasked).unwrap();
+    let payload = &copy[unmasked.header_end..unmasked.header_end + len];
+    let mut r = Reader::new(payload);
+    let mut saw_truncated_ack = false;
+    while !r.is_empty() {
+        if let Frame::Ack(ack) = frame::parse(&mut r).unwrap() {
+            let ranges: Vec<_> = ack.ranges().collect();
+            assert_eq!(
+                ranges,
+                [client_pn..=client_pn],
+                "RFC 9000 section 13.2.4: older already-acked ranges must be truncated"
+            );
+            saw_truncated_ack = true;
+        }
+    }
+    assert!(saw_truncated_ack);
+}
+
+#[test]
+fn max_size_client_hello_fits_max_crypto_buffer() {
+    let (server_config, client_config) = configs();
+    let client = Client::new_with_version(client_config, Version::V1);
+    let mut ch = client.client_hello.clone();
+    // Pad the ClientHello with TLS padding extension (0x0015) up to the exact
+    // 65,535-byte body limit (65,539 total wire bytes including 4-byte header).
+    let target_total = 4 + 0xffff;
+    assert!(ch.len() + 4 <= target_total);
+    let pad_payload_len = target_total - ch.len() - 4;
+    let pad_payload = vec![0u8; pad_payload_len];
+    append_client_hello_ext(&mut ch, 0x0015, &pad_payload);
+    assert_eq!(ch.len(), target_total);
+
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let local = cid::generate();
+    let mut server =
+        Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+
+    let mut off = 0usize;
+    let mut pn = 0u64;
+    while off < ch.len() {
+        let end = (off + 1000).min(ch.len());
+        let mut pkt =
+            seal_client_initial_crypto(&client.dcid, &client.scid, pn, off as u64, &ch[off..end]);
+        server.handle_datagram(remote, &mut pkt, now);
+        off = end;
+        pn += 1;
+    }
+    assert!(
+        !server.is_closing(),
+        "65,535-byte ClientHello body (65,539 B total) must not trip CRYPTO_BUFFER_EXCEEDED: {:?}",
+        server.ending()
+    );
+    assert_eq!(
+        server.initial_client_hello,
+        super::InitialClientHello::Valid
+    );
+    assert_eq!(server.read_space, crate::recovery::Space::Handshake);
+}
+
+#[test]
+fn draft_0xffa5_client_hello_with_non_preferred_key_share_closes_0x016d_without_hrr() {
+    let issued = selfsigned::generate(&["quic.test"], Duration::from_secs(3600), &[]).unwrap();
+    let cert = CertificateDer::from(issued.cert_der.clone());
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+
+    // Server only accepts SECP256R1; client offers X25519 share first so rustls
+    // would normally emit a HelloRetryRequest before setting peer transport params.
+    let mut server_provider = rustls::crypto::aws_lc_rs::default_provider();
+    server_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8)),
+        )
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let server_cfg = Arc::new(Config::new(Arc::new(server_tls)));
+
+    let mut client_provider = rustls::crypto::aws_lc_rs::default_provider();
+    client_provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+    ];
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    client_tls.resumption = rustls::client::Resumption::disabled();
+    let client_cfg = Arc::new(client_tls);
+
+    let mut client = Client::new_with_version(client_cfg, Version::V1Draft);
+    let initial_dcid = client.dcid;
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let local = cid::generate();
+    let mut server =
+        Connection::new(server_cfg, remote, initial_dcid, client.scid, local, now).unwrap();
+
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    // Must reject immediately with 0x016d and emit ONLY Initial CONNECTION_CLOSE
+    // with ZERO HelloRetryRequest CRYPTO frames!
+    assert_initial_only_close(&mut server, &initial_dcid, now, 0x016d);
+}
+
+#[test]
+fn off_path_path_response_advances_largest_sent_so_immediate_ack_succeeds() {
+    let mut pair = Pair::new();
+    pair.run();
+
+    // Send off-path PATH_CHALLENGE from an alternate address.
+    let other: SocketAddr = "127.0.0.1:59998".parse().unwrap();
+    let mut challenge_pkt = Vec::new();
+    let pn = pair.client.next_pn[2];
+    pair.client.next_pn[2] += 1;
+    let phase = pair.client.one_rtt.as_ref().unwrap().phase();
+    let pn_at =
+        packet::write_short_header(&mut challenge_pkt, &pair.client.dcid, false, phase, pn, 2);
+    let header_end = challenge_pkt.len();
+    frame::write_path_challenge(&mut challenge_pkt, &[0x5a; 8]);
+    challenge_pkt.resize(header_end + 40, 0);
+    pair.client
+        .one_rtt
+        .as_mut()
+        .unwrap()
+        .seal(&mut challenge_pkt, 0, pn_at, header_end, pn);
+    pair.server
+        .handle_datagram(other, &mut challenge_pkt, pair.now);
+
+    // Server answers off-path PATH_RESPONSE with a brand new 1-RTT packet number.
+    let mut resp_buf = Vec::new();
+    assert_eq!(
+        pair.server.poll_transmit(pair.now, &mut resp_buf),
+        Some(other)
+    );
+    let Parsed::Packet(header) = packet::parse(&resp_buf, cid::LOCAL_CID_LEN).unwrap() else {
+        panic!("expected 1-RTT PATH_RESPONSE");
+    };
+    let mut copy = resp_buf.clone();
+    let largest_rx = pair.client.received[2].max();
+    let keys = pair.client.one_rtt.as_mut().unwrap();
+    let unmasked = crypto::unmask(
+        &mut copy,
+        header.pn_offset,
+        largest_rx,
+        keys.header_remote(),
+    )
+    .unwrap();
+    let resp_pn = unmasked.pn;
+
+    // Peer immediately ACKs `resp_pn` BEFORE the server sends any other 1-RTT packet.
+    let mut ack_set = RangeSet::new();
+    ack_set.insert(resp_pn..resp_pn + 1);
+    let mut ack_pkt = Vec::new();
+    let ack_client_pn = pair.client.next_pn[2];
+    pair.client.next_pn[2] += 1;
+    let ack_pn_at = packet::write_short_header(
+        &mut ack_pkt,
+        &pair.client.dcid,
+        false,
+        phase,
+        ack_client_pn,
+        2,
+    );
+    let ack_header_end = ack_pkt.len();
+    frame::write_ack(&mut ack_pkt, &ack_set, 0);
+    ack_pkt.resize(ack_header_end + 32, 0);
+    pair.client.one_rtt.as_mut().unwrap().seal(
+        &mut ack_pkt,
+        0,
+        ack_pn_at,
+        ack_header_end,
+        ack_client_pn,
+    );
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    pair.server.handle_datagram(remote, &mut ack_pkt, pair.now);
+
+    assert!(
+        pair.server.is_established(),
+        "ACK for off-path PATH_RESPONSE must not trigger PROTOCOL_VIOLATION: {:?}",
+        pair.server.ending()
+    );
+}

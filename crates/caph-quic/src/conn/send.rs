@@ -300,6 +300,7 @@ impl Connection {
                 }
                 if (buf.len() - layout.start) + TAG_LEN <= probe_limit {
                     self.protect(layout, buf);
+                    self.recovery.record_sent_pn(Space::Data, layout.pn);
                     let size = buf.len() - layout.start;
                     self.stats.packets_sent += 1;
                     self.stats.bytes_sent += size as u64;
@@ -596,11 +597,33 @@ impl Connection {
                 }
             }
         }
+        // RFC 9000 section 13.2.4: periodically elicit an ACK with a PING
+        // after consecutive ACK only packets (when no ack eliciting packet is
+        // already in flight) so peer ACKs advance `ack_floor` and keep ranges
+        // bounded.
+        if !eliciting
+            && elicit
+            && space == Space::Data
+            && !frames.is_empty()
+            && self.spaces[i].consecutive_ack_only >= super::space::ACK_ONLY_PING_THRESHOLD
+            && !self.recovery.ack_eliciting_in_flight(space)
+            && buf.len() < max
+        {
+            frame::write_ping_to(buf);
+            frames.push(SentFrame::Ping);
+            eliciting = true;
+        }
         if buf.len() == layout.header_end {
             // Nothing fit after all; give the packet number back.
             buf.truncate(layout.start);
             self.spaces[i].next_pn -= 1;
             return None;
+        }
+        if eliciting {
+            self.spaces[i].consecutive_ack_only = 0;
+        } else {
+            self.spaces[i].consecutive_ack_only =
+                self.spaces[i].consecutive_ack_only.saturating_add(1);
         }
         pad_for_sample(buf, layout.pn_at);
         Some(Unsealed {

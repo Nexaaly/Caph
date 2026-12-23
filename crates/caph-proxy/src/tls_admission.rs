@@ -6,12 +6,13 @@
 //! runtime.
 //!
 //! Stage 1 (`pending`, cap [`TLS_PENDING_MAX`]) bounds accepted TCP sockets
-//! that have not yet finished a TLS handshake, including silent sockets
-//! waiting for a first client byte via non-consuming TCP `MSG_PEEK`.
+//! that have not yet finished a TLS handshake, including silent sockets and
+//! incomplete `ClientHello` records read before allocating `rustls` state.
 //!
 //! Stage 2 (`handshakes`, cap [`TLS_HANDSHAKE_MAX`]) bounds concurrent active
-//! `rustls::ServerConnection` handshakes after at least one byte has arrived,
-//! capping both handshake CPU queue depth and active rustls state memory.
+//! `rustls::ServerConnection` handshakes only after a complete `ClientHello`
+//! record (or a non-handshake prefix for fast fail) has arrived, capping both
+//! handshake CPU queue depth and active rustls state memory.
 //!
 //! Both permits drop before ALPN dispatch to HTTP/2 or HTTP/1.1, so
 //! established connections hold zero TLS admission permits.
@@ -69,11 +70,11 @@ pub const TLS_CLIENT_PENDING_BURST_MAX: usize = 64;
 /// or stalling other clients.
 pub const TLS_CLIENT_HANDSHAKE_MAX: usize = 16;
 
-/// Tightened Stage 1 first-byte `peek` deadline applied when a worker's local
-/// pending occupancy reaches half of `pending_limit`, clearing silent sockets
-/// promptly under flood while preserving the full `readHeader` deadline once
-/// bytes arrive.
-pub const TLS_PRESSURE_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tightened Stage 1 `ClientHello` deadline applied when a worker's local
+/// pending occupancy reaches half of `pending_limit`, clearing silent and
+/// partial-byte sockets promptly under flood while restoring the remaining
+/// `readHeader` budget only after a complete `ClientHello` arrives.
+pub const TLS_PRESSURE_CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-client TLS fairness limits derived from `maxConnectionsPerClient`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -367,6 +368,9 @@ pub struct TlsAdmission {
     pending_limit: usize,
     handshake_limit: usize,
     clients: Arc<ClientQuotaState>,
+    /// Milliseconds since `clients.epoch` when local pending occupancy last
+    /// reached `>= pending_limit / 2` (`0` if pressure has never occurred).
+    last_pressure_ms: AtomicU64,
 }
 
 impl fmt::Debug for TlsAdmission {
@@ -403,6 +407,7 @@ impl TlsAdmission {
             pending_limit: pending,
             handshake_limit: handshakes,
             clients: Arc::new(ClientQuotaState::new()),
+            last_pressure_ms: AtomicU64::new(0),
         }
     }
 
@@ -445,11 +450,42 @@ impl TlsAdmission {
     }
 
     /// Whether local Stage 1 (`pending`) occupancy is at or above half of
-    /// `pending_limit`, activating the tightened first-byte peek deadline.
+    /// `pending_limit`, activating the tightened Stage 1 `ClientHello` deadline.
     #[inline]
     pub fn under_pending_pressure(&self) -> bool {
         let threshold = (self.pending_limit / 2).max(1);
         self.in_flight_pending() >= threshold
+    }
+
+    /// Checks [`Self::under_pending_pressure`] and stamps `last_pressure_ms`
+    /// whenever local pending pressure is active so earlier wave sockets that
+    /// entered just before crossing 50% also evict at the 2s Stage 1 checkpoint.
+    #[inline]
+    pub fn check_and_record_pressure(&self) -> bool {
+        if self.under_pending_pressure() {
+            let now_ms = self.clients.epoch.elapsed().as_millis() as u64;
+            self.last_pressure_ms
+                .store(now_ms.max(1), Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if local pending pressure is currently active or occurred within
+    /// `window`, ensuring an entire flood wave clears cleanly at the 2s Stage 1
+    /// checkpoint without affecting calm workers.
+    #[inline]
+    pub fn under_pending_pressure_recently(&self, window: Duration) -> bool {
+        if self.check_and_record_pressure() {
+            return true;
+        }
+        let last = self.last_pressure_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let now_ms = self.clients.epoch.elapsed().as_millis() as u64;
+        now_ms.saturating_sub(last) <= window.as_millis() as u64
     }
 
     /// Current Stage 1 pending count held by `client` on this worker.
@@ -508,13 +544,14 @@ impl TlsAdmission {
     }
 
     /// Binds a previously reserved unbound worker Stage 1 permit to `quota`'s
-    /// per-client pending cap. Returns `false` if `quota.client` is already at
-    /// its effective Stage 1 cap on this worker.
+    /// per-client pending cap. Returns `Err(enforced_cap)` with the exact cap
+    /// enforced at the refusal check if `quota.client` is already at its
+    /// effective Stage 1 limit on this worker.
     pub fn bind_pending_client(
         &self,
         permit: &mut TlsPendingPermit,
         quota: TlsClientQuota,
-    ) -> bool {
+    ) -> Result<(), usize> {
         debug_assert!(
             permit.client_guard.is_none(),
             "TlsPendingPermit already bound to a client"
@@ -526,9 +563,9 @@ impl TlsAdmission {
                 client: quota.client,
                 handshake_max: quota.handshake_max,
             });
-            true
+            Ok(())
         } else {
-            false
+            Err(max)
         }
     }
 
@@ -543,7 +580,7 @@ impl TlsAdmission {
             .try_acquire_pending()
             .ok_or(TlsPendingReject::WorkerFull)?;
         if let Some(q) = quota
-            && !self.bind_pending_client(&mut permit, q)
+            && self.bind_pending_client(&mut permit, q).is_err()
         {
             return Err(TlsPendingReject::ClientQuota);
         }
@@ -551,12 +588,12 @@ impl TlsAdmission {
     }
 
     /// Records a final Stage 1 per-client quota refusal (counter + rate-limited
-    /// anomaly).
+    /// anomaly) using the exact `cap` enforced before the tentative permit was
+    /// dropped.
     #[inline]
-    pub fn record_client_pending_refused(&self, quota: TlsClientQuota) {
-        let cap = self.effective_client_pending_max(quota);
+    pub fn record_client_pending_refused(&self, client: Client, cap: usize) {
         self.clients
-            .record_refusal(ClientRefusalKind::Pending, quota.client, cap);
+            .record_refusal(ClientRefusalKind::Pending, client, cap);
     }
 
     /// Records a Stage 2 per-client active handshake quota timeout.
@@ -801,11 +838,19 @@ mod tests {
     }
 
     fn free_port() -> u16 {
-        StdListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        use std::{collections::HashSet, sync::OnceLock};
+        static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+        let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+        loop {
+            let port = StdListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            if used.lock().unwrap().insert(port) {
+                return port;
+            }
+        }
     }
 
     fn make_tls_shared(fx: &TempTlsFixture, tls_port: u16, read_header: &str) -> Arc<Shared> {
@@ -833,6 +878,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         cond()
+    }
+
+    fn sample_client_hello(client_cfg: &Arc<ClientConfig>) -> Vec<u8> {
+        let mut conn = rustls::ClientConnection::new(
+            Arc::clone(client_cfg),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut out).unwrap();
+        }
+        assert!(out.len() > 5 && out[0] == 0x16);
+        out
     }
 
     async fn https_get_ok(port: u16, client_cfg: Arc<ClientConfig>) -> String {
@@ -1051,8 +1110,9 @@ mod tests {
 
                 let mut client = TcpStream::connect(addr).await.unwrap();
                 let (server_tcp, peer) = listener.accept().await.unwrap();
-                // Send 1 byte so Stage 1 peek completes and task parks on Stage 2.
-                write_all(&mut client, &[0x16]).await.unwrap();
+                // Send a complete ClientHello so Stage 1 finishes and task parks on Stage 2.
+                let ch = sample_client_hello(&fx.client_cfg);
+                write_all(&mut client, &ch).await.unwrap();
                 let pending = adm.try_acquire_pending().unwrap();
                 let task = tokio::spawn({
                     let shared = Arc::clone(&shared);
@@ -1087,10 +1147,9 @@ mod tests {
             {
                 let mut partial = TcpStream::connect(addr).await.unwrap();
                 let (server_tcp, peer) = listener.accept().await.unwrap();
-                // Incomplete TLS record header: rustls waits for remaining record bytes.
-                write_all(&mut partial, &[0x16, 0x03, 0x01, 0x00, 0x40])
-                    .await
-                    .unwrap();
+                // Complete ClientHello enters Stage 3 and waits for client's Finished.
+                let ch = sample_client_hello(&fx.client_cfg);
+                write_all(&mut partial, &ch).await.unwrap();
                 let pending = adm.try_acquire_pending().unwrap();
                 let task = tokio::spawn({
                     let shared = Arc::clone(&shared);
@@ -1222,13 +1281,12 @@ mod tests {
             let mut listeners = Listeners::with_workers(Arc::clone(&workers));
             listeners.reconcile(&shared).await.unwrap();
 
-            // Saturate active handshakes (1/1) with an incomplete ClientHello
-            // plus saturate remaining pending slots (3/3) and queue 8 more
-            // connections in the TLS listen backlog.
+            // Saturate active handshakes (1/1) with a complete ClientHello that
+            // pauses before Finished, plus saturate remaining pending slots
+            // (3/3) and queue 8 more connections in the TLS listen backlog.
             let mut active_staller = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
-            write_all(&mut active_staller, &[0x16, 0x03, 0x01, 0x00, 0x40])
-                .await
-                .unwrap();
+            let ch = sample_client_hello(&fx.client_cfg);
+            write_all(&mut active_staller, &ch).await.unwrap();
             assert!(
                 wait_until(Duration::from_secs(1), || adm.available_handshakes() == 0).await,
                 "active handshake slot must saturate to 0"
@@ -1440,21 +1498,20 @@ mod tests {
                 let pending = adm.try_acquire_pending().unwrap();
                 let accepted_at = Instant::now();
 
+                let ch = sample_client_hello(&fx.client_cfg);
                 let driver = tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(90)).await;
-                    // Send incomplete TLS record header to exit Stage 1 and
-                    // enter Stage 2, then pause in Stage 3 once admitted.
-                    write_all(&mut client, &[0x16, 0x03, 0x01, 0x00, 0x40])
-                        .await
-                        .unwrap();
+                    // Send complete ClientHello to exit Stage 1 and enter
+                    // Stage 2, then pause in Stage 3 waiting for Finished.
+                    write_all(&mut client, &ch).await.unwrap();
                     tokio::time::sleep(Duration::from_millis(80)).await;
                     drop(held_active);
-                    // Keep client open until server aborts at deadline.
+                    // Keep client open until server aborts at deadline (drain
+                    // ServerHello without closing the socket early).
                     let mut drain = Vec::new();
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500),
-                        read_buf(&mut client, &mut drain),
-                    )
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        while read_buf(&mut client, &mut drain).await.is_ok_and(|n| n > 0) {}
+                    })
                     .await;
                 });
 
@@ -2055,13 +2112,14 @@ mod tests {
                 .await
             );
 
-            // 3b. Open 24 stalled ClientHello sockets from 127.0.0.1: strictly
-            //     capped at 16 active handshakes (leaving 112/128 free!) while
-            //     127.0.0.2 completes HTTPS immediately with zero stall.
+            // 3b. Open 24 complete-ClientHello stalled sockets from 127.0.0.1:
+            //     strictly capped at 16 active handshakes (leaving 112/128 free!)
+            //     while 127.0.0.2 completes HTTPS immediately with zero stall.
+            let ch = sample_client_hello(&fx.client_cfg);
             let mut hs_flood = Vec::with_capacity(24);
             for _ in 0..24 {
                 let mut s = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
-                let _ = write_all(&mut s, &[0x16, 0x03, 0x01, 0x00, 0x40]).await;
+                let _ = write_all(&mut s, &ch).await;
                 hs_flood.push(s);
             }
             assert!(
@@ -2215,17 +2273,22 @@ mod tests {
                     (res.is_none(), t0.elapsed())
                 }
             });
+            let ch = sample_client_hello(&fx.client_cfg);
             let task_b = tokio::spawn({
                 let shared = Arc::clone(&shared);
                 async move {
                     let writer = tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        let _ = write_all(&mut partial_b, &[0x16, 0x03, 0x01, 0x00, 0x40]).await;
+                        let _ = write_all(&mut partial_b, &ch).await;
+                        // Drain ServerHello without closing early so Stage 3
+                        // waits until the restored full 3.5s readHeader deadline.
                         let mut drain = Vec::new();
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            read_buf(&mut partial_b, &mut drain),
-                        )
+                        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                            while read_buf(&mut partial_b, &mut drain)
+                                .await
+                                .is_ok_and(|n| n > 0)
+                            {}
+                        })
                         .await;
                     });
                     let res = admit_and_handshake(
@@ -2276,6 +2339,176 @@ mod tests {
                 dur_c >= Duration::from_millis(3200) && dur_c < Duration::from_millis(4500),
                 "calm silent socket must wait full 3.5s deadline, got {dur_c:?}"
             );
+        });
+    }
+
+    #[test]
+    fn bind_pending_client_returns_exact_enforced_pressure_cap_on_128_boundary() {
+        let adm = TlsAdmission::new();
+        let ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let quota = TlsClientQuota::from_per_client_limit(ip, Some(512), false).unwrap();
+
+        // Hold 32 client permits + 95 other permits = 127 in flight (1 below
+        // the 128 pressure threshold).
+        let mut client_permits = Vec::with_capacity(TLS_CLIENT_PENDING_MAX);
+        for _ in 0..TLS_CLIENT_PENDING_MAX {
+            client_permits.push(adm.try_acquire_pending_for(Some(quota)).unwrap());
+        }
+        let other_permits: Vec<_> = (0..(127 - TLS_CLIENT_PENDING_MAX))
+            .map(|_| adm.try_acquire_pending().unwrap())
+            .collect();
+        assert_eq!(adm.in_flight_pending(), 127);
+        assert!(!adm.under_pending_pressure());
+
+        // Acquiring the 128th worker permit crosses the pressure threshold:
+        // `bind_pending_client` enforces `TLS_CLIENT_PENDING_MAX` (32) and must
+        // return `Err(32)` rather than recomputing 64 after dropping `permit`.
+        let mut boundary_permit = adm.try_acquire_pending().unwrap();
+        assert_eq!(adm.in_flight_pending(), 128);
+        assert!(adm.under_pending_pressure());
+        let err_cap = adm
+            .bind_pending_client(&mut boundary_permit, quota)
+            .expect_err("33rd pending socket from same client must be refused on 128 boundary");
+        assert_eq!(err_cap, TLS_CLIENT_PENDING_MAX);
+        drop(boundary_permit);
+        assert_eq!(adm.in_flight_pending(), 127);
+        assert_eq!(
+            adm.effective_client_pending_max(quota),
+            TLS_CLIENT_PENDING_BURST_MAX
+        );
+        adm.record_client_pending_refused(quota.client, err_cap);
+        assert_eq!(adm.refused_client_pending(), 1);
+
+        drop((client_permits, other_permits));
+        assert_eq!(adm.in_flight_pending(), 0);
+        assert_eq!(adm.tracked_clients(), 0);
+    }
+
+    #[test]
+    fn small_swarm_one_byte_tls_stall_stays_in_stage1_and_clears_under_pressure() {
+        block_on(async {
+            let fx = TempTlsFixture::new("swarm-1byte");
+            let tls_port = free_port();
+            let http_redirect_port = free_port();
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                &format!(
+                    "{{\n  access_log off\n  http_port {http_redirect_port}\n  max_connections_per_ip 512\n  timeouts {{\n    readHeader 6s\n  }}\n}}\n\
+                     https://localhost:{tls_port} {{\n  tls {} {}\n  respond /ok \"ok\"\n}}\n",
+                    fx.cert_path.display(),
+                    fx.key_path.display()
+                ),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(cfg).unwrap();
+            let workers = Arc::new(Workers::start(1).unwrap());
+            let worker_adm = workers.tls_admission(0);
+            let mut listeners = Listeners::with_workers(Arc::clone(&workers));
+            listeners.reconcile(&shared).await.unwrap();
+
+            // 8 distinct IPs (127.0.0.1..=127.0.0.8) x 16 sockets each = 128
+            // one-byte (`0x16`) stalled sockets (previously filled 128/128
+            // `TLS_HANDSHAKE_MAX` for the full `readHeader`).
+            let t0 = Instant::now();
+            let mut swarm = Vec::with_capacity(128);
+            for oct in 1u8..=8 {
+                let bind_addr: std::net::SocketAddr = ([127, 0, 0, oct], 0).into();
+                for _ in 0..16 {
+                    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                    sock.bind(bind_addr).unwrap();
+                    let mut tcp = sock
+                        .connect(std::net::SocketAddr::from(([127, 0, 0, 1], tls_port)))
+                        .await
+                        .unwrap();
+                    write_all(&mut tcp, &[0x16]).await.unwrap();
+                    swarm.push(tcp);
+                }
+            }
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    worker_adm.in_flight_pending() == 128
+                })
+                .await,
+                "all 128 one-byte sockets must enter Stage 1 pending, got {}",
+                worker_adm.in_flight_pending()
+            );
+            // Allow Stage 1 tasks to process the single `0x16` byte and confirm
+            // ZERO sockets crossed into Stage 2 active handshakes!
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                worker_adm.in_flight_handshakes(),
+                0,
+                "one-byte 0x16 swarm must stay in Stage 1 with 0 active handshakes"
+            );
+            assert!(worker_adm.under_pending_pressure());
+
+            // 9th distinct IP (127.0.0.9) completes a real TLS handshake + HTTPS
+            // request immediately with zero stall while the 128-socket swarm sits
+            // in Stage 1.
+            let t_honest = Instant::now();
+            let sock9 = tokio::net::TcpSocket::new_v4().unwrap();
+            sock9.bind("127.0.0.9:0".parse().unwrap()).unwrap();
+            let tcp9 = sock9
+                .connect(std::net::SocketAddr::from(([127, 0, 0, 1], tls_port)))
+                .await
+                .unwrap();
+            let mut tls9 = tokio::time::timeout(
+                Duration::from_secs(1),
+                caph_tls::connect(
+                    tcp9,
+                    Arc::clone(&fx.client_cfg),
+                    ServerName::try_from("localhost").unwrap(),
+                ),
+            )
+            .await
+            .expect("9th IP TLS handshake must never stall behind 1-byte swarm")
+            .unwrap();
+            write_all(
+                &mut tls9,
+                b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut out9 = Vec::new();
+            while let Ok(n) = read_buf(&mut tls9, &mut out9).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            assert!(
+                String::from_utf8_lossy(&out9).ends_with("ok"),
+                "unexpected 9th IP reply: {}",
+                String::from_utf8_lossy(&out9)
+            );
+            assert!(
+                t_honest.elapsed() < Duration::from_secs(1),
+                "9th IP request took {:?}",
+                t_honest.elapsed()
+            );
+            drop(tls9);
+
+            // All 128 one-byte sockets must time out under the 2s pressure cap
+            // (well before the 6s `readHeader`) without us dropping `swarm`.
+            assert!(
+                wait_until(Duration::from_millis(3200), || {
+                    worker_adm.in_flight_pending() == 0
+                        && worker_adm.in_flight_handshakes() == 0
+                        && worker_adm.tracked_clients() == 0
+                })
+                .await,
+                "one-byte swarm must time out under 2s pressure cap, still pending={}, hs={}",
+                worker_adm.in_flight_pending(),
+                worker_adm.in_flight_handshakes()
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(4),
+                "pressure eviction took {:?}, expected ~2s (< 6s readHeader)",
+                t0.elapsed()
+            );
+            drop(swarm);
+            listeners.stop_all();
         });
     }
 }

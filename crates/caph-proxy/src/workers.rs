@@ -231,6 +231,15 @@ impl Drop for WorkerConnGuard {
     }
 }
 
+/// Atomically reserved peer worker handoff slot + Stage 1 TLS pending permit,
+/// acquired before `poll_accept` when the accepting worker's local Stage 1 TLS
+/// pending cap is saturated so an idle peer continues serving new TLS accepts.
+pub(crate) struct PeerTlsReservation<'a> {
+    pub(crate) target_idx: usize,
+    pub(crate) send_permit: mpsc::Permit<'a, HandedOffConn>,
+    pub(crate) tls_permit: TlsPendingPermit,
+}
+
 /// Shared per worker load and handoff directory consulted only on TCP accept
 /// (zero per request cost).
 pub(crate) struct WorkerBalance {
@@ -257,10 +266,16 @@ impl WorkerBalance {
     /// Picks the least loaded eligible peer worker `j != self_idx` with
     /// strictly lower load (`load_j < my_load`).
     ///
+    /// For TLS accepts (`is_tls == true`), ranks workers by
+    /// `(in_flight_pending, active_conns)` so a worker under TLS handshake load
+    /// hands off to a peer with lower TLS pending load even when that peer
+    /// holds more established idle keep alive sockets.
+    ///
     /// Peers are scanned in cyclic order starting from
     /// `(self_idx + probe_cursor) % n`, breaking ties by first visited and
-    /// skipping closed peers and (when `is_tls`) peers with zero free Stage 1
-    /// TLS pending permits.
+    /// skipping closed peers, full handoff channels, and (when `is_tls`) peers
+    /// with zero free Stage 1 TLS pending permits.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn select_handoff_target(
         &self,
@@ -268,17 +283,42 @@ impl WorkerBalance {
         probe_cursor: usize,
         is_tls: bool,
     ) -> Option<usize> {
+        self.select_handoff_target_excluding_reserved(self_idx, probe_cursor, is_tls, 0)
+    }
+
+    /// Same as [`Self::select_handoff_target`], subtracting
+    /// `reserved_local_tls_pending` (typically `1` when the accepting worker
+    /// holds a temporary local Stage 1 permit for the socket being evaluated)
+    /// so an idle worker keeps its first TLS connection locally.
+    #[inline]
+    pub(crate) fn select_handoff_target_excluding_reserved(
+        &self,
+        self_idx: usize,
+        probe_cursor: usize,
+        is_tls: bool,
+        reserved_local_tls_pending: usize,
+    ) -> Option<usize> {
         let n = self.slots.len();
         if n <= 1 {
             return None;
         }
-        let my_load = self.slots[self_idx].active_conns();
-        if my_load == 0 {
+        let self_slot = &self.slots[self_idx];
+        let my_active = self_slot.active_conns();
+        let my_pending = if is_tls {
+            self_slot
+                .tls_admission
+                .in_flight_pending()
+                .saturating_sub(reserved_local_tls_pending)
+        } else {
+            0
+        };
+        let my_key = (my_pending, my_active);
+        if my_key == (0, 0) {
             return None;
         }
         let start = (self_idx + (probe_cursor % n)) % n;
         let mut best_idx = None;
-        let mut best_load = my_load;
+        let mut best_key = my_key;
         for offset in 0..n {
             let idx = (start + offset) % n;
             if idx == self_idx {
@@ -288,19 +328,89 @@ impl WorkerBalance {
             if slot.is_closed() || !slot.has_handoff_capacity() {
                 continue;
             }
-            if is_tls && slot.tls_admission.available_pending() == 0 {
-                continue;
-            }
-            let load = slot.active_conns();
-            if load < best_load {
-                best_load = load;
+            let key = if is_tls {
+                if slot.tls_admission.available_pending() == 0 {
+                    continue;
+                }
+                (slot.tls_admission.in_flight_pending(), slot.active_conns())
+            } else {
+                (0, slot.active_conns())
+            };
+            if key < best_key {
+                best_key = key;
                 best_idx = Some(idx);
-                if load == 0 {
+                if key == (0, 0) {
                     break;
                 }
             }
         }
         best_idx
+    }
+
+    /// When `self_idx`'s local Stage 1 TLS `pending` pool is saturated, picks
+    /// the least TLS loaded eligible peer worker `j != self_idx` and reserves
+    /// BOTH a `handoff_tx` channel slot AND a Stage 1 TLS pending permit on
+    /// that peer before calling `poll_accept`.
+    pub(crate) fn try_reserve_peer_tls_handoff(
+        &self,
+        self_idx: usize,
+        probe_cursor: &mut usize,
+    ) -> Option<PeerTlsReservation<'_>> {
+        let n = self.slots.len();
+        if n <= 1 {
+            return None;
+        }
+        let start = (self_idx + (*probe_cursor % n)) % n;
+        let mut tried_mask = 0u64;
+        let mut overflow_tried = false;
+        for _ in 0..(n - 1) {
+            let mut best_idx = None;
+            let mut best_key = (usize::MAX, usize::MAX);
+            for offset in 0..n {
+                let idx = (start + offset) % n;
+                if idx == self_idx {
+                    continue;
+                }
+                if idx < 64 && (tried_mask & (1u64 << idx)) != 0 {
+                    continue;
+                }
+                let slot = &self.slots[idx];
+                if slot.is_closed()
+                    || !slot.has_handoff_capacity()
+                    || slot.tls_admission.available_pending() == 0
+                {
+                    continue;
+                }
+                let key = (slot.tls_admission.in_flight_pending(), slot.active_conns());
+                if key < best_key {
+                    best_key = key;
+                    best_idx = Some(idx);
+                    if key == (0, 0) {
+                        break;
+                    }
+                }
+            }
+            let idx = best_idx?;
+            let slot = &self.slots[idx];
+            if let Ok(send_permit) = slot.try_reserve()
+                && let Some(tls_permit) = slot.tls_admission.try_acquire_pending()
+            {
+                advance_probe_cursor(probe_cursor, n);
+                return Some(PeerTlsReservation {
+                    target_idx: idx,
+                    send_permit,
+                    tls_permit,
+                });
+            }
+            if idx < 64 {
+                tried_mask |= 1u64 << idx;
+            } else if overflow_tried {
+                break;
+            } else {
+                overflow_tried = true;
+            }
+        }
+        None
     }
 }
 
@@ -704,11 +814,22 @@ mod tests {
     }
 
     fn free_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+        use std::{
+            collections::HashSet,
+            sync::{Mutex, OnceLock},
+        };
+        static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+        let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+        loop {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            if used.lock().unwrap().insert(port) {
+                return port;
+            }
+        }
     }
 
     async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -1574,14 +1695,23 @@ mod tests {
             listeners.reconcile(&shared).await.unwrap();
 
             // Saturate active handshakes and pending slots across BOTH workers.
+            let mut ch = Vec::new();
+            {
+                let mut conn = rustls::ClientConnection::new(
+                    Arc::clone(&fx.client_h1),
+                    rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                )
+                .unwrap();
+                while conn.wants_write() {
+                    conn.write_tls(&mut ch).unwrap();
+                }
+            }
             let mut stallers = Vec::new();
             for _ in 0..4 {
                 let mut s = tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
                     .await
                     .unwrap();
-                caph_http::io::write_all(&mut s, &[0x16, 0x03, 0x01, 0x00, 0x40])
-                    .await
-                    .unwrap();
+                caph_http::io::write_all(&mut s, &ch).await.unwrap();
                 stallers.push(s);
             }
             let mut flood = Vec::new();
@@ -2021,6 +2151,175 @@ mod tests {
                 "all counts must return to zero after graceful drain"
             );
             stop.send_replace(true);
+        });
+    }
+
+    #[test]
+    fn locally_tls_saturated_worker_forwards_new_tls_accepts_to_idle_peer() {
+        block_on(async {
+            // 1. Unit check: TLS target selection ranks pending TLS load ahead
+            //    of idle keep-alive `active_conns`.
+            {
+                let (tx0, _rx0) = mpsc::channel(4);
+                let (tx1, _rx1) = mpsc::channel(4);
+                let bal = WorkerBalance::new(vec![
+                    Arc::new(WorkerSlot::new(
+                        Arc::new(TlsAdmission::with_limits(4, 2)),
+                        tx0,
+                    )),
+                    Arc::new(WorkerSlot::new(
+                        Arc::new(TlsAdmission::with_limits(4, 2)),
+                        tx1,
+                    )),
+                ]);
+                let _w0_active = bal.slot(0).acquire_conn();
+                let _w0_pending = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
+                let _w1_idle: Vec<_> = (0..5).map(|_| bal.slot(1).acquire_conn()).collect();
+                assert_eq!(
+                    bal.select_handoff_target(0, 1, false),
+                    None,
+                    "plain HTTP still prefers lower active_conns"
+                );
+                assert_eq!(
+                    bal.select_handoff_target(0, 1, true),
+                    Some(1),
+                    "TLS prefers peer with 0 pending TLS handshakes over higher active_conns"
+                );
+            }
+
+            // 2. End-to-end 2-worker test: attach TLS + plain listeners ONLY to
+            //    worker 0, saturate worker 0's local TLS pending pool (2/2),
+            //    and prove new HTTPS connections accepted on worker 0 forward
+            //    straight to idle worker 1 instead of stalling!
+            let fx = TempTlsCert::new("sat-peer-fwd");
+            let plain_port = free_port();
+            let tls_port = free_port();
+            let redirect_port = free_port();
+            let shared = shared_with_worker_id(&format!(
+                "{{\n  access_log off\n  http_port {redirect_port}\n  max_connections_per_ip off\n  timeouts {{\n    readHeader 5s\n  }}\n}}\n\
+                 http://localhost:{plain_port} {{\n  module /who who\n}}\n\
+                 https://localhost:{tls_port} {{\n  tls {} {}\n  module /who who\n}}\n",
+                fx.cert_path.display(),
+                fx.key_path.display()
+            ));
+            let workers = Arc::new(Workers::start_with_tls_limits(2, 2, 1).unwrap());
+            let adm0 = workers.tls_admission(0);
+            let adm1 = workers.tls_admission(1);
+
+            // Saturate worker 0's local TLS pending permits completely (2/2)
+            // before attaching listeners so worker 0 is deterministically at
+            // 0/2 free local permits while worker 1 stays 100% idle (2/2 free).
+            let held0_a = adm0.try_acquire_pending().unwrap();
+            let held0_b = adm0.try_acquire_pending().unwrap();
+            assert_eq!(adm0.available_pending(), 0);
+            assert_eq!(adm1.available_pending(), 2);
+
+            let stop_plain =
+                attach_single_worker_listener(&workers, 0, &shared, plain_port, false).await;
+            let stop_tls =
+                attach_single_worker_listener(&workers, 0, &shared, tls_port, true).await;
+
+            // Real HTTPS requests arriving on worker 0's listener MUST be
+            // accepted via peer reservation and served by worker 1!
+            for _ in 0..4 {
+                let body = tokio::time::timeout(Duration::from_secs(2), async {
+                    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
+                        .await
+                        .unwrap();
+                    let mut tls = caph_tls::connect(
+                        tcp,
+                        Arc::clone(&fx.client_h1),
+                        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    caph_http::io::write_all(
+                        &mut tls,
+                        b"GET /who HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    read_http1_body(&mut tls).await
+                })
+                .await
+                .expect("locally TLS saturated worker must forward new TLS accepts to idle peer");
+                assert_eq!(
+                    body, "1",
+                    "forwarded TLS connection must be served by idle peer worker 1"
+                );
+            }
+
+            // Now saturate worker 1 too (BOTH workers TLS saturated): new TLS
+            // connection pauses cleanly, plain HTTP on worker 0 stays unstarved!
+            let held1_a = adm1.try_acquire_pending().unwrap();
+            let held1_b = adm1.try_acquire_pending().unwrap();
+            assert_eq!(adm1.available_pending(), 0);
+
+            let paused_tls = tokio::spawn({
+                let client_cfg = Arc::clone(&fx.client_h1);
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
+                        .await
+                        .unwrap();
+                    let mut tls = caph_tls::connect(
+                        tcp,
+                        client_cfg,
+                        rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    caph_http::io::write_all(
+                        &mut tls,
+                        b"GET /who HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                    read_http1_body(&mut tls).await
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !paused_tls.is_finished(),
+                "TLS accept must pause when both local and peer workers are TLS saturated"
+            );
+
+            // Plain HTTP on worker 0 stays unstarved while all TLS workers are saturated.
+            let plain_body = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", plain_port))
+                    .await
+                    .unwrap();
+                caph_http::io::write_all(
+                    &mut tcp,
+                    b"GET /who HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                read_http1_body(&mut tcp).await
+            })
+            .await
+            .expect("plain HTTP must stay unstarved when all workers are TLS saturated");
+            assert!(plain_body == "0" || plain_body == "1");
+
+            // Release worker 0 permits -> paused TLS client wakes immediately and succeeds.
+            drop((held0_a, held0_b, held1_a, held1_b));
+            let woke_body = tokio::time::timeout(Duration::from_secs(2), paused_tls)
+                .await
+                .expect("paused TLS client must wake cleanly once permits release")
+                .unwrap();
+            assert!(woke_body == "0" || woke_body == "1");
+
+            assert!(
+                wait_until(Duration::from_secs(2), || {
+                    workers.active_conns_snapshot() == vec![0, 0]
+                        && adm0.available_pending() == 2
+                        && adm1.available_pending() == 2
+                        && adm0.available_handshakes() == 1
+                        && adm1.available_handshakes() == 1
+                })
+                .await
+            );
+            stop_plain.send_replace(true);
+            stop_tls.send_replace(true);
         });
     }
 }

@@ -168,7 +168,9 @@ pub(crate) async fn serve<S: Stream + 'static>(
         last_fast_activity: None,
         write_watch,
         write_stall_at: None,
-        stall_notsent_baseline: None,
+        was_socket_stalled: false,
+        stall_notsent: StallNotsent::Empty,
+        notsent_credited_bytes: 0,
         write_timer: None,
         abort_timer: None,
         aborted_slow: false,
@@ -483,10 +485,18 @@ struct Driver<S> {
     write_watch: RateWatch,
     /// When the current write or flow-control stall began.
     write_stall_at: Option<Instant>,
-    /// Baseline kernel TCP unsent queue (`SIOCOUTQNSD`) recorded when socket
-    /// write backpressure first stalled, queried only on cold stall timeout
-    /// checks before aborting.
-    stall_notsent_baseline: Option<u32>,
+    /// Whether the previous poll pass ended with transport backpressure
+    /// (`!out_empty || flush_pending`), so the pass that clears socket
+    /// backpressure into a flow-control stall still credits `wrote_bytes`.
+    was_socket_stalled: bool,
+    /// Cold-path Linux `SIOCOUTQNSD` kernel unsent queue state sampled only
+    /// when entering a stall or on first cold timer wakeup (never on partial
+    /// writes).
+    stall_notsent: StallNotsent,
+    /// Bytes already credited via `SIOCOUTQNSD` kernel drain during the current
+    /// stall that must be deducted when userspace refills the socket buffer,
+    /// keeping the `RateWatch` floor exact without double-crediting.
+    notsent_credited_bytes: usize,
     /// Bounds how long pending output may stall on an unreadable peer.
     write_timer: Option<Pin<Box<Sleep>>>,
     /// Short bounded flush window for `GOAWAY(ENHANCE_YOUR_CALM)` after a slow abort.
@@ -775,6 +785,17 @@ enum StallPoll {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallNotsent {
+    /// Progress occurred while already stalled; sample `SIOCOUTQNSD` lazily on
+    /// the first half-wait timer wakeup only if the socket stalls again.
+    Unsampled,
+    /// Sampled and confirmed zero unsent kernel bytes (or non-TCP / non-Linux).
+    Empty,
+    /// Sampled nonzero kernel unsent queue (`SIOCOUTQNSD`) baseline.
+    Baseline(u32),
+}
+
 fn flush_output_tls(
     cx: &mut Context<'_>,
     conn: &mut Connection,
@@ -866,7 +887,9 @@ impl<S: Stream + 'static> Driver<S> {
     fn abort_slow_connection(&mut self, already_failed: bool) {
         self.aborted_slow = true;
         self.write_stall_at = None;
-        self.stall_notsent_baseline = None;
+        self.was_socket_stalled = false;
+        self.stall_notsent = StallNotsent::Empty;
+        self.notsent_credited_bytes = 0;
         self.write_timer = None;
         self.header_timer = None;
         self.header_deadline = None;
@@ -881,6 +904,69 @@ impl<S: Stream + 'static> Driver<S> {
         self.io
             .raw_fd()
             .and_then(|fd| caph_sys::tcp_notsent_bytes(fd).ok())
+    }
+
+    #[inline]
+    fn sample_stall_notsent(&self) -> StallNotsent {
+        match self.query_notsent_bytes() {
+            Some(n) if n > 0 => StallNotsent::Baseline(n),
+            _ => StallNotsent::Empty,
+        }
+    }
+
+    #[inline]
+    fn stall_timer_wait(&self, wait: Duration) -> Duration {
+        if self.stall_notsent == StallNotsent::Unsampled
+            && !self.closing
+            && self.write_watch.is_enabled()
+            && self.io.raw_fd().is_some()
+            && wait >= Duration::from_millis(20)
+        {
+            wait / 2
+        } else {
+            wait
+        }
+    }
+
+    /// Deducts bytes previously credited via `SIOCOUTQNSD` kernel drain from
+    /// userspace refill progress to avoid double-crediting, while preserving
+    /// kernel drain that occurred since `Baseline(q1)` when a late
+    /// `WINDOW_UPDATE` refills fewer bytes than `notsent_credited_bytes`.
+    fn take_net_progress(
+        &mut self,
+        progress_bytes: usize,
+        wrote_bytes: usize,
+        keep_stalled: bool,
+    ) -> usize {
+        if progress_bytes == 0 {
+            return 0;
+        }
+        let dedup = progress_bytes.min(self.notsent_credited_bytes);
+        self.notsent_credited_bytes -= dedup;
+        let net = progress_bytes - dedup;
+        if dedup > 0
+            && net == 0
+            && let StallNotsent::Baseline(q1) = self.stall_notsent
+            && let Some(q2) = self.query_notsent_bytes()
+        {
+            let kernel_drained = (q1 as usize)
+                .saturating_add(wrote_bytes)
+                .saturating_sub(q2 as usize);
+            self.notsent_credited_bytes =
+                self.notsent_credited_bytes.saturating_add(kernel_drained);
+            self.stall_notsent = if keep_stalled && q2 > 0 {
+                StallNotsent::Baseline(q2)
+            } else {
+                StallNotsent::Empty
+            };
+            return kernel_drained;
+        }
+        self.stall_notsent = if keep_stalled {
+            StallNotsent::Unsampled
+        } else {
+            StallNotsent::Empty
+        };
+        net
     }
 
     #[cold]
@@ -910,8 +996,8 @@ impl<S: Stream + 'static> Driver<S> {
     fn poll_write_stall(
         &mut self,
         cx: &mut Context<'_>,
-        out_empty: bool,
-        flush_pending: bool,
+        socket_stalled: bool,
+        wrote_bytes: usize,
         progress_bytes: usize,
     ) -> StallPoll {
         // RFC 9113 section 6.9 / 10.5: bound stalls and 1-byte
@@ -922,23 +1008,23 @@ impl<S: Stream + 'static> Driver<S> {
         } else {
             self.idle
         };
-        let socket_stalled = !out_empty || flush_pending;
         if progress_bytes > 0 {
-            if let Some(started) = self.write_stall_at.take()
-                && !self.write_watch.charge(started.elapsed())
-            {
-                self.abort_slow_connection(false);
-                return StallPoll::Aborted;
+            let net_progress = self.take_net_progress(progress_bytes, wrote_bytes, true);
+            if let Some(started) = self.write_stall_at.take() {
+                if !self
+                    .write_watch
+                    .account_progress(started.elapsed(), net_progress)
+                {
+                    self.abort_slow_connection(false);
+                    return StallPoll::Aborted;
+                }
+            } else {
+                self.write_watch.credit_bytes(net_progress);
             }
-            self.write_watch.credit_bytes(progress_bytes);
             let wait = self.write_watch.next_wait(limit);
             self.write_stall_at = Some(Instant::now());
-            self.stall_notsent_baseline = if socket_stalled {
-                self.query_notsent_bytes()
-            } else {
-                None
-            };
-            let next = tokio::time::Instant::now() + wait;
+            let arm_wait = self.stall_timer_wait(wait);
+            let next = tokio::time::Instant::now() + arm_wait;
             match self.write_timer.as_mut() {
                 Some(timer) => timer.as_mut().reset(next),
                 None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
@@ -946,16 +1032,16 @@ impl<S: Stream + 'static> Driver<S> {
         } else if self.write_stall_at.is_none() {
             let wait = self.write_watch.next_wait(limit);
             self.write_stall_at = Some(Instant::now());
-            self.stall_notsent_baseline = if socket_stalled {
-                self.query_notsent_bytes()
+            self.stall_notsent = if !self.closing && self.write_watch.is_enabled() {
+                self.sample_stall_notsent()
             } else {
-                None
+                StallNotsent::Empty
             };
-            self.write_timer = Some(Box::pin(tokio::time::sleep(wait)));
-        } else if !socket_stalled {
-            self.stall_notsent_baseline = None;
-        } else if self.stall_notsent_baseline.is_none() {
-            self.stall_notsent_baseline = self.query_notsent_bytes();
+            let next = tokio::time::Instant::now() + wait;
+            match self.write_timer.as_mut() {
+                Some(timer) => timer.as_mut().reset(next),
+                None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
+            }
         }
         let timer_ready = self
             .write_timer
@@ -964,45 +1050,65 @@ impl<S: Stream + 'static> Driver<S> {
         if timer_ready {
             let started = self.write_stall_at.take();
             if !self.closing
-                && socket_stalled
                 && let Some(started) = started
-                && let Some(baseline) = self.stall_notsent_baseline
-                && let Some(now_notsent) = self.query_notsent_bytes()
             {
-                self.stall_notsent_baseline = Some(now_notsent);
-                let kernel_drained = baseline.saturating_sub(now_notsent) as usize;
-                if kernel_drained > 0 {
-                    let elapsed = started.elapsed();
-                    let survived = if !self.write_watch.is_enabled() {
-                        true
-                    } else {
-                        let min_rate = u128::from(self.write_watch.min_rate());
-                        let earned = (kernel_drained as u128).saturating_mul(1_000_000_000);
-                        let cost = elapsed.as_nanos().saturating_mul(min_rate);
-                        if earned >= cost {
-                            let surplus_bytes =
-                                ((earned - cost) / 1_000_000_000).min(usize::MAX as u128) as usize;
-                            self.write_watch.credit_bytes(surplus_bytes);
-                            true
-                        } else {
-                            let deficit = cost - earned;
-                            let net_dt_ns =
-                                deficit.div_ceil(min_rate).min(u128::from(u64::MAX)) as u64;
-                            self.write_watch.charge(Duration::from_nanos(net_dt_ns))
-                        }
-                    };
-                    if survived {
-                        let wait = self.write_watch.next_wait(limit);
-                        if !wait.is_zero()
-                            && let Some(timer) = self.write_timer.as_mut()
-                        {
-                            let next = tokio::time::Instant::now() + wait;
-                            timer.as_mut().reset(next);
-                            if timer.as_mut().poll(cx).is_pending() {
-                                self.write_stall_at = Some(Instant::now());
-                                return StallPoll::Continue;
+                match self.stall_notsent {
+                    StallNotsent::Unsampled => {
+                        if self.write_watch.charge(started.elapsed()) {
+                            self.stall_notsent = self.sample_stall_notsent();
+                            let wait = self.write_watch.next_wait(limit);
+                            if !wait.is_zero()
+                                && let Some(timer) = self.write_timer.as_mut()
+                            {
+                                let next = tokio::time::Instant::now() + wait;
+                                timer.as_mut().reset(next);
+                                if timer.as_mut().poll(cx).is_pending() {
+                                    self.write_stall_at = Some(Instant::now());
+                                    return StallPoll::Continue;
+                                }
                             }
                         }
+                        self.abort_slow_connection(false);
+                        return StallPoll::Aborted;
+                    }
+                    StallNotsent::Baseline(baseline) => {
+                        let now_notsent = self.query_notsent_bytes();
+                        self.stall_notsent = match now_notsent {
+                            Some(n) if n > 0 => StallNotsent::Baseline(n),
+                            _ => StallNotsent::Empty,
+                        };
+                        let kernel_drained =
+                            now_notsent.map_or(0, |now| baseline.saturating_sub(now) as usize);
+                        if kernel_drained > 0 {
+                            self.notsent_credited_bytes =
+                                self.notsent_credited_bytes.saturating_add(kernel_drained);
+                            if self
+                                .write_watch
+                                .account_progress(started.elapsed(), kernel_drained)
+                            {
+                                let wait = self.write_watch.next_wait(limit);
+                                if !wait.is_zero()
+                                    && let Some(timer) = self.write_timer.as_mut()
+                                {
+                                    let next = tokio::time::Instant::now() + wait;
+                                    timer.as_mut().reset(next);
+                                    if timer.as_mut().poll(cx).is_pending() {
+                                        self.write_stall_at = Some(Instant::now());
+                                        return StallPoll::Continue;
+                                    }
+                                }
+                            }
+                            self.abort_slow_connection(false);
+                            return StallPoll::Aborted;
+                        }
+                        let _ = self.write_watch.charge(started.elapsed());
+                        self.abort_slow_connection(false);
+                        return StallPoll::Aborted;
+                    }
+                    StallNotsent::Empty => {
+                        let _ = self.write_watch.charge(started.elapsed());
+                        self.abort_slow_connection(false);
+                        return StallPoll::Aborted;
                     }
                 }
             }
@@ -1032,7 +1138,9 @@ impl<S: Stream + 'static> Driver<S> {
         self.eof = true;
         self.closing = true;
         self.write_stall_at = None;
-        self.stall_notsent_baseline = None;
+        self.was_socket_stalled = false;
+        self.stall_notsent = StallNotsent::Empty;
+        self.notsent_credited_bytes = 0;
         self.write_timer = None;
         self.partial_frame_started = None;
         self.header_timer = None;
@@ -1074,7 +1182,9 @@ impl<S: Stream + 'static> Driver<S> {
         if !self.closing && !self.aborted_slow {
             self.closing = true;
             self.write_stall_at = None;
-            self.stall_notsent_baseline = None;
+            self.was_socket_stalled = false;
+            self.stall_notsent = StallNotsent::Empty;
+            self.notsent_credited_bytes = 0;
             self.write_timer = None;
             self.conn.shutdown_now();
             fired = true;
@@ -1092,7 +1202,9 @@ impl<S: Stream + 'static> Driver<S> {
         if !self.closing && !self.aborted_slow {
             self.closing = true;
             self.write_stall_at = None;
-            self.stall_notsent_baseline = None;
+            self.was_socket_stalled = false;
+            self.stall_notsent = StallNotsent::Empty;
+            self.notsent_credited_bytes = 0;
             self.write_timer = None;
             self.conn.shutdown_now();
             fired = true;
@@ -1619,35 +1731,43 @@ impl<S: Stream + 'static> Driver<S> {
                 }
             } else {
                 let pending_flow = self.conn.has_pending_output();
-                let stalled = !out_empty || flush_pending || pending_flow;
-                // Credit real stream flow-control drains only when the transport
-                // itself is completely flushed (`out_empty && !flush_pending`),
+                let socket_stalled = !out_empty || flush_pending;
+                let stalled = socket_stalled || pending_flow;
+                let was_socket_stalled = self.was_socket_stalled;
+                self.was_socket_stalled = socket_stalled;
+                // Credit real stream flow-control drains only on pure flow
+                // control stalls (`!socket_stalled && !was_socket_stalled && !read_paused`),
                 // so a blocked TLS/TCP socket cannot earn fake progress from
-                // peer `WINDOW_UPDATE`s while `PING` ACKs stay uncredited on
-                // pure flow-control stalls.
-                let progress_bytes = if pending_flow && out_empty && !flush_pending && !read_paused
-                {
-                    drained_bytes
-                } else {
-                    wrote_bytes
-                };
+                // peer `WINDOW_UPDATE`s, `PING` ACKs stay uncredited on pure
+                // flow-control stalls, AND the pass that clears socket
+                // backpressure into a flow-control stall still credits its
+                // real `wrote_bytes`.
+                let progress_bytes =
+                    if pending_flow && !socket_stalled && !was_socket_stalled && !read_paused {
+                        drained_bytes
+                    } else {
+                        wrote_bytes
+                    };
                 if !stalled {
-                    self.stall_notsent_baseline = None;
-                    if let Some(started) = self.write_stall_at.take()
-                        && !self.write_watch.charge(started.elapsed())
-                    {
-                        self.abort_slow_connection(false);
-                        continue;
-                    }
-                    if progress_bytes > 0 {
-                        self.write_watch.credit_bytes(progress_bytes);
+                    let net_progress = self.take_net_progress(progress_bytes, wrote_bytes, false);
+                    if let Some(started) = self.write_stall_at.take() {
+                        if !self
+                            .write_watch
+                            .account_progress(started.elapsed(), net_progress)
+                        {
+                            self.abort_slow_connection(false);
+                            continue;
+                        }
+                    } else if net_progress > 0 {
+                        self.write_watch.credit_bytes(net_progress);
                     }
                     self.write_timer = None;
                     if self.conn.active_streams() == 0 {
                         self.write_watch.reset();
+                        self.notsent_credited_bytes = 0;
                     }
                 } else {
-                    match self.poll_write_stall(cx, out_empty, flush_pending, progress_bytes) {
+                    match self.poll_write_stall(cx, socket_stalled, wrote_bytes, progress_bytes) {
                         StallPoll::Continue => {}
                         StallPoll::Aborted => continue,
                         StallPoll::Close => return Poll::Ready(()),
@@ -4502,7 +4622,9 @@ mod tests {
                 last_fast_activity: None,
                 write_watch: RateWatch::disabled(),
                 write_stall_at: None,
-                stall_notsent_baseline: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Empty,
+                notsent_credited_bytes: 0,
                 write_timer: None,
                 abort_timer: None,
                 aborted_slow: false,
@@ -4788,6 +4910,423 @@ mod tests {
                     .unwrap();
                 assert_eq!(server.connections.load(Ordering::Relaxed), 0);
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn socket_drain_into_flow_control_stall_credits_wrote_bytes_while_pings_stay_uncredited() {
+        block_on(async {
+            // `bodyIdle 300ms` -> `RateWatch` grace = `150ms`, `minBodyRate 4KiB/s`.
+            // 1. Socket-stalled connection flushes its buffered 32 KiB into
+            //    an H2 flow-control stall (`out_empty == true`, `pending_flow == true`,
+            //    `!read_paused`): `was_socket_stalled` MUST credit `wrote_bytes`
+            //    and reset the grace window so the client survives past `220ms`
+            //    and completes all 192 KiB.
+            let body = "m".repeat(192 * 1024);
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 2s\n    bodyIdle 300ms\n    minBodyRate 4KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  respond \"{body}\"\n}}\n"
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12364".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            // Cap initial socket write budget at 32 KiB while the stream has a
+            // 64 KiB H2 window so `conn.out` buffers ~32 KiB (`socket_stalled == true`,
+            // `pending_flow == true`, `!read_paused` since 32 KiB < OUTPUT_HIGH_WATER).
+            peer.set_write_budget(Some(32 * 1024));
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 64 * 1024)]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while peer.written().len() < 32 * 1024 {
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Wait 110ms (near the 150ms grace) while socket-stalled.
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            assert!(!driver.is_finished());
+
+            // Unblock socket write budget so the remaining ~32 KiB drains empty
+            // (`out_empty == true`, `flush_pending == false`) directly into a
+            // flow-control stall (`pending_flow == true`, `!read_paused`).
+            peer.set_write_budget(None);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while peer.written().len() < 64 * 1024 {
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Wait another 100ms (total 210ms > 150ms initial grace!): ONLY if
+            // the 32 KiB drain credited `wrote_bytes` does the connection stay
+            // alive past 210ms.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !driver.is_finished(),
+                "clearing socket backpressure into flow-control stall must credit wrote_bytes"
+            );
+
+            // Grant remaining window and verify the full 192 KiB arrives with no GOAWAY.
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, 256 * 1024);
+            frame::window_update(&mut wu, 1, 256 * 1024);
+            peer.push_input(&wu);
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            let (data_len, saw_goaway) = loop {
+                let mut data_len = 0usize;
+                let mut saw_end = false;
+                let mut saw_goaway = false;
+                for (kind, flags, stream, payload) in parse_frames(&peer.written()) {
+                    match kind {
+                        frame::DATA if stream == 1 => {
+                            data_len += payload.len();
+                            if flags & frame::END_STREAM != 0 {
+                                saw_end = true;
+                            }
+                        }
+                        frame::GOAWAY => saw_goaway = true,
+                        _ => {}
+                    }
+                }
+                if saw_end {
+                    break (data_len, saw_goaway);
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(!saw_goaway);
+            assert_eq!(data_len, 192 * 1024);
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // 2. Pure flow-control stall (`was_socket_stalled == false`):
+            //    flooding PING frames MUST still earn zero credit and abort.
+            let (io2, peer2) = mock_stream(None);
+            let info2 = ConnInfo::new(
+                "127.0.0.1:12365".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            peer2.push_input(&init);
+            let guard2 = ConnGuard::new(Arc::clone(&server));
+            let driver2 = tokio::spawn(serve(Arc::clone(&server), io2, info2, guard2));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while peer2.written().len() < 64 * 1024 {
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let ping_peer = peer2.clone();
+            let pinger = tokio::spawn(async move {
+                let mut ping = Vec::new();
+                frame::ping(&mut ping, *b"12345678", false);
+                loop {
+                    ping_peer.push_input(&ping);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let started = Instant::now();
+            tokio::time::timeout(Duration::from_millis(600), driver2)
+                .await
+                .expect("PING flood during pure flow-control stall must still abort promptly")
+                .unwrap();
+            pinger.abort();
+            assert!(started.elapsed() < Duration::from_millis(600));
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn late_epollout_progress_and_notsent_dedup_preserve_exact_rate_watch_floor() {
+        block_on(async {
+            let server = Server::new(
+                caph_config::load_str(
+                    "Caphfile",
+                    "{\n  access_log off\n}\nhttp://app.test:8080 {\n  respond \"ok\"\n}\n",
+                    &|_| None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let (io, _peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12366".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let shutdown_rx = server.shutdown_signal();
+            let mut driver = Driver {
+                server: Arc::clone(&server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx,
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::new(),
+                buffered_input_ready: false,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                idle: Duration::from_secs(60),
+                read_header: Duration::from_secs(10),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                last_fast_activity: None,
+                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                write_stall_at: Some(Instant::now() - Duration::from_millis(6_100)),
+                was_socket_stalled: true,
+                stall_notsent: StallNotsent::Empty,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+
+            // L3: Late EPOLLOUT wakeup past 6.0s grace (6.1s) writing 32 KiB
+            // MUST be credited rather than falsely aborted.
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(
+                driver.poll_write_stall(&mut cx, true, 32 * 1024, 32 * 1024),
+                StallPoll::Continue
+            ));
+            assert!(!driver.aborted_slow);
+
+            // L4: Previously credited SIOCOUTQNSD bytes (`18 KiB`) are deducted
+            // when userspace refills `32 KiB`, crediting only the net `14 KiB`
+            // (zero double credit).
+            driver.notsent_credited_bytes = 18 * 1024;
+            let net = driver.take_net_progress(32 * 1024, 32 * 1024, true);
+            assert_eq!(net, 14 * 1024);
+            assert_eq!(driver.notsent_credited_bytes, 0);
+            assert_eq!(driver.stall_notsent, StallNotsent::Unsampled);
+        });
+    }
+
+    #[test]
+    fn default_64k_h2_window_3kib_client_survives_past_10s_while_zero_byte_aborts_at_6s() {
+        async fn read_into(sock: &mut tokio::net::TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(buf);
+                match Pin::new(&mut *sock).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-h2-64k-3kib-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let body: Vec<u8> = (0..128 * 1024usize)
+                .map(|i| ((i.wrapping_mul(29) + 11) % 251) as u8)
+                .collect();
+            std::fs::write(dir.join("default.bin"), &body).unwrap();
+
+            // Production defaults: `bodyIdle 60s` (`6s` grace), `minBodyRate 1KiB/s`,
+            // and default `65,535 B` H2 initial stream & connection flow-control windows.
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 60s\n    bodyIdle 60s\n    minBodyRate 1KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let mut req_wire = PREFACE.to_vec();
+            frame::settings(&mut req_wire, &[]);
+            req_wire.extend_from_slice(&get_request_frame(1, "/default.bin"));
+
+            // Connect both clients concurrently so the 11s honest 3 KiB/s client
+            // and the 6s 0 B/s Slow Read attacker run in parallel.
+            let connect_small_rcvbuf = || {
+                tokio::spawn(async move {
+                    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                    sock.set_recv_buffer_size(4 * 1024).unwrap();
+                    sock.connect(addr).await.unwrap()
+                })
+            };
+
+            let c_slow_task = connect_small_rcvbuf();
+            let (srv_slow, peer_slow) = listener.accept().await.unwrap();
+            let mut client_slow = c_slow_task.await.unwrap();
+            let driver_slow = tokio::spawn(serve(
+                Arc::clone(&server),
+                srv_slow,
+                ConnInfo::new(peer_slow, 8080, false, None),
+                ConnGuard::new(Arc::clone(&server)),
+            ));
+
+            let c_zero_task = connect_small_rcvbuf();
+            let (srv_zero, peer_zero) = listener.accept().await.unwrap();
+            let mut client_zero = c_zero_task.await.unwrap();
+            let driver_zero = tokio::spawn(serve(
+                Arc::clone(&server),
+                srv_zero,
+                ConnInfo::new(peer_zero, 8080, false, None),
+                ConnGuard::new(Arc::clone(&server)),
+            ));
+
+            caph_http::io::write_all(&mut client_slow, &req_wire)
+                .await
+                .unwrap();
+            caph_http::io::write_all(&mut client_zero, &req_wire)
+                .await
+                .unwrap();
+
+            let zero_check = tokio::spawn(async move {
+                let t0 = Instant::now();
+                tokio::time::timeout(Duration::from_millis(8_500), driver_zero)
+                    .await
+                    .expect("0 B/s Slow Read attacker must abort promptly at ~6s")
+                    .unwrap();
+                let elapsed = t0.elapsed();
+                drop(client_zero);
+                elapsed
+            });
+
+            // Steady 3 KiB/s client on default 64 KiB H2 window: read 1536 B
+            // every 500ms for 10.5s (21 ticks = 32,256 B > 10s, without sending
+            // any WINDOW_UPDATE until past 10s!), proving `SIOCOUTQNSD` credits
+            // `pending_flow` stalls cleanly while `out_empty == true`.
+            let t_slow = Instant::now();
+            let mut received = Vec::with_capacity(body.len() + 4096);
+            let mut chunk = vec![0u8; 1536];
+            for tick in 0..21 {
+                let n = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    read_into(&mut client_slow, &mut chunk),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("3 KiB/s client timed out on tick {tick}"))
+                .unwrap_or_else(|e| panic!("3 KiB/s client reset on tick {tick}: {e}"));
+                assert!(
+                    n > 0,
+                    "3 KiB/s client hit unexpected EOF on tick {tick} after {:?}",
+                    t_slow.elapsed()
+                );
+                received.extend_from_slice(&chunk[..n]);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert!(
+                t_slow.elapsed() >= Duration::from_secs(10),
+                "expected 3 KiB/s slow phase to span > 10s, elapsed {:?}",
+                t_slow.elapsed()
+            );
+
+            // Now send WINDOW_UPDATEs and drain the entire 128 KiB file intact.
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, 256 * 1024);
+            frame::window_update(&mut wu, 1, 256 * 1024);
+            caph_http::io::write_all(&mut client_slow, &wu)
+                .await
+                .unwrap();
+
+            let mut rx_buf = vec![0u8; 32 * 1024];
+            let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut parsed_body = Vec::with_capacity(body.len());
+            let mut parse_cursor = 0usize;
+            let mut saw_end = false;
+            let mut saw_goaway = false;
+            while !saw_end {
+                while received.len() - parse_cursor >= frame::HEADER_LEN {
+                    let hdr = frame::FrameHeader::parse(
+                        received[parse_cursor..parse_cursor + frame::HEADER_LEN]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let end = parse_cursor + frame::HEADER_LEN + hdr.length as usize;
+                    if end > received.len() {
+                        break;
+                    }
+                    let payload = &received[parse_cursor + frame::HEADER_LEN..end];
+                    parse_cursor = end;
+                    match hdr.kind {
+                        frame::DATA if hdr.stream == 1 => {
+                            parsed_body.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                saw_end = true;
+                            }
+                        }
+                        frame::GOAWAY => saw_goaway = true,
+                        _ => {}
+                    }
+                }
+                if saw_end {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "timed out draining 128 KiB body: got {} / {} bytes",
+                    parsed_body.len(),
+                    body.len()
+                );
+                let n = read_into(&mut client_slow, &mut rx_buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF with {} bytes", parsed_body.len());
+                received.extend_from_slice(&rx_buf[..n]);
+            }
+            assert!(
+                !saw_goaway,
+                "steady 3 KiB/s client on default 64 KiB H2 window must not receive GOAWAY"
+            );
+            assert_eq!(parsed_body, body);
+            drop(client_slow);
+            tokio::time::timeout(Duration::from_secs(2), driver_slow)
+                .await
+                .expect("honest 3 KiB/s driver exits cleanly")
+                .unwrap();
+
+            let zero_elapsed = zero_check.await.unwrap();
+            assert!(
+                zero_elapsed >= Duration::from_millis(5_500)
+                    && zero_elapsed < Duration::from_millis(8_000),
+                "0 B/s Slow Read attacker should abort right around 6s, took {zero_elapsed:?}"
+            );
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

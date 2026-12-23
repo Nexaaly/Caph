@@ -175,6 +175,38 @@ impl RateWatch {
         let earned = (bytes as u128).saturating_mul(NS_PER_SEC);
         self.credit = self.credit.saturating_add(earned).min(self.max_credit());
     }
+
+    /// Accounts for `bytes` of actual payload progress delivered after waiting
+    /// `dt` while blocked on a peer.
+    ///
+    /// Nets `bytes * 1s` against `dt * min_rate` BEFORE capping credit at
+    /// `max_credit` or declaring exhaustion, so a late `EPOLLOUT` wakeup just
+    /// past the grace boundary that writes a real chunk earns credit instead
+    /// of falsely aborting, while a sub-rate drip still drains credit cleanly.
+    #[inline]
+    pub fn account_progress(&mut self, dt: Duration, bytes: usize) -> bool {
+        if self.min_rate == 0 {
+            return true;
+        }
+        let earned = (bytes as u128).saturating_mul(NS_PER_SEC);
+        let cost = dt.as_nanos().saturating_mul(u128::from(self.min_rate));
+        if earned >= cost {
+            self.credit = self
+                .credit
+                .saturating_add(earned - cost)
+                .min(self.max_credit());
+            true
+        } else {
+            let deficit = cost - earned;
+            if deficit >= self.credit {
+                self.credit = 0;
+                false
+            } else {
+                self.credit -= deficit;
+                true
+            }
+        }
+    }
 }
 
 /// Zero-sized marker payload inside `io::Error` so callers can detect a
@@ -586,6 +618,32 @@ mod tests {
             watch.next_wait(Duration::from_secs(60)),
             Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn account_progress_credits_late_chunk_and_rejects_late_drip() {
+        // Late EPOLLOUT wakeup at 6.1s (> 6s grace) writing 32 KiB survives
+        // and stays capped at the 6s grace window.
+        let mut late_ok = RateWatch::new(Some(1024), Duration::from_secs(6));
+        assert!(late_ok.account_progress(Duration::from_millis(6_100), 32 * 1024));
+        assert_eq!(
+            late_ok.next_wait(Duration::from_secs(60)),
+            Duration::from_secs(6)
+        );
+
+        // Late wakeup at 6.1s writing only 1 byte still exhausts credit cleanly.
+        let mut late_drip = RateWatch::new(Some(1024), Duration::from_secs(6));
+        assert!(!late_drip.account_progress(Duration::from_millis(6_100), 1));
+        assert_eq!(late_drip.next_wait(Duration::from_secs(60)), Duration::ZERO);
+
+        // Sub-rate 900 B/s drains credit cleanly and trips.
+        let mut sub_rate = RateWatch::new(Some(1024), Duration::from_secs(6));
+        let mut secs = 0usize;
+        while sub_rate.account_progress(Duration::from_secs(1), 900) {
+            secs += 1;
+            assert!(secs < 100, "900 B/s must exhaust 1024 B/s RateWatch");
+        }
+        assert!((48..=50).contains(&secs), "unexpected abort at {secs}s");
     }
 
     #[test]

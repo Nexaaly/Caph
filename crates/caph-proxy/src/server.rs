@@ -51,12 +51,12 @@ use crate::{
     slow::RateWatch,
     supervise::{BACKOFF, LOOP_BUDGET, TICK},
     tls_admission::{
-        TLS_ACCEPT_QUANTUM, TLS_PRESSURE_FIRST_BYTE_TIMEOUT, TlsAdmission, TlsClientQuota,
+        TLS_ACCEPT_QUANTUM, TLS_PRESSURE_CLIENT_HELLO_TIMEOUT, TlsAdmission, TlsClientQuota,
         TlsPendingGate, TlsPendingPermit,
     },
     workers::{
-        HandedOffConn, WorkerBalance, WorkerCmd, WorkerConnGuard, WorkerListenerSpec,
-        advance_probe_cursor,
+        HandedOffConn, PeerTlsReservation, WorkerBalance, WorkerCmd, WorkerConnGuard,
+        WorkerListenerSpec, advance_probe_cursor,
     },
 };
 
@@ -221,8 +221,12 @@ fn try_handoff_accepted(
     nodelay: &mut InheritedOpt,
     user_timeout_inherited: bool,
 ) -> HandoffOutcome {
-    let Some(target_idx) = balance.select_handoff_target(worker_index, *probe_cursor, is_tls)
-    else {
+    let Some(target_idx) = balance.select_handoff_target_excluding_reserved(
+        worker_index,
+        *probe_cursor,
+        is_tls,
+        usize::from(local_tls_permit.is_some()),
+    ) else {
         return HandoffOutcome::ServeLocal {
             stream,
             admitted,
@@ -522,10 +526,11 @@ fn admit_and_spawn_local(
         Some((tls_admission, mut pending_permit, accepted_at)) => {
             if let Some(quota) =
                 TlsClientQuota::from_per_client_limit(peer.ip(), caps.per_client, exempt)
-                && !tls_admission.bind_pending_client(&mut pending_permit, quota)
+                && let Err(enforced_cap) =
+                    tls_admission.bind_pending_client(&mut pending_permit, quota)
             {
                 drop(pending_permit);
-                tls_admission.record_client_pending_refused(quota);
+                tls_admission.record_client_pending_refused(quota.client, enforced_cap);
                 return;
             }
             Some((tls_admission, pending_permit, accepted_at))
@@ -1000,20 +1005,34 @@ async fn run_worker_accept_root_with_tick(
                 if !budget.can_poll_listener(entry.tls) {
                     continue;
                 }
+                enum AcceptedTlsPermit<'a> {
+                    Plain,
+                    Local(TlsPendingPermit),
+                    Peer(PeerTlsReservation<'a>),
+                }
+
                 let mut accepted_entry = 0usize;
                 let mut err_backoff = false;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     while budget.can_poll_listener(entry.tls) {
-                        let pending_permit = if entry.tls {
+                        let accepted_tls = if entry.tls {
                             match tls_gate.poll_reserve(cx) {
-                                Poll::Ready(Some(permit)) => Some(permit),
+                                Poll::Ready(Some(permit)) => AcceptedTlsPermit::Local(permit),
                                 Poll::Ready(None) | Poll::Pending => {
-                                    budget.tls_saturated = true;
-                                    break;
+                                    match balance.try_reserve_peer_tls_handoff(
+                                        worker_index,
+                                        &mut probe_cursor,
+                                    ) {
+                                        Some(peer_res) => AcceptedTlsPermit::Peer(peer_res),
+                                        None => {
+                                            budget.tls_saturated = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         } else {
-                            None
+                            AcceptedTlsPermit::Plain
                         };
                         match entry.listener.poll_accept(cx) {
                             Poll::Ready(Ok((stream, peer))) => {
@@ -1037,84 +1056,148 @@ async fn run_worker_accept_root_with_tick(
                                             )
                                         })
                                         .flatten();
-                                    let conn = ConnGuard::new(Arc::clone(&entry.shared));
-                                    match try_handoff_accepted(
-                                        &balance,
-                                        worker_index,
-                                        &mut probe_cursor,
-                                        &entry.shared,
-                                        stream,
-                                        peer,
-                                        entry.port,
-                                        entry.local_port,
-                                        entry.tls,
-                                        accepted_at,
-                                        admitted,
-                                        conn,
-                                        pending_permit,
-                                        tls_client_quota,
-                                        &mut entry.nodelay,
-                                        entry.user_timeout_inherited,
-                                    ) {
-                                        HandoffOutcome::HandedOff | HandoffOutcome::Dropped => {}
-                                        HandoffOutcome::ServeLocal {
-                                            stream,
-                                            admitted,
-                                            mut conn,
-                                            local_tls_permit,
-                                        } => {
-                                            let local_adm = tls_gate.admission();
-                                            let tls_ctx = match local_tls_permit {
-                                                Some(mut permit) => {
-                                                    if let Some(quota) = tls_client_quota
-                                                        && !local_adm
-                                                            .bind_pending_client(&mut permit, quota)
-                                                    {
-                                                        drop(permit);
-                                                        drop(stream);
-                                                        drop(conn);
-                                                        drop(admitted);
-                                                        local_adm
-                                                            .record_client_pending_refused(quota);
-                                                        accepted_entry += 1;
-                                                        budget.record_accepted(entry.tls);
-                                                        continue;
-                                                    }
-                                                    Some((
-                                                        Arc::clone(local_adm),
-                                                        permit,
-                                                        accepted_at,
-                                                    ))
-                                                }
-                                                None => None,
-                                            };
+                                    match accepted_tls {
+                                        AcceptedTlsPermit::Peer(mut peer_res) => {
+                                            let target = balance.slot(peer_res.target_idx);
+                                            let target_adm = target.tls_admission();
+                                            if let Some(quota) = tls_client_quota
+                                                && let Err(enforced_cap) = target_adm
+                                                    .bind_pending_client(
+                                                        &mut peer_res.tls_permit,
+                                                        quota,
+                                                    )
+                                            {
+                                                drop(peer_res);
+                                                drop(stream);
+                                                drop(admitted);
+                                                target_adm.record_client_pending_refused(
+                                                    quota.client,
+                                                    enforced_cap,
+                                                );
+                                                accepted_entry += 1;
+                                                budget.record_accepted(entry.tls);
+                                                continue;
+                                            }
                                             apply_accepted_socket_opts(
                                                 &stream,
                                                 &mut entry.nodelay,
                                                 entry.user_timeout_inherited,
                                             );
-                                            conn.attach_worker(self_slot.acquire_conn());
-                                            spawn_admitted(
+                                            if let Ok(std_stream) = stream.into_std() {
+                                                let conn = ConnGuard::with_worker(
+                                                    Arc::clone(&entry.shared),
+                                                    Some(target.acquire_conn()),
+                                                );
+                                                peer_res.send_permit.send(HandedOffConn {
+                                                    shared: Arc::clone(&entry.shared),
+                                                    stream: std_stream,
+                                                    peer,
+                                                    port: entry.port,
+                                                    local_port: entry.local_port,
+                                                    is_tls: true,
+                                                    accepted_at,
+                                                    admitted,
+                                                    conn,
+                                                    tls_permit: Some(peer_res.tls_permit),
+                                                });
+                                            } else {
+                                                drop(peer_res);
+                                                drop(admitted);
+                                            }
+                                        }
+                                        AcceptedTlsPermit::Plain | AcceptedTlsPermit::Local(_) => {
+                                            let pending_permit = match accepted_tls {
+                                                AcceptedTlsPermit::Local(p) => Some(p),
+                                                AcceptedTlsPermit::Plain
+                                                | AcceptedTlsPermit::Peer(_) => None,
+                                            };
+                                            let conn = ConnGuard::new(Arc::clone(&entry.shared));
+                                            match try_handoff_accepted(
+                                                &balance,
+                                                worker_index,
+                                                &mut probe_cursor,
                                                 &entry.shared,
                                                 stream,
                                                 peer,
                                                 entry.port,
                                                 entry.local_port,
+                                                entry.tls,
+                                                accepted_at,
                                                 admitted,
                                                 conn,
-                                                tls_ctx,
-                                            );
+                                                pending_permit,
+                                                tls_client_quota,
+                                                &mut entry.nodelay,
+                                                entry.user_timeout_inherited,
+                                            ) {
+                                                HandoffOutcome::HandedOff
+                                                | HandoffOutcome::Dropped => {}
+                                                HandoffOutcome::ServeLocal {
+                                                    stream,
+                                                    admitted,
+                                                    mut conn,
+                                                    local_tls_permit,
+                                                } => {
+                                                    let local_adm = tls_gate.admission();
+                                                    let tls_ctx = match local_tls_permit {
+                                                        Some(mut permit) => {
+                                                            if let Some(quota) = tls_client_quota
+                                                                && let Err(enforced_cap) = local_adm
+                                                                    .bind_pending_client(
+                                                                        &mut permit,
+                                                                        quota,
+                                                                    )
+                                                            {
+                                                                drop(permit);
+                                                                drop(stream);
+                                                                drop(conn);
+                                                                drop(admitted);
+                                                                local_adm
+                                                                    .record_client_pending_refused(
+                                                                        quota.client,
+                                                                        enforced_cap,
+                                                                    );
+                                                                accepted_entry += 1;
+                                                                budget.record_accepted(entry.tls);
+                                                                continue;
+                                                            }
+                                                            Some((
+                                                                Arc::clone(local_adm),
+                                                                permit,
+                                                                accepted_at,
+                                                            ))
+                                                        }
+                                                        None => None,
+                                                    };
+                                                    apply_accepted_socket_opts(
+                                                        &stream,
+                                                        &mut entry.nodelay,
+                                                        entry.user_timeout_inherited,
+                                                    );
+                                                    conn.attach_worker(self_slot.acquire_conn());
+                                                    spawn_admitted(
+                                                        &entry.shared,
+                                                        stream,
+                                                        peer,
+                                                        entry.port,
+                                                        entry.local_port,
+                                                        admitted,
+                                                        conn,
+                                                        tls_ctx,
+                                                    );
+                                                }
+                                            }
                                         }
                                     }
                                 } else {
-                                    drop(pending_permit);
+                                    drop(accepted_tls);
                                     drop(stream);
                                 }
                                 accepted_entry += 1;
                                 budget.record_accepted(entry.tls);
                             }
                             Poll::Ready(Err(e)) => {
-                                drop(pending_permit);
+                                drop(accepted_tls);
                                 if is_transient_accept_err(&e) {
                                     if !budget.record_transient_err(entry.tls) {
                                         break;
@@ -1126,7 +1209,7 @@ async fn run_worker_accept_root_with_tick(
                                 break;
                             }
                             Poll::Pending => {
-                                drop(pending_permit);
+                                drop(accepted_tls);
                                 break;
                             }
                         }
@@ -1923,16 +2006,126 @@ async fn serve_plain_active(
     (client.stream, park, aborted_slow)
 }
 
+const TLS_RECORD_HEADER_LEN: usize = 5;
+const TLS_HANDSHAKE_RECORD_TYPE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const MAX_STAGE1_CLIENT_HELLO_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage1Need {
+    /// Complete `ClientHello` record(s) received (or non-`0x16` / malformed
+    /// record header ready for immediate `rustls` fast fail, or Stage 1 16 KiB
+    /// buffer cap reached).
+    Ready,
+    /// More bytes are still required before entering Stage 2.
+    More,
+}
+
+/// Inspects Stage 1 `prefix` to decide whether a complete TLS `ClientHello`
+/// handshake message (or a non-handshake fast fail prefix) has arrived.
+///
+/// Tracks handshake message length across TLS `0x16` record boundaries (capped
+/// at 16 KiB) so 1-byte stalls, 5-byte partial headers, and 1-byte fragmented
+/// TLS records all stay in Stage 1 without consuming Stage 2 `TLS_HANDSHAKE_MAX`.
+fn stage1_client_hello_status(prefix: &[u8]) -> Stage1Need {
+    if prefix.is_empty() {
+        return Stage1Need::More;
+    }
+    if prefix[0] != TLS_HANDSHAKE_RECORD_TYPE || prefix.len() >= MAX_STAGE1_CLIENT_HELLO_BYTES {
+        return Stage1Need::Ready;
+    }
+    let mut offset = 0usize;
+    let mut handshake_bytes = 0usize;
+    let mut hs_hdr = [0u8; 4];
+    let mut hs_hdr_len = 0usize;
+    let mut client_hello_total: Option<usize> = None;
+
+    while offset < prefix.len() {
+        if prefix[offset] != TLS_HANDSHAKE_RECORD_TYPE {
+            return Stage1Need::Ready;
+        }
+        let header_end = offset + TLS_RECORD_HEADER_LEN;
+        if prefix.len() < header_end {
+            return Stage1Need::More;
+        }
+        let record_len = u16::from_be_bytes([prefix[offset + 3], prefix[offset + 4]]) as usize;
+        if record_len == 0 {
+            return Stage1Need::Ready;
+        }
+        let record_end = header_end.saturating_add(record_len);
+        if record_end > MAX_STAGE1_CLIENT_HELLO_BYTES {
+            return Stage1Need::More;
+        }
+        if prefix.len() < record_end {
+            return Stage1Need::More;
+        }
+        let payload = &prefix[header_end..record_end];
+        if hs_hdr_len < 4 {
+            let take = (4 - hs_hdr_len).min(payload.len());
+            hs_hdr[hs_hdr_len..hs_hdr_len + take].copy_from_slice(&payload[..take]);
+            hs_hdr_len += take;
+            if hs_hdr_len == 4 {
+                if hs_hdr[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                    return Stage1Need::Ready;
+                }
+                let msg_len = ((hs_hdr[1] as usize) << 16)
+                    | ((hs_hdr[2] as usize) << 8)
+                    | (hs_hdr[3] as usize);
+                client_hello_total = Some(4usize.saturating_add(msg_len));
+            }
+        }
+        handshake_bytes = handshake_bytes.saturating_add(record_len);
+        offset = record_end;
+        if let Some(total) = client_hello_total
+            && handshake_bytes >= total
+        {
+            return Stage1Need::Ready;
+        }
+    }
+    Stage1Need::More
+}
+
+/// Consuming Stage 1 `ClientHello` reader with zero `MSG_PEEK` spinning, zero
+/// heap allocation while silent, and no stack buffer held across `.await`.
+async fn read_stage1_client_hello(stream: &tokio::net::TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let mut prefix = Vec::new();
+    loop {
+        stream.readable().await?;
+        let mut scratch = [0u8; 2048];
+        loop {
+            let remaining = MAX_STAGE1_CLIENT_HELLO_BYTES.saturating_sub(prefix.len());
+            if remaining == 0 {
+                return Ok(Some(prefix));
+            }
+            let cap = remaining.min(scratch.len());
+            match stream.try_read(&mut scratch[..cap]) {
+                Ok(0) => return Ok(None),
+                Ok(n) => {
+                    prefix.extend_from_slice(&scratch[..n]);
+                    if stage1_client_hello_status(&prefix) == Stage1Need::Ready {
+                        return Ok(Some(prefix));
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 /// Runs the two-stage admitted TLS handshake under one absolute `read_header`
 /// deadline measured from `accepted_at`:
 ///
-/// 1. Holds `pending_permit` while waiting for at least one real client byte
-///    via non-consuming `TcpStream::peek` (silent TCP sockets never acquire an
-///    active handshake permit or allocate `rustls::ServerConnection`).
-/// 2. Acquires an active handshake permit from `tls_admission` under the same
-///    deadline.
+/// 1. Holds ONLY `pending_permit` while reading the complete `ClientHello`
+///    record(s) (or a non-`0x16` fast-fail prefix) via real consuming socket
+///    reads (silent and 1-byte stalled sockets never acquire an active
+///    handshake permit or allocate `rustls::ServerConnection`).
+/// 2. Acquires per-client and worker-wide active handshake permits from
+///    `tls_admission` under the remaining absolute `read_header` deadline.
 /// 3. Only after acquiring the active permit, constructs and boxes
-///    `caph_tls::accept(...)` and races it against the same deadline.
+///    `caph_tls::accept_with_prefix(...)` and races it against the same
+///    deadline.
 ///
 /// Both TLS admission permits drop before this function returns, strictly
 /// before ALPN dispatch to HTTP/2 or HTTP/1.1.
@@ -1958,39 +2151,53 @@ pub(crate) async fn admit_and_handshake(
     }
 
     // Under local Stage 1 pending pressure (`in_flight_pending >= pending_limit / 2`),
-    // tighten the silent first-byte peek deadline to `min(remaining, 2s)` so
-    // silent sockets clear promptly under flood. Once at least one byte
-    // arrives, restore the full absolute `deadline` for Stages 2 and 3.
-    let peek_deadline = if tls_admission.under_pending_pressure() {
-        deadline.min(deadline_after(now, TLS_PRESSURE_FIRST_BYTE_TIMEOUT))
-    } else {
-        deadline
-    };
-    let mut timer = std::pin::pin!(tokio::time::sleep_until(peek_deadline.into()));
+    // enforce the tightened `TLS_PRESSURE_CLIENT_HELLO_TIMEOUT` (2s) deadline
+    // across the ENTIRE Stage 1 ClientHello read so 1-byte / partial-header
+    // stalls clear promptly. Calm workers extend to the full `deadline` at the
+    // 2s checkpoint; sockets completing a ClientHello restore the remaining
+    // `deadline` for Stages 2 and 3.
+    let entered_under_pressure = tls_admission.check_and_record_pressure();
+    let mut stage1_deadline = deadline.min(deadline_after(now, TLS_PRESSURE_CLIENT_HELLO_TIMEOUT));
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(stage1_deadline.into()));
 
-    // Stage 1: wait for at least one real client byte via non-consuming TCP
-    // MSG_PEEK under `peek_deadline`.
-    let mut first_byte = [0u8; 1];
-    match race(stream.peek(&mut first_byte), &mut timer).await {
-        Either::Left(Ok(0)) => {
-            let eof = io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed during TLS handshake",
-            );
-            record_tls_handshake_error(peer, &eof);
-            return None;
+    // Stage 1: consume complete ClientHello record(s) (or non-0x16 prefix)
+    // before acquiring Stage 2 handshake permits or constructing rustls state.
+    let prefix = {
+        let mut read_fut = std::pin::pin!(read_stage1_client_hello(&stream));
+        loop {
+            match race(&mut read_fut, &mut timer).await {
+                Either::Left(Ok(Some(prefix))) => break Some(prefix),
+                Either::Left(Ok(None)) => {
+                    let eof = io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed during TLS handshake",
+                    );
+                    record_tls_handshake_error(peer, &eof);
+                    break None;
+                }
+                Either::Left(Err(e)) => {
+                    record_tls_handshake_error(peer, &e);
+                    break None;
+                }
+                Either::Right(()) => {
+                    if stage1_deadline >= deadline
+                        || entered_under_pressure
+                        || tls_admission
+                            .under_pending_pressure_recently(TLS_PRESSURE_CLIENT_HELLO_TIMEOUT)
+                    {
+                        record_tls_handshake_timeout(fd, peer);
+                        break None;
+                    }
+                    stage1_deadline = deadline;
+                    timer.as_mut().reset(deadline.into());
+                }
+            }
         }
-        Either::Left(Ok(_)) => {}
-        Either::Left(Err(e)) => {
-            record_tls_handshake_error(peer, &e);
-            return None;
-        }
-        Either::Right(()) => {
-            record_tls_handshake_timeout(fd, peer);
-            drop(stream);
-            return None;
-        }
-    }
+    };
+    let Some(prefix) = prefix else {
+        drop(stream);
+        return None;
+    };
 
     if Instant::now() >= deadline {
         record_tls_handshake_timeout(fd, peer);
@@ -1998,7 +2205,7 @@ pub(crate) async fn admit_and_handshake(
         return None;
     }
 
-    if peek_deadline < deadline {
+    if stage1_deadline < deadline {
         timer.as_mut().reset(deadline.into());
     }
 
@@ -2052,14 +2259,18 @@ pub(crate) async fn admit_and_handshake(
     }
 
     // Stage 3: ONLY after acquiring `_handshake_permit`, construct and box
-    // `caph_tls::accept(...)` so pending tasks never reserve
+    // `caph_tls::accept_with_prefix(...)` so pending tasks never reserve
     // `ServerConnection` stack/frame space.
     //
     // Cancel safety: `accept_fut` remains alive in this binding while `timer`
     // fires, so `fd` is still owned by `stream` inside `accept_fut` when
     // `record_tls_handshake_timeout` sets `SO_LINGER(1, 0)` right before
     // `accept_fut` drops.
-    let mut accept_fut = Box::pin(caph_tls::accept(stream, shared.tls_for_port(port)));
+    let mut accept_fut = Box::pin(caph_tls::accept_with_prefix(
+        stream,
+        &prefix,
+        shared.tls_for_port(port),
+    ));
     match race(&mut accept_fut, &mut timer).await {
         Either::Left(Ok(tls)) => Some(tls),
         // Counted by kind (a client rejecting our certificate shows up as
@@ -7634,5 +7845,58 @@ mod tests {
             pipe_task.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn stage1_client_hello_status_blocks_partial_and_fragmented_stalls() {
+        use super::{MAX_STAGE1_CLIENT_HELLO_BYTES, Stage1Need, stage1_client_hello_status};
+
+        assert_eq!(stage1_client_hello_status(&[]), Stage1Need::More);
+        // Non-handshake (plain HTTP on HTTPS port) fast-fails immediately.
+        assert_eq!(stage1_client_hello_status(b"GET /"), Stage1Need::Ready);
+        // 1-byte and 5-byte incomplete handshake records stay in Stage 1.
+        assert_eq!(stage1_client_hello_status(&[0x16]), Stage1Need::More);
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x40]),
+            Stage1Need::More
+        );
+        // 1-byte and 4-byte fragmented TLS records with incomplete ClientHello
+        // stay in Stage 1 instead of bypassing into Stage 2.
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x01]),
+            Stage1Need::More
+        );
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x40]),
+            Stage1Need::More
+        );
+        // Complete single-record ClientHello (4-byte handshake header + 4-byte body).
+        assert_eq!(
+            stage1_client_hello_status(&[
+                0x16, 0x03, 0x01, 0x00, 0x08, 0x01, 0x00, 0x00, 0x04, 1, 2, 3, 4
+            ]),
+            Stage1Need::Ready
+        );
+        // Complete 2-record fragmented ClientHello becomes Ready once all bytes arrive.
+        assert_eq!(
+            stage1_client_hello_status(&[
+                0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x04, 0x16, 0x03, 0x01, 0x00, 0x04,
+                1, 2, 3, 4
+            ]),
+            Stage1Need::Ready
+        );
+        // Zero-length handshake record or non-ClientHello handshake message fast-fails.
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x00]),
+            Stage1Need::Ready
+        );
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]),
+            Stage1Need::Ready
+        );
+        // Stage 1 caps buffering at 16 KiB even for oversized record lengths.
+        let mut oversized = vec![0x00u8; MAX_STAGE1_CLIENT_HELLO_BYTES];
+        oversized[..5].copy_from_slice(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+        assert_eq!(stage1_client_hello_status(&oversized), Stage1Need::Ready);
     }
 }

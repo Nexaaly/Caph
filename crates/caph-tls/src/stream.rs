@@ -53,6 +53,21 @@ pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(
     TlsStream::handshake(io, conn).await
 }
 
+/// Completes a server handshake on `io` after feeding `prefix` (bytes already
+/// read from `io`, such as a Stage 1 `ClientHello`) into `rustls` before
+/// polling `io` for the rest of the handshake.
+///
+/// Returns the exact same [`ServerTls<IO>`] stream type as [`accept`] with
+/// zero wrapper overhead on established connections.
+pub async fn accept_with_prefix<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+    prefix: &[u8],
+    config: Arc<ServerConfig>,
+) -> io::Result<ServerTls<IO>> {
+    let conn = ServerConnection::new(config).map_err(io::Error::other)?;
+    TlsStream::handshake_with_prefix(io, conn, prefix).await
+}
+
 /// Why a server handshake failed, as a stable anomaly signature: the kind
 /// of failure without per-connection values, so counts group. A client alert
 /// such as `BadCertificate` or `UnknownCA` means clients reject our
@@ -119,6 +134,10 @@ where
     SD: SideData + 'static,
 {
     async fn handshake(io: IO, conn: C) -> io::Result<Self> {
+        Self::handshake_with_prefix(io, conn, &[]).await
+    }
+
+    async fn handshake_with_prefix(io: IO, conn: C, mut prefix: &[u8]) -> io::Result<Self> {
         let mut stream = TlsStream {
             io,
             conn,
@@ -127,15 +146,32 @@ where
             close_sent: false,
             written_to_io: 0,
         };
-        poll_fn(|cx| stream.poll_handshake(cx)).await?;
+        poll_fn(|cx| stream.poll_handshake_with_prefix(cx, &mut prefix)).await?;
         Ok(stream)
     }
 
-    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_handshake_with_prefix(
+        &mut self,
+        cx: &mut Context<'_>,
+        prefix: &mut &[u8],
+    ) -> Poll<io::Result<()>> {
         loop {
             ready!(self.poll_flush_tls(cx))?;
             if !self.conn.is_handshaking() {
                 return Poll::Ready(Ok(()));
+            }
+            if !prefix.is_empty() {
+                let mut cursor = io::Cursor::new(&**prefix);
+                let n = self.conn.read_tls(&mut cursor)?;
+                *prefix = &prefix[n..];
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "rustls stopped accepting prefixed TLS handshake bytes",
+                    )));
+                }
+                self.process_packets_or_flush(cx)?;
+                continue;
             }
             if self.read_eof {
                 return Poll::Ready(Err(io::Error::new(
@@ -219,6 +255,25 @@ where
         Poll::Ready(Ok(()))
     }
 
+    fn process_packets_or_flush(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        match self.conn.process_new_packets() {
+            Ok(state) => {
+                // RFC 8446 section 6.1: record close_notify as soon as rustls
+                // processes it, even if a caller reads the exact remaining
+                // plaintext without issuing an extra EOF read afterwards.
+                if state.peer_has_closed() {
+                    self.peer_closed = true;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // rustls queued an alert explaining the failure; try to send it.
+                let _ = self.poll_flush_tls(cx);
+                Err(io::Error::new(io::ErrorKind::InvalidData, e))
+            }
+        }
+    }
+
     /// Reads one batch of TLS records and processes them.
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.conn.read_tls(&mut SyncIo {
@@ -230,21 +285,7 @@ where
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
             Err(e) => return Poll::Ready(Err(e)),
         }
-        match self.conn.process_new_packets() {
-            Ok(state) => {
-                // RFC 8446 section 6.1: record close_notify as soon as rustls
-                // processes it, even if a caller reads the exact remaining
-                // plaintext without issuing an extra EOF read afterwards.
-                if state.peer_has_closed() {
-                    self.peer_closed = true;
-                }
-            }
-            Err(e) => {
-                // rustls queued an alert explaining the failure; try to send it.
-                let _ = self.poll_flush_tls(cx);
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
-            }
-        }
+        self.process_packets_or_flush(cx)?;
         Poll::Ready(Ok(()))
     }
 }
@@ -990,6 +1031,77 @@ mod tests {
                 assert!(read_buf(&mut client_tls, &mut got).await.unwrap() > 0);
             }
             assert_eq!(got, payload);
+        });
+    }
+
+    #[test]
+    fn accept_with_prefix_completes_handshake_and_fast_fails_invalid_prefix() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+
+            // 1. Pre-read the complete ClientHello from `server_io`, then pass
+            //    it to `accept_with_prefix` and verify a full TLS round trip.
+            let (mut server_io, client_io) = mem_pair(None);
+            let client_task = tokio::spawn({
+                let client_cfg = Arc::clone(&client_cfg);
+                async move {
+                    let mut tls = connect(
+                        client_io,
+                        client_cfg,
+                        ServerName::try_from("unit.test").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    write_all(&mut tls, b"hello-prefix").await.unwrap();
+                    let mut reply = Vec::new();
+                    while reply.len() < 2 {
+                        assert!(read_buf(&mut tls, &mut reply).await.unwrap() > 0);
+                    }
+                    reply
+                }
+            });
+
+            let mut prefix = Vec::new();
+            while prefix.len() < 5 {
+                assert!(read_buf(&mut server_io, &mut prefix).await.unwrap() > 0);
+            }
+            assert_eq!(prefix[0], 0x16);
+            let rec_len = u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
+            while prefix.len() < 5 + rec_len {
+                assert!(read_buf(&mut server_io, &mut prefix).await.unwrap() > 0);
+            }
+
+            let mut server_tls = accept_with_prefix(server_io, &prefix, Arc::clone(&server_cfg))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while got.len() < b"hello-prefix".len() {
+                assert!(read_buf(&mut server_tls, &mut got).await.unwrap() > 0);
+            }
+            assert_eq!(got, b"hello-prefix");
+            write_all(&mut server_tls, b"ok").await.unwrap();
+            flush(&mut server_tls).await.unwrap();
+            assert_eq!(client_task.await.unwrap(), b"ok");
+
+            // 2. Non-0x16 prefix (plain HTTP) and zero-length handshake record
+            //    both fail fast without ever polling `server_io` for reads.
+            for bad_prefix in [
+                b"GET / HTTP/1.1\r\nHost: unit.test\r\n\r\n".as_slice(),
+                &[0x16, 0x03, 0x01, 0x00, 0x00],
+            ] {
+                let (bad_server_io, _bad_client_io) = mem_pair(None);
+                let reads = Arc::clone(&bad_server_io.reads);
+                let err = accept_with_prefix(bad_server_io, bad_prefix, Arc::clone(&server_cfg))
+                    .await
+                    .err()
+                    .expect("invalid prefix must fail immediately");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    0,
+                    "invalid prefix must fast-fail without reading from transport"
+                );
+            }
         });
     }
 }

@@ -781,6 +781,10 @@ unset variable without a default is an error.
         shutdownGrace 30s                      # shutdown drain time
         minBodyRate 1KiB/s            # minimum sustained client body rate (64B/s to 100MiB/s, or off)
     }
+    http2 {
+        altSvc header                 # header (default), frame (RFC 7838 ALTSVC on stream 0), or off
+        contentLength always          # always (default) or minimal (omit redundant length on DATA responses)
+    }
 }
 ```
 
@@ -978,6 +982,7 @@ using both `compress` and `encode` in one site is a duplicate setting.
 | `maxConnections`, `maxConnectionsPerClient` | `max_connections`, `max_connections_per_ip` |
 | `httpPort`, `httpsPort`, `trustedProxies` | `http_port`, `https_port`, `trusted_proxies` |
 | `readHeader`, `bodyIdle`, `shutdownGrace`, `minBodyRate` | `read_header`, `body_idle`, `grace`, `min_body_rate` |
+| `altSvc`, `contentLength` inside `http2` | `alt_svc`, `content_length` |
 | `responseHeader`, `keepAlive` in proxy timeouts | `response_header`, `keepalive` |
 | `tlsServerName`, `tlsCa` | `tls_server_name`, `tls_ca` |
 | `minimumSize`, `maxEntrySize` | `minimum_length`, `max_entry` |

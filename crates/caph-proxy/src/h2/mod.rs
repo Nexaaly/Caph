@@ -14,6 +14,7 @@
 //! finishes the streams it accepted.
 
 use std::{
+    any::Any,
     collections::HashMap,
     future::Future,
     io::IoSlice,
@@ -24,9 +25,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use caph_config::{HeaderAction, HeaderOp};
+use caph_config::{Handler, HeaderAction, HeaderOp, Http2AltSvc, Http2ContentLength};
 use caph_http::{
-    h2::{Config, Connection, ErrorCode, Event, server::FastH2Responder},
+    h2::{
+        Config, Connection, ErrorCode, Event,
+        server::{AdmissionHint, FastH2Responder, IndexedFieldPlan, OUTPUT_IOV_LIMIT},
+    },
     io::{Either, poll_read_buf, race, shutdown},
 };
 use caph_obs::trace::Trace;
@@ -36,13 +40,13 @@ use tokio::{
 };
 
 use crate::{
-    conn::Stream,
+    conn::{Stream, authority_port, host_without_port},
     downstream::{ConnInfo, Downstream, Protocol},
-    headers,
+    files, headers,
     module::{self, ModuleHeaders, ModuleRequest, PooledModuleScratch},
     mux::{Command, H2Payload, MuxStream, Shared},
     runtime::{Runtime, Shared as Server},
-    server::{ConnGuard, log_access, serve_request, try_fast_module, try_fast_static},
+    server::{ConnGuard, log_access, serve_request},
     slow::RateWatch,
 };
 
@@ -61,14 +65,39 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// Maximum time a slow-aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
 /// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
 const ABORT_FLUSH: Duration = Duration::from_millis(100);
+/// Per-connection `TCP_NOTSENT_LOWAT` applied ONLY to negotiated downstream
+/// HTTP/2 sockets (leaving listener default `32 KiB` unchanged for H1 slow
+/// reader defense) so multiplexed H2 streams sustain full 128 KiB TLS bursts.
+const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
+/// Bounded `rustls` write buffer limit on negotiated downstream HTTP/2 TLS
+/// streams (raising rustls's 64 KiB default to 128 KiB so one `writev` submits
+/// 8+ encrypted TLS records instead of 4).
+const H2_TLS_BUFFER_LIMIT: usize = 128 * 1024;
+/// Maximum distinct origins advertised via RFC 7838 `ALTSVC` frames on one H2
+/// connection.
+const MAX_ALTSVC_ORIGINS: usize = 16;
+/// Maximum authority length cached in [`RouteMemo`].
+const MAX_MEMO_AUTH: usize = 128;
+/// Maximum canonical path length cached in [`RouteMemo`].
+const MAX_MEMO_PATH: usize = 128;
+/// Direct-mapped slot count for connection-local static [`IndexedFieldPlan`] cache.
+const STATIC_PLAN_SLOTS: usize = 32;
 
 /// Serves HTTP/2 on an accepted connection (ALPN `h2`) until it closes.
-pub(crate) async fn serve<S: Stream>(
+pub(crate) async fn serve<S: Stream + 'static>(
     server: Arc<Server>,
-    io: S,
+    mut io: S,
     info: ConnInfo,
     conn_guard: ConnGuard,
 ) {
+    if let Some(fd) = io.raw_fd() {
+        let _ = caph_sys::set_tcp_notsent_lowat(fd, H2_TCP_NOTSENT_LOWAT);
+    }
+    if let Some(tls) =
+        (&mut io as &mut dyn Any).downcast_mut::<caph_tls::ServerTls<tokio::net::TcpStream>>()
+    {
+        tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
+    }
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let runtime = server.current();
     let seen_gen = runtime.generation;
@@ -110,6 +139,11 @@ pub(crate) async fn serve<S: Stream>(
         runtime,
         seen_gen,
         alt_svc_hpack,
+        route_memo: RouteMemo::new(),
+        module_plan: None,
+        static_plans: None,
+        sent_altsvc_origins: Vec::new(),
+        pending_altsvc_origin: None,
         shutdown_rx,
         shutting_down,
         _conn_guard: conn_guard,
@@ -146,8 +180,8 @@ pub(crate) async fn serve<S: Stream>(
         report_connection_failure(error, location, &driver.info.remote, driver.conn.trace());
     }
     // Streams still running learn that the connection is gone.
-    for shared in driver.streams.values() {
-        shared.reset(code(ErrorCode::Cancel));
+    for state in driver.streams.values() {
+        state.shared.reset(code(ErrorCode::Cancel));
     }
     driver.streams.clear();
     if driver.force_linger_abort {
@@ -172,6 +206,228 @@ pub(crate) async fn serve<S: Stream>(
     // `Drop` resets streams on panic and drops `_conn_guard` to decrement `server.connections`.
 }
 
+struct StreamState {
+    shared: Arc<Shared>,
+    is_head: bool,
+    authority: Box<[u8]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastRouteId {
+    Static { site: usize, route: usize },
+    Module { site: usize, route: usize },
+}
+
+/// Generation-tagged connection-local last-hit route and site memo.
+///
+/// Strictly verifies exact `generation`, `authority`, and `path` byte equality
+/// before reusing a resolved `(site, route)` index and NEVER caches response
+/// bytes, headers, or bodies.
+struct RouteMemo {
+    site_gen: u64,
+    site_auth_len: u8,
+    site_auth: [u8; MAX_MEMO_AUTH],
+    site_index: usize,
+    route_gen: u64,
+    route_auth_len: u8,
+    route_auth: [u8; MAX_MEMO_AUTH],
+    route_path_len: u8,
+    route_path: [u8; MAX_MEMO_PATH],
+    route_id: FastRouteId,
+}
+
+impl RouteMemo {
+    const fn new() -> Self {
+        Self {
+            site_gen: 0,
+            site_auth_len: 0,
+            site_auth: [0; MAX_MEMO_AUTH],
+            site_index: 0,
+            route_gen: 0,
+            route_auth_len: 0,
+            route_auth: [0; MAX_MEMO_AUTH],
+            route_path_len: 0,
+            route_path: [0; MAX_MEMO_PATH],
+            route_id: FastRouteId::Static { site: 0, route: 0 },
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.site_auth_len = 0;
+        self.route_auth_len = 0;
+        self.route_path_len = 0;
+    }
+
+    #[inline]
+    fn lookup_route(&self, generation: u64, authority: &[u8], path: &[u8]) -> Option<FastRouteId> {
+        if self.route_gen == generation
+            && self.route_auth_len != 0
+            && self.route_path_len != 0
+            && authority.len() == usize::from(self.route_auth_len)
+            && path.len() == usize::from(self.route_path_len)
+            && &self.route_auth[..usize::from(self.route_auth_len)] == authority
+            && &self.route_path[..usize::from(self.route_path_len)] == path
+        {
+            Some(self.route_id)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lookup_site(&self, generation: u64, authority: &[u8]) -> Option<usize> {
+        if self.site_gen == generation
+            && self.site_auth_len != 0
+            && authority.len() == usize::from(self.site_auth_len)
+            && &self.site_auth[..usize::from(self.site_auth_len)] == authority
+        {
+            Some(self.site_index)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record_site(&mut self, generation: u64, authority: &[u8], site: usize) {
+        if !authority.is_empty() && authority.len() <= MAX_MEMO_AUTH {
+            self.site_gen = generation;
+            self.site_auth_len = authority.len() as u8;
+            self.site_auth[..authority.len()].copy_from_slice(authority);
+            self.site_index = site;
+        }
+    }
+
+    #[inline]
+    fn record_route(&mut self, generation: u64, authority: &[u8], path: &[u8], id: FastRouteId) {
+        if !authority.is_empty()
+            && authority.len() <= MAX_MEMO_AUTH
+            && !path.is_empty()
+            && path.len() <= MAX_MEMO_PATH
+        {
+            self.route_gen = generation;
+            self.route_auth_len = authority.len() as u8;
+            self.route_auth[..authority.len()].copy_from_slice(authority);
+            self.route_path_len = path.len() as u8;
+            self.route_path[..path.len()].copy_from_slice(path);
+            self.route_id = id;
+        }
+    }
+
+    #[inline]
+    fn resolve(
+        &mut self,
+        runtime: &Runtime,
+        info: &ConnInfo,
+        authority: &[u8],
+        path: &[u8],
+    ) -> Option<FastRouteId> {
+        if let Some(hit) = self.lookup_route(runtime.generation, authority, path) {
+            return Some(hit);
+        }
+        let site_index = match self.lookup_site(runtime.generation, authority) {
+            Some(idx) => idx,
+            None => {
+                let idx = resolve_fast_site_slow(runtime, info, authority)?;
+                self.record_site(runtime.generation, authority, idx);
+                idx
+            }
+        };
+        let site = &runtime.config.sites[site_index];
+        for (route_index, route) in site.routes.iter().enumerate() {
+            if !route.paths.matches(path) {
+                continue;
+            }
+            let id = match &route.handler {
+                Handler::Files(_) => FastRouteId::Static {
+                    site: site_index,
+                    route: route_index,
+                },
+                Handler::Module(_) => {
+                    if site.encode.is_some() || runtime.module(site_index, route_index).is_none() {
+                        return None;
+                    }
+                    FastRouteId::Module {
+                        site: site_index,
+                        route: route_index,
+                    }
+                }
+                Handler::Rewrite { .. }
+                | Handler::Proxy(_)
+                | Handler::Respond { .. }
+                | Handler::Redirect { .. } => return None,
+            };
+            self.record_route(runtime.generation, authority, path, id);
+            return Some(id);
+        }
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_fast_site_slow(runtime: &Runtime, info: &ConnInfo, raw_host: &[u8]) -> Option<usize> {
+    if raw_host.is_empty() {
+        return None;
+    }
+    let config = &runtime.config;
+    let trusted = config.global.trusts(info.peer);
+    if !trusted
+        && let Some(explicit_port) = authority_port(raw_host)
+        && explicit_port != info.port
+        && explicit_port != info.local_port
+    {
+        return None;
+    }
+    let host = host_without_port(raw_host);
+    let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
+    if info.tls {
+        let Some(sni) = info.sni.as_deref() else {
+            // Bail to slow path on no-SNI fallback connections so
+            // `prepare_request` enforces RFC 9110 section 7.4 against the
+            // negotiated leaf certificate.
+            return None;
+        };
+        if !sni.eq_ignore_ascii_case(&host) {
+            // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+            // so the cert store lock stays off the hot path.
+            return None;
+        }
+    }
+    let site = &config.sites[site_index];
+    if !site.rate_limits.is_empty() || !headers::is_static_response_rules(&site.response_headers) {
+        return None;
+    }
+    Some(site_index)
+}
+
+#[derive(Clone, Copy)]
+struct ModulePlanSlot {
+    generation: u64,
+    site: usize,
+    status: u16,
+    content_type: Option<&'static [u8]>,
+    content_length: Option<usize>,
+    has_alt_svc_header: bool,
+    plan: IndexedFieldPlan,
+}
+
+#[derive(Clone, Copy)]
+struct StaticPlanSlot {
+    head_id: u64,
+    include_content_length: bool,
+    has_alt_svc_header: bool,
+    plan: Option<IndexedFieldPlan>,
+}
+
+impl StaticPlanSlot {
+    const EMPTY: Self = Self {
+        head_id: 0,
+        include_content_length: false,
+        has_alt_svc_header: false,
+        plan: None,
+    };
+}
+
 struct Driver<S> {
     server: Arc<Server>,
     /// Connection-cached config snapshot, refreshed only when `server.generation()` changes.
@@ -179,6 +435,17 @@ struct Driver<S> {
     seen_gen: u64,
     /// Per-connection pre-encoded stateless HPACK `alt-svc` field (empty when none).
     alt_svc_hpack: Box<[u8]>,
+    /// Connection-local generation-tagged route & site memo (never caches response bytes).
+    route_memo: RouteMemo,
+    /// Single-slot epoch-validated indexed HPACK replay plan for repeated module responses.
+    module_plan: Option<ModulePlanSlot>,
+    /// Lazily allocated 32-slot direct-mapped indexed HPACK replay plan table for static files.
+    static_plans: Option<Box<[StaticPlanSlot; STATIC_PLAN_SLOTS]>>,
+    /// Origins already advertised via RFC 7838 `ALTSVC` frames on this connection.
+    sent_altsvc_origins: Vec<Box<[u8]>>,
+    /// Slow-path authoritative origin queued to emit an `ALTSVC` frame right after
+    /// the stream's first `HEADERS` + `DATA` frames flush into `self.conn`.
+    pending_altsvc_origin: Option<Box<[u8]>>,
     /// Lock-free shutdown observer checked via `has_changed()` on `poll_read`.
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     shutting_down: bool,
@@ -192,7 +459,7 @@ struct Driver<S> {
     buffered_input_ready: bool,
     commands: UnboundedReceiver<Command>,
     commands_tx: UnboundedSender<Command>,
-    streams: HashMap<u32, Arc<Shared>>,
+    streams: HashMap<u32, StreamState>,
     idle: Duration,
     read_header: Duration,
     /// Hard deadline for the HTTP/2 client preface + initial `SETTINGS` frame
@@ -229,8 +496,8 @@ struct Driver<S> {
 
 impl<S> Drop for Driver<S> {
     fn drop(&mut self) {
-        for shared in self.streams.values() {
-            shared.reset(code(ErrorCode::Cancel));
+        for state in self.streams.values() {
+            state.shared.reset(code(ErrorCode::Cancel));
         }
     }
 }
@@ -376,6 +643,64 @@ impl<'a> Iterator for ModuleDynamicFields<'a> {
     }
 }
 
+#[inline]
+fn matches_altsvc_origin(origin: &[u8], tls: bool, authority: &[u8]) -> bool {
+    let scheme: &[u8] = if tls { b"https://" } else { b"http://" };
+    let Some(rest) = origin.strip_prefix(scheme) else {
+        return false;
+    };
+    let default_suffix: &[u8] = if tls { b":443" } else { b":80" };
+    let trimmed = authority
+        .strip_suffix(default_suffix)
+        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with(b":"))
+        .unwrap_or(authority);
+    rest.len() == trimmed.len() && rest.eq_ignore_ascii_case(trimmed)
+}
+
+#[cold]
+#[inline(never)]
+fn format_altsvc_origin(tls: bool, authority: &[u8]) -> Option<Box<[u8]>> {
+    if authority.is_empty() || authority.len() > usize::from(u16::MAX) - 8 {
+        return None;
+    }
+    let default_suffix: &[u8] = if tls { b":443" } else { b":80" };
+    let trimmed = authority
+        .strip_suffix(default_suffix)
+        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with(b":"))
+        .unwrap_or(authority);
+    let scheme: &[u8] = if tls { b"https://" } else { b"http://" };
+    let mut origin = Vec::with_capacity(scheme.len() + trimmed.len());
+    origin.extend_from_slice(scheme);
+    origin.extend(trimmed.iter().map(u8::to_ascii_lowercase));
+    (origin.len() <= usize::from(u16::MAX)).then(|| origin.into_boxed_slice())
+}
+
+#[inline]
+fn maybe_queue_altsvc_fast(
+    resp: &mut FastH2Responder<'_>,
+    info: &ConnInfo,
+    alt_svc_val: Option<&[u8]>,
+    authority: &[u8],
+    sent_origins: &mut Vec<Box<[u8]>>,
+) {
+    let Some(val) = alt_svc_val.filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if authority.is_empty()
+        || sent_origins.len() >= MAX_ALTSVC_ORIGINS
+        || sent_origins
+            .iter()
+            .any(|o| matches_altsvc_origin(o, info.tls, authority))
+    {
+        return;
+    }
+    if let Some(origin) = format_altsvc_origin(info.tls, authority)
+        && resp.send_altsvc(&origin, val)
+    {
+        sent_origins.push(origin);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn send_fast_module_panic_500(
@@ -383,6 +708,7 @@ fn send_fast_module_panic_500(
     head_only: bool,
     site_headers: &[HeaderOp],
     alt_svc_hpack: &[u8],
+    minimal_content_length: bool,
 ) {
     let err_body = b"500 Internal Server Error\n";
     let err_resp = module::ModuleResponse {
@@ -391,14 +717,9 @@ fn send_fast_module_panic_500(
         extra_headers: Vec::new(),
         body: Vec::new(),
     };
+    let cl = (!minimal_content_length || head_only).then_some(err_body.len());
     let mut err_hdr = Vec::with_capacity(64);
-    module::encode_h2_module_headers(
-        500,
-        &err_resp,
-        Some(err_body.len()),
-        site_headers,
-        &mut err_hdr,
-    );
+    module::encode_h2_module_headers(500, &err_resp, cl, site_headers, &mut err_hdr);
     let sent = if alt_svc_hpack.is_empty() {
         resp.send_preencoded_inline(&[&err_hdr], err_body)
     } else {
@@ -446,7 +767,92 @@ enum StallPoll {
     Close,
 }
 
-impl<S: Stream> Driver<S> {
+fn flush_output_tls(
+    cx: &mut Context<'_>,
+    conn: &mut Connection,
+    tls: &mut caph_tls::ServerTls<tokio::net::TcpStream>,
+    aborted_slow: bool,
+    force_linger_abort: &mut bool,
+) -> FlushOutcome {
+    // Discard any residual handshake bytes before accounting this flush pass.
+    let _ = tls.take_written_bytes();
+    let mut wrote_bytes = 0usize;
+    let mut flush_pending = false;
+
+    while conn.has_buffered_output() {
+        let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
+        let count = conn.fill_output_slices(&mut slices);
+        if count == 0 {
+            break;
+        }
+        let offered: usize = slices[..count].iter().map(|s| s.len()).sum();
+        let accepted = match tls.stage_write_vectored(&slices[..count]) {
+            Ok(n) => n,
+            Err(_) => {
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return FlushOutcome::Done;
+            }
+        };
+        if accepted > 0 {
+            conn.advance_output(accepted);
+        }
+        // Only flush TLS records mid-loop once rustls fills its 128 KiB buffer
+        // so each `writev` carries 8+ full TLS records instead of 1 to 4.
+        if accepted < offered {
+            match tls.poll_flush_tls_records(cx) {
+                Poll::Ready(Ok(())) => {
+                    let flushed = tls.take_written_bytes();
+                    wrote_bytes += flushed;
+                    if accepted == 0 && flushed == 0 {
+                        break;
+                    }
+                }
+                Poll::Ready(Err(_)) => {
+                    if aborted_slow {
+                        *force_linger_abort = true;
+                    }
+                    return FlushOutcome::Done;
+                }
+                Poll::Pending => {
+                    wrote_bytes += tls.take_written_bytes();
+                    flush_pending = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let out_empty = !conn.has_buffered_output();
+    if !flush_pending && tls.wants_write() {
+        match tls.poll_flush_tls_records(cx) {
+            Poll::Ready(Ok(())) => {
+                wrote_bytes += tls.take_written_bytes();
+            }
+            Poll::Ready(Err(_)) => {
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return FlushOutcome::Done;
+            }
+            Poll::Pending => {
+                wrote_bytes += tls.take_written_bytes();
+                flush_pending = true;
+            }
+        }
+    }
+    if out_empty && !flush_pending && conn.is_finished() {
+        return FlushOutcome::Done;
+    }
+    FlushOutcome::Running {
+        wrote_bytes,
+        out_empty,
+        flush_pending,
+    }
+}
+
+impl<S: Stream + 'static> Driver<S> {
     #[cold]
     #[inline(never)]
     fn abort_slow_connection(&mut self, already_failed: bool) {
@@ -466,6 +872,9 @@ impl<S: Stream> Driver<S> {
     fn refresh_runtime(&mut self) {
         self.runtime = self.server.current();
         self.seen_gen = self.runtime.generation;
+        self.route_memo.invalidate();
+        self.module_plan = None;
+        self.static_plans = None;
     }
 
     #[cold]
@@ -554,8 +963,9 @@ impl<S: Stream> Driver<S> {
         let incomplete: Vec<u32> = self
             .streams
             .iter()
-            .filter_map(|(&id, shared)| {
-                let ended = shared
+            .filter_map(|(&id, state)| {
+                let ended = state
+                    .shared
                     .inbound
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -564,8 +974,8 @@ impl<S: Stream> Driver<S> {
             })
             .collect();
         for id in incomplete {
-            if let Some(shared) = self.streams.get(&id) {
-                shared.reset(code(ErrorCode::Cancel));
+            if let Some(state) = self.streams.get(&id) {
+                state.shared.reset(code(ErrorCode::Cancel));
             }
             self.conn.reset(id, ErrorCode::Cancel);
         }
@@ -633,13 +1043,25 @@ impl<S: Stream> Driver<S> {
     }
 
     /// Writes pending HTTP/2 output segments via vectored transport writes
-    /// (flushing multiple 16 KiB TLS records per syscall without copying shared
-    /// `Arc<[u8]>` bodies) and flushes buffered transport state when empty.
+    /// (aggregating up to 128 KiB of encrypted TLS records per `writev` syscall
+    /// on TLS streams without copying shared `Arc<[u8]>` bodies) and flushes
+    /// buffered transport state when empty.
     #[inline]
     fn flush_output(&mut self, cx: &mut Context<'_>) -> FlushOutcome {
+        if let Some(tls) = (&mut self.io as &mut dyn Any)
+            .downcast_mut::<caph_tls::ServerTls<tokio::net::TcpStream>>()
+        {
+            return flush_output_tls(
+                cx,
+                &mut self.conn,
+                tls,
+                self.aborted_slow,
+                &mut self.force_linger_abort,
+            );
+        }
         let mut wrote_bytes = 0usize;
         while self.conn.has_buffered_output() {
-            let mut slices = [IoSlice::new(&[]); 32];
+            let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
             let count = self.conn.fill_output_slices(&mut slices);
             if count == 0 {
                 break;
@@ -732,135 +1154,291 @@ impl<S: Stream> Driver<S> {
         let used = if fast_allowed {
             let runtime = &self.runtime;
             let info = &self.info;
-            let alt_svc_hpack = &self.alt_svc_hpack;
+            let http2_cfg = runtime.config.global.http2;
             let alt_svc_val = info
                 .alt_svc
                 .as_deref()
                 .map(|value| headers::trim_ows(value.as_bytes()));
+            let alt_svc_header = match http2_cfg.alt_svc {
+                Http2AltSvc::Header => alt_svc_val,
+                Http2AltSvc::Frame | Http2AltSvc::Off => None,
+            };
+            let alt_svc_hpack: &[u8] = if http2_cfg.alt_svc == Http2AltSvc::Header {
+                &self.alt_svc_hpack
+            } else {
+                &[]
+            };
+            let minimal_cl = http2_cfg.content_length == Http2ContentLength::Minimal;
+            let emit_altsvc_frame = http2_cfg.alt_svc == Http2AltSvc::Frame;
+            let route_memo = &mut self.route_memo;
+            let module_plan = &mut self.module_plan;
+            let static_plans = &mut self.static_plans;
+            let sent_altsvc_origins = &mut self.sent_altsvc_origins;
             let mut batch_date_epoch: Option<i64> = None;
             let mut batch_static_date: Option<([u8; 40], usize)> = None;
             let mut batch_scratch: Option<PooledModuleScratch> = None;
             self.conn
                 .recv_with_fast_path(&self.input, now, |req, resp| {
-                    if !req.has_query()
-                        && let Some(mut hit) = try_fast_static(
-                            runtime,
-                            info,
-                            req.raw_target,
-                            req.authority,
-                            req.method.is_head(),
-                            true,
-                            req.accept_encoding,
-                            now,
-                        )
-                    {
-                        let (date_buf, date_len) = *batch_static_date
-                            .get_or_insert_with(caph_http::hpack::http_date_hpack_field);
-                        let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
-                        let sent = if alt_svc_hpack.is_empty() {
-                            let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
-                            resp.send_preencoded(&blocks, body)
-                        } else {
-                            let blocks: [&[u8]; 3] =
-                                [hit.h2_head(), &date_buf[..date_len], alt_svc_hpack];
-                            resp.send_preencoded(&blocks, body)
-                        };
-                        if sent {
-                            fast_handled = true;
-                        }
-                        return;
-                    }
-                    let Some(matched) = try_fast_module(runtime, info, req.path, req.authority)
+                    let Some(route_id) = route_memo.resolve(runtime, info, req.authority, req.path)
                     else {
                         return;
                     };
-                    if (matched.module.needs_headers() && req.has_multi_cookie)
-                        || !resp.can_try_inline()
-                    {
-                        return;
-                    }
-                    let mod_req = ModuleRequest {
-                        method: req.method_bytes(),
-                        path: req.path,
-                        query: req.query,
-                        headers: ModuleHeaders::Fields {
-                            fields: req.fields,
-                            authority: req.authority,
-                        },
-                        body: &[],
-                        scheme: info.scheme(),
-                        port: info.port,
-                        remote: info.peer,
-                    };
-                    let ok = {
-                        let scratch_guard =
-                            batch_scratch.get_or_insert_with(PooledModuleScratch::take);
-                        scratch_guard.resp.reset();
-                        module::invoke_module(
-                            matched.module.as_ref(),
-                            &mod_req,
-                            &mut scratch_guard.resp,
-                            format_args!("h2 stream {} from {}", req.stream_id, info.remote),
-                            None,
-                        )
-                        .is_ok()
-                    };
-                    if !ok {
-                        if let Some(tainted) = batch_scratch.take() {
-                            tainted.discard();
+                    match route_id {
+                        FastRouteId::Static { site, route } => {
+                            if req.has_query() {
+                                return;
+                            }
+                            let site_cfg = &runtime.config.sites[site];
+                            let cache_key = files::FileCacheKey {
+                                instance: runtime.instance,
+                                generation: runtime.generation,
+                                site,
+                                route,
+                            };
+                            let Some(mut hit) = files::try_fast_static_hit(
+                                &files::FastStaticQuery {
+                                    key: cache_key,
+                                    path: req.path,
+                                    head_only: req.method.is_head(),
+                                    can_stream: true,
+                                    accept_encoding: req.accept_encoding,
+                                    encode: site_cfg.encode.as_ref(),
+                                    rules: &site_cfg.response_headers,
+                                },
+                                now,
+                            ) else {
+                                return;
+                            };
+                            let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
+                            let has_body = body.as_ref().is_some_and(|b| !b.is_empty());
+                            let include_cl = !minimal_cl || req.method.is_head() || !has_body;
+                            let date_epoch = *batch_date_epoch
+                                .get_or_insert_with(caph_http::hpack::unix_seconds_now);
+                            let head_id = hit.head_id();
+                            let has_alt_svc_hdr = alt_svc_header.is_some();
+                            let slot_idx = (head_id as usize) & (STATIC_PLAN_SLOTS - 1);
+
+                            let cached_plan = static_plans.as_ref().and_then(|plans| {
+                                let slot = &plans[slot_idx];
+                                (slot.head_id == head_id
+                                    && slot.include_content_length == include_cl
+                                    && slot.has_alt_svc_header == has_alt_svc_hdr)
+                                    .then_some(slot.plan)
+                                    .flatten()
+                                    .filter(|p| {
+                                        p.date_epoch() == Some(date_epoch) && resp.is_plan_valid(p)
+                                    })
+                            });
+
+                            let sent = if let Some(plan) = cached_plan {
+                                resp.send_indexed_plan_shared(&plan, body)
+                            } else if let Some(fields) = hit.h2_fields(include_cl, alt_svc_header) {
+                                let mut new_plan = None;
+                                let ok = resp.send_dynamic_shared_with_date_hint(
+                                    200,
+                                    fields,
+                                    Some(date_epoch),
+                                    AdmissionHint::StableRepresentation,
+                                    body,
+                                    &mut new_plan,
+                                );
+                                if ok && let Some(plan) = new_plan {
+                                    let plans = static_plans.get_or_insert_with(|| {
+                                        Box::new([StaticPlanSlot::EMPTY; STATIC_PLAN_SLOTS])
+                                    });
+                                    plans[slot_idx] = StaticPlanSlot {
+                                        head_id,
+                                        include_content_length: include_cl,
+                                        has_alt_svc_header: has_alt_svc_hdr,
+                                        plan: Some(plan),
+                                    };
+                                }
+                                ok
+                            } else {
+                                // Defensive stateless fallback (preserves RFC invariants).
+                                let (date_buf, date_len) = *batch_static_date
+                                    .get_or_insert_with(caph_http::hpack::http_date_hpack_field);
+                                if alt_svc_hpack.is_empty() {
+                                    let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
+                                    resp.send_preencoded(&blocks, body)
+                                } else {
+                                    let blocks: [&[u8]; 3] =
+                                        [hit.h2_head(), &date_buf[..date_len], alt_svc_hpack];
+                                    resp.send_preencoded(&blocks, body)
+                                }
+                            };
+                            if sent {
+                                if emit_altsvc_frame {
+                                    maybe_queue_altsvc_fast(
+                                        resp,
+                                        info,
+                                        alt_svc_val,
+                                        req.authority,
+                                        sent_altsvc_origins,
+                                    );
+                                }
+                                fast_handled = true;
+                            }
                         }
-                        send_fast_module_panic_500(
-                            resp,
-                            req.method.is_head(),
-                            matched.site_headers,
-                            alt_svc_hpack,
-                        );
-                        fast_handled = true;
-                        return;
+                        FastRouteId::Module { site, route } => {
+                            let Some(matched_mod) = runtime.module(site, route) else {
+                                return;
+                            };
+                            let site_headers = &runtime.config.sites[site].response_headers;
+                            if (matched_mod.needs_headers() && req.has_multi_cookie)
+                                || !resp.can_try_inline()
+                            {
+                                return;
+                            }
+                            let mod_req = ModuleRequest {
+                                method: req.method_bytes(),
+                                path: req.path,
+                                query: req.query,
+                                headers: ModuleHeaders::Fields {
+                                    fields: req.fields,
+                                    authority: req.authority,
+                                },
+                                body: &[],
+                                scheme: info.scheme(),
+                                port: info.port,
+                                remote: info.peer,
+                            };
+                            let ok = {
+                                let scratch_guard =
+                                    batch_scratch.get_or_insert_with(PooledModuleScratch::take);
+                                scratch_guard.resp.reset();
+                                module::invoke_module(
+                                    matched_mod.as_ref(),
+                                    &mod_req,
+                                    &mut scratch_guard.resp,
+                                    format_args!(
+                                        "h2 stream {} from {}",
+                                        req.stream_id, info.remote
+                                    ),
+                                    None,
+                                )
+                                .is_ok()
+                            };
+                            if !ok {
+                                if let Some(tainted) = batch_scratch.take() {
+                                    tainted.discard();
+                                }
+                                send_fast_module_panic_500(
+                                    resp,
+                                    req.method.is_head(),
+                                    site_headers,
+                                    alt_svc_hpack,
+                                    minimal_cl,
+                                );
+                                if emit_altsvc_frame {
+                                    maybe_queue_altsvc_fast(
+                                        resp,
+                                        info,
+                                        alt_svc_val,
+                                        req.authority,
+                                        sent_altsvc_origins,
+                                    );
+                                }
+                                fast_handled = true;
+                                return;
+                            }
+                            let date_epoch = *batch_date_epoch
+                                .get_or_insert_with(caph_http::hpack::unix_seconds_now);
+                            let mod_resp = &batch_scratch
+                                .as_ref()
+                                .expect("batch scratch initialized")
+                                .resp;
+                            let status = module::sanitize_status(mod_resp.status);
+                            // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
+                            let no_content_status = matches!(status, 204 | 304);
+                            let suppress_body = no_content_status || status == 205;
+                            let body: &[u8] = if suppress_body { &[] } else { &mod_resp.body };
+                            let omit_cl = minimal_cl
+                                && !req.method.is_head()
+                                && !body.is_empty()
+                                && status >= 200
+                                && !matches!(status, 204 | 205 | 206 | 304);
+                            let include_cl = !no_content_status && !omit_cl;
+                            let cl_key = include_cl.then_some(body.len());
+                            let has_alt_svc_hdr = alt_svc_header.is_some();
+                            let body_opt = (!body.is_empty()).then_some(body);
+
+                            let mut sent = false;
+                            if mod_resp.extra_headers.is_empty()
+                                && let Some(slot) = module_plan.as_ref()
+                                && slot.generation == runtime.generation
+                                && slot.site == site
+                                && slot.status == status
+                                && slot.content_type == mod_resp.content_type
+                                && slot.content_length == cl_key
+                                && slot.has_alt_svc_header == has_alt_svc_hdr
+                                && slot.plan.date_epoch() == Some(date_epoch)
+                                && resp.is_plan_valid(&slot.plan)
+                            {
+                                sent = resp.send_indexed_plan_inline(&slot.plan, body_opt);
+                            }
+
+                            if !sent {
+                                let mut cl_buf = [0u8; 20];
+                                let content_length =
+                                    include_cl.then(|| format_decimal(body.len(), &mut cl_buf));
+                                let (pass_ct, present) =
+                                    prepare_static_module_headers(mod_resp, site_headers);
+                                let fields = ModuleDynamicFields {
+                                    content_type: pass_ct,
+                                    content_length,
+                                    extra: &mod_resp.extra_headers,
+                                    extra_idx: 0,
+                                    site_headers,
+                                    site_idx: 0,
+                                    present,
+                                    alt_svc: alt_svc_header,
+                                };
+                                let mut next_plan = None;
+                                if resp.send_dynamic_headers_with_date_plan(
+                                    status,
+                                    fields.clone(),
+                                    Some(date_epoch),
+                                    body_opt,
+                                    &mut next_plan,
+                                ) {
+                                    if mod_resp.extra_headers.is_empty()
+                                        && let Some(plan) = next_plan
+                                    {
+                                        *module_plan = Some(ModulePlanSlot {
+                                            generation: runtime.generation,
+                                            site,
+                                            status,
+                                            content_type: mod_resp.content_type,
+                                            content_length: cl_key,
+                                            has_alt_svc_header: has_alt_svc_hdr,
+                                            plan,
+                                        });
+                                    }
+                                } else {
+                                    queue_fast_module_fallback(
+                                        resp,
+                                        req.method.is_head(),
+                                        status,
+                                        fields,
+                                        date_epoch,
+                                        body,
+                                    );
+                                }
+                            }
+                            if emit_altsvc_frame && status >= 200 && status != 400 && status != 421
+                            {
+                                maybe_queue_altsvc_fast(
+                                    resp,
+                                    info,
+                                    alt_svc_val,
+                                    req.authority,
+                                    sent_altsvc_origins,
+                                );
+                            }
+                            fast_handled = true;
+                        }
                     }
-                    let date_epoch =
-                        *batch_date_epoch.get_or_insert_with(caph_http::hpack::unix_seconds_now);
-                    let mod_resp = &batch_scratch
-                        .as_ref()
-                        .expect("batch scratch initialized")
-                        .resp;
-                    let status = module::sanitize_status(mod_resp.status);
-                    // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
-                    let no_content_status = matches!(status, 204 | 304);
-                    let suppress_body = no_content_status || status == 205;
-                    let body: &[u8] = if suppress_body { &[] } else { &mod_resp.body };
-                    let mut cl_buf = [0u8; 20];
-                    let content_length =
-                        (!no_content_status).then(|| format_decimal(body.len(), &mut cl_buf));
-                    let (pass_ct, present) =
-                        prepare_static_module_headers(mod_resp, matched.site_headers);
-                    let fields = ModuleDynamicFields {
-                        content_type: pass_ct,
-                        content_length,
-                        extra: &mod_resp.extra_headers,
-                        extra_idx: 0,
-                        site_headers: matched.site_headers,
-                        site_idx: 0,
-                        present,
-                        alt_svc: alt_svc_val,
-                    };
-                    let body_opt = (!body.is_empty()).then_some(body);
-                    if !resp.send_dynamic_headers_with_date(
-                        status,
-                        fields.clone(),
-                        Some(date_epoch),
-                        body_opt,
-                    ) {
-                        queue_fast_module_fallback(
-                            resp,
-                            req.method.is_head(),
-                            status,
-                            fields,
-                            date_epoch,
-                            body,
-                        );
-                    }
-                    fast_handled = true;
                 })
         } else {
             self.conn.recv(&self.input, now)
@@ -902,10 +1480,18 @@ impl<S: Stream> Driver<S> {
                 progress = true;
             }
             self.conn.flush_batched();
-            let direct_drained = self.conn.take_direct_drained();
-            if direct_drained > 0 {
-                progress = true;
+            if let Some(origin) = self.pending_altsvc_origin.take()
+                && let Some(val) = self
+                    .info
+                    .alt_svc
+                    .as_deref()
+                    .map(|v| headers::trim_ows(v.as_bytes()))
+                    .filter(|v| !v.is_empty())
+                && self.conn.send_altsvc(&origin, val)
+            {
+                self.sent_altsvc_origins.push(origin);
             }
+            let direct_drained = self.conn.take_direct_drained();
             let mut drained_bytes = direct_drained;
             while let Some(event) = self.conn.poll_event() {
                 if let Event::Drained { bytes, .. } = event {
@@ -928,7 +1514,11 @@ impl<S: Stream> Driver<S> {
                     flush_pending,
                 } => (wrote_bytes, out_empty, flush_pending),
             };
-            if wrote_bytes > 0 {
+            // Only loop again after draining output when runnable streams still
+            // sit in `ready` and the socket did not park on `Poll::Pending`,
+            // eliminating the redundant trailing `EAGAIN` read iteration on hot
+            // bursts while keeping large multi-quantum streams flowing.
+            if wrote_bytes > 0 && out_empty && !flush_pending && self.conn.has_runnable_output() {
                 progress = true;
             }
             if self.aborted_slow {
@@ -1078,11 +1668,56 @@ impl<S: Stream> Driver<S> {
                 status,
                 fields,
                 end,
-            } => (
-                stream,
-                self.conn
-                    .send_response(id(stream), status, fields.iter(), end),
-            ),
+            } => {
+                if self.server.generation() != self.seen_gen {
+                    self.refresh_runtime();
+                }
+                let http2_cfg = self.runtime.config.global.http2;
+                let stream_id = id(stream);
+                let is_head = self.streams.get(&stream_id).is_some_and(|s| s.is_head);
+                let strip_alt_svc = http2_cfg.alt_svc != Http2AltSvc::Header;
+                let strip_content_length = http2_cfg.content_length == Http2ContentLength::Minimal
+                    && !end
+                    && !is_head
+                    && status >= 200
+                    && !matches!(status, 204 | 205 | 206 | 304)
+                    && !fields
+                        .iter()
+                        .any(|(name, value)| name == b"content-length" && value == b"0");
+                let accepted = if strip_alt_svc || strip_content_length {
+                    let filtered = fields.iter().filter(|&(name, _)| {
+                        !(strip_alt_svc && name == b"alt-svc")
+                            && !(strip_content_length && name == b"content-length")
+                    });
+                    self.conn.send_response(stream_id, status, filtered, end)
+                } else {
+                    self.conn
+                        .send_response(stream_id, status, fields.iter(), end)
+                };
+                if accepted
+                    && http2_cfg.alt_svc == Http2AltSvc::Frame
+                    && status >= 200
+                    && status != 400
+                    && status != 421
+                    && self.pending_altsvc_origin.is_none()
+                    && self.sent_altsvc_origins.len() < MAX_ALTSVC_ORIGINS
+                    && self
+                        .info
+                        .alt_svc
+                        .as_deref()
+                        .is_some_and(|v| !headers::trim_ows(v.as_bytes()).is_empty())
+                    && let Some(state) = self.streams.get(&stream_id)
+                    && !state.authority.is_empty()
+                    && !self
+                        .sent_altsvc_origins
+                        .iter()
+                        .any(|o| matches_altsvc_origin(o, self.info.tls, &state.authority))
+                    && let Some(origin) = format_altsvc_origin(self.info.tls, &state.authority)
+                {
+                    self.pending_altsvc_origin = Some(origin);
+                }
+                (stream, accepted)
+            }
             Command::Interim {
                 stream,
                 status,
@@ -1100,8 +1735,8 @@ impl<S: Stream> Driver<S> {
                         self.conn.queue_data_shared(id(stream), bytes, start)
                     }
                 };
-                if !accepted && let Some(shared) = self.streams.get(&id(stream)) {
-                    shared.queued.fetch_sub(len, Ordering::AcqRel);
+                if !accepted && let Some(state) = self.streams.get(&id(stream)) {
+                    state.shared.queued.fetch_sub(len, Ordering::AcqRel);
                 }
                 (stream, accepted)
             }
@@ -1120,8 +1755,8 @@ impl<S: Stream> Driver<S> {
         };
         // The connection no longer takes output for this stream (reset, or
         // the connection failed): let the handler know instead of hanging.
-        if !accepted && let Some(shared) = self.streams.get(&id(stream)) {
-            shared.reset(code(ErrorCode::Cancel));
+        if !accepted && let Some(state) = self.streams.get(&id(stream)) {
+            state.shared.reset(code(ErrorCode::Cancel));
         }
     }
 
@@ -1132,13 +1767,22 @@ impl<S: Stream> Driver<S> {
                 request,
                 end_stream,
             } => {
+                let is_head = request.head.method() == b"HEAD";
+                let authority: Box<[u8]> = request.head.host().unwrap_or(&[]).into();
                 let shared = Arc::new(Shared::default());
                 shared
                     .inbound
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .ended = end_stream;
-                self.streams.insert(stream, Arc::clone(&shared));
+                self.streams.insert(
+                    stream,
+                    StreamState {
+                        shared: Arc::clone(&shared),
+                        is_head,
+                        authority,
+                    },
+                );
                 let h2_stream = MuxStream::new(
                     Protocol::Http2,
                     u64::from(stream),
@@ -1151,37 +1795,42 @@ impl<S: Stream> Driver<S> {
                 tokio::spawn(run_stream(Arc::clone(&self.server), h2_stream));
             }
             Event::Data { stream, data } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    shared
+                if let Some(state) = self.streams.get(&stream) {
+                    state
+                        .shared
                         .inbound
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .chunks
                         .push_back(data);
-                    shared.inbound_ready.notify_one();
+                    state.shared.inbound_ready.notify_one();
                 }
             }
             Event::End { stream, trailers } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    let mut inbound = shared.inbound.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(state) = self.streams.get(&stream) {
+                    let mut inbound = state
+                        .shared
+                        .inbound
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
                     inbound.ended = true;
                     inbound.trailers = trailers;
                     drop(inbound);
-                    shared.inbound_ready.notify_one();
+                    state.shared.inbound_ready.notify_one();
                 }
             }
             Event::Reset {
                 stream,
                 code: error,
             } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    shared.reset(code(error));
+                if let Some(state) = self.streams.get(&stream) {
+                    state.shared.reset(code(error));
                 }
             }
             Event::Drained { stream, bytes } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    shared.queued.fetch_sub(bytes, Ordering::AcqRel);
-                    shared.drained.notify_one();
+                if let Some(state) = self.streams.get(&stream) {
+                    state.shared.queued.fetch_sub(bytes, Ordering::AcqRel);
+                    state.shared.drained.notify_one();
                 }
             }
             Event::GoAway { code } => self.dispatch_goaway(code),
@@ -2348,7 +2997,10 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("empty.txt"), b"").unwrap();
 
-            let big_csp = "default-src 'self'; ".repeat(64);
+            // Exceed HPACK's 2 KiB dynamic-table single-entry cap so each response
+            // stays > 2 KiB on the wire and genuinely exercises OUTPUT_HIGH_WATER
+            // backpressure and buffered_input_ready resume under dynamic static HPACK.
+            let big_csp = "default-src 'self'; ".repeat(110);
             let big_csp = big_csp.trim();
             let caphfile = format!(
                 "{{\n  access_log off\n  timeouts {{\n    idle 5s\n  }}\n}}\n\
@@ -2718,7 +3370,10 @@ mod tests {
             std::fs::write(dir.join("empty.txt"), b"").unwrap();
             std::fs::write(dir.join("slow.bin"), &slow_body).unwrap();
 
-            let big_csp = "default-src 'self'; ".repeat(64);
+            // Exceed HPACK's 2 KiB dynamic-table single-entry cap so each response
+            // stays > 2 KiB on the wire and genuinely exercises OUTPUT_HIGH_WATER
+            // backpressure and buffered_input_ready resume under dynamic static HPACK.
+            let big_csp = "default-src 'self'; ".repeat(110);
             let big_csp = big_csp.trim();
             // 200ms grace/idle with `minBodyRate 8KiB/s`: draining 256 KiB -> 128 KiB
             // at ~300 KiB/s (12 KiB every 40ms) takes ~440ms (>2x grace). Crediting
@@ -3114,6 +3769,228 @@ mod tests {
                 .unwrap();
             assert_eq!(server.connections.load(Ordering::Relaxed), 0);
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn route_memo_indexed_plan_and_altsvc_frame_minimal_cl_unit() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        use crate::module::{Module, ModuleRegistry, ModuleResponse};
+
+        struct Baseline2Mod;
+        impl Module for Baseline2Mod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                if req.query == b"code=205" {
+                    resp.set_status(205);
+                    return;
+                }
+                if req.query == b"empty=1" {
+                    resp.set_status(200);
+                    resp.set_content_type(b"text/plain");
+                    return;
+                }
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"2");
+            }
+        }
+
+        fn encode_req(enc: &mut Encoder, stream: u32, method: &[u8], path: &[u8]) -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], method),
+                    (b":scheme", b"https"),
+                    (b":authority", b"gold.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let caphfile = "{\n  access_log off\n  http2 {\n    altSvc frame\n    contentLength minimal\n  }\n  timeouts {\n    idle 2s\n  }\n}\n\
+                 http://gold.test:8080 {\n  \
+                   module /baseline2 b2\n  \
+                   respond /slow \"hello-slow\"\n\
+                 }\n";
+            let mut reg = ModuleRegistry::new();
+            reg.register("b2", Arc::new(Baseline2Mod));
+            let server = Server::new_with_modules(
+                caph_config::load_str("Caphfile", caphfile, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+
+            let (io, peer) = mock_stream(None);
+            let mut info = ConnInfo::new(
+                "127.0.0.1:12360".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            info.alt_svc = Some("h3=\":8080\"; ma=86400".into());
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            let mut ordered_events: Vec<(u8, u32)> = Vec::new();
+            let mut altsvc_payloads: Vec<Vec<u8>> = Vec::new();
+            type RespMap = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, usize, bool)>;
+            let mut responses: RespMap = BTreeMap::new();
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         ordered: &mut Vec<(u8, u32)>,
+                         altsvcs: &mut Vec<Vec<u8>>,
+                         responses: &mut RespMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    ordered.push((hdr.kind, hdr.stream));
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.0 = list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                            entry.2 += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.3 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            entry.2 += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.3 = true;
+                            }
+                        }
+                        frame::ALTSVC => {
+                            assert_eq!(hdr.stream, 0);
+                            altsvcs.push(payload.to_vec());
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let mut batch = PREFACE.to_vec();
+            frame::settings(&mut batch, &[]);
+            for i in 0..8u32 {
+                batch.extend_from_slice(&encode_req(&mut enc, 1 + i * 2, b"GET", b"/baseline2"));
+            }
+            // HEAD, 205, empty GET, and slow-path `respond` in the same connection.
+            batch.extend_from_slice(&encode_req(&mut enc, 17, b"HEAD", b"/baseline2"));
+            batch.extend_from_slice(&encode_req(&mut enc, 19, b"GET", b"/baseline2?code=205"));
+            batch.extend_from_slice(&encode_req(&mut enc, 21, b"GET", b"/baseline2?empty=1"));
+            batch.extend_from_slice(&encode_req(&mut enc, 23, b"GET", b"/slow"));
+            peer.push_input(&batch);
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(
+                    &peer,
+                    &mut cursor,
+                    &mut dec,
+                    &mut ordered_events,
+                    &mut altsvc_payloads,
+                    &mut responses,
+                );
+                if [1u32, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23]
+                    .iter()
+                    .all(|s| responses.get(s).is_some_and(|e| e.3))
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Stream 1 HEADERS + DATA arrive strictly BEFORE stream 0 ALTSVC, emitted ONCE.
+            let pos_s1_hdr = ordered_events
+                .iter()
+                .position(|&(k, s)| k == frame::HEADERS && s == 1)
+                .expect("stream 1 HEADERS");
+            let pos_s1_data = ordered_events
+                .iter()
+                .position(|&(k, s)| k == frame::DATA && s == 1)
+                .expect("stream 1 DATA");
+            let pos_altsvc = ordered_events
+                .iter()
+                .position(|&(k, s)| k == frame::ALTSVC && s == 0)
+                .expect("stream 0 ALTSVC");
+            assert!(pos_s1_hdr < pos_s1_data);
+            assert!(pos_s1_data < pos_altsvc);
+            assert_eq!(altsvc_payloads.len(), 1, "ALTSVC emitted once per origin");
+            let origin_len =
+                u16::from_be_bytes([altsvc_payloads[0][0], altsvc_payloads[0][1]]) as usize;
+            assert_eq!(&altsvc_payloads[0][2..2 + origin_len], b"http://gold.test");
+            assert_eq!(
+                &altsvc_payloads[0][2 + origin_len..],
+                b"h3=\":8080\"; ma=86400"
+            );
+
+            // Steady-state baseline2 is 22 B/req (no content-length, no alt-svc header).
+            assert_eq!(responses[&15].2, 22);
+            assert!(!responses[&15].0.iter().any(|(n, _)| n == b"content-length"));
+            assert!(!responses[&15].0.iter().any(|(n, _)| n == b"alt-svc"));
+            assert_eq!(responses[&15].1, b"2");
+
+            // HEAD, 205, and 0-byte GET MUST still carry content-length!
+            assert!(
+                responses[&17]
+                    .0
+                    .iter()
+                    .any(|(n, v)| n == b"content-length" && v == b"1")
+            );
+            assert!(
+                responses[&19]
+                    .0
+                    .iter()
+                    .any(|(n, v)| n == b"content-length" && v == b"0")
+            );
+            assert!(
+                responses[&21]
+                    .0
+                    .iter()
+                    .any(|(n, v)| n == b"content-length" && v == b"0")
+            );
+            // Slow-path `respond` obeys minimal content-length + frame alt-svc too.
+            assert_eq!(responses[&23].1, b"hello-slow");
+            assert!(!responses[&23].0.iter().any(|(n, _)| n == b"content-length"));
+            assert!(!responses[&23].0.iter().any(|(n, _)| n == b"alt-svc"));
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly on EOF")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
         });
     }
 }

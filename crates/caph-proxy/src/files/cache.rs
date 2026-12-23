@@ -9,9 +9,13 @@ use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 use caph_config::{Coding, Encode, HeaderOp};
 use caph_files::{
@@ -43,6 +47,117 @@ pub(super) const ENTRY_FIXED_OVERHEAD: usize =
 /// Heap allocation header estimate for a dynamically sized `Arc<[u8]>`
 /// (strong/weak atomic reference counters plus allocator alignment/metadata).
 pub(super) const ARC_ALLOC_OVERHEAD: usize = 32;
+/// Maximum concurrent cold-fill single-flight slots tracked per worker cache.
+const MAX_LOADING_SLOTS: usize = 256;
+/// Maximum coalesced waiters per cold-fill single-flight slot before falling
+/// back cleanly to independent disk resolution.
+const MAX_LOADING_WAITERS: u16 = 128;
+/// Maximum early revalidation jitter on worker threads (`850..=1000ms`) so
+/// 64 workers never trigger synchronized 1-second filesystem stat storms
+/// while keeping hard `MAX_STALE_AGE = 2s` completely unchanged.
+const REVALIDATE_JITTER_MS: u64 = 150;
+/// Inline HTTP/2 static header descriptor slots stored inside [`PrebuiltHeads`]
+/// with zero extra heap allocation for typical static file responses.
+const INLINE_H2_FIELDS: usize = 12;
+
+/// Global monotonic ID for each constructed [`PrebuiltHeads`] so HTTP/2
+/// `IndexedFieldPlan` caches verify exact static header identity with zero ABA risk.
+static NEXT_HEAD_ID: AtomicU64 = AtomicU64::new(1);
+
+const KNOWN_H2_NAMES: [&[u8]; 14] = [
+    b"etag",
+    b"last-modified",
+    b"content-type",
+    b"content-encoding",
+    b"accept-ranges",
+    b"vary",
+    b"content-length",
+    b"strict-transport-security",
+    b"cache-control",
+    b"access-control-allow-origin",
+    b"content-security-policy",
+    b"referrer-policy",
+    b"x-content-type-options",
+    b"x-frame-options",
+];
+const KNOWN_CONTENT_LENGTH_ID: u8 = 7;
+
+#[inline]
+fn known_h2_name_id(name: &[u8]) -> u8 {
+    match name.len() {
+        4 if name.eq_ignore_ascii_case(b"etag") => 1,
+        4 if name.eq_ignore_ascii_case(b"vary") => 6,
+        12 if name.eq_ignore_ascii_case(b"content-type") => 3,
+        13 if name.eq_ignore_ascii_case(b"last-modified") => 2,
+        13 if name.eq_ignore_ascii_case(b"accept-ranges") => 5,
+        13 if name.eq_ignore_ascii_case(b"cache-control") => 9,
+        14 if name.eq_ignore_ascii_case(b"content-length") => KNOWN_CONTENT_LENGTH_ID,
+        15 if name.eq_ignore_ascii_case(b"referrer-policy") => 12,
+        15 if name.eq_ignore_ascii_case(b"x-frame-options") => 14,
+        16 if name.eq_ignore_ascii_case(b"content-encoding") => 4,
+        22 if name.eq_ignore_ascii_case(b"x-content-type-options") => 13,
+        23 if name.eq_ignore_ascii_case(b"content-security-policy") => 11,
+        25 if name.eq_ignore_ascii_case(b"strict-transport-security") => 8,
+        27 if name.eq_ignore_ascii_case(b"access-control-allow-origin") => 10,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StaticH2FieldSpan {
+    /// 1-based index into `KNOWN_H2_NAMES`, or `0` to slice `&buf[name_start..name_end]`.
+    known_id: u8,
+    is_content_length: bool,
+    name_start: u16,
+    name_end: u16,
+    val_start: u16,
+    val_end: u16,
+}
+
+impl StaticH2FieldSpan {
+    #[inline]
+    fn name<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        if self.known_id != 0 {
+            KNOWN_H2_NAMES[(self.known_id - 1) as usize]
+        } else {
+            &buf[self.name_start as usize..self.name_end as usize]
+        }
+    }
+}
+
+/// Borrowed, cloneable, zero-allocation iterator over a cached static file's
+/// HTTP/2 response headers (without `:status`, `date`, or `alt-svc`), with
+/// optional `content-length` suppression (for `Http2ContentLength::Minimal` on
+/// non-HEAD `DATA(END_STREAM)` responses) and optional trailing `alt-svc`.
+#[derive(Clone)]
+pub struct StaticH2Fields<'a> {
+    buf: &'a [u8],
+    spans: &'a [StaticH2FieldSpan],
+    idx: usize,
+    include_content_length: bool,
+    alt_svc: Option<&'a [u8]>,
+}
+
+impl<'a> Iterator for StaticH2Fields<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while let Some(span) = self.spans.get(self.idx) {
+            self.idx += 1;
+            if !self.include_content_length && span.is_content_length {
+                continue;
+            }
+            let name = span.name(self.buf);
+            let value = &self.buf[span.val_start as usize..span.val_end as usize];
+            return Some((name, value));
+        }
+        if let Some(alt_svc) = self.alt_svc.take() {
+            return Some((b"alt-svc", alt_svc));
+        }
+        None
+    }
+}
 
 pub(super) fn worker_cache_budget() -> usize {
     if crate::workers::current().is_none() {
@@ -188,37 +303,78 @@ impl Hash for dyn SlotKeyRef + '_ {
     }
 }
 
-/// Preformatted HTTP/1.1 head bytes, pre-encoded stateless HPACK bytes, and
-/// pre-encoded stateless QPACK bytes for one cached `200 OK` static file
-/// variant, packed into a single `Arc<[u8]>`.
+struct PrebuiltHeadsInner {
+    buf: Box<[u8]>,
+    head_id: u64,
+    h1_len: u32,
+    h2_end: u32,
+    /// RFC 9114 section 4.2.2 uncompressed field-section size across `:status`,
+    /// static fields, and `content-length` (excluding `date`, which adds 65 B).
+    h3_field_section_size: u32,
+    /// Number of fields in `h2_inline` (`0..=INLINE_H2_FIELDS`), or `u8::MAX`
+    /// when `h2_overflow` stores the spans (or `h2_overflow == None` if offsets
+    /// exceeded `u16::MAX`).
+    h2_field_count: u8,
+    h2_inline: [StaticH2FieldSpan; INLINE_H2_FIELDS],
+    h2_overflow: Option<Box<[StaticH2FieldSpan]>>,
+}
+
+/// Preformatted HTTP/1.1 head bytes, pre-encoded stateless HPACK bytes,
+/// borrowed HTTP/2 dynamic header spans, and pre-encoded stateless QPACK bytes
+/// for one cached `200 OK` static file variant, shared via an 8-byte `Arc`
+/// handle so `StaticFrontCache` slots and `CachedSidecar` stay compact.
 ///
 /// Excludes `Date` (supplied per request from the 1-second thread-local cache),
 /// per-connection `Alt-Svc`, QPACK's 2-byte `STATELESS_PREFIX`, and HTTP/1.1
 /// `Connection: close` / trailing `\r\n`, so one cached entry stays safe across
 /// listeners and ports sharing the site.
 #[derive(Clone)]
-pub struct PrebuiltHeads {
-    buf: Arc<[u8]>,
-    h1_len: u32,
-    h2_end: u32,
-    /// RFC 9114 section 4.2.2 uncompressed field-section size across `:status`,
-    /// static fields, and `content-length` (excluding `date`, which adds 65 B).
-    h3_field_section_size: u32,
-}
+pub struct PrebuiltHeads(Arc<PrebuiltHeadsInner>);
 
 impl PrebuiltHeads {
+    /// Monotonic unique identity for this immutable header set.
+    #[inline]
+    pub fn head_id(&self) -> u64 {
+        self.0.head_id
+    }
+
     /// Preformatted HTTP/1.1 status line and static header lines (ending with
     /// `\r\n`, without `date`, `Alt-Svc`, `Connection: close`, or final `\r\n`).
     #[inline]
     pub fn h1(&self) -> &[u8] {
-        &self.buf[..self.h1_len as usize]
+        &self.0.buf[..self.0.h1_len as usize]
     }
 
     /// Pre-encoded stateless HPACK header block (`:status: 200` plus static
     /// fields and `content-length`, without `date` or `alt-svc`).
     #[inline]
     pub fn h2(&self) -> &[u8] {
-        &self.buf[self.h1_len as usize..self.h2_end as usize]
+        &self.0.buf[self.0.h1_len as usize..self.0.h2_end as usize]
+    }
+
+    /// Borrowed zero-allocation iterator over HTTP/2 response `(name, value)`
+    /// pairs for dynamic HPACK encoding (without `:status` or `date`),
+    /// conditionally omitting `content-length` when `!include_content_length`
+    /// and optionally appending `alt-svc`.
+    #[inline]
+    pub fn h2_fields<'a>(
+        &'a self,
+        include_content_length: bool,
+        alt_svc: Option<&'a [u8]>,
+    ) -> Option<StaticH2Fields<'a>> {
+        let inner = &self.0;
+        let spans: &'a [StaticH2FieldSpan] = if inner.h2_field_count == u8::MAX {
+            inner.h2_overflow.as_deref()?
+        } else {
+            &inner.h2_inline[..inner.h2_field_count as usize]
+        };
+        Some(StaticH2Fields {
+            buf: &inner.buf,
+            spans,
+            idx: 0,
+            include_content_length,
+            alt_svc,
+        })
     }
 
     /// Pre-encoded stateless QPACK field lines (`:status: 200` plus static
@@ -226,19 +382,29 @@ impl PrebuiltHeads {
     /// and without `date`).
     #[inline]
     pub fn h3(&self) -> &[u8] {
-        &self.buf[self.h2_end as usize..]
+        &self.0.buf[self.0.h2_end as usize..]
     }
 
     /// RFC 9114 section 4.2.2 uncompressed field-section size of [`Self::h3`]
     /// (excluding `date`, which adds `4 + 29 + 32 = 65` bytes).
     #[inline]
     pub fn h3_field_section_size(&self) -> usize {
-        self.h3_field_section_size as usize
+        self.0.h3_field_section_size as usize
     }
 
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.buf.len().saturating_add(ARC_ALLOC_OVERHEAD)
+        let overflow = self.0.h2_overflow.as_ref().map_or(0, |spans| {
+            spans
+                .len()
+                .saturating_mul(std::mem::size_of::<StaticH2FieldSpan>())
+                .saturating_add(ARC_ALLOC_OVERHEAD)
+        });
+        self.0
+            .buf
+            .len()
+            .saturating_add(ARC_ALLOC_OVERHEAD)
+            .saturating_add(overflow)
     }
 }
 
@@ -277,6 +443,8 @@ pub(super) fn build_prebuilt_heads(
         h1: &'a mut Vec<u8>,
         h2: &'a mut Vec<u8>,
         h3: &'a mut Vec<u8>,
+        h2_spans: &'a mut Vec<StaticH2FieldSpan>,
+        spans_ok: bool,
         h3_uncompressed: usize,
         skip_synthetic_date: bool,
     }
@@ -287,6 +455,7 @@ pub(super) fn build_prebuilt_heads(
                 self.skip_synthetic_date = false;
                 return;
             }
+            let line_start = self.h1.len();
             caph_http::h1::write::header(self.h1, name, value);
             if !headers::is_h2_connection_specific(name) {
                 let trimmed = headers::trim_ows(value);
@@ -298,6 +467,36 @@ pub(super) fn build_prebuilt_heads(
                     .saturating_add(name.len())
                     .saturating_add(trimmed.len())
                     .saturating_add(32);
+                if self.spans_ok {
+                    let lead_ows = value
+                        .iter()
+                        .take_while(|&&b| b == b' ' || b == b'\t')
+                        .count();
+                    let name_start = line_start;
+                    let name_end = name_start + name.len();
+                    // `h1::write::header` formats `<name>: <value>\r\n`.
+                    let val_start = name_end + 2 + lead_ows;
+                    let val_end = val_start + trimmed.len();
+                    debug_assert_eq!(&self.h1[name_start..name_end], name);
+                    debug_assert_eq!(&self.h1[val_start..val_end], trimmed);
+                    if let (Ok(ns), Ok(ne), Ok(vs), Ok(ve)) = (
+                        u16::try_from(name_start),
+                        u16::try_from(name_end),
+                        u16::try_from(val_start),
+                        u16::try_from(val_end),
+                    ) {
+                        self.h2_spans.push(StaticH2FieldSpan {
+                            known_id: known_h2_name_id(name),
+                            is_content_length: name.eq_ignore_ascii_case(b"content-length"),
+                            name_start: ns,
+                            name_end: ne,
+                            val_start: vs,
+                            val_end: ve,
+                        });
+                    } else {
+                        self.spans_ok = false;
+                    }
+                }
             }
         }
     }
@@ -305,6 +504,8 @@ pub(super) fn build_prebuilt_heads(
     let mut h1 = Vec::with_capacity(384);
     let mut h2 = Vec::with_capacity(192);
     let mut h3 = Vec::with_capacity(192);
+    let mut h2_spans = Vec::with_capacity(INLINE_H2_FIELDS);
+    let mut spans_ok = true;
     h1.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
     caph_http::hpack::encode_stateless_status(200, &mut h2);
     caph_http::qpack::encode_stateless_status(200, &mut h3);
@@ -331,11 +532,14 @@ pub(super) fn build_prebuilt_heads(
             h1: &mut h1,
             h2: &mut h2,
             h3: &mut h3,
+            h2_spans: &mut h2_spans,
+            spans_ok,
             h3_uncompressed,
             skip_synthetic_date: true,
         };
         headers::write_static_response_fields(&mut sink, &base_fields, site_rules);
         h3_uncompressed = sink.h3_uncompressed;
+        spans_ok = sink.spans_ok;
     }
 
     caph_http::h1::write::content_length(&mut h1, body_len);
@@ -343,6 +547,23 @@ pub(super) fn build_prebuilt_heads(
     let len_bytes = format_u64(body_len, &mut len_buf);
     caph_http::hpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h2);
     caph_http::qpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h3);
+    if spans_ok {
+        let val_end = h1.len() - 2;
+        let val_start = val_end - len_bytes.len();
+        debug_assert_eq!(&h1[val_start..val_end], len_bytes);
+        if let (Ok(vs), Ok(ve)) = (u16::try_from(val_start), u16::try_from(val_end)) {
+            h2_spans.push(StaticH2FieldSpan {
+                known_id: KNOWN_CONTENT_LENGTH_ID,
+                is_content_length: true,
+                name_start: 0,
+                name_end: 0,
+                val_start: vs,
+                val_end: ve,
+            });
+        } else {
+            spans_ok = false;
+        }
+    }
     h3_uncompressed = h3_uncompressed
         .saturating_add(b"content-length".len())
         .saturating_add(len_bytes.len())
@@ -354,12 +575,28 @@ pub(super) fn build_prebuilt_heads(
     h1.reserve_exact(h2.len() + h3.len());
     h1.extend_from_slice(&h2);
     h1.extend_from_slice(&h3);
-    Some(PrebuiltHeads {
-        buf: Arc::<[u8]>::from(h1),
+
+    let mut h2_inline = [StaticH2FieldSpan::default(); INLINE_H2_FIELDS];
+    let (h2_field_count, h2_overflow) = if !spans_ok {
+        (u8::MAX, None)
+    } else if h2_spans.len() <= INLINE_H2_FIELDS {
+        h2_inline[..h2_spans.len()].copy_from_slice(&h2_spans);
+        (h2_spans.len() as u8, None)
+    } else {
+        (u8::MAX, Some(h2_spans.into_boxed_slice()))
+    };
+
+    let head_id = NEXT_HEAD_ID.fetch_add(1, Ordering::Relaxed);
+    Some(PrebuiltHeads(Arc::new(PrebuiltHeadsInner {
+        buf: h1.into_boxed_slice(),
+        head_id,
         h1_len,
         h2_end,
         h3_field_section_size,
-    })
+        h2_field_count,
+        h2_inline,
+        h2_overflow,
+    })))
 }
 
 /// Shared immutable representation returned from a fresh cache hit.
@@ -577,9 +814,147 @@ impl Drop for RevalidateGuard {
     }
 }
 
+struct LoadingSlot {
+    token: u64,
+    notify: Arc<Notify>,
+    waiters: u16,
+}
+
+/// Cancel-safe RAII leader lease for a cold-fill single-flight slot.
+/// Dropping on completion, error, or cancellation removes the matching
+/// `LoadingSlot` and wakes every coalesced waiter immediately.
+pub(super) struct LoadGuard {
+    cache: Arc<Mutex<FileCache>>,
+    key: FileCacheKey,
+    path: Box<[u8]>,
+    token: u64,
+    notify: Arc<Notify>,
+    active: bool,
+}
+
+impl LoadGuard {
+    pub(super) fn finish(mut self) {
+        self.release();
+    }
+
+    fn release(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        {
+            let mut cache = lock_cache(&self.cache);
+            if cache.instance == self.key.instance && cache.generation == self.key.generation {
+                let lookup = LookupKey(self.key, &self.path);
+                if cache
+                    .loading
+                    .get(&lookup as &dyn SlotKeyRef)
+                    .is_some_and(|slot| slot.token == self.token)
+                {
+                    cache.loading.remove(&lookup as &dyn SlotKeyRef);
+                    cache.maybe_shrink();
+                }
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Cancel-safe waiter handle bound to an active cold-fill single-flight leader.
+/// Dropping releases the waiter count cleanly without affecting the leader.
+pub(super) struct LoadWaiter {
+    cache: Arc<Mutex<FileCache>>,
+    key: FileCacheKey,
+    path: Box<[u8]>,
+    token: u64,
+    notify: Arc<Notify>,
+    armed: bool,
+}
+
+impl LoadWaiter {
+    pub(super) async fn wait(mut self) {
+        {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let still_loading = {
+                let cache = lock_cache(&self.cache);
+                cache.instance == self.key.instance
+                    && cache.generation == self.key.generation
+                    && cache
+                        .loading
+                        .get(&LookupKey(self.key, &self.path) as &dyn SlotKeyRef)
+                        .is_some_and(|slot| slot.token == self.token)
+            };
+            if still_loading {
+                notified.await;
+            }
+        }
+        self.release_waiter();
+    }
+
+    fn release_waiter(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut cache = lock_cache(&self.cache);
+        if cache.instance == self.key.instance && cache.generation == self.key.generation {
+            let lookup = LookupKey(self.key, &self.path);
+            if let Some(slot) = cache.loading.get_mut(&lookup as &dyn SlotKeyRef)
+                && slot.token == self.token
+            {
+                slot.waiters = slot.waiters.saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl Drop for LoadWaiter {
+    fn drop(&mut self) {
+        self.release_waiter();
+    }
+}
+
+/// Deterministic per-worker + key early revalidation jitter in `0..=150ms`
+/// (`effective_revalidate` in `850..=1000ms`), spreading revalidations across
+/// 64 independent workers while keeping hard `MAX_STALE_AGE = 2s` unchanged.
+///
+/// Returns `Duration::ZERO` on non-worker threads (`worker_id == None`) or
+/// custom test intervals so deterministic unit tests keep exact `1s` timing.
+#[inline]
+pub(super) fn revalidate_jitter(
+    base: Duration,
+    worker_id: Option<usize>,
+    key: FileCacheKey,
+    path: &[u8],
+) -> Duration {
+    let Some(wid) = worker_id else {
+        return Duration::ZERO;
+    };
+    if base != REVALIDATE_INTERVAL {
+        return Duration::ZERO;
+    }
+    let mut h = hash_path(path)
+        ^ (wid as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (key.site as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (key.route as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    Duration::from_millis(h % (REVALIDATE_JITTER_MS + 1))
+}
+
 pub(super) struct FileCache {
     pub(super) instance: u64,
     pub(super) generation: u64,
+    pub(super) worker_id: Option<usize>,
     pub(super) budget: usize,
     pub(super) revalidate: Duration,
     pub(super) max_stale_age: Duration,
@@ -589,6 +964,7 @@ pub(super) struct FileCache {
     pub(super) entries: HashMap<CacheSlotKey, CachedEntry>,
     pub(super) tombstones: HashMap<TombstoneKey, u64>,
     pub(super) tombstone_floor: u64,
+    loading: HashMap<CacheSlotKey, LoadingSlot>,
 }
 
 impl FileCache {
@@ -596,6 +972,7 @@ impl FileCache {
         FileCache {
             instance: 0,
             generation: 0,
+            worker_id: crate::workers::current(),
             budget,
             revalidate: REVALIDATE_INTERVAL,
             max_stale_age: MAX_STALE_AGE,
@@ -605,6 +982,7 @@ impl FileCache {
             entries: HashMap::new(),
             tombstones: HashMap::new(),
             tombstone_floor: 0,
+            loading: HashMap::new(),
         }
     }
 
@@ -613,8 +991,8 @@ impl FileCache {
     /// Returns `false` when `instance` matches and `generation < self.generation`
     /// so an in-flight request from an older reload generation can never roll
     /// back or wipe a newer generation's cache. Switching to a different
-    /// `instance` or a newer `generation` clears cached entries and tombstones
-    /// cleanly and shrinks sparse map capacity.
+    /// `instance` or a newer `generation` clears cached entries, tombstones,
+    /// and in-flight cold-fill waiters cleanly and shrinks sparse map capacity.
     pub(super) fn sync_generation(&mut self, instance: u64, generation: u64) -> bool {
         if self.instance == instance && generation < self.generation {
             return false;
@@ -624,6 +1002,9 @@ impl FileCache {
             self.tombstones.clear();
             self.tombstone_floor = 0;
             self.total_bytes = 0;
+            for (_, slot) in self.loading.drain() {
+                slot.notify.notify_waiters();
+            }
             self.maybe_shrink();
             self.instance = instance;
             self.generation = generation;
@@ -650,6 +1031,9 @@ impl FileCache {
         }
         if self.tombstones.capacity() > self.tombstones.len().saturating_mul(4).max(128) {
             self.tombstones.shrink_to(self.tombstones.len().max(64));
+        }
+        if self.loading.capacity() > self.loading.len().saturating_mul(4).max(64) {
+            self.loading.shrink_to(self.loading.len().max(32));
         }
     }
 
@@ -1027,12 +1411,23 @@ pub(super) enum CacheHit {
     },
 }
 
+#[cfg(test)]
 pub(super) enum CacheLookup {
     Hit(CacheHit),
     Miss {
         hint: Option<Box<ExistingHint>>,
         guard: Option<RevalidateGuard>,
     },
+}
+
+pub(super) enum SingleFlightLookup {
+    Hit(CacheHit),
+    Miss {
+        hint: Option<Box<ExistingHint>>,
+        guard: Option<RevalidateGuard>,
+        load_guard: Option<LoadGuard>,
+    },
+    Wait(LoadWaiter),
 }
 
 /// Owning snapshot passed into `spawn_blocking` so revalidation skips
@@ -1046,39 +1441,118 @@ pub(super) struct ExistingHint {
     pub(super) sidecars: [Option<(FileIdentity, Arc<[u8]>)>; 3],
 }
 
-pub(super) fn lookup_cache(cache_arc: &Arc<Mutex<FileCache>>, q: &CacheQuery<'_>) -> CacheLookup {
-    lookup_cache_at(cache_arc, q, Instant::now())
-}
-
+#[cfg(test)]
 pub(super) fn lookup_cache_at(
     cache_arc: &Arc<Mutex<FileCache>>,
     q: &CacheQuery<'_>,
     now: Instant,
 ) -> CacheLookup {
+    match lookup_cache_singleflight_at(cache_arc, q, now, false, false) {
+        SingleFlightLookup::Hit(hit) => CacheLookup::Hit(hit),
+        SingleFlightLookup::Miss { hint, guard, .. } => CacheLookup::Miss { hint, guard },
+        SingleFlightLookup::Wait(_) => unreachable!("singleflight disabled"),
+    }
+}
+
+pub(super) fn lookup_cache_singleflight(
+    cache_arc: &Arc<Mutex<FileCache>>,
+    q: &CacheQuery<'_>,
+    allow_wait: bool,
+) -> SingleFlightLookup {
+    lookup_cache_singleflight_at(cache_arc, q, Instant::now(), true, allow_wait)
+}
+
+pub(super) fn lookup_cache_singleflight_at(
+    cache_arc: &Arc<Mutex<FileCache>>,
+    q: &CacheQuery<'_>,
+    now: Instant,
+    enable_singleflight: bool,
+    allow_wait: bool,
+) -> SingleFlightLookup {
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
+    let eff_revalidate = revalidate.saturating_sub(revalidate_jitter(
+        revalidate,
+        cache.worker_id,
+        q.key,
+        q.path,
+    ));
     let tick = cache.next_tick();
     if !cache.sync_generation(q.key.instance, q.key.generation) {
-        return CacheLookup::Miss {
+        return SingleFlightLookup::Miss {
             hint: None,
             guard: None,
+            load_guard: None,
         };
     }
     let lookup = LookupKey(q.key, q.path);
     let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) else {
-        return CacheLookup::Miss {
+        if enable_singleflight {
+            if let Some(slot) = cache.loading.get_mut(&lookup as &dyn SlotKeyRef) {
+                if allow_wait && slot.waiters < MAX_LOADING_WAITERS {
+                    slot.waiters = slot.waiters.saturating_add(1);
+                    return SingleFlightLookup::Wait(LoadWaiter {
+                        cache: Arc::clone(cache_arc),
+                        key: q.key,
+                        path: Box::from(q.path),
+                        token: slot.token,
+                        notify: Arc::clone(&slot.notify),
+                        armed: true,
+                    });
+                }
+                return SingleFlightLookup::Miss {
+                    hint: None,
+                    guard: None,
+                    load_guard: None,
+                };
+            }
+            if cache.loading.len() < MAX_LOADING_SLOTS {
+                let token = cache.alloc_token();
+                let notify = Arc::new(Notify::new());
+                let path_box: Box<[u8]> = Box::from(q.path);
+                cache.loading.insert(
+                    CacheSlotKey {
+                        key: q.key,
+                        path: path_box.clone(),
+                    },
+                    LoadingSlot {
+                        token,
+                        notify: Arc::clone(&notify),
+                        waiters: 0,
+                    },
+                );
+                return SingleFlightLookup::Miss {
+                    hint: None,
+                    guard: None,
+                    load_guard: Some(LoadGuard {
+                        cache: Arc::clone(cache_arc),
+                        key: q.key,
+                        path: path_box,
+                        token,
+                        notify,
+                        active: true,
+                    }),
+                };
+            }
+        }
+        return SingleFlightLookup::Miss {
             hint: None,
             guard: None,
+            load_guard: None,
         };
     };
 
     let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until);
     let base_age = now.saturating_duration_since(entry.base_checked_at);
-    if base_age >= max_stale_age || (base_age >= revalidate && !inflight_active) {
+    if base_age >= max_stale_age || (base_age >= eff_revalidate && !inflight_active) {
         let hint = Some(entry.to_hint());
         let guard = cache.acquire_inflight(cache_arc, q.key, q.path, now);
-        return CacheLookup::Miss { hint, guard };
+        return SingleFlightLookup::Miss {
+            hint,
+            guard,
+            load_guard: None,
+        };
     }
 
     entry.last_used = tick;
@@ -1094,23 +1568,29 @@ pub(super) fn lookup_cache_at(
             match &entry.sidecars[slot] {
                 SidecarState::Present(sc) => {
                     let sc_age = now.saturating_duration_since(sc.checked_at);
-                    if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                    if sc_age >= max_stale_age || (sc_age >= eff_revalidate && !inflight_active) {
                         let hint = Some(entry.to_hint());
                         let guard = cache.acquire_inflight(cache_arc, q.key, q.path, now);
-                        return CacheLookup::Miss { hint, guard };
+                        return SingleFlightLookup::Miss {
+                            hint,
+                            guard,
+                            load_guard: None,
+                        };
                     }
                     let outcome = evaluate_sidecar(q.conditions, &sc.validators, sc.id.len);
                     return match outcome {
                         FileOutcome::PreconditionFailed => {
-                            CacheLookup::Hit(CacheHit::PreconditionFailed)
+                            SingleFlightLookup::Hit(CacheHit::PreconditionFailed)
                         }
-                        FileOutcome::NotModified => CacheLookup::Hit(CacheHit::NotModified {
-                            etag: Arc::clone(&sc.etag),
-                            last_modified: Arc::clone(&sc.last_modified),
-                        }),
+                        FileOutcome::NotModified => {
+                            SingleFlightLookup::Hit(CacheHit::NotModified {
+                                etag: Arc::clone(&sc.etag),
+                                last_modified: Arc::clone(&sc.last_modified),
+                            })
+                        }
                         FileOutcome::Full => {
                             if q.head_only {
-                                CacheLookup::Hit(CacheHit::Full {
+                                SingleFlightLookup::Hit(CacheHit::Full {
                                     payload: CachedPayload {
                                         bytes: None,
                                         etag: Arc::clone(&sc.etag),
@@ -1123,7 +1603,7 @@ pub(super) fn lookup_cache_at(
                             } else if let Some(bytes) = &sc.bytes
                                 && bytes.len() as u64 == sc.id.len
                             {
-                                CacheLookup::Hit(CacheHit::Full {
+                                SingleFlightLookup::Hit(CacheHit::Full {
                                     payload: CachedPayload {
                                         bytes: Some(Arc::clone(bytes)),
                                         etag: Arc::clone(&sc.etag),
@@ -1135,27 +1615,43 @@ pub(super) fn lookup_cache_at(
                                 })
                             } else {
                                 let hint = Some(entry.to_hint());
-                                CacheLookup::Miss { hint, guard: None }
+                                SingleFlightLookup::Miss {
+                                    hint,
+                                    guard: None,
+                                    load_guard: None,
+                                }
                             }
                         }
                         FileOutcome::Partial { .. } | FileOutcome::RangeNotSatisfiable => {
                             let hint = Some(entry.to_hint());
-                            CacheLookup::Miss { hint, guard: None }
+                            SingleFlightLookup::Miss {
+                                hint,
+                                guard: None,
+                                load_guard: None,
+                            }
                         }
                     };
                 }
                 SidecarState::Missing { checked_at, .. } => {
                     let sc_age = now.saturating_duration_since(*checked_at);
-                    if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                    if sc_age >= max_stale_age || (sc_age >= eff_revalidate && !inflight_active) {
                         let hint = Some(entry.to_hint());
                         let guard = cache.acquire_inflight(cache_arc, q.key, q.path, now);
-                        return CacheLookup::Miss { hint, guard };
+                        return SingleFlightLookup::Miss {
+                            hint,
+                            guard,
+                            load_guard: None,
+                        };
                     }
                     continue;
                 }
                 SidecarState::Unknown => {
                     let hint = Some(entry.to_hint());
-                    return CacheLookup::Miss { hint, guard: None };
+                    return SingleFlightLookup::Miss {
+                        hint,
+                        guard: None,
+                        load_guard: None,
+                    };
                 }
             }
         }
@@ -1175,8 +1671,10 @@ pub(super) fn lookup_cache_at(
 
     if let Some(coding) = decision.coding {
         return match decision.outcome {
-            FileOutcome::PreconditionFailed => CacheLookup::Hit(CacheHit::PreconditionFailed),
-            FileOutcome::NotModified => CacheLookup::Hit(CacheHit::NotModified {
+            FileOutcome::PreconditionFailed => {
+                SingleFlightLookup::Hit(CacheHit::PreconditionFailed)
+            }
+            FileOutcome::NotModified => SingleFlightLookup::Hit(CacheHit::NotModified {
                 etag: Arc::from(decision.validators.etag()),
                 last_modified: Arc::clone(&entry.last_modified),
             }),
@@ -1184,7 +1682,7 @@ pub(super) fn lookup_cache_at(
                 if q.head_only {
                     // RFC 9110 §9.3.2: HEAD on a `compress` site matches GET's
                     // dynamic ETag and Content-Encoding while omitting Content-Length.
-                    CacheLookup::Hit(CacheHit::Full {
+                    SingleFlightLookup::Hit(CacheHit::Full {
                         payload: CachedPayload {
                             bytes: None,
                             etag: Arc::from(decision.validators.etag()),
@@ -1198,7 +1696,7 @@ pub(super) fn lookup_cache_at(
                     && let Some(bytes) = &entry.identity
                     && bytes.len() as u64 == entry.base_id.len
                 {
-                    CacheLookup::Hit(CacheHit::DynamicFull {
+                    SingleFlightLookup::Hit(CacheHit::DynamicFull {
                         payload: CachedPayload {
                             bytes: Some(Arc::clone(bytes)),
                             etag: Arc::from(decision.validators.etag()),
@@ -1209,22 +1707,32 @@ pub(super) fn lookup_cache_at(
                     })
                 } else {
                     let hint = Some(entry.to_hint());
-                    CacheLookup::Miss { hint, guard: None }
+                    SingleFlightLookup::Miss {
+                        hint,
+                        guard: None,
+                        load_guard: None,
+                    }
                 }
             }
             FileOutcome::Partial { .. } | FileOutcome::RangeNotSatisfiable => {
                 let hint = Some(entry.to_hint());
-                CacheLookup::Miss { hint, guard: None }
+                SingleFlightLookup::Miss {
+                    hint,
+                    guard: None,
+                    load_guard: None,
+                }
             }
         };
     }
 
     match decision.outcome {
-        FileOutcome::PreconditionFailed => CacheLookup::Hit(CacheHit::PreconditionFailed),
-        FileOutcome::RangeNotSatisfiable => CacheLookup::Hit(CacheHit::RangeNotSatisfiable {
-            total_len: entry.base_id.len,
-        }),
-        FileOutcome::NotModified => CacheLookup::Hit(CacheHit::NotModified {
+        FileOutcome::PreconditionFailed => SingleFlightLookup::Hit(CacheHit::PreconditionFailed),
+        FileOutcome::RangeNotSatisfiable => {
+            SingleFlightLookup::Hit(CacheHit::RangeNotSatisfiable {
+                total_len: entry.base_id.len,
+            })
+        }
+        FileOutcome::NotModified => SingleFlightLookup::Hit(CacheHit::NotModified {
             etag: Arc::clone(&entry.etag),
             last_modified: Arc::clone(&entry.last_modified),
         }),
@@ -1232,7 +1740,7 @@ pub(super) fn lookup_cache_at(
             if let Some(bytes) = &entry.identity
                 && bytes.len() as u64 == entry.base_id.len
             {
-                CacheLookup::Hit(CacheHit::Partial {
+                SingleFlightLookup::Hit(CacheHit::Partial {
                     payload: CachedPayload {
                         bytes: Some(Arc::clone(bytes)),
                         etag: Arc::clone(&entry.etag),
@@ -1245,12 +1753,16 @@ pub(super) fn lookup_cache_at(
                 })
             } else {
                 let hint = Some(entry.to_hint());
-                CacheLookup::Miss { hint, guard: None }
+                SingleFlightLookup::Miss {
+                    hint,
+                    guard: None,
+                    load_guard: None,
+                }
             }
         }
         FileOutcome::Full => {
             if q.head_only {
-                CacheLookup::Hit(CacheHit::Full {
+                SingleFlightLookup::Hit(CacheHit::Full {
                     payload: CachedPayload {
                         bytes: None,
                         etag: Arc::clone(&entry.etag),
@@ -1261,7 +1773,7 @@ pub(super) fn lookup_cache_at(
                     known_len: Some(entry.base_id.len),
                 })
             } else if entry.base_id.len == 0 {
-                CacheLookup::Hit(CacheHit::Full {
+                SingleFlightLookup::Hit(CacheHit::Full {
                     payload: CachedPayload {
                         bytes: Some(Arc::from([])),
                         etag: Arc::clone(&entry.etag),
@@ -1274,7 +1786,7 @@ pub(super) fn lookup_cache_at(
             } else if let Some(bytes) = &entry.identity
                 && bytes.len() as u64 == entry.base_id.len
             {
-                CacheLookup::Hit(CacheHit::Full {
+                SingleFlightLookup::Hit(CacheHit::Full {
                     payload: CachedPayload {
                         bytes: Some(Arc::clone(bytes)),
                         etag: Arc::clone(&entry.etag),
@@ -1286,7 +1798,11 @@ pub(super) fn lookup_cache_at(
                 })
             } else {
                 let hint = Some(entry.to_hint());
-                CacheLookup::Miss { hint, guard: None }
+                SingleFlightLookup::Miss {
+                    hint,
+                    guard: None,
+                    load_guard: None,
+                }
             }
         }
     }
@@ -1409,6 +1925,8 @@ pub(super) fn lookup_fast_with_lease_at(
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
+    let jitter = revalidate_jitter(revalidate, cache.worker_id, q.key, q.path);
+    let eff_revalidate = revalidate.saturating_sub(jitter);
     let standard_timeouts = revalidate == REVALIDATE_INTERVAL && max_stale_age == MAX_STALE_AGE;
     let tick = cache.next_tick();
     if !cache.sync_generation(q.key.instance, q.key.generation) {
@@ -1423,7 +1941,7 @@ pub(super) fn lookup_fast_with_lease_at(
         .filter(|&until| now < until);
     let inflight_active = inflight_until.is_some();
     let base_age = now.saturating_duration_since(entry.base_checked_at);
-    if base_age >= max_stale_age || (base_age >= revalidate && !inflight_active) {
+    if base_age >= max_stale_age || (base_age >= eff_revalidate && !inflight_active) {
         return None;
     }
 
@@ -1439,7 +1957,7 @@ pub(super) fn lookup_fast_with_lease_at(
             match &entry.sidecars[slot] {
                 SidecarState::Present(sc) => {
                     let sc_age = now.saturating_duration_since(sc.checked_at);
-                    if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                    if sc_age >= max_stale_age || (sc_age >= eff_revalidate && !inflight_active) {
                         return None;
                     }
                     effective_checked_at = effective_checked_at.min(sc.checked_at);
@@ -1467,16 +1985,23 @@ pub(super) fn lookup_fast_with_lease_at(
                         body: if sc.id.len == 0 { None } else { cached_body },
                         body_len: sc.id.len,
                     };
+                    let lease_checked_at = if inflight_active {
+                        effective_checked_at
+                    } else {
+                        effective_checked_at
+                            .checked_sub(jitter)
+                            .unwrap_or(effective_checked_at)
+                    };
                     return Some(FastLookupResult {
                         hit,
                         front_hit,
-                        lease: Lease::with_inflight(effective_checked_at, inflight_until),
+                        lease: Lease::with_inflight(lease_checked_at, inflight_until),
                         standard_timeouts,
                     });
                 }
                 SidecarState::Missing { checked_at, .. } => {
                     let sc_age = now.saturating_duration_since(*checked_at);
-                    if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
+                    if sc_age >= max_stale_age || (sc_age >= eff_revalidate && !inflight_active) {
                         return None;
                     }
                     effective_checked_at = effective_checked_at.min(*checked_at);
@@ -1530,10 +2055,17 @@ pub(super) fn lookup_fast_with_lease_at(
         },
         body_len: entry.base_id.len,
     };
+    let lease_checked_at = if inflight_active {
+        effective_checked_at
+    } else {
+        effective_checked_at
+            .checked_sub(jitter)
+            .unwrap_or(effective_checked_at)
+    };
     Some(FastLookupResult {
         hit,
         front_hit,
-        lease: Lease::with_inflight(effective_checked_at, inflight_until),
+        lease: Lease::with_inflight(lease_checked_at, inflight_until),
         standard_timeouts,
     })
 }
@@ -1741,4 +2273,208 @@ pub(super) fn update_cache(
     }
     drop(cache);
     front_invalidate_path(key, path);
+}
+
+#[cfg(test)]
+mod h2_gold_tests {
+    use std::collections::HashSet;
+
+    use caph_config::{HeaderAction, HeaderOp, Pos, Template};
+
+    use super::*;
+
+    fn op(action: HeaderAction, name: &str, value: &str) -> HeaderOp {
+        HeaderOp {
+            action,
+            name: name.to_owned(),
+            value: Template::parse(value, &Pos::default()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn static_h2_fields_match_prebuilt_and_support_minimal_cl_and_overflow() {
+        let rules = vec![
+            op(
+                HeaderAction::Default,
+                "Strict-Transport-Security",
+                "max-age=31536000",
+            ),
+            op(HeaderAction::Set, "Cache-Control", " public, max-age=300 "),
+            op(HeaderAction::Add, "X-Custom-Tag", "alpha"),
+        ];
+        let heads = build_prebuilt_heads(
+            "\"etag-1\"",
+            "Mon, 21 Oct 2024 12:00:00 GMT",
+            "text/javascript; charset=utf-8",
+            Some(Coding::Br),
+            4096,
+            &rules,
+        )
+        .unwrap();
+        assert_ne!(heads.head_id(), 0);
+        let with_cl: Vec<(&[u8], &[u8])> = heads
+            .h2_fields(true, Some(b"h3=\":443\"; ma=86400"))
+            .unwrap()
+            .collect();
+        assert!(with_cl.contains(&(&b"etag"[..], &b"\"etag-1\""[..])));
+        assert!(with_cl.contains(&(&b"content-type"[..], &b"text/javascript; charset=utf-8"[..])));
+        assert!(with_cl.contains(&(&b"content-encoding"[..], &b"br"[..])));
+        assert!(with_cl.contains(&(&b"vary"[..], &b"Accept-Encoding"[..])));
+        assert!(with_cl.contains(&(&b"content-length"[..], &b"4096"[..])));
+        assert!(with_cl.contains(&(&b"alt-svc"[..], &b"h3=\":443\"; ma=86400"[..])));
+        assert!(with_cl.contains(&(&b"cache-control"[..], &b"public, max-age=300"[..])));
+        assert!(with_cl.contains(&(&b"X-Custom-Tag"[..], &b"alpha"[..])));
+
+        let minimal: Vec<(&[u8], &[u8])> = heads.h2_fields(false, None).unwrap().collect();
+        assert!(!minimal.iter().any(|(n, _)| *n == b"content-length"));
+        assert!(!minimal.iter().any(|(n, _)| *n == b"alt-svc"));
+        assert_eq!(minimal.len() + 2, with_cl.len());
+
+        // > 12 headers cleanly spills into h2_overflow and still yields every field.
+        let mut many_rules = Vec::new();
+        for i in 0..15 {
+            many_rules.push(op(HeaderAction::Add, &format!("X-H-{i}"), &format!("v{i}")));
+        }
+        let overflow_heads = build_prebuilt_heads(
+            "\"etag-ov\"",
+            "Mon, 21 Oct 2024 12:00:00 GMT",
+            "text/plain",
+            None,
+            12,
+            &many_rules,
+        )
+        .unwrap();
+        let fields: Vec<(&[u8], &[u8])> = overflow_heads.h2_fields(true, None).unwrap().collect();
+        assert!(fields.len() >= 20);
+        assert!(overflow_heads.heap_bytes() > overflow_heads.0.buf.len() + ARC_ALLOC_OVERHEAD);
+    }
+
+    #[test]
+    fn cold_fill_single_flight_coalesces_cancels_and_respects_generation_reload() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let cache = Arc::new(Mutex::new(FileCache::new(worker_cache_budget())));
+            let key = FileCacheKey {
+                instance: 500,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let cond = Conditions {
+                method: b"GET",
+                ..Conditions::default()
+            };
+            let q = CacheQuery {
+                key,
+                path: b"/vendor.js",
+                head_only: false,
+                can_stream: true,
+                conditions: &cond,
+                accept_encoding: None,
+                encode: None,
+                sidecar_cands: &[],
+            };
+
+            // 1. First cold miss acquires the leader LoadGuard.
+            let leader = match lookup_cache_singleflight(&cache, &q, true) {
+                SingleFlightLookup::Miss {
+                    load_guard: Some(lg),
+                    ..
+                } => lg,
+                _ => panic!("expected leader LoadGuard"),
+            };
+
+            // 2. Concurrent cold misses coalesce into LoadWaiters.
+            let w1 = match lookup_cache_singleflight(&cache, &q, true) {
+                SingleFlightLookup::Wait(w) => w,
+                _ => panic!("expected coalesced LoadWaiter 1"),
+            };
+            let w2 = match lookup_cache_singleflight(&cache, &q, true) {
+                SingleFlightLookup::Wait(w) => w,
+                _ => panic!("expected coalesced LoadWaiter 2"),
+            };
+            assert_eq!(
+                lock_cache(&cache).loading.values().next().unwrap().waiters,
+                2
+            );
+
+            // Dropping w2 immediately decrements waiter count without disturbing leader.
+            drop(w2);
+            assert_eq!(
+                lock_cache(&cache).loading.values().next().unwrap().waiters,
+                1
+            );
+
+            // Dropping leader (cancellation) wakes w1 immediately and clears loading slot.
+            let waiter_task = tokio::spawn(w1.wait());
+            tokio::task::yield_now().await;
+            drop(leader);
+            tokio::time::timeout(Duration::from_secs(1), waiter_task)
+                .await
+                .expect("waiter must wake immediately when leader cancels")
+                .unwrap();
+            assert!(lock_cache(&cache).loading.is_empty());
+
+            // 3. Reload generation bump wakes waiters from older generation immediately.
+            let leader2 = match lookup_cache_singleflight(&cache, &q, true) {
+                SingleFlightLookup::Miss {
+                    load_guard: Some(lg),
+                    ..
+                } => lg,
+                _ => panic!("expected leader2"),
+            };
+            let w3 = match lookup_cache_singleflight(&cache, &q, true) {
+                SingleFlightLookup::Wait(w) => w,
+                _ => panic!("expected waiter3"),
+            };
+            let waiter3_task = tokio::spawn(w3.wait());
+            tokio::task::yield_now().await;
+            assert!(lock_cache(&cache).sync_generation(500, 2));
+            tokio::time::timeout(Duration::from_secs(1), waiter3_task)
+                .await
+                .expect("generation reload must wake old-generation waiters")
+                .unwrap();
+            leader2.finish();
+            assert!(lock_cache(&cache).loading.is_empty());
+        });
+    }
+
+    #[test]
+    fn early_revalidation_jitter_staggers_workers_within_850_to_1000ms_and_keeps_2s_max_stale() {
+        let key = FileCacheKey {
+            instance: 700,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        // Non-worker thread gets zero jitter (preserving deterministic 1s tests).
+        assert_eq!(
+            revalidate_jitter(REVALIDATE_INTERVAL, None, key, b"/app.js"),
+            Duration::ZERO
+        );
+        // Custom non-default revalidate interval gets zero jitter.
+        assert_eq!(
+            revalidate_jitter(Duration::from_millis(500), Some(3), key, b"/app.js"),
+            Duration::ZERO
+        );
+
+        let mut distinct = HashSet::new();
+        for wid in 0..64usize {
+            let jitter = revalidate_jitter(REVALIDATE_INTERVAL, Some(wid), key, b"/vendor.js");
+            let eff = REVALIDATE_INTERVAL - jitter;
+            assert!(
+                (Duration::from_millis(850)..=Duration::from_millis(1000)).contains(&eff),
+                "worker {wid} eff revalidate out of range: {eff:?}"
+            );
+            distinct.insert(eff.as_millis());
+        }
+        assert!(
+            distinct.len() >= 32,
+            "64 workers must spread across 850..=1000ms window, got only {} distinct values",
+            distinct.len()
+        );
+    }
 }

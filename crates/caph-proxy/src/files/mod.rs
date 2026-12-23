@@ -48,11 +48,12 @@ use caph_config::{Coding, Encode, FilesSpec, HeaderOp, RequestVars};
 use caph_files::Conditions;
 use caph_http::io::{Either, race};
 
+pub use self::cache::StaticH2Fields;
 use self::{
     cache::{
-        CacheLookup, CacheQuery, ExistingHint, FileCache, PrebuiltHeads, RevalidateGuard,
-        current_cache, invalidate_cache, lookup_cache, lookup_fast_front, negotiate_sidecars_memo,
-        update_cache,
+        CacheQuery, ExistingHint, FileCache, LoadGuard, PrebuiltHeads, RevalidateGuard,
+        SingleFlightLookup, current_cache, invalidate_cache, lookup_cache_singleflight,
+        lookup_fast_front, negotiate_sidecars_memo, update_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
@@ -178,6 +179,25 @@ impl FastStaticHit {
         self.heads.h2()
     }
 
+    /// Monotonic unique identity for this cached header set (zero ABA risk).
+    #[inline]
+    pub fn head_id(&self) -> u64 {
+        self.heads.head_id()
+    }
+
+    /// Borrowed zero-allocation iterator over HTTP/2 response `(name, value)`
+    /// pairs for dynamic HPACK encoding (without `:status` or `date`),
+    /// conditionally omitting `content-length` when `!include_content_length`
+    /// and optionally appending `alt-svc`.
+    #[inline]
+    pub fn h2_fields<'a>(
+        &'a self,
+        include_content_length: bool,
+        alt_svc: Option<&'a [u8]>,
+    ) -> Option<StaticH2Fields<'a>> {
+        self.heads.h2_fields(include_content_length, alt_svc)
+    }
+
     /// Pre-encoded stateless QPACK field lines (`:status: 200`, static fields,
     /// and `content-length`, excluding `STATELESS_PREFIX` and `date`).
     #[inline]
@@ -291,8 +311,9 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
     let sidecar_cands = &sidecar_buf[..sidecar_n];
 
     // Fast path: check the current thread's disk-following file cache before
-    // touching any blocking thread or filesystem syscall.
-    let (origin_cache, hint, guard) = if let Some(cache_key) = request.cache_key {
+    // touching any blocking thread or filesystem syscall, coalescing
+    // concurrent cold misses per worker via a bounded single-flight slot.
+    let (origin_cache, hint, guard, load_guard) = if let Some(cache_key) = request.cache_key {
         let origin_cache = current_cache();
         let head = d.head();
         let header = |name: &[u8]| head.header(name).and_then(|v| std::str::from_utf8(v).ok());
@@ -305,24 +326,42 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
             range: header(b"range"),
             if_range: header(b"if-range"),
         };
-        match lookup_cache(
-            &origin_cache,
-            &CacheQuery {
-                key: cache_key,
-                path: request.path,
-                head_only,
-                can_stream: d.can_stream(),
-                conditions: &conditions,
-                accept_encoding,
-                encode: request.encode,
-                sidecar_cands,
-            },
-        ) {
-            CacheLookup::Hit(hit) => return send_cache_hit(d, request, head_only, hit).await,
-            CacheLookup::Miss { hint, guard } => (Some(origin_cache), hint, guard),
+        let query = CacheQuery {
+            key: cache_key,
+            path: request.path,
+            head_only,
+            can_stream: d.can_stream(),
+            conditions: &conditions,
+            accept_encoding,
+            encode: request.encode,
+            sidecar_cands,
+        };
+        match lookup_cache_singleflight(&origin_cache, &query, true) {
+            SingleFlightLookup::Hit(hit) => {
+                return send_cache_hit(d, request, head_only, hit).await;
+            }
+            SingleFlightLookup::Miss {
+                hint,
+                guard,
+                load_guard,
+            } => (Some(origin_cache), hint, guard, load_guard),
+            SingleFlightLookup::Wait(waiter) => {
+                Box::pin(waiter.wait()).await;
+                match lookup_cache_singleflight(&origin_cache, &query, false) {
+                    SingleFlightLookup::Hit(hit) => {
+                        return send_cache_hit(d, request, head_only, hit).await;
+                    }
+                    SingleFlightLookup::Miss {
+                        hint,
+                        guard,
+                        load_guard,
+                    } => (Some(origin_cache), hint, guard, load_guard),
+                    SingleFlightLookup::Wait(_) => (Some(origin_cache), None, None, None),
+                }
+            }
         }
     } else {
-        (None, None, None)
+        (None, None, None, None)
     };
 
     Box::pin(serve_miss(
@@ -334,6 +373,7 @@ async fn serve_inner<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io:
         origin_cache,
         hint,
         guard,
+        load_guard,
     ))
     .await
 }
@@ -350,6 +390,7 @@ async fn serve_miss<D: Downstream>(
     origin_cache: Option<Arc<Mutex<FileCache>>>,
     hint: Option<Box<ExistingHint>>,
     mut guard: Option<RevalidateGuard>,
+    mut load_guard: Option<LoadGuard>,
 ) -> io::Result<Outcome> {
     let owned_conditions = OwnedConditions::from_head(d.head());
     let accept_encoding = request
@@ -385,6 +426,9 @@ async fn serve_miss<D: Downstream>(
             if let Some(mut g) = guard.take() {
                 g.disarm();
             }
+            if let Some(lg) = load_guard.take() {
+                lg.finish();
+            }
             return send_local(d, &Local::error(404, None), request).await;
         }
         Ok(BlockingResult::AddSlash) => {
@@ -394,6 +438,9 @@ async fn serve_miss<D: Downstream>(
             if let Some(mut g) = guard.take() {
                 g.disarm();
             }
+            if let Some(lg) = load_guard.take() {
+                lg.finish();
+            }
             return redirect(d, request, &format!("{}/", request.encoded)).await;
         }
         Ok(BlockingResult::RemoveSlash) => {
@@ -402,6 +449,9 @@ async fn serve_miss<D: Downstream>(
             }
             if let Some(mut g) = guard.take() {
                 g.disarm();
+            }
+            if let Some(lg) = load_guard.take() {
+                lg.finish();
             }
             let trimmed = request.encoded.strip_suffix('/').unwrap_or(request.encoded);
             return redirect(d, request, trimmed).await;
@@ -415,6 +465,9 @@ async fn serve_miss<D: Downstream>(
             }
             if let Some(mut g) = guard.take() {
                 g.disarm();
+            }
+            if let Some(lg) = load_guard.take() {
+                lg.finish();
             }
             caph_obs::error!("files {}: {e}", request.spec.root.display());
             return send_local(d, &Local::error(500, None), request).await;
@@ -441,6 +494,9 @@ async fn serve_miss<D: Downstream>(
         if let Some(mut g) = guard.take() {
             g.disarm();
         }
+    }
+    if let Some(lg) = load_guard.take() {
+        lg.finish();
     }
 
     send_loaded(d, request, head_only, loaded).await

@@ -313,6 +313,7 @@ impl Connection {
                         offset: 0,
                         end: None,
                         scheduled: false,
+                        in_blocked: false,
                     },
                 );
                 self.events.push_back(Event::Request {

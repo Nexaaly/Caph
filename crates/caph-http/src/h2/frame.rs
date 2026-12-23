@@ -17,6 +17,8 @@ pub const PING: u8 = 0x6;
 pub const GOAWAY: u8 = 0x7;
 pub const WINDOW_UPDATE: u8 = 0x8;
 pub const CONTINUATION: u8 = 0x9;
+/// RFC 7838 section 4: ALTSVC frame type.
+pub const ALTSVC: u8 = 0xa;
 
 // Flags; each is only meaningful on the frame types that define it.
 pub const END_STREAM: u8 = 0x1;
@@ -102,6 +104,35 @@ pub fn window_update(out: &mut Vec<u8>, stream: u32, increment: u32) {
     debug_assert!(increment > 0 && increment <= 0x7fff_ffff);
     write_header(out, 4, WINDOW_UPDATE, 0, stream);
     out.extend_from_slice(&increment.to_be_bytes());
+}
+
+/// Writes an RFC 7838 section 4 `ALTSVC` frame (`0x0a`) on stream 0
+/// advertising `alt_svc` for `origin` (for example `b"https://example.com"`).
+///
+/// Validates `1 <= origin.len() <= u16::MAX`, `!alt_svc.is_empty()`, and
+/// `2 + origin.len() + alt_svc.len() <= max_frame`, returning `false` without
+/// writing any bytes if invalid.
+pub fn altsvc(out: &mut Vec<u8>, origin: &[u8], alt_svc: &[u8], max_frame: usize) -> bool {
+    if origin.is_empty() || alt_svc.is_empty() {
+        return false;
+    }
+    let Ok(origin_len) = u16::try_from(origin.len()) else {
+        return false;
+    };
+    let Some(payload_len) = 2usize
+        .checked_add(origin.len())
+        .and_then(|n| n.checked_add(alt_svc.len()))
+    else {
+        return false;
+    };
+    if payload_len > max_frame || payload_len >= (1 << 24) {
+        return false;
+    }
+    write_header(out, payload_len, ALTSVC, 0, 0);
+    out.extend_from_slice(&origin_len.to_be_bytes());
+    out.extend_from_slice(origin);
+    out.extend_from_slice(alt_svc);
+    true
 }
 
 pub fn data(out: &mut Vec<u8>, stream: u32, bytes: &[u8], end_stream: bool) {
@@ -193,5 +224,42 @@ mod tests {
             (CONTINUATION, END_HEADERS, 8)
         );
         assert_eq!(out.len(), 3 * 9 + 40);
+    }
+
+    #[test]
+    fn altsvc_encodes_rfc_7838_stream_zero_and_validates_bounds() {
+        let mut out = Vec::new();
+        let origin = b"https://example.com:8443";
+        let val = b"h3=\":8443\"; ma=86400";
+        assert!(altsvc(&mut out, origin, val, 16_384));
+        let hdr = FrameHeader::parse(out[..HEADER_LEN].try_into().unwrap());
+        assert_eq!(
+            hdr,
+            FrameHeader {
+                length: (2 + origin.len() + val.len()) as u32,
+                kind: ALTSVC,
+                flags: 0,
+                stream: 0,
+            }
+        );
+        let payload = &out[HEADER_LEN..];
+        let origin_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        assert_eq!(origin_len, origin.len());
+        assert_eq!(&payload[2..2 + origin_len], origin);
+        assert_eq!(&payload[2 + origin_len..], val);
+
+        // Rejects empty origin, empty alt-svc, > max_frame, and > u16::MAX origin without writing.
+        let mut bad = Vec::new();
+        assert!(!altsvc(&mut bad, b"", val, 16_384));
+        assert!(!altsvc(&mut bad, origin, b"", 16_384));
+        assert!(!altsvc(
+            &mut bad,
+            origin,
+            val,
+            2 + origin.len() + val.len() - 1
+        ));
+        let huge_origin = vec![b'a'; usize::from(u16::MAX) + 1];
+        assert!(!altsvc(&mut bad, &huge_origin, val, 1 << 20));
+        assert!(bad.is_empty());
     }
 }

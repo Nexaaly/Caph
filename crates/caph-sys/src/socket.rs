@@ -320,6 +320,21 @@ mod tests {
             16 * 1024
         );
 
+        // Negotiated HTTP/2 connections can raise TCP_NOTSENT_LOWAT per socket
+        // (64 KiB) while leaving the listener at 32 KiB and preserving
+        // TCP_USER_TIMEOUT on the accepted socket.
+        set_tcp_user_timeout(accepted.as_raw_fd(), DEFAULT_TCP_USER_TIMEOUT).unwrap();
+        set_tcp_notsent_lowat(accepted.as_raw_fd(), 64 * 1024).unwrap();
+        assert_eq!(
+            get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),
+            64 * 1024
+        );
+        assert_eq!(
+            get_tcp_notsent_lowat(listener.as_raw_fd()).unwrap(),
+            DEFAULT_TCP_NOTSENT_LOWAT
+        );
+        assert_eq!(get_tcp_user_timeout(accepted.as_raw_fd()).unwrap(), 30_000);
+
         set_tcp_notsent_lowat(accepted.as_raw_fd(), u32::MAX).unwrap();
         assert_eq!(
             get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),

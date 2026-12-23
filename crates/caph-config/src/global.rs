@@ -8,8 +8,8 @@ use crate::{
     ConfigError,
     compile::{block, one_arg, unknown},
     model::{
-        Acme, AlertFormat, AlertTarget, DEFAULT_MAX_CONNECTIONS_PER_IP, Global, LETS_ENCRYPT,
-        ServerTimeouts,
+        Acme, AlertFormat, AlertTarget, DEFAULT_MAX_CONNECTIONS_PER_IP, Global, Http2AltSvc,
+        Http2Config, Http2ContentLength, LETS_ENCRYPT, ServerTimeouts,
     },
     names,
     parse::Directive,
@@ -17,6 +17,8 @@ use crate::{
 };
 
 const ALERT_FORMATS: &[&str] = &["ntfy", "slack", "discord", "json"];
+const HTTP2_ALT_SVC: &[&str] = &["header", "frame", "off"];
+const HTTP2_CONTENT_LENGTH: &[&str] = &["always", "minimal"];
 
 pub(crate) fn compile_global(directives: &[Directive]) -> Result<Global, ConfigError> {
     let mut global = Global {
@@ -24,6 +26,7 @@ pub(crate) fn compile_global(directives: &[Directive]) -> Result<Global, ConfigE
         http_port: 80,
         https_port: 443,
         timeouts: ServerTimeouts::default(),
+        http2: Http2Config::default(),
         trusted_proxies: Vec::new(),
         access_log: true,
         max_connections: None,
@@ -101,6 +104,38 @@ pub(crate) fn compile_global(directives: &[Directive]) -> Result<Global, ConfigE
                             global.timeouts.min_body_rate = values::rate(one_arg(t)?)?;
                         }
                         _ => return Err(names::SERVER_TIMEOUTS.unknown(&t.name, "timeout")),
+                    }
+                }
+            }
+            "http2" => {
+                for opt in block(d)? {
+                    match names::HTTP2.resolve(&opt.name.text) {
+                        "alt_svc" => {
+                            let arg = one_arg(opt)?;
+                            global.http2.alt_svc = match arg.text.as_str() {
+                                "header" => Http2AltSvc::Header,
+                                "frame" => Http2AltSvc::Frame,
+                                "off" => Http2AltSvc::Off,
+                                _ => {
+                                    return Err(unknown(arg, "http2 altSvc policy", HTTP2_ALT_SVC));
+                                }
+                            };
+                        }
+                        "content_length" => {
+                            let arg = one_arg(opt)?;
+                            global.http2.content_length = match arg.text.as_str() {
+                                "always" => Http2ContentLength::Always,
+                                "minimal" => Http2ContentLength::Minimal,
+                                _ => {
+                                    return Err(unknown(
+                                        arg,
+                                        "http2 contentLength policy",
+                                        HTTP2_CONTENT_LENGTH,
+                                    ));
+                                }
+                            };
+                        }
+                        _ => return Err(names::HTTP2.unknown(&opt.name, "http2 option")),
                     }
                 }
             }
@@ -346,5 +381,53 @@ mod tests {
 
         let typo = config("{\n  timeouts {\n    minBodyRat 1KiB/s\n  }\n}\n").unwrap_err();
         assert_eq!(typo.hint.as_deref(), Some("did you mean `minBodyRate`?"));
+    }
+
+    #[test]
+    fn http2_policies_default_compile_and_validate() {
+        use crate::model::{Http2AltSvc, Http2Config, Http2ContentLength};
+
+        let default = config("http://a.com {\n}\n").unwrap();
+        assert_eq!(
+            default.global.http2,
+            Http2Config {
+                alt_svc: Http2AltSvc::Header,
+                content_length: Http2ContentLength::Always,
+            }
+        );
+
+        let preferred =
+            config("{\n  http2 {\n    altSvc frame\n    contentLength minimal\n  }\n}\n").unwrap();
+        assert_eq!(
+            preferred.global.http2,
+            Http2Config {
+                alt_svc: Http2AltSvc::Frame,
+                content_length: Http2ContentLength::Minimal,
+            }
+        );
+
+        let legacy =
+            config("{\n  http2 {\n    alt_svc off\n    content_length always\n  }\n}\n").unwrap();
+        assert_eq!(
+            legacy.global.http2,
+            Http2Config {
+                alt_svc: Http2AltSvc::Off,
+                content_length: Http2ContentLength::Always,
+            }
+        );
+
+        let header = config("{\n  http2 {\n    altSvc header\n  }\n}\n").unwrap();
+        assert_eq!(header.global.http2.alt_svc, Http2AltSvc::Header);
+
+        assert!(config("{\n  http2 {\n    altSvc invalid\n  }\n}\n").is_err());
+        assert!(config("{\n  http2 {\n    contentLength invalid\n  }\n}\n").is_err());
+        assert!(config("{\n  http2 {\n    altSvc\n  }\n}\n").is_err());
+        let typo = config("{\n  http2 {\n    altSv frame\n  }\n}\n").unwrap_err();
+        assert_eq!(typo.hint.as_deref(), Some("did you mean `altSvc`?"));
+        let typo_cl = config("{\n  http2 {\n    contentLengt minimal\n  }\n}\n").unwrap_err();
+        assert_eq!(
+            typo_cl.hint.as_deref(),
+            Some("did you mean `contentLength`?")
+        );
     }
 }

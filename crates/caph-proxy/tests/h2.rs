@@ -1132,3 +1132,735 @@ fn h2_inline_module_dynamic_hpack_compression_table_zero_and_vectored_static_del
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// End-to-end TLS+TCP proof for HTTP/2 GOLD breakthroughs:
+/// 1. Dynamic static HPACK with `StableRepresentation` across 20 static files
+///    (including `.br` sidecars, `etag`, `last-modified`, `content-type`,
+///    `content-encoding`, `vary`, `date`, `alt-svc`, `strict-transport-security`,
+///    custom `response_headers`, and a 67,294 B `vendor.js.br` asset) drops warm
+///    header wire cost by >90% (down to ~9 to 15 B/req) while exercising the
+///    128 KiB TLS write buffer + 64-slice gather + 64 KiB `TCP_NOTSENT_LOWAT`.
+/// 2. Global `http2 { altSvc frame; contentLength minimal }` emits ONE RFC 7838
+///    section 4 `ALTSVC` frame (`0x0a`, stream 0) strictly AFTER stream 1
+///    `HEADERS+DATA`, reaches 22 B/req steady state on `/baseline2`, and keeps
+///    `content-length` on `HEAD`, `205`, `206` (`Range`), and 0-byte `GET`.
+/// 3. Global `http2 { altSvc off; contentLength always }` omits both `alt-svc`
+///    headers and `ALTSVC` frames while retaining `content-length`.
+#[test]
+fn h2_gold_dynamic_static_hpack_altsvc_frame_and_minimal_content_length_e2e() {
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+    use caph_codec::base64::pem;
+    use caph_http::{
+        h2::{PREFACE, frame, setting},
+        hpack::{Decoder, Encoder, FieldList},
+        io::{flush, read_buf, write_all},
+    };
+    use caph_proxy::{Module, ModuleRegistry, ModuleRequest, ModuleResponse, Shared, accept_loop};
+    use caph_tls::selfsigned;
+    use rustls::{
+        RootCertStore,
+        pki_types::{CertificateDer, ServerName},
+    };
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::watch,
+    };
+
+    struct GoldMod;
+    impl Module for GoldMod {
+        fn needs_headers(&self) -> bool {
+            false
+        }
+
+        fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+            match req.query {
+                b"code=205" => {
+                    resp.set_status(205);
+                }
+                b"empty=1" => {
+                    resp.set_status(200);
+                    resp.set_content_type(b"text/plain");
+                }
+                _ => {
+                    resp.set_status(200);
+                    resp.set_content_type(b"text/plain");
+                    resp.set_body(b"2");
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct StreamRes {
+        headers: Vec<(Vec<u8>, Vec<u8>)>,
+        body: Vec<u8>,
+        wire_bytes: usize,
+        headers_wire_bytes: usize,
+        headers_payload_bytes: usize,
+        done: bool,
+    }
+
+    struct GoldClient {
+        tls: caph_tls::ClientTls<TcpStream>,
+        enc: Encoder,
+        dec: Decoder,
+        rx: Vec<u8>,
+        next_stream: u32,
+        responses: BTreeMap<u32, StreamRes>,
+        frame_order: Vec<(u8, u32)>,
+        altsvc_frames: Vec<(u32, Vec<u8>)>,
+    }
+
+    impl GoldClient {
+        async fn connect(
+            addr: std::net::SocketAddr,
+            cfg: Arc<rustls::ClientConfig>,
+            sni: &str,
+        ) -> Self {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut tls =
+                caph_tls::stream::connect(tcp, cfg, ServerName::try_from(sni.to_owned()).unwrap())
+                    .await
+                    .unwrap();
+            assert_eq!(tls.alpn_protocol(), Some(b"h2".as_slice()));
+            let mut init = PREFACE.to_vec();
+            frame::settings(
+                &mut init,
+                &[
+                    (setting::MAX_CONCURRENT_STREAMS, 256),
+                    (setting::INITIAL_WINDOW_SIZE, 2 << 20),
+                ],
+            );
+            frame::window_update(&mut init, 0, 16 << 20);
+            write_all(&mut tls, &init).await.unwrap();
+            flush(&mut tls).await.unwrap();
+            Self {
+                tls,
+                enc: Encoder::new(),
+                dec: Decoder::new(4096),
+                rx: Vec::new(),
+                next_stream: 1,
+                responses: BTreeMap::new(),
+                frame_order: Vec::new(),
+                altsvc_frames: Vec::new(),
+            }
+        }
+
+        fn encode_req(
+            &mut self,
+            method: &str,
+            authority: &str,
+            path: &str,
+            extra: &[(&[u8], &[u8])],
+            out: &mut Vec<u8>,
+        ) -> u32 {
+            let sid = self.next_stream;
+            self.next_stream += 2;
+            let mut block = Vec::new();
+            let base: [(&[u8], &[u8]); 4] = [
+                (b":method", method.as_bytes()),
+                (b":scheme", b"https"),
+                (b":authority", authority.as_bytes()),
+                (b":path", path.as_bytes()),
+            ];
+            self.enc
+                .encode(base.into_iter().chain(extra.iter().copied()), &mut block);
+            frame::headers(out, sid, &block, true, 16_384);
+            sid
+        }
+
+        async fn send_raw(&mut self, wire: &[u8]) {
+            write_all(&mut self.tls, wire).await.unwrap();
+            flush(&mut self.tls).await.unwrap();
+        }
+
+        async fn send_header_table_size(&mut self, size: u32) {
+            let mut wire = Vec::new();
+            frame::settings(&mut wire, &[(setting::HEADER_TABLE_SIZE, size)]);
+            self.send_raw(&wire).await;
+        }
+
+        async fn recv_stream(&mut self, stream: u32) -> StreamRes {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                while self.rx.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(self.rx[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > self.rx.len() {
+                        break;
+                    }
+                    let payload = self.rx[frame::HEADER_LEN..end].to_vec();
+                    self.rx.drain(..end);
+                    self.frame_order.push((hdr.kind, hdr.stream));
+                    match hdr.kind {
+                        frame::SETTINGS if !hdr.has(frame::ACK) => {
+                            let mut ack = Vec::new();
+                            frame::settings_ack(&mut ack);
+                            write_all(&mut self.tls, &ack).await.unwrap();
+                            flush(&mut self.tls).await.unwrap();
+                        }
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            self.dec
+                                .decode(&payload, 64 * 1024, &mut list)
+                                .expect("HPACK decode must stay in sync");
+                            let entry = self.responses.entry(hdr.stream).or_default();
+                            entry.headers =
+                                list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                            entry.wire_bytes += end;
+                            entry.headers_wire_bytes += end;
+                            entry.headers_payload_bytes += payload.len();
+                            if hdr.has(frame::END_STREAM) {
+                                entry.done = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = self.responses.entry(hdr.stream).or_default();
+                            entry.body.extend_from_slice(&payload);
+                            entry.wire_bytes += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.done = true;
+                            }
+                        }
+                        frame::ALTSVC => {
+                            self.altsvc_frames.push((hdr.stream, payload));
+                        }
+                        frame::GOAWAY | frame::RST_STREAM => {
+                            panic!(
+                                "unexpected H2 error frame kind={} stream={}",
+                                hdr.kind, hdr.stream
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if self.responses.get(&stream).is_some_and(|r| r.done) {
+                    return self.responses.remove(&stream).unwrap();
+                }
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for stream {stream}");
+                let n = tokio::time::timeout(left, read_buf(&mut self.tls, &mut self.rx))
+                    .await
+                    .expect("H2 read timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF waiting for stream {stream}");
+            }
+        }
+    }
+
+    fn header_map(headers: &[(Vec<u8>, Vec<u8>)]) -> BTreeMap<String, String> {
+        headers
+            .iter()
+            .map(|(n, v)| {
+                (
+                    String::from_utf8_lossy(n).into_owned(),
+                    String::from_utf8_lossy(v).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    // Use a single-threaded Tokio runtime matching Caph's production thread-per-core
+    // worker model so `Driver` and slow-path cold-miss fills share one worker-local
+    // `FILE_CACHE` and `StaticFrontCache`.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+        let dir = std::env::temp_dir().join(format!("caph-h2-gold-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let www = dir.join("www");
+        std::fs::create_dir_all(&www).unwrap();
+
+        // Create 20 static files including precompressed `.br` sidecars and a 67,294 B vendor.js.br.
+        let mut files: Vec<(String, Vec<u8>, bool)> = Vec::new();
+        for i in 0..19usize {
+            let (name, body, has_br) = match i % 3 {
+                0 => (
+                    format!("app-{i}.js"),
+                    format!("console.log('asset-{i}-{}');", "x".repeat(400 + i * 37)).into_bytes(),
+                    true,
+                ),
+                1 => (
+                    format!("style-{i}.css"),
+                    format!("body{{margin:{i}px;content:'{}'}}", "c".repeat(300 + i * 29))
+                        .into_bytes(),
+                    true,
+                ),
+                _ => (
+                    format!("page-{i}.html"),
+                    format!("<!doctype html><p>{i}:{}</p>", "h".repeat(120 + i * 11)).into_bytes(),
+                    false,
+                ),
+            };
+            std::fs::write(www.join(&name), &body).unwrap();
+            if has_br {
+                let br_body: Vec<u8> = (0..180 + i * 19).map(|b| ((b + i) % 251) as u8).collect();
+                std::fs::write(www.join(format!("{name}.br")), &br_body).unwrap();
+                files.push((format!("/{name}"), br_body, true));
+            } else {
+                files.push((format!("/{name}"), body, false));
+            }
+        }
+        let vendor_plain = vec![b'V'; 80_000];
+        let vendor_br: Vec<u8> = (0..67_294usize).map(|i| (i * 37 % 251) as u8).collect();
+        std::fs::write(www.join("vendor.js"), &vendor_plain).unwrap();
+        std::fs::write(www.join("vendor.js.br"), &vendor_br).unwrap();
+        files.push(("/vendor.js".to_owned(), vendor_br.clone(), true));
+        assert_eq!(files.len(), 20);
+
+        let issued = selfsigned::generate(&["h2gold.test"], Duration::from_secs(3600), &[]).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, pem("CERTIFICATE", &issued.cert_der)).unwrap();
+        std::fs::write(&key_path, pem("PRIVATE KEY", &issued.key_pkcs8)).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+        let h2_cfg = caph_tls::config::client_config(roots, &[b"h2"]).unwrap();
+
+        // --- Part 1: Default policy (altSvc header, contentLength always) ---
+        // Proves >90% warm HPACK header savings across 20 static files + 67,294 B vendor.js.br.
+        let caphfile_default = format!(
+            "{{\n  access_log off\n}}\n\
+             https://h2gold.test:9543 {{\n  \
+               tls {cert} {key}\n  \
+               encode br\n  \
+               header X-Gold-Site v1\n  \
+               files {www}\n\
+             }}\n",
+            cert = cert_path.display(),
+            key = key_path.display(),
+            www = www.display(),
+        );
+        let shared_default =
+            Shared::new(caph_config::load_str("Caphfile", &caphfile_default, &|_| None).unwrap())
+                .unwrap();
+        shared_default.set_alt_svc(9543, Some(caph_proxy::h3::alt_svc(9543)));
+        let l_default = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_default = l_default.local_addr().unwrap();
+        let (stop_default, stopped_default) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared_default),
+            l_default,
+            9543,
+            true,
+            stopped_default,
+        ));
+
+        let mut c_static =
+            GoldClient::connect(a_default, Arc::clone(&h2_cfg), "h2gold.test").await;
+        // Pass 0 warms disk -> FileCache + StaticFrontCache; Pass 1 populates dynamic HPACK;
+        // Pass 2 measures warm steady-state dynamic HPACK across all 20 static files.
+        let mut uncompressed_hdr_total = 0usize;
+        let mut warm_hpack_payload_total = 0usize;
+        let mut warm_headers_frame_total = 0usize;
+        for pass in 0..3 {
+            let mut batch = Vec::new();
+            let mut sids = Vec::with_capacity(files.len());
+            for (path, _, _) in &files {
+                sids.push(c_static.encode_req(
+                    "GET",
+                    "h2gold.test",
+                    path,
+                    &[(b"accept-encoding", b"br")],
+                    &mut batch,
+                ));
+            }
+            c_static.send_raw(&batch).await;
+            for (idx, sid) in sids.into_iter().enumerate() {
+                let res = c_static.recv_stream(sid).await;
+                let (ref path, ref expected_body, has_br) = files[idx];
+                assert_eq!(res.body.len(), expected_body.len(), "body len for {path}");
+                assert_eq!(
+                    res.body.as_slice(),
+                    expected_body.as_slice(),
+                    "body for {path}"
+                );
+                let map = header_map(&res.headers);
+                assert_eq!(map.get(":status").map(String::as_str), Some("200"));
+                assert!(map.contains_key("etag"), "missing etag on {path}");
+                assert!(
+                    map.contains_key("last-modified"),
+                    "missing last-modified on {path}"
+                );
+                assert!(
+                    map.contains_key("content-type"),
+                    "missing content-type on {path}"
+                );
+                assert_eq!(
+                    map.get("content-length").map(String::as_str),
+                    Some(expected_body.len().to_string().as_str())
+                );
+                assert_eq!(map.get("date").map(String::len), Some(29));
+                assert_eq!(
+                    map.get("alt-svc").map(String::as_str),
+                    Some("h3=\":9543\"; ma=86400")
+                );
+                assert!(map.contains_key("strict-transport-security"));
+                assert_eq!(map.get("x-gold-site").map(String::as_str), Some("v1"));
+                if has_br {
+                    assert_eq!(map.get("content-encoding").map(String::as_str), Some("br"));
+                    assert_eq!(map.get("vary").map(String::as_str), Some("Accept-Encoding"));
+                }
+                if pass == 2 {
+                    uncompressed_hdr_total += res
+                        .headers
+                        .iter()
+                        .map(|(n, v)| n.len() + v.len())
+                        .sum::<usize>();
+                    warm_hpack_payload_total += res.headers_payload_bytes;
+                    warm_headers_frame_total += res.headers_wire_bytes;
+                }
+            }
+        }
+        let avg_warm_hpack = warm_hpack_payload_total as f64 / files.len() as f64;
+        let avg_uncompressed = uncompressed_hdr_total as f64 / files.len() as f64;
+        let savings = 1.0 - (avg_warm_hpack / avg_uncompressed);
+        eprintln!(
+            "[h2-gold] 20 static files warm HPACK: avg_payload={avg_warm_hpack:.2} B/req, avg_headers_frame={:.2} B/req, avg_raw={avg_uncompressed:.1} B/req, savings={:.2}%",
+            warm_headers_frame_total as f64 / files.len() as f64,
+            savings * 100.0
+        );
+        assert!(
+            avg_warm_hpack <= 15.0,
+            "expected warm static HPACK <= 15 B/req, got {avg_warm_hpack:.2} B/req"
+        );
+        assert!(
+            savings > 0.90,
+            "expected > 90% HPACK savings across 20 static files, got {:.2}%",
+            savings * 100.0
+        );
+        assert!(
+            c_static.altsvc_frames.is_empty(),
+            "default altSvc header mode must not emit ALTSVC frames"
+        );
+
+        // SETTINGS_HEADER_TABLE_SIZE=0 disables dynamic static HPACK cleanly.
+        c_static.send_header_table_size(0).await;
+        let mut zero_wire = Vec::new();
+        let sz = c_static.encode_req(
+            "GET",
+            "h2gold.test",
+            "/vendor.js",
+            &[(b"accept-encoding", b"br")],
+            &mut zero_wire,
+        );
+        c_static.send_raw(&zero_wire).await;
+        let rz = c_static.recv_stream(sz).await;
+        assert_eq!(rz.body, vendor_br);
+        assert!(rz.headers_payload_bytes >= 120);
+        assert!(c_static.dec.table().is_empty());
+        let _ = stop_default.send(true);
+
+        // --- Part 2: `http2 { altSvc frame; contentLength minimal }` ---
+        let caphfile_gold = format!(
+            "{{\n  access_log off\n  http2 {{\n    altSvc frame\n    contentLength minimal\n  }}\n}}\n\
+             https://h2gold.test:9544 {{\n  \
+               tls {cert} {key}\n  \
+               header -Strict-Transport-Security\n  \
+               module /baseline2 gold_mod\n  \
+               files {www}\n\
+             }}\n",
+            cert = cert_path.display(),
+            key = key_path.display(),
+            www = www.display(),
+        );
+        let mut reg = ModuleRegistry::new();
+        reg.register("gold_mod", Arc::new(GoldMod));
+        let shared_gold = Shared::new_with_modules(
+            caph_config::load_str("Caphfile", &caphfile_gold, &|_| None).unwrap(),
+            reg,
+        )
+        .unwrap();
+        shared_gold.set_alt_svc(9544, Some(caph_proxy::h3::alt_svc(9544)));
+        let l_gold = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_gold = l_gold.local_addr().unwrap();
+        let (stop_gold, stopped_gold) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared_gold),
+            l_gold,
+            9544,
+            true,
+            stopped_gold,
+        ));
+
+        let mut c_gold = GoldClient::connect(a_gold, Arc::clone(&h2_cfg), "h2gold.test").await;
+        let mut b2_batch = Vec::new();
+        let mut b2_sids = Vec::with_capacity(12);
+        for _ in 0..12 {
+            b2_sids.push(c_gold.encode_req("GET", "h2gold.test", "/baseline2", &[], &mut b2_batch));
+        }
+        c_gold.send_raw(&b2_batch).await;
+        let mut steady_b2_wire = usize::MAX;
+        for sid in b2_sids {
+            let res = c_gold.recv_stream(sid).await;
+            let map = header_map(&res.headers);
+            assert_eq!(map.get(":status").map(String::as_str), Some("200"));
+            assert_eq!(
+                map.get("content-type").map(String::as_str),
+                Some("text/plain")
+            );
+            assert_eq!(map.get("date").map(String::len), Some(29));
+            assert!(
+                !map.contains_key("content-length"),
+                "minimal must omit redundant content-length"
+            );
+            assert!(
+                !map.contains_key("alt-svc"),
+                "frame mode must omit alt-svc response header"
+            );
+            assert_eq!(res.body, b"2");
+            steady_b2_wire = steady_b2_wire.min(res.wire_bytes);
+        }
+        eprintln!("[h2-gold] baseline2 minimal+frame steady wire_bytes={steady_b2_wire} B/req");
+        assert_eq!(
+            steady_b2_wire, 22,
+            "expected exact 22 B/req steady-state baseline2 wire bytes, got {steady_b2_wire}"
+        );
+
+        // Verify RFC 7838 section 4 ALTSVC frame ordering and exact wire bytes.
+        assert_eq!(
+            c_gold.altsvc_frames.len(),
+            1,
+            "must emit exactly one ALTSVC frame per origin"
+        );
+        let (altsvc_stream, ref altsvc_payload) = c_gold.altsvc_frames[0];
+        assert_eq!(altsvc_stream, 0);
+        let origin_len = u16::from_be_bytes([altsvc_payload[0], altsvc_payload[1]]) as usize;
+        assert_eq!(&altsvc_payload[2..2 + origin_len], b"https://h2gold.test");
+        assert_eq!(&altsvc_payload[2 + origin_len..], b"h3=\":9544\"; ma=86400");
+        let s1_hdr_pos = c_gold
+            .frame_order
+            .iter()
+            .position(|&(k, s)| k == frame::HEADERS && s == 1)
+            .unwrap();
+        let s1_data_pos = c_gold
+            .frame_order
+            .iter()
+            .position(|&(k, s)| k == frame::DATA && s == 1)
+            .unwrap();
+        let altsvc_pos = c_gold
+            .frame_order
+            .iter()
+            .position(|&(k, s)| k == frame::ALTSVC && s == 0)
+            .unwrap();
+        assert!(s1_hdr_pos < s1_data_pos && s1_data_pos < altsvc_pos);
+
+        // Verify HEAD, 205, 206 (Range), and 0-byte GET MUST still carry content-length!
+        let mut edge = Vec::new();
+        let s_head = c_gold.encode_req("HEAD", "h2gold.test", "/baseline2", &[], &mut edge);
+        let s_205 = c_gold.encode_req("GET", "h2gold.test", "/baseline2?code=205", &[], &mut edge);
+        let s_empty = c_gold.encode_req("GET", "h2gold.test", "/baseline2?empty=1", &[], &mut edge);
+        let s_206 = c_gold.encode_req(
+            "GET",
+            "h2gold.test",
+            "/page-2.html",
+            &[(b"range", b"bytes=0-9")],
+            &mut edge,
+        );
+        let s_static_head = c_gold.encode_req("HEAD", "h2gold.test", "/page-2.html", &[], &mut edge);
+        c_gold.send_raw(&edge).await;
+
+        let r_head = c_gold.recv_stream(s_head).await;
+        assert_eq!(
+            header_map(&r_head.headers)
+                .get("content-length")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(r_head.body.is_empty());
+
+        let r_205 = c_gold.recv_stream(s_205).await;
+        assert_eq!(
+            header_map(&r_205.headers)
+                .get(":status")
+                .map(String::as_str),
+            Some("205")
+        );
+        assert_eq!(
+            header_map(&r_205.headers)
+                .get("content-length")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let r_empty = c_gold.recv_stream(s_empty).await;
+        assert_eq!(
+            header_map(&r_empty.headers)
+                .get("content-length")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let r_206 = c_gold.recv_stream(s_206).await;
+        let m_206 = header_map(&r_206.headers);
+        assert_eq!(m_206.get(":status").map(String::as_str), Some("206"));
+        assert_eq!(m_206.get("content-length").map(String::as_str), Some("10"));
+        assert!(!m_206.contains_key("alt-svc"));
+        assert_eq!(r_206.body.len(), 10);
+
+        let r_shead = c_gold.recv_stream(s_static_head).await;
+        assert!(header_map(&r_shead.headers).contains_key("content-length"));
+        assert!(r_shead.body.is_empty());
+        // Still only ONE ALTSVC frame emitted for the entire connection!
+        assert_eq!(c_gold.altsvc_frames.len(), 1);
+        let _ = stop_gold.send(true);
+
+        // --- Part 3: `http2 { altSvc off; contentLength always }` ---
+        let caphfile_off = format!(
+            "{{\n  access_log off\n  http2 {{\n    altSvc off\n    contentLength always\n  }}\n}}\n\
+             https://h2gold.test:9545 {{\n  \
+               tls {cert} {key}\n  \
+               header -Strict-Transport-Security\n  \
+               module /baseline2 gold_mod\n\
+             }}\n",
+            cert = cert_path.display(),
+            key = key_path.display(),
+        );
+        let mut reg_off = ModuleRegistry::new();
+        reg_off.register("gold_mod", Arc::new(GoldMod));
+        let shared_off = Shared::new_with_modules(
+            caph_config::load_str("Caphfile", &caphfile_off, &|_| None).unwrap(),
+            reg_off,
+        )
+        .unwrap();
+        shared_off.set_alt_svc(9545, Some(caph_proxy::h3::alt_svc(9545)));
+        let l_off = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_off = l_off.local_addr().unwrap();
+        let (stop_off, stopped_off) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared_off),
+            l_off,
+            9545,
+            true,
+            stopped_off,
+        ));
+
+        let mut c_off = GoldClient::connect(a_off, h2_cfg, "h2gold.test").await;
+        let mut w_off = Vec::new();
+        let s_off = c_off.encode_req("GET", "h2gold.test", "/baseline2", &[], &mut w_off);
+        c_off.send_raw(&w_off).await;
+        let r_off = c_off.recv_stream(s_off).await;
+        let m_off = header_map(&r_off.headers);
+        assert_eq!(m_off.get("content-length").map(String::as_str), Some("1"));
+        assert!(!m_off.contains_key("alt-svc"));
+        assert!(c_off.altsvc_frames.is_empty());
+        let _ = stop_off.send(true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn h2spec_and_curl_pass_with_minimal_content_length_and_altsvc_frame() {
+    let h2spec = std::env::var("H2SPEC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let local = Path::new(&home).join("go/bin/h2spec");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("h2spec")
+            }
+        });
+    block_on(async {
+        use std::sync::Arc;
+
+        use caph_proxy::{Shared, accept_loop};
+        use tokio::{net::TcpListener, sync::watch};
+
+        let site = site("h2-h2spec-gold");
+        let d = site.0.display();
+
+        // 1. Run all 146/146 h2spec checks under `contentLength minimal` (note:
+        // h2spec v2.2.1 panics on any extension frame type such as RFC 7838
+        // ALTSVC 0x0a because its `getEventByFrame` returns nil for UnknownFrame,
+        // so we verify `altSvc frame` against real nghttp2 (`curl`) and our own
+        // wire frame decoder, and run `h2spec` before enabling H3 Alt-Svc).
+        let caphfile = format!(
+            "{{\n  access_log off\n  http2 {{\n    altSvc frame\n    contentLength minimal\n  }}\n}}\n\
+             localhost {{\n  \
+               tls {d}/cert.pem {d}/key.pem\n  \
+               respond /hello \"hello\"\n  \
+               files {d}/www\n\
+             }}\n"
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        tokio::spawn(accept_loop(
+            Arc::clone(&shared),
+            listener,
+            443,
+            true,
+            stopped,
+        ));
+
+        if have(h2spec.to_str().unwrap(), "--version") {
+            let mut command = Command::new(&h2spec);
+            command
+                .args([
+                    "-h",
+                    "localhost",
+                    "-p",
+                    &addr.port().to_string(),
+                    "-t",
+                    "-k",
+                    "-o",
+                    "3",
+                    "-j",
+                ])
+                .arg(site.0.join("report-gold.xml"));
+            let output = run(command).await;
+            let text = String::from_utf8_lossy(&output.stdout);
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            let summary = text
+                .lines()
+                .rev()
+                .find(|l| l.contains("tests,"))
+                .unwrap_or("no summary");
+            assert!(
+                output.status.success() && summary.contains(" 0 failed"),
+                "{summary}\nstatus={:?}\nstderr:\n{err_text}\nstdout:\n{text}",
+                output.status
+            );
+        }
+
+        // 2. Enable H3 Alt-Svc on the live server and verify real nghttp2 (`curl --http2`)
+        // accepts our RFC 7838 ALTSVC frame + minimal content-length across GET, HEAD, and 3 MB files.
+        shared.set_alt_svc(443, Some(caph_proxy::h3::alt_svc(443)));
+        if have("curl", "--version") {
+            let cert = site.0.join("cert.pem");
+            let out = curl(addr, &cert, &["-D", "-", &url(addr, "/hello")]).await;
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.ends_with("hello"), "{text}");
+            assert!(!text.to_ascii_lowercase().contains("alt-svc:"), "{text}");
+            assert!(
+                !text.to_ascii_lowercase().contains("content-length:"),
+                "{text}"
+            );
+
+            let head_out = curl(addr, &cert, &["-I", &url(addr, "/hello")]).await;
+            let head_text = String::from_utf8_lossy(&head_out);
+            assert!(
+                head_text.to_ascii_lowercase().contains("content-length: 5"),
+                "HEAD must retain content-length under minimal policy: {head_text}"
+            );
+
+            let big_out = curl(addr, &cert, &[&url(addr, "/big.bin")]).await;
+            assert!(
+                big_out == big(),
+                "3 MB file mismatch under ALTSVC frame + minimal CL"
+            );
+        }
+        let _ = stop.send(true);
+    });
+}

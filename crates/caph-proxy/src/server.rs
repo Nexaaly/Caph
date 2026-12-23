@@ -8,7 +8,7 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::Future,
     io,
     net::SocketAddr,
@@ -27,7 +27,7 @@ use caph_http::{
     buf::RecvBuf,
     h1::{Framing, Limits, Version},
     io::{Either, race, shutdown},
-    uri::{TargetForm, split_canonical_origin},
+    uri::TargetForm,
 };
 use caph_obs::tasks::{self, Heartbeat, State};
 use tokio::{
@@ -38,8 +38,8 @@ use tokio::{
 use crate::{
     admission::Admitted,
     conn::{
-        Client, HeadRead, Quiet, Stream, authority_port, deadline_after, host_without_port,
-        same_authority, valid_authority,
+        BufferedBody, BufferedBodyError, Client, HeadRead, Quiet, QuietState, Stream,
+        authority_port, deadline_after, host_without_port, same_authority, valid_authority,
     },
     downstream::{ConnInfo, Downstream, Next, Protocol},
     files,
@@ -1319,6 +1319,44 @@ impl LastFastHost {
     }
 }
 
+#[cold]
+#[inline(never)]
+async fn read_non_burst_plain_head(
+    client: &mut Client<tokio::net::TcpStream>,
+    timeouts: &ServerTimeouts,
+    limits: &Limits,
+    partial_buf: bool,
+    parked_until: Option<Instant>,
+) -> HeadRead {
+    if partial_buf {
+        client.read_head(timeouts, limits).await
+    } else if let Some(at) = parked_until {
+        // A resumed socket's idle clock started at its last response;
+        // waking it (possibly for nothing) must not restart it.
+        client.read_head_until(timeouts, limits, at).await
+    } else {
+        // Brand-new silent connection before its first request: bound the
+        // wait by `read_header` (10s default) rather than `idle` (60s) so
+        // silent Slowloris sockets release their task and slot promptly.
+        let limit = timeouts.read_header.min(timeouts.idle);
+        client
+            .read_head_until(timeouts, limits, deadline_after(Instant::now(), limit))
+            .await
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn read_head_on_shutdown_drain(
+    client: &mut Client<tokio::net::TcpStream>,
+    timeouts: &ServerTimeouts,
+    limits: &Limits,
+    idle_at: Instant,
+) -> HeadRead {
+    client.leave_active();
+    client.read_head_until(timeouts, limits, idle_at).await
+}
+
 /// A deadline means an empty, quiet connection can park (warm when its last
 /// pause was short enough to expect it back soon); otherwise close it.
 async fn serve_plain_active(
@@ -1338,6 +1376,7 @@ async fn serve_plain_active(
         ConnInfo::new(peer, port, false, None).with_local_port(local_port),
     );
     client.buf = buf;
+    client.set_retain_burst_buf(true);
     // Plain connections park into `crate::idle` (dropping this future and
     // `client`) once quiet; while live in `serve_plain_active` they represent
     // active non-parked plain load (released before WebSocket tunneling or
@@ -1355,11 +1394,16 @@ async fn serve_plain_active(
     // its idle deadline, so its pause is known without a stored timestamp.
     let mut completed =
         parked_until.and_then(|at| at.checked_sub(runtime.config.global.timeouts.idle));
-    // The connection's quiet timer, re-armed per response (never polled, so
-    // never registered, until the first quiet wait).
+    // Persistent quiet timer extended lazily via `quiet_state` (never reset
+    // when `logical_quiet_at` advances during an active request burst).
     let mut quiet_timer = std::pin::pin!(tokio::time::sleep_until(
         parked_until.unwrap_or_else(Instant::now).into()
     ));
+    let mut quiet_state = QuietState::new();
+    // Hoisted across back-to-back pipelined module requests only; always
+    // dropped back to the thread-local pool before waiting, parking, or
+    // entering non-module handlers.
+    let mut hoisted_scratch: Option<PooledModuleScratch> = None;
     // The pause before the last request served: its rhythm.
     let mut rhythm: Option<Duration> = None;
     // Reuse `completed` as a batch-scoped monotonic timestamp across up to
@@ -1381,40 +1425,43 @@ async fn serve_plain_active(
             match client.try_buffered_head(&limits) {
                 Some(head) => (head, true),
                 None => {
+                    hoisted_scratch = None;
                     batch_count = 0;
                     static_now_stale = false;
-                    (client.read_head(&timeouts, &limits).await, false)
+                    (
+                        read_non_burst_plain_head(&mut client, &timeouts, &limits, true, None)
+                            .await,
+                        false,
+                    )
                 }
             }
         } else if served {
+            hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
             let (_, quiet) =
                 idle_deadline.expect("a served keep-alive response has an idle deadline");
+            let completion_now =
+                completed.expect("a served keep-alive response records completion time");
             let quiet = match quiet {
-                Some(until) => Quiet::Until(until, quiet_timer.as_mut()),
+                Some(until) => Quiet::Burst {
+                    until,
+                    now: completion_now,
+                    timer: quiet_timer.as_mut(),
+                    state: &mut quiet_state,
+                },
                 None => Quiet::Now,
             };
             (
                 client.read_head_park(&timeouts, &limits, quiet).await,
                 false,
             )
-        } else if let Some(at) = parked_until {
-            batch_count = 0;
-            static_now_stale = false;
-            // A resumed socket's idle clock started at its last response;
-            // waking it (possibly for nothing) must not restart it.
-            (client.read_head_until(&timeouts, &limits, at).await, false)
         } else {
+            hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
-            // Brand-new silent connection before its first request: bound the
-            // wait by `read_header` (10s default) rather than `idle` (60s) so
-            // silent Slowloris sockets release their task and slot promptly.
-            let limit = timeouts.read_header.min(timeouts.idle);
             (
-                client
-                    .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                read_non_burst_plain_head(&mut client, &timeouts, &limits, false, parked_until)
                     .await,
                 false,
             )
@@ -1424,15 +1471,21 @@ async fn serve_plain_active(
             // promised keep-alive. Honor its next request (RFC 9112 9.6)
             // until its idle deadline, not a fresh idle timeout. Check
             // shutdown only at a quiet transition, not each request.
-            client.leave_active();
             let (idle_at, _) = idle_deadline.expect("a quiet wait follows a keep-alive response");
-            client.read_head_until(&timeouts, &limits, idle_at).await
+            Box::pin(read_head_on_shutdown_drain(
+                &mut client,
+                &timeouts,
+                &limits,
+                idle_at,
+            ))
+            .await
         } else {
             head
         };
         match head {
             HeadRead::Ready => {}
             HeadRead::Park => {
+                hoisted_scratch = None;
                 let warm = rhythm.is_some_and(|gap| gap < crate::idle::WARM_FOR);
                 break idle_deadline
                     .map(|(idle, _)| (idle, warm))
@@ -1440,11 +1493,13 @@ async fn serve_plain_active(
             }
             HeadRead::Closed => break None,
             HeadRead::Timeout => {
+                hoisted_scratch = None;
                 client.leave_active();
                 Box::pin(handle_head_timeout(&mut client, SHUTDOWN_TIMEOUT)).await;
                 break None;
             }
             HeadRead::Invalid(e) => {
+                hoisted_scratch = None;
                 client.leave_active();
                 Box::pin(handle_invalid_head(&mut client, e, SHUTDOWN_TIMEOUT)).await;
                 break None;
@@ -1455,52 +1510,69 @@ async fn serve_plain_active(
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        let started = match completed {
-            Some(ts) if from_buf && batch_count > 0 && batch_count < MAX_BATCH_REUSE => {
-                batch_count += 1;
-                ts
-            }
-            _ => {
-                batch_count = 1;
-                static_now_stale = false;
-                Instant::now()
-            }
-        };
-        let gap = if from_buf && served {
-            Some(Duration::ZERO)
-        } else {
-            completed.map(|at| started.saturating_duration_since(at))
-        };
-        completed = Some(started);
-        rhythm = gap;
-        client.configure_write_watch(&timeouts);
+        client.configure_write_watch_for_generation(runtime.generation, &timeouts);
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
         let shed_keep_alive = crate::workers::should_shed_keep_alive();
-        let fast = {
-            let mut req_now = (!static_now_stale).then_some(started);
-            let dispatch = try_h1_fast(
-                shutting_down,
-                shed_keep_alive,
-                &runtime,
-                &client,
-                &mut last_host,
-                &mut req_now,
-            );
-            if static_now_stale && let Some(fresh) = req_now {
-                completed = Some(fresh);
-                batch_count = 1;
-                static_now_stale = false;
+        let prev_completed = completed;
+        let was_served = served;
+        // Defer `Instant::now()` on fast module requests (which have access_log
+        // off and do not need a pre-handler clock read): `try_h1_fast` only
+        // populates `req_now` for static hits, and the slow path captures it
+        // immediately before `serve_request_boxed`.
+        let mut req_now: Option<Instant> = match prev_completed {
+            Some(ts)
+                if from_buf
+                    && !static_now_stale
+                    && batch_count > 0
+                    && batch_count < MAX_BATCH_REUSE =>
+            {
+                batch_count += 1;
+                Some(ts)
             }
-            dispatch
+            _ => None,
         };
-        let keep_alive = match fast {
+        let fast = try_h1_fast(
+            shutting_down,
+            shed_keep_alive,
+            &runtime,
+            &client,
+            &mut last_host,
+            &mut req_now,
+        );
+        let (keep_alive, req_started) = match fast {
+            Some(H1FastDispatch::Module(fast_mod)) => {
+                match serve_h1_fast_module_with_scratch(
+                    &mut client,
+                    fast_mod,
+                    &[],
+                    &timeouts,
+                    &mut hoisted_scratch,
+                )
+                .await
+                {
+                    Ok((keep_alive, async_started)) => {
+                        static_now_stale = true;
+                        if async_started.is_some() || client.last_write_yielded() {
+                            batch_count = 0;
+                        }
+                        (keep_alive, async_started)
+                    }
+                    Err(_) => break None,
+                }
+            }
             Some(H1FastDispatch::Static {
                 hit,
                 head_only,
                 keep_alive,
             }) => {
+                hoisted_scratch = None;
+                if static_now_stale || batch_count == 0 {
+                    batch_count = 1;
+                    static_now_stale = false;
+                    completed = req_now;
+                }
                 let Ok(bytes_out) = send_h1_fast_static(
                     &mut client,
                     &hit,
@@ -1517,29 +1589,19 @@ async fn serve_plain_active(
                     batch_count = 0;
                     static_now_stale = true;
                 }
-                keep_alive
-            }
-            Some(H1FastDispatch::Module(fast_mod)) => {
-                match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
-                    Ok((keep_alive, async_body)) => {
-                        static_now_stale = true;
-                        if async_body || client.last_write_yielded() {
-                            batch_count = 0;
-                        }
-                        keep_alive
-                    }
-                    Err(_) => break None,
-                }
+                (keep_alive, req_now)
             }
             None => {
+                hoisted_scratch = None;
                 batch_count = 0;
                 static_now_stale = false;
+                let started = req_now.unwrap_or_else(Instant::now);
                 let outcome = match serve_request_boxed(shared, &runtime, &mut client).await {
                     Ok(outcome) => outcome,
                     Err(_) => break None,
                 };
                 log_access(&client, &runtime, &outcome, started);
-                outcome.keep_alive
+                (outcome.keep_alive, Some(started))
             }
         };
         served = true;
@@ -1551,9 +1613,17 @@ async fn serve_plain_active(
         // Only an empty buffer starts the keep-alive clock at response
         // completion (never restart it when the socket enters epoll).
         if client.buf.is_empty() {
+            hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
             let now = Instant::now();
+            let gap = if from_buf && was_served {
+                Some(Duration::ZERO)
+            } else {
+                let sample = req_started.unwrap_or(now);
+                prev_completed.map(|at| sample.saturating_duration_since(at))
+            };
+            rhythm = gap;
             completed = Some(now);
             let window = timeouts
                 .idle
@@ -1563,9 +1633,16 @@ async fn serve_plain_active(
                 (!window.is_zero()).then(|| deadline_after(now, window)),
             ));
         } else {
+            if from_buf && was_served {
+                rhythm = Some(Duration::ZERO);
+            } else if let Some(sample) = req_started {
+                rhythm = prev_completed.map(|at| sample.saturating_duration_since(at));
+                completed = Some(sample);
+            }
             idle_deadline = None;
         }
     };
+    drop(hoisted_scratch);
     let aborted_slow = client.was_aborted_slow();
     (client.stream, park, aborted_slow)
 }
@@ -3089,7 +3166,7 @@ fn try_h1_fast<'r, S: Stream>(
         return None;
     }
     let raw_target = head.target();
-    let (path, _query) = split_canonical_origin(raw_target)?;
+    let (path, _query) = head.canonical_origin()?;
     let raw_host = head.host()?;
 
     let site_index = match last_host.lookup(runtime.generation, raw_host) {
@@ -3255,7 +3332,7 @@ pub(crate) struct FastModuleMatch<'r> {
 ///
 /// Enforces every routing, host/port/SNI, rate-limit, access-log, static-header,
 /// and compression gate. `path` must already be canonical origin-form (from
-/// [`split_canonical_origin`]). Any ineligible condition returns `None` so the
+/// [`caph_http::uri::split_canonical_origin`]). Any ineligible condition returns `None` so the
 /// request falls seamlessly through to [`serve_request`].
 pub(crate) fn try_fast_module<'r>(
     runtime: &'r Runtime,
@@ -3432,9 +3509,95 @@ async fn read_module_body<D: Downstream>(
     }
 }
 
+/// Direct-mapped per-worker cache of validated static `Content-Type` slices
+/// keyed by `(ptr, len)` (sound because `&'static [u8]` bytes are immutable
+/// for the process lifetime). Caches both valid trimmed slices and invalid
+/// (`None`) results; dynamic `extra_headers` are never cached here.
+const STATIC_CT_CACHE_SLOTS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct StaticCtEntry {
+    /// Non-zero slice data pointer (`0` marks an unoccupied slot; Rust slices
+    /// are always non-null).
+    ptr: usize,
+    len: usize,
+    validated: Option<&'static [u8]>,
+}
+
+impl StaticCtEntry {
+    const EMPTY: Self = Self {
+        ptr: 0,
+        len: 0,
+        validated: None,
+    };
+}
+
+thread_local! {
+    static STATIC_CT_CACHE: [Cell<StaticCtEntry>; STATIC_CT_CACHE_SLOTS] =
+        const { [const { Cell::new(StaticCtEntry::EMPTY) }; STATIC_CT_CACHE_SLOTS] };
+}
+
+#[inline]
+fn static_ct_slot(ptr: usize, len: usize) -> usize {
+    ((ptr >> 3) ^ (ptr >> 7) ^ len) & (STATIC_CT_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn cached_valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [u8]> {
+    let ct = ct?;
+    let ptr = ct.as_ptr() as usize;
+    let len = ct.len();
+    let idx = static_ct_slot(ptr, len);
+    STATIC_CT_CACHE.with(|table| {
+        let entry = table[idx].get();
+        if entry.ptr == ptr && entry.len == len {
+            return entry.validated;
+        }
+        validate_and_cache_static_ct(table, idx, ct, ptr, len)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn validate_and_cache_static_ct(
+    table: &[Cell<StaticCtEntry>; STATIC_CT_CACHE_SLOTS],
+    idx: usize,
+    ct: &'static [u8],
+    ptr: usize,
+    len: usize,
+) -> Option<&'static [u8]> {
+    let validated = module::valid_content_type(Some(ct));
+    table[idx].set(StaticCtEntry {
+        ptr,
+        len,
+        validated,
+    });
+    validated
+}
+
+#[cold]
+#[inline(never)]
+fn format_h1_module_extra_headers(
+    out: &mut Vec<u8>,
+    content_type: Option<(&[u8], &[u8])>,
+    resp: &ModuleResponse,
+    site_headers: &[caph_config::HeaderOp],
+) {
+    let extra = resp
+        .extra_headers
+        .iter()
+        .filter(|(name, value)| module::is_valid_module_header(name, value))
+        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)));
+    crate::headers::apply_static_response_rules(
+        content_type.into_iter().chain(extra),
+        site_headers,
+        |name, value| caph_http::h1::write::header(out, name, value),
+    );
+}
+
 /// Formats ONLY the HTTP/1.1 module response head into `out` with zero heap
-/// allocation when `out` has capacity so the body can be sent vectored without
-/// copying it into `out`.
+/// allocation when `out` has capacity so small bodies can coalesce onto `out`
+/// and large bodies can be sent vectored without copying into `out`.
 #[allow(clippy::too_many_arguments)]
 fn format_h1_module_head(
     out: &mut Vec<u8>,
@@ -3452,21 +3615,21 @@ fn format_h1_module_head(
     } else {
         caph_http::h1::write::status_line(out, status, b"");
     }
-    let date_line = caph_codec::time::http_date_header_line();
-    out.extend_from_slice(&date_line);
+    caph_codec::time::append_http_date_header_line(out);
 
-    let content_type =
-        module::valid_content_type(resp.content_type).map(|ct| (&b"Content-Type"[..], ct));
-    let extra = resp
-        .extra_headers
-        .iter()
-        .filter(|(name, value)| module::is_valid_module_header(name, value))
-        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)));
-    crate::headers::apply_static_response_rules(
-        content_type.into_iter().chain(extra),
-        site_headers,
-        |name, value| caph_http::h1::write::header(out, name, value),
-    );
+    let content_type = cached_valid_content_type(resp.content_type);
+    if site_headers.is_empty() && resp.extra_headers.is_empty() {
+        if let Some(ct) = content_type {
+            caph_http::h1::write::header(out, b"Content-Type", ct);
+        }
+    } else {
+        format_h1_module_extra_headers(
+            out,
+            content_type.map(|ct| (&b"Content-Type"[..], ct)),
+            resp,
+            site_headers,
+        );
+    }
 
     if !alt_svc_h1.is_empty() {
         out.extend_from_slice(alt_svc_h1);
@@ -3482,129 +3645,334 @@ fn format_h1_module_head(
     caph_http::h1::write::end_head(out);
 }
 
+/// Maximum effective module response body size coalesced directly onto
+/// `scratch.wire` for a single scalar watched write (avoiding `writev`).
+const H1_COALESCE_BODY_MAX: usize = 1024;
+/// Maximum total coalesced HTTP/1.1 module wire size (head + body).
+const H1_COALESCE_WIRE_MAX: usize = 4096;
+
+enum FastModulePrepared {
+    /// Complete response (head + optional small body) coalesced in `scratch.wire`.
+    Contiguous,
+    /// Head in `scratch.wire`, larger body in `scratch.resp.body` (vectored write).
+    Vectored { suppress_body: bool },
+    /// Body incomplete, chunked `> 4 KiB`, or awaiting `100-continue`.
+    NeedAsyncBody,
+    /// Synchronous request-body error (`413` / `400`).
+    BodyError(u16),
+    /// Module panicked; caller must discard the scratch and emit `500`.
+    Panicked,
+}
+
+#[inline]
+fn finalize_h1_fast_module_wire(
+    matched: &H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    scratch: &mut module::ModuleScratch,
+) -> FastModulePrepared {
+    let status = module::sanitize_status(scratch.resp.status);
+    let no_content_status = matches!(status, 204 | 304);
+    let suppress_body = no_content_status || status == 205;
+    let content_len = if suppress_body {
+        0
+    } else {
+        scratch.resp.body.len()
+    };
+    format_h1_module_head(
+        &mut scratch.wire,
+        status,
+        &scratch.resp,
+        content_len,
+        no_content_status,
+        matched.site_headers,
+        alt_svc_h1,
+        matched.keep_alive,
+    );
+    let effective_body: &[u8] = if matched.head_only || suppress_body {
+        &[]
+    } else {
+        &scratch.resp.body
+    };
+    if effective_body.len() <= H1_COALESCE_BODY_MAX
+        && scratch.wire.len().saturating_add(effective_body.len()) <= H1_COALESCE_WIRE_MAX
+    {
+        if !effective_body.is_empty() {
+            scratch.wire.extend_from_slice(effective_body);
+        }
+        FastModulePrepared::Contiguous
+    } else {
+        FastModulePrepared::Vectored { suppress_body }
+    }
+}
+
+/// Non-async hot path for HTTP/1.1 fast-path module requests: decodes complete
+/// buffered length/chunked bodies zero-copy, invokes the module synchronously,
+/// consumes the wire body bytes (including on caught panic), and formats the
+/// response head (plus coalesced small body) into `scratch.wire`.
+fn prepare_h1_fast_module_sync<S: Stream>(
+    client: &mut Client<S>,
+    matched: &H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    scratch: &mut module::ModuleScratch,
+) -> FastModulePrepared {
+    debug_assert!(
+        scratch.is_clean(),
+        "H1 fast module scratch must be clean before invoke"
+    );
+    let buffered = if matched.bodyful {
+        let max_bytes = matched.module.max_body_bytes();
+        match client.try_borrow_buffered_body(max_bytes, &mut scratch.req_body) {
+            Ok(BufferedBody::NeedMore) => return FastModulePrepared::NeedAsyncBody,
+            Ok(body) => body,
+            Err(BufferedBodyError::TooLarge) => return FastModulePrepared::BodyError(413),
+            Err(BufferedBodyError::Malformed) => return FastModulePrepared::BodyError(400),
+        }
+    } else {
+        BufferedBody::Empty { consumed: 0 }
+    };
+
+    let (consumed, invoke_res) = {
+        let raw_target = client.head.target();
+        let path = &raw_target[..matched.path_len];
+        let query = if matched.has_query {
+            &raw_target[matched.path_len + 1..]
+        } else {
+            b""
+        };
+        let (body_slice, consumed): (&[u8], usize) = match buffered {
+            BufferedBody::Empty { consumed } => (&[], consumed),
+            BufferedBody::Borrowed {
+                start,
+                len,
+                consumed,
+            } => (&client.buf.as_slice()[start..start + len], consumed),
+            BufferedBody::Collected { consumed } => (&scratch.req_body, consumed),
+            BufferedBody::NeedMore => unreachable!("handled above"),
+        };
+        let req = ModuleRequest {
+            method: client.head.method(),
+            path,
+            query,
+            headers: ModuleHeaders::Head(&client.head),
+            body: body_slice,
+            scheme: client.info.scheme(),
+            port: client.info.port,
+            remote: client.info.peer,
+        };
+        let res = module::invoke_module(
+            matched.module.as_ref(),
+            &req,
+            &mut scratch.resp,
+            format_args!("h1 fast from {}", client.info.remote),
+            None,
+        );
+        (consumed, res)
+    };
+
+    // Consume buffered request wire bytes right after `Module::handle`
+    // (including on panic) so keep-alive framing stays strictly aligned.
+    client.finish_buffered_body(consumed);
+
+    if invoke_res.is_err() {
+        return FastModulePrepared::Panicked;
+    }
+
+    if !scratch.req_body.is_empty() {
+        scratch.req_body.clear();
+        if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
+            scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
+        }
+    }
+
+    finalize_h1_fast_module_wire(matched, alt_svc_h1, scratch)
+}
+
+#[cold]
+#[inline(never)]
+async fn finish_h1_fast_module_cold<S: Stream>(
+    client: &mut Client<S>,
+    matched: H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    timeouts: &ServerTimeouts,
+    scratch_slot: &mut Option<PooledModuleScratch>,
+    prepared: FastModulePrepared,
+) -> io::Result<(bool, Option<Instant>)> {
+    let mut async_started = None;
+    let prepared = match prepared {
+        FastModulePrepared::NeedAsyncBody => {
+            async_started = Some(Instant::now());
+            let scratch: &mut module::ModuleScratch = scratch_slot
+                .as_mut()
+                .expect("scratch acquired before cold module path");
+            let max_bytes = matched.module.max_body_bytes();
+            if let Err(err) =
+                read_module_body(client, max_bytes, timeouts, &mut scratch.req_body).await
+            {
+                let status = match err {
+                    BodyReadError::TooLarge => 413,
+                    BodyReadError::SlowOrTimeout => 408,
+                    BodyReadError::Malformed => 400,
+                };
+                let _ = send_fast_module_error(
+                    client,
+                    status,
+                    matched.site_headers,
+                    false,
+                    timeouts.body_idle,
+                )
+                .await;
+                return Ok((false, async_started));
+            }
+            let raw_target = client.head.target();
+            let path = &raw_target[..matched.path_len];
+            let query = if matched.has_query {
+                &raw_target[matched.path_len + 1..]
+            } else {
+                b""
+            };
+            let req = ModuleRequest {
+                method: client.head.method(),
+                path,
+                query,
+                headers: ModuleHeaders::Head(&client.head),
+                body: &scratch.req_body,
+                scheme: client.info.scheme(),
+                port: client.info.port,
+                remote: client.info.peer,
+            };
+            if module::invoke_module(
+                matched.module.as_ref(),
+                &req,
+                &mut scratch.resp,
+                format_args!("h1 fast from {}", client.info.remote),
+                None,
+            )
+            .is_err()
+            {
+                FastModulePrepared::Panicked
+            } else {
+                scratch.req_body.clear();
+                if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
+                    scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
+                }
+                finalize_h1_fast_module_wire(&matched, alt_svc_h1, scratch)
+            }
+        }
+        other => other,
+    };
+
+    match prepared {
+        FastModulePrepared::Contiguous => {
+            let scratch = scratch_slot
+                .as_ref()
+                .expect("scratch alive for contiguous send");
+            client
+                .send_contiguous_response(&scratch.wire, matched.keep_alive, timeouts.body_idle)
+                .await?;
+            Ok((matched.keep_alive, async_started))
+        }
+        FastModulePrepared::Vectored { suppress_body } => {
+            let scratch = scratch_slot
+                .as_ref()
+                .expect("scratch alive for vectored send");
+            let body: &[u8] = if suppress_body {
+                &[]
+            } else {
+                &scratch.resp.body
+            };
+            client
+                .send_static_head_and_body(
+                    &[&scratch.wire],
+                    body,
+                    matched.head_only || suppress_body,
+                    matched.keep_alive,
+                    timeouts.body_idle,
+                    files::h1_static_chunk_size(body.len()),
+                )
+                .await?;
+            Ok((matched.keep_alive, async_started))
+        }
+        FastModulePrepared::BodyError(status) => {
+            let _ = send_fast_module_error(
+                client,
+                status,
+                matched.site_headers,
+                false,
+                timeouts.body_idle,
+            )
+            .await;
+            Ok((false, async_started))
+        }
+        FastModulePrepared::Panicked => {
+            if let Some(guard) = scratch_slot.take() {
+                guard.discard();
+            }
+            send_fast_module_error(
+                client,
+                500,
+                matched.site_headers,
+                matched.keep_alive,
+                timeouts.body_idle,
+            )
+            .await?;
+            Ok((matched.keep_alive, async_started))
+        }
+        FastModulePrepared::NeedAsyncBody => unreachable!("resolved above"),
+    }
+}
+
 /// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
-/// worker-local scratch buffers and writes head + body vectored with per-chunk
-/// slow-read timeouts. Returns `(keep_alive, async_body_read)`.
+/// worker-local scratch buffers, coalescing small responses onto `scratch.wire`
+/// for a single scalar watched write and outlining cold async/vectored/error
+/// continuations. Returns `(keep_alive, async_body_started)`.
+async fn serve_h1_fast_module_with_scratch<S: Stream>(
+    client: &mut Client<S>,
+    matched: H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    timeouts: &ServerTimeouts,
+    scratch_slot: &mut Option<PooledModuleScratch>,
+) -> io::Result<(bool, Option<Instant>)> {
+    let scratch = match scratch_slot {
+        Some(guard) => {
+            guard.reset_inline();
+            &mut **guard
+        }
+        None => &mut **scratch_slot.insert(PooledModuleScratch::take()),
+    };
+    match prepare_h1_fast_module_sync(client, &matched, alt_svc_h1, scratch) {
+        FastModulePrepared::Contiguous => {
+            let wire = &scratch_slot.as_ref().expect("scratch alive").wire;
+            client
+                .send_contiguous_response(wire, matched.keep_alive, timeouts.body_idle)
+                .await?;
+            Ok((matched.keep_alive, None))
+        }
+        other => {
+            Box::pin(finish_h1_fast_module_cold(
+                client,
+                matched,
+                alt_svc_h1,
+                timeouts,
+                scratch_slot,
+                other,
+            ))
+            .await
+        }
+    }
+}
+
+/// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
+/// worker-local scratch buffers (wrapper for non-parking TLS connections).
 async fn serve_h1_fast_module<S: Stream>(
     client: &mut Client<S>,
     matched: H1FastModuleMatch<'_>,
     alt_svc_h1: &[u8],
     timeouts: &ServerTimeouts,
 ) -> io::Result<(bool, bool)> {
-    let mut scratch_guard = PooledModuleScratch::take();
-    let scratch = &mut *scratch_guard;
-    let mut async_body_read = false;
-    if matched.bodyful {
-        let max_bytes = matched.module.max_body_bytes();
-        let body_res = match client.try_take_buffered_length_body(max_bytes, &mut scratch.req_body)
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                async_body_read = true;
-                Box::pin(read_module_body(
-                    client,
-                    max_bytes,
-                    timeouts,
-                    &mut scratch.req_body,
-                ))
-                .await
-            }
-            Err(()) => Err(BodyReadError::TooLarge),
-        };
-        if let Err(err) = body_res {
-            let status = match err {
-                BodyReadError::TooLarge => 413,
-                BodyReadError::SlowOrTimeout => 408,
-                BodyReadError::Malformed => 400,
-            };
-            let _ = Box::pin(send_fast_module_error(
-                client,
-                status,
-                matched.site_headers,
-                false,
-                timeouts.body_idle,
-            ))
-            .await;
-            return Ok((false, async_body_read));
-        }
-    } else {
-        scratch.req_body.clear();
-    }
-
-    let raw_target = client.head.target();
-    let path = &raw_target[..matched.path_len];
-    let query = if matched.has_query {
-        &raw_target[matched.path_len + 1..]
-    } else {
-        b""
-    };
-    scratch.resp.reset();
-    let req = ModuleRequest {
-        method: client.head.method(),
-        path,
-        query,
-        headers: ModuleHeaders::Head(&client.head),
-        body: &scratch.req_body,
-        scheme: client.info.scheme(),
-        port: client.info.port,
-        remote: client.info.peer,
-    };
-    if module::invoke_module(
-        matched.module.as_ref(),
-        &req,
-        &mut scratch.resp,
-        format_args!("h1 fast from {}", client.info.remote),
-        None,
-    )
-    .is_err()
-    {
-        scratch_guard.discard();
-        Box::pin(send_fast_module_error(
-            client,
-            500,
-            matched.site_headers,
-            matched.keep_alive,
-            timeouts.body_idle,
-        ))
-        .await?;
-        return Ok((matched.keep_alive, async_body_read));
-    }
-    // Release request body bytes right after `Module::handle` so uploads are
-    // not held across a potentially slow response write.
-    scratch.req_body.clear();
-    if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
-        scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
-    }
-
-    let status = module::sanitize_status(scratch.resp.status);
-    let no_content_status = matches!(status, 204 | 304);
-    let suppress_body = no_content_status || status == 205;
-    let body: &[u8] = if suppress_body {
-        &[]
-    } else {
-        &scratch.resp.body
-    };
-    format_h1_module_head(
-        &mut scratch.wire,
-        status,
-        &scratch.resp,
-        body.len(),
-        no_content_status,
-        matched.site_headers,
-        alt_svc_h1,
-        matched.keep_alive,
-    );
-    client
-        .send_static_head_and_body(
-            &[&scratch.wire],
-            body,
-            matched.head_only || suppress_body,
-            matched.keep_alive,
-            timeouts.body_idle,
-            files::h1_static_chunk_size(body.len()),
-        )
-        .await?;
-    Ok((matched.keep_alive, async_body_read))
+    let mut slot = None;
+    let (keep_alive, async_started) =
+        serve_h1_fast_module_with_scratch(client, matched, alt_svc_h1, timeouts, &mut slot).await?;
+    Ok((keep_alive, async_started.is_some()))
 }
 
 /// General `Handler::Module` execution path for `serve_request` (covers
@@ -6275,6 +6643,257 @@ mod tests {
             assert_eq!(entry.task.state(), State::Running);
             assert!(entry.started_at > initial_started);
             entry.stop_task();
+        });
+    }
+
+    #[test]
+    fn static_content_type_cache_validates_and_caches_valid_and_invalid_without_bypassing_extra() {
+        use super::{cached_valid_content_type, format_h1_module_head};
+        use crate::module::ModuleResponse;
+
+        static VALID_TRIM: &[u8] = b"  text/plain \t";
+        static VALID_JSON: &[u8] = b"application/json";
+        static INVALID_CRLF: &[u8] = b"text/plain\r\nX-Injected: 1";
+        static INVALID_BLANK: &[u8] = b"   \t  ";
+        static INVALID_EMPTY: &[u8] = b"";
+
+        // First call populates cache; second call hits cache with exact result.
+        for _ in 0..2 {
+            assert_eq!(cached_valid_content_type(None), None);
+            assert_eq!(
+                cached_valid_content_type(Some(VALID_TRIM)),
+                Some(&b"text/plain"[..])
+            );
+            assert_eq!(
+                cached_valid_content_type(Some(VALID_JSON)),
+                Some(&b"application/json"[..])
+            );
+            assert_eq!(cached_valid_content_type(Some(INVALID_CRLF)), None);
+            assert_eq!(cached_valid_content_type(Some(INVALID_BLANK)), None);
+            assert_eq!(cached_valid_content_type(Some(INVALID_EMPTY)), None);
+        }
+
+        // Dynamic `extra_headers` are ALWAYS validated and never bypassed even
+        // when `content_type` hits the static cache.
+        let mut resp = ModuleResponse::new();
+        resp.set_content_type(VALID_JSON);
+        resp.extra_headers
+            .push((b"X-Good".to_vec(), b"  ok  ".to_vec()));
+        resp.extra_headers
+            .push((b"X-Evil".to_vec(), b"bad\r\nInjected: 1".to_vec()));
+        resp.extra_headers
+            .push((b"Content-Length".to_vec(), b"999".to_vec()));
+        let mut wire = Vec::new();
+        format_h1_module_head(&mut wire, 200, &resp, 5, false, &[], b"", true);
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("X-Good: ok\r\n"));
+        assert!(!text.contains("X-Evil"));
+        assert!(!text.contains("Injected"));
+        assert!(text.contains("Content-Length: 5\r\n"));
+        assert!(!text.contains("Content-Length: 999"));
+    }
+
+    #[test]
+    fn h1_fast_module_coalesced_vs_head_204_304_205_large_chunked_and_panic_framing() {
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::watch,
+        };
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        struct MultiShapeModule;
+        impl Module for MultiShapeModule {
+            fn accepts_body(&self) -> bool {
+                true
+            }
+            fn max_body_bytes(&self) -> usize {
+                4096
+            }
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                match req.path {
+                    b"/small" => {
+                        resp.set_status(200);
+                        resp.set_content_type(b"text/plain");
+                        resp.body_mut().extend_from_slice(b"body=");
+                        resp.body_mut().extend_from_slice(req.body);
+                    }
+                    b"/204" => {
+                        resp.set_status(204);
+                        resp.set_body(b"must-be-suppressed");
+                    }
+                    b"/304" => {
+                        resp.set_status(304);
+                        resp.set_body(b"must-be-suppressed");
+                    }
+                    b"/205" => {
+                        resp.set_status(205);
+                        resp.set_body(b"must-be-suppressed");
+                    }
+                    b"/large" => {
+                        resp.set_status(200);
+                        resp.set_content_type(b"application/octet-stream");
+                        resp.body_mut().resize(2048, b'L');
+                    }
+                    b"/panic" => {
+                        panic!("simulated module panic on borrowed body");
+                    }
+                    _ => {
+                        resp.set_status(404);
+                        resp.set_body(b"missing");
+                    }
+                }
+            }
+        }
+
+        async fn read_h1(
+            stream: &mut TcpStream,
+            buf: &mut Vec<u8>,
+            head_only: bool,
+        ) -> (u16, ResponseHead, Vec<u8>) {
+            let mut head = ResponseHead::new();
+            let consumed = loop {
+                if let Some(n) = head.parse(buf, &Limits::default()).unwrap() {
+                    break n;
+                }
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("head timeout")
+                    .unwrap();
+                assert!(n > 0);
+            };
+            buf.drain(..consumed);
+            let status = head.status();
+            let cl = if head_only || matches!(status, 204 | 304) {
+                0
+            } else {
+                head.content_length().unwrap_or(0) as usize
+            };
+            while buf.len() < cl {
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("body timeout")
+                    .unwrap();
+                assert!(n > 0);
+            }
+            let body = buf.drain(..cl).collect();
+            (status, head, body)
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reg = ModuleRegistry::new();
+            reg.register("multi", Arc::new(MultiShapeModule));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n  access_log off\n}\nhttp://localhost:8080 {\n  module /* multi\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(cfg, reg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(accept_loop(shared, listener, 8080, false, stopped));
+
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+
+            // 1. Single-chunk zero-copy POST -> coalesced scalar 200 response.
+            write_all(
+                &mut conn,
+                b"POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n20\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (st, head, body) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st, 200);
+            assert_eq!(head.content_length(), Some(7));
+            assert_eq!(body, b"body=20");
+
+            // 2. HEAD on /large emits Content-Length: 2048 with zero body bytes.
+            write_all(
+                &mut conn,
+                b"HEAD /large HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (st, head, body) = read_h1(&mut conn, &mut buf, true).await;
+            assert_eq!(st, 200);
+            assert_eq!(head.content_length(), Some(2048));
+            assert!(body.is_empty());
+
+            // 3. GET /large (> 1024 B) takes vectored path and delivers full 2048 B.
+            write_all(&mut conn, b"GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let (st, head, body) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st, 200);
+            assert_eq!(head.content_length(), Some(2048));
+            assert_eq!(body, vec![b'L'; 2048]);
+
+            // 4. 204 and 304 omit Content-Length and body; 205 emits Content-Length: 0 and no body.
+            write_all(
+                &mut conn,
+                concat!(
+                    "GET /204 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    "GET /304 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    "GET /205 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (st204, h204, b204) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!((st204, h204.content_length(), b204.is_empty()), (204, None, true));
+            let (st304, h304, b304) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!((st304, h304.content_length(), b304.is_empty()), (304, None, true));
+            let (st205, h205, b205) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(
+                (st205, h205.content_length(), b205.is_empty()),
+                (205, Some(0), true)
+            );
+
+            // 5. Pipelined panicking module on a borrowed chunked POST MUST consume
+            //    its request body before replying 500 so the pipelined follow-up
+            //    request parses cleanly with zero framing desync!
+            write_all(
+                &mut conn,
+                concat!(
+                    "POST /panic HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nboom\r\n0\r\n\r\n",
+                    "POST /small HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (st_p, _, _) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st_p, 500);
+            let (st_ok, _, body_ok) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st_ok, 200);
+            assert_eq!(body_ok, b"body=ok");
+
+            // 6. Malformed chunked POST returns 400 and closes cleanly.
+            write_all(
+                &mut conn,
+                b"POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiBAD",
+            )
+            .await
+            .unwrap();
+            let (st_bad, _, _) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st_bad, 400);
+            assert_eq!(read_buf(&mut conn, &mut buf).await.unwrap(), 0);
+
+            let _ = stop.send(true);
+            server.await.unwrap();
         });
     }
 }

@@ -92,6 +92,51 @@ const HEAD_MAX_RETAIN_BYTES: usize = 4096;
 const HEAD_MAX_RETAIN_HEADERS: usize = 64;
 /// Connection token slot cap matching [`RequestHead::shrink_to`] for non-zero caps.
 const HEAD_MAX_RETAIN_TOKENS: usize = 16;
+/// Maximum active non-parked connections on the current worker under which an
+/// active plain burst retains an ordinary `POOLED` (16 KiB) `RecvBuf` across
+/// back-to-back keep-alive requests (at most `256 * 16 KiB = 4 MiB`/worker).
+/// Above this threshold, buffers release immediately on empty so active floods
+/// never bloat RSS.
+const BURST_BUF_RETAIN_MAX_ACTIVE: usize = 256;
+/// Cap on decoded payload bytes for synchronous buffered chunked request bodies
+/// (`try_borrow_buffered_body`). Larger buffered chunked payloads fall back
+/// cleanly to the async `read_module_body` path with `buf` and `Decoder` untouched.
+const SYNC_BUFFERED_CHUNKED_LIMIT: usize = 4 * 1024;
+
+/// Result of synchronously decoding a complete already-buffered request body
+/// through `caph_http::h1::Decoder`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferedBody {
+    /// Complete zero-length body (`Framing::None`, `Framing::Length(0)`, or
+    /// chunked `0\r\n[trailers]\r\n` with zero payload bytes). Call
+    /// [`Client::finish_buffered_body`] with `consumed`.
+    Empty { consumed: usize },
+    /// Complete payload contiguous at `&client.buf.as_slice()[start..start + len]`
+    /// (complete `Framing::Length` or single-chunk `Framing::Chunked`). Call
+    /// [`Client::finish_buffered_body`] with `consumed` ONLY after reading the
+    /// borrowed slice.
+    Borrowed {
+        start: usize,
+        len: usize,
+        consumed: usize,
+    },
+    /// Complete multi-chunk small body (`<= 4 KiB`) decoded into `out`. Call
+    /// [`Client::finish_buffered_body`] with `consumed`.
+    Collected { consumed: usize },
+    /// Body requires async I/O (incomplete in `client.buf`, `Expect: 100-continue`,
+    /// chunked body exceeding `4 KiB`, or `UntilClose`). Both `client.buf` and
+    /// `client.body` remain untouched.
+    NeedMore,
+}
+
+/// Synchronous buffered request-body error matching `read_module_body`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferedBodyError {
+    /// Body exceeds `max_bytes` (`413 Payload Too Large`).
+    TooLarge,
+    /// Malformed chunked framing, chunk extension, or trailer (`400 Bad Request`).
+    Malformed,
+}
 
 /// Adds `timeout` to `now` without panicking on extreme durations.
 pub(crate) fn deadline_after(now: Instant, timeout: Duration) -> Instant {
@@ -120,6 +165,12 @@ pub struct Client<S> {
     /// Sustained client write rate watch (Slow Read defense; zero overhead
     /// on fast `Poll::Ready` writes).
     write_watch: RateWatch,
+    /// Precomputed [`RateWatch`] template cached per config generation so
+    /// keep-alive responses reset `write_watch` by copying fields without
+    /// repeating `rate_grace` / `u128` credit arithmetic.
+    write_watch_template: RateWatch,
+    /// Config generation matching `write_watch_template` (`0` = uninitialized).
+    write_watch_gen: u64,
     /// Cap passed to `RateWatch::next_wait` on write backpressure.
     write_idle: Duration,
     /// Lazily allocated timer reused across write backpressure stalls and idle
@@ -140,9 +191,14 @@ pub struct Client<S> {
     /// (or active plain burst windows) and released before idle TLS waits,
     /// connection shutdown, and long-lived WebSocket tunnels.
     active_conn: Option<ActiveConnGuard>,
-    /// True when the most recent `send_static_head_and_body` call crossed at
-    /// least one `Poll::Pending` async yield while writing.
+    /// True when the most recent `send_static_head_and_body` or
+    /// `send_contiguous_response` call crossed at least one `Poll::Pending`
+    /// async yield while writing.
     last_write_yielded: bool,
+    /// Enables bounded active-burst `RecvBuf` retention on plain connections
+    /// (never enabled on idle TLS connections; always released on parking,
+    /// oversized growth, or worker retention pressure).
+    retain_burst_buf: bool,
 }
 
 pub enum HeadRead {
@@ -186,6 +242,86 @@ async fn quiet_before<F: std::future::Future>(
             *armed = true;
         }
         timer.as_mut().poll(cx).map(|()| Err(()))
+    })
+    .await
+}
+
+/// Tracks the deadline currently armed in a persistent `tokio::time::Sleep`
+/// so advancing `logical_quiet_at` during an active request burst never resets
+/// Tokio's timer wheel until the earlier registration actually fires (or the
+/// logical deadline moves earlier).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuietState {
+    registered_at: Option<Instant>,
+}
+
+impl QuietState {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            registered_at: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn registered_at(&self) -> Option<Instant> {
+        self.registered_at
+    }
+}
+
+/// Awaits `future` up to `logical_at`, maintaining the lazy timer invariant:
+/// whenever `state.registered_at == Some(r)` on `Poll::Pending`, `r <= logical_at`.
+///
+/// Never calls `timer.reset(...)` when `logical_at >= r` and `now < r`; only
+/// rearms when the earlier timer fires while `now < logical_at`, when no timer
+/// is armed, or when `logical_at` moves earlier than `r`. Reuses `first_poll_now`
+/// on the initial poll to avoid a redundant `Instant::now()` right after response
+/// completion.
+async fn quiet_before_lazy<F: std::future::Future>(
+    logical_at: Instant,
+    mut first_poll_now: Option<Instant>,
+    mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+    state: &mut QuietState,
+    future: F,
+) -> Result<F::Output, ()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let mut future = std::pin::pin!(future);
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        let now = first_poll_now.take().unwrap_or_else(Instant::now);
+        if now >= logical_at {
+            if state.registered_at.is_some_and(|reg| now >= reg) {
+                state.registered_at = None;
+            }
+            return Poll::Ready(Err(()));
+        }
+        let need_reset = match state.registered_at {
+            None => true,
+            Some(reg) => logical_at < reg || now >= reg,
+        };
+        if need_reset {
+            timer.as_mut().reset(logical_at.into());
+            state.registered_at = Some(logical_at);
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            state.registered_at = None;
+            let fresh = Instant::now();
+            if fresh >= logical_at {
+                return Poll::Ready(Err(()));
+            }
+            timer.as_mut().reset(logical_at.into());
+            state.registered_at = Some(logical_at);
+            if timer.as_mut().poll(cx).is_ready() {
+                state.registered_at = None;
+                return Poll::Ready(Err(()));
+            }
+        }
+        Poll::Pending
     })
     .await
 }
@@ -304,6 +440,16 @@ pub enum Quiet<'t> {
     /// timer that is the worker's earliest does (an eventfd write and an extra
     /// epoll_wait per request on a lightly loaded worker).
     Until(Instant, std::pin::Pin<&'t mut tokio::time::Sleep>),
+    /// Active plain burst wait with lazy timer extension (never resets the
+    /// timer wheel while `until` advances past `state.registered_at`) and
+    /// direct `read_from` without a redundant `read_ready` poll when burst
+    /// receive-buffer retention is permitted.
+    Burst {
+        until: Instant,
+        now: Instant,
+        timer: std::pin::Pin<&'t mut tokio::time::Sleep>,
+        state: &'t mut QuietState,
+    },
     /// Not at all: bytes already here are served, otherwise it parks at once.
     /// No timer, since even a past deadline registers one and wakes the driver.
     Now,
@@ -324,6 +470,8 @@ impl<S: Stream> Client<S> {
             framing_out: H1Framing::None,
             head_pending: false,
             write_watch: RateWatch::disabled(),
+            write_watch_template: RateWatch::disabled(),
+            write_watch_gen: 0,
             write_idle: Duration::from_secs(60),
             stall_sleep: None,
             aborted_slow: false,
@@ -331,11 +479,20 @@ impl<S: Stream> Client<S> {
             oversized_head: false,
             active_conn: None,
             last_write_yielded: false,
+            retain_burst_buf: false,
         }
     }
 
-    /// True when the last [`Self::send_static_head_and_body`] crossed at least
-    /// one `Poll::Pending` async yield while writing.
+    /// Enables or disables bounded active-burst `RecvBuf` retention across
+    /// back-to-back plain keep-alive requests.
+    #[inline]
+    pub(crate) fn set_retain_burst_buf(&mut self, retain: bool) {
+        self.retain_burst_buf = retain;
+    }
+
+    /// True when the last [`Self::send_static_head_and_body`] or
+    /// [`Self::send_contiguous_response`] crossed at least one `Poll::Pending`
+    /// async yield while writing.
     #[inline]
     pub(crate) fn last_write_yielded(&self) -> bool {
         self.last_write_yielded
@@ -357,10 +514,49 @@ impl<S: Stream> Client<S> {
         self.active_conn = None;
     }
 
+    /// Arms a fresh per-response sustained write rate watch from `timeouts`,
+    /// reusing the cached per-generation [`RateWatch`] template so keep-alive
+    /// responses avoid recomputing `rate_grace` and `u128` credit arithmetic.
+    #[inline]
+    pub(crate) fn configure_write_watch_for_generation(
+        &mut self,
+        generation: u64,
+        timeouts: &ServerTimeouts,
+    ) {
+        if self.write_watch_gen != generation {
+            self.refresh_write_watch_template(generation, timeouts);
+        }
+        self.write_watch = self.write_watch_template;
+    }
+
     /// Arms a fresh per-response sustained write rate watch from `timeouts`.
     pub(crate) fn configure_write_watch(&mut self, timeouts: &ServerTimeouts) {
-        self.write_watch = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
+        self.refresh_write_watch_template(0, timeouts);
+        self.write_watch = self.write_watch_template;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_write_watch_template(&mut self, generation: u64, timeouts: &ServerTimeouts) {
+        self.write_watch_template =
+            RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
         self.write_idle = timeouts.body_idle;
+        self.write_watch_gen = generation;
+    }
+
+    /// Whether an ordinary `POOLED` (16 KiB) `RecvBuf` may be retained across
+    /// an active plain burst without pinning buffers on idle connections,
+    /// oversized growth, or overloaded workers.
+    #[inline]
+    fn should_retain_burst_buf(&self) -> bool {
+        if !self.retain_burst_buf || self.buf.capacity() > caph_http::buf::POOLED {
+            return false;
+        }
+        #[cfg(feature = "idle-profile")]
+        if std::env::var_os("CAPH_PROFILE_NO_POOL").is_some() {
+            return false;
+        }
+        crate::workers::active_conns() <= BURST_BUF_RETAIN_MAX_ACTIVE
     }
 
     pub(crate) fn was_aborted_slow(&self) -> bool {
@@ -423,15 +619,17 @@ impl<S: Stream> Client<S> {
     }
 
     /// Finalizes a freshly parsed request head, releasing `self.buf`
-    /// immediately when empty and either bodyless or grown past `POOLED` so
-    /// slow writes or queued tasks never pin 16 to 32 KiB receive buffers.
+    /// immediately when empty and either oversized (`> POOLED`) or not
+    /// retaining across an active plain burst so slow writes, TLS idle waits,
+    /// and overloaded workers never pin receive buffers.
     #[inline]
     fn finish_parsed_head(&mut self, consumed: usize) {
         self.buf.consume(consumed);
         let framing = self.head.framing();
         if self.buf.is_empty()
-            && (matches!(framing, Framing::None | Framing::Length(0))
-                || self.buf.capacity() > caph_http::buf::POOLED)
+            && (self.buf.capacity() > caph_http::buf::POOLED
+                || (matches!(framing, Framing::None | Framing::Length(0))
+                    && !self.should_retain_burst_buf()))
         {
             self.buf.release();
         }
@@ -447,62 +645,217 @@ impl<S: Stream> Client<S> {
         self.head_pending = false;
     }
 
-    /// Synchronously consumes a complete, already-buffered `Content-Length`
-    /// request body directly from `self.buf` through `self.body` (`h1::Decoder`),
-    /// avoiding `Scratch` bounce copies, `RateWatch` setup, and async polls on
-    /// the common single-packet `POST` case while advancing `self.buf` and
-    /// `self.body` identically for keep-alive / pipelined follow-up requests.
+    /// Synchronously decodes a complete already-buffered `Content-Length` or
+    /// small `Transfer-Encoding: chunked` request body directly through
+    /// `caph_http::h1::Decoder`, avoiding `Box::pin(read_module_body)`,
+    /// `Scratch` bounce copies, and `RateWatch` setup on single-packet `POST`s.
     ///
-    /// Returns:
-    /// - `Ok(true)`: the full body has been written into `out` and `self.body`
-    ///   has reached `State::Done`.
-    /// - `Ok(false)`: the body is chunked, awaits `100-continue`, or is only
-    ///   partially buffered and must use the async `read_module_body` path.
-    /// - `Err(())`: `Content-Length` exceeds `max_bytes` (`413 Payload Too Large`).
+    /// - Complete `Framing::Length(n)` or single-chunk `Framing::Chunked`
+    ///   borrows directly from `self.buf` with zero copy (`BufferedBody::Borrowed`).
+    /// - Complete multi-chunk small bodies (`<= 4 KiB`) decode into `out`
+    ///   (`BufferedBody::Collected`).
+    /// - Incomplete bodies, chunked bodies `> 4 KiB`, or `Expect: 100-continue`
+    ///   return `BufferedBody::NeedMore` leaving `self.buf` and `self.body`
+    ///   completely untouched for the async `read_module_body` path.
+    /// - Malformed framing or `max_bytes` overflow returns the exact error
+    ///   matching `read_module_body`.
     #[inline]
-    pub(crate) fn try_take_buffered_length_body(
+    pub(crate) fn try_borrow_buffered_body(
         &mut self,
         max_bytes: usize,
         out: &mut Vec<u8>,
-    ) -> Result<bool, ()> {
-        let Framing::Length(n) = self.head.framing() else {
-            return Ok(false);
-        };
-        if n > max_bytes as u64 {
-            return Err(());
-        }
-        if self.head.expect_continue() || self.body_eof || self.body_chunk.is_some() {
-            return Ok(false);
-        }
-        let n_usize = n as usize;
-        if self.buf.len() < n_usize {
-            return Ok(false);
-        }
-        out.clear();
-        if n_usize == 0 {
-            debug_assert!(self.body.is_done());
-            return Ok(true);
-        }
-        let (consumed, step) = self
-            .body
-            .decode(self.buf.as_slice())
-            .expect("Framing::Length decoder cannot fail");
-        match step {
-            Step::Data(slice) => {
-                debug_assert_eq!(consumed, n_usize);
-                debug_assert_eq!(slice.len(), n_usize);
-                debug_assert!(self.body.is_done());
-                out.extend_from_slice(slice);
-                self.buf.consume(consumed);
-                if self.buf.is_empty() {
-                    self.buf.release();
+    ) -> Result<BufferedBody, BufferedBodyError> {
+        match self.head.framing() {
+            Framing::None | Framing::Length(0) => {
+                if self.head.expect_continue() {
+                    return Ok(BufferedBody::NeedMore);
                 }
-                Ok(true)
+                debug_assert!(self.body.is_done());
+                Ok(BufferedBody::Empty { consumed: 0 })
             }
-            Step::End | Step::NeedMore => {
-                unreachable!("fresh Framing::Length(n > 0) with buf.len() >= n yields Data(n)")
+            Framing::Length(n) => {
+                if n > max_bytes as u64 {
+                    return Err(BufferedBodyError::TooLarge);
+                }
+                if self.head.expect_continue()
+                    || self.body_eof
+                    || self.body_chunk.is_some()
+                    || self.body.is_done()
+                {
+                    return Ok(BufferedBody::NeedMore);
+                }
+                let n_usize = n as usize;
+                if self.buf.len() < n_usize {
+                    return Ok(BufferedBody::NeedMore);
+                }
+                let (consumed, step) = self
+                    .body
+                    .decode(self.buf.as_slice())
+                    .expect("Framing::Length decoder cannot fail");
+                match step {
+                    Step::Data(slice) => {
+                        debug_assert_eq!(consumed, n_usize);
+                        debug_assert_eq!(slice.len(), n_usize);
+                        debug_assert!(self.body.is_done());
+                        Ok(BufferedBody::Borrowed {
+                            start: 0,
+                            len: n_usize,
+                            consumed,
+                        })
+                    }
+                    Step::End | Step::NeedMore => {
+                        unreachable!(
+                            "fresh Framing::Length(n > 0) with buf.len() >= n yields Data(n)"
+                        )
+                    }
+                }
+            }
+            Framing::Chunked => self.try_borrow_buffered_chunked_body(max_bytes, out),
+            Framing::UntilClose => Ok(BufferedBody::NeedMore),
+        }
+    }
+
+    fn try_borrow_buffered_chunked_body(
+        &mut self,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<BufferedBody, BufferedBodyError> {
+        if self.head.expect_continue()
+            || self.body_eof
+            || self.body_chunk.is_some()
+            || self.body.is_done()
+            || self.buf.is_empty()
+        {
+            return Ok(BufferedBody::NeedMore);
+        }
+        let input = self.buf.as_slice();
+        let base_ptr = input.as_ptr() as usize;
+        let mut probe = Decoder::new(Framing::Chunked);
+        let mut pos = 0usize;
+        let mut total = 0usize;
+        let mut first_chunk: Option<(usize, usize)> = None;
+        let mut collected = false;
+        loop {
+            match probe.decode(&input[pos..]) {
+                Ok((consumed, Step::Data(slice))) => {
+                    debug_assert!(consumed > 0);
+                    let len = slice.len();
+                    let Some(new_total) = total.checked_add(len) else {
+                        if collected {
+                            out.clear();
+                        }
+                        return Err(BufferedBodyError::TooLarge);
+                    };
+                    if new_total > max_bytes {
+                        if collected {
+                            out.clear();
+                        }
+                        return Err(BufferedBodyError::TooLarge);
+                    }
+                    if new_total > SYNC_BUFFERED_CHUNKED_LIMIT {
+                        if collected {
+                            out.clear();
+                        }
+                        return Ok(BufferedBody::NeedMore);
+                    }
+                    let start = slice.as_ptr() as usize - base_ptr;
+                    total = new_total;
+                    pos += consumed;
+                    if !collected {
+                        if let Some((first_start, first_len)) = first_chunk {
+                            out.clear();
+                            out.extend_from_slice(&input[first_start..first_start + first_len]);
+                            out.extend_from_slice(slice);
+                            collected = true;
+                        } else {
+                            first_chunk = Some((start, len));
+                        }
+                    } else {
+                        out.extend_from_slice(slice);
+                    }
+                }
+                Ok((consumed, Step::End)) => {
+                    pos += consumed;
+                    debug_assert!(probe.is_done());
+                    self.body = probe;
+                    return Ok(if collected {
+                        BufferedBody::Collected { consumed: pos }
+                    } else if let Some((start, len)) = first_chunk {
+                        BufferedBody::Borrowed {
+                            start,
+                            len,
+                            consumed: pos,
+                        }
+                    } else {
+                        BufferedBody::Empty { consumed: pos }
+                    });
+                }
+                Ok((_, Step::NeedMore)) => {
+                    if collected {
+                        out.clear();
+                    }
+                    return Ok(BufferedBody::NeedMore);
+                }
+                Err(_) => {
+                    if collected {
+                        out.clear();
+                    }
+                    return Err(BufferedBodyError::Malformed);
+                }
             }
         }
+    }
+
+    /// Consumes `consumed` wire bytes from `self.buf` after a synchronous
+    /// [`BufferedBody`] has been handled, releasing `self.buf` when empty and
+    /// not retained for an active plain burst.
+    #[inline]
+    pub(crate) fn finish_buffered_body(&mut self, consumed: usize) {
+        if consumed > 0 {
+            self.buf.consume(consumed);
+        }
+        if self.buf.is_empty() && !self.should_retain_burst_buf() {
+            self.buf.release();
+        }
+    }
+
+    /// Writes a complete preformatted contiguous HTTP/1.x response (head plus
+    /// optional coalesced small body) via a single scalar watched write
+    /// (`write_all_watched_with_sleep`) rather than `writev`.
+    ///
+    /// Preserves every invariant of [`Self::send_static_head_and_body`]:
+    /// rejects closed connections with `BrokenPipe`, resets response framing
+    /// and `last_write_yielded`, enforces `RateWatch` and `idle` timeout (plus
+    /// `poll_flush` when `S::NEEDS_FLUSH`), marks `closed` / `aborted_slow` on
+    /// write errors, and closes when `!keep_alive`.
+    pub async fn send_contiguous_response(
+        &mut self,
+        wire: &[u8],
+        keep_alive: bool,
+        idle: Duration,
+    ) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        self.head_pending = false;
+        self.framing_out = H1Framing::None;
+        self.out.clear();
+        self.last_write_yielded = false;
+
+        if !wire.is_empty()
+            && let Err(e) = self.write_slice_chunk(wire, idle).await
+        {
+            self.mark_write_error(&e);
+            return Err(e);
+        }
+
+        if !keep_alive {
+            self.closed = true;
+        }
+        Ok(())
     }
 
     /// Writes a preformatted HTTP/1.x static response head and optional body
@@ -679,7 +1032,7 @@ impl<S: Stream> Client<S> {
     /// Waits up to `idle` for a request to start, then up to `read_header`
     /// for the rest of its head.
     pub async fn read_head(&mut self, timeouts: &ServerTimeouts, limits: &Limits) -> HeadRead {
-        self.read_head_inner(timeouts, limits, None, None).await
+        self.read_head_inner(timeouts, limits, None).await
     }
 
     /// Like `read_head`, but the wait for a request to start ends at an idle
@@ -691,7 +1044,7 @@ impl<S: Stream> Client<S> {
         limits: &Limits,
         idle_until: Instant,
     ) -> HeadRead {
-        self.read_head_inner(timeouts, limits, None, Some(idle_until))
+        self.read_head_inner(timeouts, limits, Some(idle_until))
             .await
     }
 
@@ -703,15 +1056,159 @@ impl<S: Stream> Client<S> {
         limits: &Limits,
         quiet: Quiet<'_>,
     ) -> HeadRead {
-        self.read_head_inner(timeouts, limits, Some(quiet), None)
-            .await
+        if self.closed {
+            return HeadRead::Closed;
+        }
+        self.trim_head();
+        if !self.buf.is_empty() {
+            return match self.head.parse(self.buf.as_slice(), limits) {
+                Ok(Some(consumed)) => {
+                    self.finish_parsed_head(consumed);
+                    HeadRead::Ready
+                }
+                Ok(None) => Box::pin(self.finish_partial_head(timeouts, limits)).await,
+                Err(e) => HeadRead::Invalid(e),
+            };
+        }
+        self.body_chunk = None;
+        self.trim_out();
+        let read = match quiet {
+            Quiet::Burst {
+                until,
+                now,
+                timer,
+                state,
+            } => {
+                if self.should_retain_burst_buf() {
+                    let read = self.buf.read_from(&mut self.stream);
+                    let res = quiet_before_lazy(until, Some(now), timer, state, read).await;
+                    if !matches!(res, Ok(Ok(n)) if n > 0) {
+                        self.buf.release();
+                    }
+                    res
+                } else {
+                    self.buf.release();
+                    Box::pin(self.read_head_burst_released(until, now, timer, state)).await
+                }
+            }
+            Quiet::Until(quiet_until, timer) => {
+                self.buf.release();
+                Box::pin(self.read_head_until_quiet(quiet_until, timer)).await
+            }
+            Quiet::Now => {
+                self.buf.release();
+                match poll_once(read_ready(&mut self.stream)).await {
+                    Some(Ok(())) => {
+                        let read = self.buf.read_from(&mut self.stream);
+                        let res = poll_once(read).await.ok_or(());
+                        if !matches!(res, Ok(Ok(n)) if n > 0) {
+                            self.buf.release();
+                        }
+                        res
+                    }
+                    Some(Err(e)) => Ok(Err(e)),
+                    None => Err(()),
+                }
+            }
+        };
+        match read {
+            Ok(Ok(0)) | Ok(Err(_)) => HeadRead::Closed,
+            Ok(Ok(_)) => match self.head.parse(self.buf.as_slice(), limits) {
+                Ok(Some(consumed)) => {
+                    self.finish_parsed_head(consumed);
+                    HeadRead::Ready
+                }
+                Ok(None) => Box::pin(self.finish_partial_head(timeouts, limits)).await,
+                Err(e) => HeadRead::Invalid(e),
+            },
+            Err(()) => HeadRead::Park,
+        }
     }
 
+    #[cold]
+    #[inline(never)]
+    async fn read_head_burst_released(
+        &mut self,
+        until: Instant,
+        now: Instant,
+        mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+        state: &mut QuietState,
+    ) -> Result<io::Result<usize>, ()> {
+        let ready = read_ready(&mut self.stream);
+        match quiet_before_lazy(until, Some(now), timer.as_mut(), state, ready).await {
+            Ok(Ok(())) => {
+                let read = self.buf.read_from(&mut self.stream);
+                let res = quiet_before_lazy(until, None, timer, state, read).await;
+                if !matches!(res, Ok(Ok(n)) if n > 0) {
+                    self.buf.release();
+                }
+                res
+            }
+            Ok(Err(e)) => Ok(Err(e)),
+            Err(()) => Err(()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn read_head_until_quiet(
+        &mut self,
+        quiet_until: Instant,
+        mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
+    ) -> Result<io::Result<usize>, ()> {
+        let mut armed = false;
+        let ready = read_ready(&mut self.stream);
+        match quiet_before(quiet_until, timer.as_mut(), &mut armed, ready).await {
+            Ok(Ok(())) => {
+                let read = self.buf.read_from(&mut self.stream);
+                let res = quiet_before(quiet_until, timer.as_mut(), &mut armed, read).await;
+                if !matches!(res, Ok(Ok(n)) if n > 0) {
+                    self.buf.release();
+                }
+                res
+            }
+            Ok(Err(e)) => Ok(Err(e)),
+            Err(()) => Err(()),
+        }
+    }
+
+    /// Completes a partial request head already started in `self.buf` under
+    /// `timeouts.read_header` (slowloris defense). Outlined cold so the hot
+    /// `read_head_park` burst future stays compact and never embeds a
+    /// `tokio::time::Timeout` `Sleep`.
+    #[cold]
+    #[inline(never)]
+    async fn finish_partial_head(
+        &mut self,
+        timeouts: &ServerTimeouts,
+        limits: &Limits,
+    ) -> HeadRead {
+        let deadline = deadline_after(Instant::now(), timeouts.read_header);
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(wait, self.buf.read_from(&mut self.stream)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    self.buf.release();
+                    return HeadRead::Closed;
+                }
+                Ok(Ok(_)) => match self.head.parse(self.buf.as_slice(), limits) {
+                    Ok(Some(consumed)) => {
+                        self.finish_parsed_head(consumed);
+                        return HeadRead::Ready;
+                    }
+                    Ok(None) => {}
+                    Err(e) => return HeadRead::Invalid(e),
+                },
+                Err(_) => return HeadRead::Timeout,
+            }
+        }
+    }
+
+    #[inline(never)]
     async fn read_head_inner(
         &mut self,
         timeouts: &ServerTimeouts,
         limits: &Limits,
-        mut park_after: Option<Quiet<'_>>,
         idle_until: Option<Instant>,
     ) -> HeadRead {
         if self.closed {
@@ -721,115 +1218,57 @@ impl<S: Stream> Client<S> {
         // the next request (covering both idle waits and back-to-back
         // pipelined keep-alive requests without reallocating from zero).
         self.trim_head();
-        let mut started_reading = !self.buf.is_empty();
-        let mut deadline: Option<Instant> = None;
-        loop {
-            if !self.buf.is_empty() {
-                match self.head.parse(self.buf.as_slice(), limits) {
-                    Ok(Some(consumed)) => {
-                        self.finish_parsed_head(consumed);
-                        return HeadRead::Ready;
-                    }
-                    Ok(None) => {}
-                    Err(e) => return HeadRead::Invalid(e),
+        if !self.buf.is_empty() {
+            return match self.head.parse(self.buf.as_slice(), limits) {
+                Ok(Some(consumed)) => {
+                    self.finish_parsed_head(consumed);
+                    HeadRead::Ready
                 }
-            }
-            let wait = if started_reading {
-                match deadline {
-                    Some(at) => at.saturating_duration_since(Instant::now()),
-                    None => {
-                        deadline = Some(deadline_after(Instant::now(), timeouts.read_header));
-                        timeouts.read_header
-                    }
-                }
-            } else {
-                match idle_until {
-                    Some(at) => at.saturating_duration_since(Instant::now()),
-                    None => timeouts.idle,
-                }
+                Ok(None) => Box::pin(self.finish_partial_head(timeouts, limits)).await,
+                Err(e) => HeadRead::Invalid(e),
             };
-            if !started_reading && let Some(quiet) = park_after.as_mut() {
+        }
+        // Idle between requests: hold no buffer while waiting (it goes back to
+        // the pool) and take one once bytes arrive. The idle limit covers the
+        // wait and the read together, while already-ready sockets skip clock
+        // reads and timer setup.
+        self.buf.release();
+        self.body_chunk = None;
+        self.trim_out();
+        let wait = match idle_until {
+            Some(at) => at.saturating_duration_since(Instant::now()),
+            None => timeouts.idle,
+        };
+        let left = match lazy_timeout_remaining_with_sleep(
+            wait,
+            &mut self.stall_sleep,
+            read_ready(&mut self.stream),
+        )
+        .await
+        {
+            Ok((Ok(()), left)) => left,
+            Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
+        };
+        match lazy_timeout_remaining_with_sleep(
+            left,
+            &mut self.stall_sleep,
+            self.buf.read_from(&mut self.stream),
+        )
+        .await
+        {
+            Ok((Ok(0), _)) | Ok((Err(_), _)) | Err(()) => {
                 self.buf.release();
-                self.body_chunk = None;
-                self.trim_out();
-                self.trim_head();
-                // One boundary and one timer cover readiness and the first
-                // read; neither restarts it. Readiness can be spurious, so a
-                // read still pending at the boundary consumed nothing: park.
-                let read = match quiet {
-                    Quiet::Until(quiet_until, timer) => {
-                        let (quiet_until, mut armed) = (*quiet_until, false);
-                        let ready = read_ready(&mut self.stream);
-                        match quiet_before(quiet_until, timer.as_mut(), &mut armed, ready).await {
-                            Ok(Ok(())) => {
-                                let read = self.buf.read_from(&mut self.stream);
-                                quiet_before(quiet_until, timer.as_mut(), &mut armed, read).await
-                            }
-                            Ok(Err(e)) => Ok(Err(e)),
-                            Err(()) => Err(()),
-                        }
-                    }
-                    Quiet::Now => match poll_once(read_ready(&mut self.stream)).await {
-                        Some(Ok(())) => {
-                            let read = self.buf.read_from(&mut self.stream);
-                            poll_once(read).await.ok_or(())
-                        }
-                        Some(Err(e)) => Ok(Err(e)),
-                        None => Err(()),
-                    },
-                };
-                match read {
-                    Ok(Ok(0)) | Ok(Err(_)) => return HeadRead::Closed,
-                    Ok(Ok(_)) => {
-                        started_reading = true;
-                    }
-                    Err(()) => return HeadRead::Park,
-                }
-                continue;
+                return HeadRead::Closed;
             }
-            if !started_reading {
-                // Idle between requests: hold no buffer while waiting (it
-                // goes back to the pool) and take one once bytes arrive. The
-                // idle limit covers the wait and the read together, while
-                // already-ready sockets skip clock reads and timer setup.
-                self.buf.release();
-                self.body_chunk = None;
-                self.trim_out();
-                self.trim_head();
-                let left = match lazy_timeout_remaining_with_sleep(
-                    wait,
-                    &mut self.stall_sleep,
-                    read_ready(&mut self.stream),
-                )
-                .await
-                {
-                    Ok((Ok(()), left)) => left,
-                    Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
-                };
-                match lazy_timeout_remaining_with_sleep(
-                    left,
-                    &mut self.stall_sleep,
-                    self.buf.read_from(&mut self.stream),
-                )
-                .await
-                {
-                    Ok((Ok(0), _)) | Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
-                    Ok((Ok(_), _)) => {
-                        started_reading = true;
-                    }
-                }
-                continue;
+            Ok((Ok(_), _)) => {}
+        }
+        match self.head.parse(self.buf.as_slice(), limits) {
+            Ok(Some(consumed)) => {
+                self.finish_parsed_head(consumed);
+                HeadRead::Ready
             }
-            match tokio::time::timeout(wait, self.buf.read_from(&mut self.stream)).await {
-                Ok(Ok(0)) | Ok(Err(_)) => return HeadRead::Closed,
-                Ok(Ok(_)) => {
-                    deadline.get_or_insert_with(|| {
-                        deadline_after(Instant::now(), timeouts.read_header)
-                    });
-                }
-                Err(_) if deadline.is_some() => return HeadRead::Timeout,
-                Err(_) => return HeadRead::Closed,
-            }
+            Ok(None) => Box::pin(self.finish_partial_head(timeouts, limits)).await,
+            Err(e) => HeadRead::Invalid(e),
         }
     }
 
@@ -3087,7 +3526,10 @@ mod tests {
     }
 
     #[test]
-    fn try_take_buffered_length_body_handles_exact_pipelined_limits_and_bailouts() {
+    fn try_borrow_buffered_body_handles_length_single_and_multi_chunk_trailers_errors_and_pipelining()
+     {
+        use super::{BufferedBody, BufferedBodyError};
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3097,16 +3539,27 @@ mod tests {
             let mut client = Client::new(DeferredFlush::new(), test_info());
             let mut out = Vec::new();
 
-            // 1. Exact buffered Content-Length body with pipelined GET behind it.
+            // 1. Exact buffered Content-Length body with pipelined GET behind it:
+            //    zero-copy borrow directly into `client.buf`, consumed only by
+            //    `finish_buffered_body`.
             let mut wire = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello worldGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
             client.buf.read_from(&mut wire).await.unwrap();
             assert!(matches!(
                 client.try_buffered_head(&limits),
                 Some(HeadRead::Ready)
             ));
-            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(true));
-            assert_eq!(out, b"hello world");
+            assert_eq!(
+                client.try_borrow_buffered_body(64, &mut out),
+                Ok(BufferedBody::Borrowed {
+                    start: 0,
+                    len: 11,
+                    consumed: 11,
+                })
+            );
+            assert!(out.is_empty(), "zero-copy borrow must not copy into out");
+            assert_eq!(&client.buf.as_slice()[0..11], b"hello world");
             assert!(client.body.is_done());
+            client.finish_buffered_body(11);
             assert_eq!(
                 client.buf.as_slice(),
                 b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -3118,57 +3571,542 @@ mod tests {
             assert_eq!(client.head.target(), b"/next");
             assert!(client.buf.is_empty());
 
-            // 2. Exact buffered body with nothing behind it releases RecvBuf.
+            // 2. Exact buffered Content-Length body with nothing behind it releases RecvBuf.
             let mut single = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n1234"[..];
             client.buf.read_from(&mut single).await.unwrap();
             assert!(matches!(
                 client.try_buffered_head(&limits),
                 Some(HeadRead::Ready)
             ));
-            assert_eq!(client.try_take_buffered_length_body(4, &mut out), Ok(true));
-            assert_eq!(out, b"1234");
+            assert_eq!(
+                client.try_borrow_buffered_body(4, &mut out),
+                Ok(BufferedBody::Borrowed {
+                    start: 0,
+                    len: 4,
+                    consumed: 4,
+                })
+            );
+            assert_eq!(&client.buf.as_slice()[0..4], b"1234");
+            client.finish_buffered_body(4);
             assert_eq!(client.buf.capacity(), 0);
 
-            // 3. Content-Length > max_bytes returns Err(()) without consuming body.
+            // 3. Content-Length > max_bytes returns TooLarge without consuming body.
             let mut too_big = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n0123456789"[..];
             client.buf.read_from(&mut too_big).await.unwrap();
             assert!(matches!(
                 client.try_buffered_head(&limits),
                 Some(HeadRead::Ready)
             ));
-            assert_eq!(client.try_take_buffered_length_body(9, &mut out), Err(()));
+            assert_eq!(
+                client.try_borrow_buffered_body(9, &mut out),
+                Err(BufferedBodyError::TooLarge)
+            );
             assert_eq!(client.buf.as_slice(), b"0123456789");
             client.buf.consume(10);
 
-            // 4. Split/partial body returns Ok(false) leaving buf untouched.
+            // 4. Split/partial Content-Length body returns NeedMore leaving buf untouched.
             let mut partial = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n01234"[..];
             client.buf.read_from(&mut partial).await.unwrap();
             assert!(matches!(
                 client.try_buffered_head(&limits),
                 Some(HeadRead::Ready)
             ));
-            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(false));
+            assert_eq!(
+                client.try_borrow_buffered_body(64, &mut out),
+                Ok(BufferedBody::NeedMore)
+            );
             assert_eq!(client.buf.as_slice(), b"01234");
             assert!(!client.body.is_done());
             client.buf.consume(5);
 
-            // 5. Expect: 100-continue and Transfer-Encoding: chunked bail out to async path.
+            // 5. Expect: 100-continue bails out to async path.
             let mut expect = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nab"[..];
             client.buf.read_from(&mut expect).await.unwrap();
             assert!(matches!(
                 client.try_buffered_head(&limits),
                 Some(HeadRead::Ready)
             ));
-            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(false));
+            assert_eq!(
+                client.try_borrow_buffered_body(64, &mut out),
+                Ok(BufferedBody::NeedMore)
+            );
             client.buf.consume(2);
 
-            let mut chunked = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"[..];
-            client.buf.read_from(&mut chunked).await.unwrap();
+            // 6. Single-chunk complete chunked body with chunk ext, trailers, and
+            //    pipelined next request -> zero-copy Borrowed + preserves trailers & next req!
+            let mut single_chunk = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2;e=1\r\n20\r\n0\r\nX-Check: ok\r\nContent-Length: 99\r\n\r\nGET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            client.buf.read_from(&mut single_chunk).await.unwrap();
             assert!(matches!(
                 client.try_buffered_head(&limits),
                 Some(HeadRead::Ready)
             ));
-            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(false));
+            let res = client.try_borrow_buffered_body(64, &mut out).unwrap();
+            let BufferedBody::Borrowed {
+                start,
+                len,
+                consumed,
+            } = res
+            else {
+                panic!("expected zero-copy Borrowed for single chunk, got {res:?}");
+            };
+            assert!(out.is_empty(), "single chunk must not copy into out");
+            assert_eq!(&client.buf.as_slice()[start..start + len], b"20");
+            assert!(client.body.is_done());
+            assert_eq!(client.body.trailers(), b"X-Check: ok\r\n");
+            client.finish_buffered_body(consumed);
+            assert_eq!(
+                client.buf.as_slice(),
+                b"GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.head.target(), b"/pipe");
+
+            // 7. Empty chunked body (`0\r\n\r\n`) + pipelined bytes -> Empty { consumed: 5 }.
+            let mut empty_chunk = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nNEXT"[..];
+            client.buf.read_from(&mut empty_chunk).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(
+                client.try_borrow_buffered_body(0, &mut out),
+                Ok(BufferedBody::Empty { consumed: 5 })
+            );
+            assert!(client.body.is_done());
+            client.finish_buffered_body(5);
+            assert_eq!(client.buf.as_slice(), b"NEXT");
+            client.buf.consume(4);
+
+            // 8. Multi-chunk complete small body (<= 4 KiB) + pipelined trailing bytes -> Collected.
+            let mut multi_chunk = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\nTAIL"[..];
+            client.buf.read_from(&mut multi_chunk).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(
+                client.try_borrow_buffered_body(64, &mut out),
+                Ok(BufferedBody::Collected { consumed: 24 })
+            );
+            assert_eq!(out, b"Wikipedia");
+            assert!(client.body.is_done());
+            client.finish_buffered_body(24);
+            assert_eq!(client.buf.as_slice(), b"TAIL");
+            client.buf.consume(4);
+
+            // 9. Incomplete chunked body (both single-chunk missing terminator and
+            //    multi-chunk missing final CRLF) -> NeedMore, leaving buf & Decoder untouched.
+            for partial_chunk in [
+                &b"2\r\nhi\r\n0\r\n"[..],
+                b"4\r\nWiki\r\n5\r\nped",
+                b"2\r\nhi\r\n1\r\n!\r\n0\r\n",
+            ] {
+                let mut raw = b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                raw.extend_from_slice(partial_chunk);
+                let mut src = raw.as_slice();
+                client.buf.read_from(&mut src).await.unwrap();
+                assert!(matches!(
+                    client.try_buffered_head(&limits),
+                    Some(HeadRead::Ready)
+                ));
+                assert_eq!(
+                    client.try_borrow_buffered_body(64, &mut out),
+                    Ok(BufferedBody::NeedMore)
+                );
+                assert_eq!(client.buf.as_slice(), partial_chunk);
+                assert!(!client.body.is_done());
+                client.buf.consume(partial_chunk.len());
+            }
+
+            // 10. Chunked body exceeding max_bytes -> TooLarge (`413`).
+            let mut over_max = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n"[..];
+            client.buf.read_from(&mut over_max).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(
+                client.try_borrow_buffered_body(5, &mut out),
+                Err(BufferedBodyError::TooLarge)
+            );
+            client.buf.consume(client.buf.len());
+
+            // 11. Chunked body > 4 KiB sync cap (but <= max_bytes) -> NeedMore untouched.
+            let big_chunk = format!(
+                "POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                5000,
+                "a".repeat(5000)
+            );
+            let mut big_src = big_chunk.as_bytes();
+            client.buf.read_from(&mut big_src).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            let before_len = client.buf.len();
+            assert_eq!(
+                client.try_borrow_buffered_body(64 * 1024, &mut out),
+                Ok(BufferedBody::NeedMore)
+            );
+            assert_eq!(client.buf.len(), before_len);
+            assert!(!client.body.is_done());
+            client.buf.consume(before_len);
+
+            // 12. Malformed chunked framing and malformed trailers -> Malformed (`400`).
+            for bad_body in [
+                &b"zz\r\n"[..],
+                b"2\r\nhiXX0\r\n\r\n",
+                b"2 \r\nhi\r\n0\r\n\r\n",
+                b"2\r\nhi\r\n0\r\nBad Header: x\r\n\r\n",
+                b"2\r\nhi\r\n0\r\n folded: x\r\n\r\n",
+                b"11111111111111111\r\n",
+            ] {
+                let mut raw = b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                raw.extend_from_slice(bad_body);
+                let mut src = raw.as_slice();
+                client.buf.read_from(&mut src).await.unwrap();
+                assert!(matches!(
+                    client.try_buffered_head(&limits),
+                    Some(HeadRead::Ready)
+                ));
+                assert_eq!(
+                    client.try_borrow_buffered_body(64, &mut out),
+                    Err(BufferedBodyError::Malformed),
+                    "must reject malformed chunked body {bad_body:?}"
+                );
+                client.buf.consume(client.buf.len());
+            }
+        });
+    }
+
+    #[test]
+    fn send_contiguous_response_handles_scalar_partial_flush_slow_rate_and_close() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let wire = b"HTTP/1.1 200 OK\r\ndate: Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n55";
+
+            // 1. Plain TCP (NEEDS_FLUSH=false): single scalar write, 0 flushes, !last_write_yielded.
+            let mut tcp = Client::new(ScriptedVectoredStream::<false>::new([]), test_info());
+            tcp.send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(tcp.stream.written, wire);
+            assert_eq!(tcp.stream.flush_calls, 0);
+            assert!(!tcp.stream.saw_multi_slice);
+            assert!(!tcp.last_write_yielded());
+            assert!(!tcp.is_closed());
+
+            // 2. Partial write + Poll::Pending + NEEDS_FLUSH=true flushes and sets last_write_yielded.
+            let mut tls = Client::new(
+                ScriptedVectoredStream::<true>::new([
+                    VectoredStep::Take(15),
+                    VectoredStep::PendingOnce,
+                    VectoredStep::Take(20),
+                    VectoredStep::Take(usize::MAX),
+                ]),
+                test_info(),
+            );
+            tls.send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(tls.stream.written, wire);
+            assert_eq!(tls.stream.flush_calls, 1);
+            assert!(tls.last_write_yielded());
+            assert!(!tls.is_closed());
+
+            // 3. !keep_alive marks closed and subsequent writes fail with BrokenPipe.
+            tls.send_contiguous_response(b"HTTP/1.1 204 No Content\r\n\r\n", false, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(tls.is_closed());
+            let err = tls
+                .send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+            // 4. RateWatch template cached per generation trips slow write abort cleanly.
+            let mut slow = Client::new(
+                ScriptedVectoredStream::<false>::new([
+                    VectoredStep::Take(8),
+                    VectoredStep::StallForever,
+                ]),
+                test_info(),
+            );
+            let timeouts = ServerTimeouts {
+                read_header: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                body_idle: Duration::from_millis(80),
+                grace: Duration::from_secs(1),
+                min_body_rate: Some(4096),
+            };
+            slow.configure_write_watch_for_generation(1, &timeouts);
+            let first_tpl = slow.write_watch_template;
+            slow.configure_write_watch_for_generation(1, &timeouts);
+            assert_eq!(slow.write_watch_template, first_tpl);
+            assert_eq!(slow.write_watch, first_tpl);
+            let err = slow
+                .send_contiguous_response(wire, true, Duration::from_millis(80))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(crate::slow::is_slow_write_error(&err));
+            assert!(slow.was_aborted_slow());
+            assert!(slow.is_closed());
+
+            // 5. Config generation bump refreshes template with updated timeouts.
+            let mut reloaded = Client::new(ScriptedVectoredStream::<false>::new([]), test_info());
+            reloaded.configure_write_watch_for_generation(1, &timeouts);
+            assert!(reloaded.write_watch.is_enabled());
+            let disabled = ServerTimeouts {
+                min_body_rate: None,
+                ..timeouts
+            };
+            reloaded.configure_write_watch_for_generation(2, &disabled);
+            assert!(!reloaded.write_watch.is_enabled());
+            assert_eq!(reloaded.write_watch_gen, 2);
+        });
+    }
+
+    #[test]
+    fn lazy_quiet_timer_skips_forward_reset_honors_earlier_shrink_and_expires_at_logical_deadline()
+    {
+        use std::future::Future;
+        use std::task::Waker;
+
+        use super::{Quiet, QuietState, quiet_before_lazy};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Advancing logical_at > registered_at MUST NOT reset the Sleep deadline.
+            let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut state = QuietState::new();
+            let base = Instant::now();
+            let t1 = base + Duration::from_millis(60);
+            let t2 = base + Duration::from_millis(120);
+            let mut cx = Context::from_waker(Waker::noop());
+            {
+                let mut f1 = std::pin::pin!(quiet_before_lazy(
+                    t1,
+                    Some(base),
+                    timer.as_mut(),
+                    &mut state,
+                    std::future::pending::<()>(),
+                ));
+                assert!(f1.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(state.registered_at(), Some(t1));
+            let armed_deadline_1 = timer.as_ref().deadline();
+
+            {
+                let mut f2 = std::pin::pin!(quiet_before_lazy(
+                    t2,
+                    Some(base + Duration::from_millis(5)),
+                    timer.as_mut(),
+                    &mut state,
+                    std::future::pending::<()>(),
+                ));
+                assert!(f2.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(
+                state.registered_at(),
+                Some(t1),
+                "advancing logical_at > registered_at must NOT reset timer"
+            );
+            assert_eq!(timer.as_ref().deadline(), armed_deadline_1);
+
+            // 2. When earlier t1 fires while now < t2, lazy timer rearms to t2
+            //    and expires right at t2 (not early at t1!).
+            let started = Instant::now();
+            let res = quiet_before_lazy(
+                t2,
+                Some(started),
+                timer.as_mut(),
+                &mut state,
+                std::future::pending::<()>(),
+            )
+            .await;
+            assert_eq!(res, Err(()));
+            assert!(
+                Instant::now() >= t2,
+                "must not park early when earlier timer fires before logical_at"
+            );
+
+            // 3. Moving logical_at EARLIER than registered_at DOES reset immediately.
+            let now = Instant::now();
+            let far = now + Duration::from_secs(5);
+            let near = now + Duration::from_millis(40);
+            {
+                let mut f_far = std::pin::pin!(quiet_before_lazy(
+                    far,
+                    Some(now),
+                    timer.as_mut(),
+                    &mut state,
+                    std::future::pending::<()>(),
+                ));
+                assert!(f_far.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(state.registered_at(), Some(far));
+
+            let shrink_start = Instant::now();
+            let res = quiet_before_lazy(
+                near,
+                Some(shrink_start),
+                timer.as_mut(),
+                &mut state,
+                std::future::pending::<()>(),
+            )
+            .await;
+            assert_eq!(res, Err(()));
+            let shrink_elapsed = shrink_start.elapsed();
+            assert!(
+                shrink_elapsed >= Duration::from_millis(30)
+                    && shrink_elapsed < Duration::from_millis(500),
+                "shrunk logical_at must fire at ~40ms, not wait 5s: {shrink_elapsed:?}"
+            );
+
+            // 4. Quiet::Burst with retained RecvBuf reads directly without read_ready,
+            //    retains POOLED buffer across active requests, and releases on Park.
+            struct BurstStream {
+                chunks: std::collections::VecDeque<Option<Vec<u8>>>,
+                ready_polls: usize,
+            }
+            impl ReadReady for BurstStream {
+                fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    self.ready_polls += 1;
+                    Poll::Ready(Ok(()))
+                }
+            }
+            impl AsyncRead for BurstStream {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    match self.chunks.front() {
+                        Some(Some(_)) => {
+                            let data = self.chunks.pop_front().unwrap().unwrap();
+                            buf.put_slice(&data);
+                            Poll::Ready(Ok(()))
+                        }
+                        Some(None) => Poll::Pending,
+                        None => Poll::Ready(Ok(())),
+                    }
+                }
+            }
+            impl AsyncWrite for BurstStream {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                    b: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    Poll::Ready(Ok(b.len()))
+                }
+                fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            impl Stream for BurstStream {}
+
+            let mut client = Client::new(
+                BurstStream {
+                    chunks: std::collections::VecDeque::from([
+                        Some(b"GET /1 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec()),
+                        Some(b"GET /2 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec()),
+                        None,
+                    ]),
+                    ready_polls: 0,
+                },
+                test_info(),
+            );
+            client.set_retain_burst_buf(true);
+            let timeouts = ServerTimeouts::default();
+            let limits = Limits::default();
+            let mut qstate = QuietState::new();
+            let mut qtimer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+
+            let now = Instant::now();
+            assert!(matches!(
+                client
+                    .read_head_park(
+                        &timeouts,
+                        &limits,
+                        Quiet::Burst {
+                            until: now + Duration::from_millis(50),
+                            now,
+                            timer: qtimer.as_mut(),
+                            state: &mut qstate,
+                        },
+                    )
+                    .await,
+                HeadRead::Ready
+            ));
+            assert_eq!(
+                client.stream.ready_polls, 0,
+                "Quiet::Burst skips read_ready"
+            );
+            assert_eq!(
+                client.buf.capacity(),
+                caph_http::buf::POOLED,
+                "active burst retains POOLED RecvBuf across request"
+            );
+
+            let now = Instant::now();
+            assert!(matches!(
+                client
+                    .read_head_park(
+                        &timeouts,
+                        &limits,
+                        Quiet::Burst {
+                            until: now + Duration::from_millis(50),
+                            now,
+                            timer: qtimer.as_mut(),
+                            state: &mut qstate,
+                        },
+                    )
+                    .await,
+                HeadRead::Ready
+            ));
+            assert_eq!(client.stream.ready_polls, 0);
+            assert_eq!(client.head.target(), b"/2");
+
+            // Parking on quiet boundary releases RecvBuf immediately (zero idle pin).
+            let now = Instant::now();
+            assert!(matches!(
+                client
+                    .read_head_park(
+                        &timeouts,
+                        &limits,
+                        Quiet::Burst {
+                            until: now + Duration::from_millis(25),
+                            now,
+                            timer: qtimer.as_mut(),
+                            state: &mut qstate,
+                        },
+                    )
+                    .await,
+                HeadRead::Park
+            ));
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "parking must release RecvBuf immediately"
+            );
         });
     }
 }

@@ -5,8 +5,6 @@
 //! and NUL) or from compiled config, so no escaping happens here. Debug builds
 //! assert that invariant.
 
-use std::io::Write as _;
-
 use super::head::Version;
 
 pub const CRLF: &[u8] = b"\r\n";
@@ -30,7 +28,41 @@ pub fn status_line(out: &mut Vec<u8>, status: u16, reason: &[u8]) {
     } else {
         reason
     };
-    let _ = write!(out, "HTTP/1.1 {status} ");
+    if (100..=999).contains(&status) {
+        let prefix = [
+            b'H',
+            b'T',
+            b'T',
+            b'P',
+            b'/',
+            b'1',
+            b'.',
+            b'1',
+            b' ',
+            b'0' + (status / 100) as u8,
+            b'0' + ((status / 10) % 10) as u8,
+            b'0' + (status % 10) as u8,
+            b' ',
+        ];
+        out.extend_from_slice(&prefix);
+    } else {
+        // "HTTP/1.1 " (9) + up to 5 u16 decimal digits + " " (1) = 15 bytes.
+        let mut buf = [0u8; 15];
+        let mut i = 14;
+        buf[14] = b' ';
+        let mut n = status;
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let start = i - 9;
+        buf[start..i].copy_from_slice(b"HTTP/1.1 ");
+        out.extend_from_slice(&buf[start..]);
+    }
     out.extend_from_slice(reason);
     out.extend_from_slice(CRLF);
 }
@@ -50,10 +82,56 @@ pub fn header(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.extend_from_slice(CRLF);
 }
 
+#[inline]
 pub fn content_length(out: &mut Vec<u8>, length: u64) {
-    let _ = write!(out, "Content-Length: {length}\r\n");
+    if length < 10 {
+        let line = [
+            b'C',
+            b'o',
+            b'n',
+            b't',
+            b'e',
+            b'n',
+            b't',
+            b'-',
+            b'L',
+            b'e',
+            b'n',
+            b'g',
+            b't',
+            b'h',
+            b':',
+            b' ',
+            b'0' + length as u8,
+            b'\r',
+            b'\n',
+        ];
+        out.extend_from_slice(&line);
+        return;
+    }
+    content_length_multi(out, length);
 }
 
+fn content_length_multi(out: &mut Vec<u8>, mut n: u64) {
+    // "Content-Length: " (16) + up to 20 u64 decimal digits + "\r\n" (2) = 38 bytes.
+    let mut buf = [0u8; 38];
+    let mut i = 36;
+    buf[36] = b'\r';
+    buf[37] = b'\n';
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let start = i - 16;
+    buf[start..i].copy_from_slice(b"Content-Length: ");
+    out.extend_from_slice(&buf[start..]);
+}
+
+#[inline]
 pub fn end_head(out: &mut Vec<u8>) {
     out.extend_from_slice(CRLF);
 }
@@ -112,5 +190,63 @@ mod tests {
         assert_eq!(chunk_size_line(255, &mut buf), b"ff\r\n");
         assert_eq!(chunk_size_line(0x1_0000, &mut buf), b"10000\r\n");
         assert_eq!(chunk_size_line(usize::MAX, &mut buf).len(), 18);
+    }
+
+    #[test]
+    fn direct_decimal_content_length_matches_fmt_across_edge_values() {
+        let mut values: Vec<u64> = (0..=105).collect();
+        let mut pow = 10u64;
+        for _ in 0..19 {
+            values.push(pow - 1);
+            values.push(pow);
+            values.push(pow + 1);
+            pow = pow.saturating_mul(10);
+        }
+        values.extend_from_slice(&[
+            u32::MAX as u64 - 1,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ]);
+
+        let mut out = Vec::with_capacity(64);
+        let cap = out.capacity();
+        let ptr = out.as_ptr();
+        for n in values {
+            out.clear();
+            out.extend_from_slice(b"PRE:");
+            content_length(&mut out, n);
+            let expected = format!("PRE:Content-Length: {n}\r\n");
+            assert_eq!(out, expected.as_bytes(), "content_length mismatch for {n}");
+            assert_eq!(out.capacity(), cap);
+            assert_eq!(out.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn direct_decimal_status_line_matches_fmt_across_all_http_and_u16_edges() {
+        let mut out = Vec::with_capacity(128);
+        for status in 100u16..=599 {
+            out.clear();
+            status_line(&mut out, status, b"");
+            let expected = format!("HTTP/1.1 {status} {}\r\n", crate::status::reason(status));
+            assert_eq!(out, expected.as_bytes(), "default reason status={status}");
+
+            out.clear();
+            status_line(&mut out, status, b"Custom");
+            let expected_custom = format!("HTTP/1.1 {status} Custom\r\n");
+            assert_eq!(
+                out,
+                expected_custom.as_bytes(),
+                "custom reason status={status}"
+            );
+        }
+        for edge in [0u16, 1, 9, 10, 99, 600, 999, 1000, 9999, 10000, u16::MAX] {
+            out.clear();
+            status_line(&mut out, edge, b"Edge");
+            let expected = format!("HTTP/1.1 {edge} Edge\r\n");
+            assert_eq!(out, expected.as_bytes(), "edge status={edge}");
+        }
     }
 }

@@ -336,11 +336,31 @@ impl ModuleScratch {
         }
     }
 
-    /// Resets response and wire buffers between consecutive inline requests
-    /// sharing a hoisted [`PooledModuleScratch`] within one reactor tick.
+    /// True when every response and scratch buffer is in its clean initial
+    /// state (rely-on-clean-on-acquire invariant for [`PooledModuleScratch`]).
+    #[inline]
+    pub(crate) fn is_clean(&self) -> bool {
+        self.resp.status == 200
+            && self.resp.content_type.is_none()
+            && self.resp.extra_headers.is_empty()
+            && self.resp.body.is_empty()
+            && self.req_body.is_empty()
+            && self.wire.is_empty()
+            && self.wire_headers.is_empty()
+    }
+
+    /// Resets response, request body, and wire buffers between consecutive
+    /// inline requests sharing a hoisted [`PooledModuleScratch`] within one
+    /// reactor tick or pipelined burst.
     #[inline]
     pub(crate) fn reset_inline(&mut self) {
         self.resp.reset();
+        if !self.req_body.is_empty() {
+            self.req_body.clear();
+        }
+        if self.req_body.capacity() > MAX_RETAINED_CAPACITY {
+            self.req_body.shrink_to(MAX_RETAINED_CAPACITY);
+        }
         self.wire.clear();
         if self.wire.capacity() > MAX_RETAINED_CAPACITY {
             self.wire.shrink_to(MAX_RETAINED_CAPACITY);
@@ -364,7 +384,10 @@ impl ModuleScratch {
 }
 
 struct ScratchPool {
-    entries: Vec<ModuleScratch>,
+    // Entries stay boxed so PooledModuleScratch moves a single 8 byte pointer
+    // into and out of async state machines without reallocating on reuse.
+    #[allow(clippy::vec_box)]
+    entries: Vec<Box<ModuleScratch>>,
     bytes: usize,
 }
 
@@ -384,9 +407,11 @@ thread_local! {
 /// RAII handle to a [`ModuleScratch`] borrowed from the current worker thread's
 /// pool. `Send` so HTTP/1.1 async tasks can hold it across `.await` points
 /// (reading request bodies and writing responses) without holding a `RefCell`
-/// borrow across yields.
+/// borrow across yields. Stores a boxed pointer (`8` bytes) so moving guards
+/// in and out of the pool or async state machines copies one pointer instead
+/// of the full 144-byte struct.
 pub(crate) struct PooledModuleScratch {
-    inner: Option<ModuleScratch>,
+    inner: Option<Box<ModuleScratch>>,
 }
 
 impl PooledModuleScratch {
@@ -399,7 +424,11 @@ impl PooledModuleScratch {
                 pool.bytes = pool.bytes.saturating_sub(entry.retained_bytes());
                 Some(entry)
             })
-            .unwrap_or_else(ModuleScratch::new);
+            .unwrap_or_else(|| Box::new(ModuleScratch::new()));
+        debug_assert!(
+            scratch.is_clean(),
+            "pooled ModuleScratch must be clean on acquire"
+        );
         Self {
             inner: Some(scratch),
         }
@@ -419,14 +448,14 @@ impl Deref for PooledModuleScratch {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        self.inner.as_ref().expect("scratch alive until drop")
+        self.inner.as_deref().expect("scratch alive until drop")
     }
 }
 
 impl DerefMut for PooledModuleScratch {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.as_mut().expect("scratch alive until drop")
+        self.inner.as_deref_mut().expect("scratch alive until drop")
     }
 }
 
@@ -1122,5 +1151,34 @@ mod tests {
                 .any(|(n, v)| n == b"content-length" && v == b"0")
         );
         assert!(fields.iter().any(|(n, v)| n == b"x-large" && v.len() == 80));
+    }
+
+    #[test]
+    fn pooled_module_scratch_is_clean_on_acquire_and_after_reset_inline() {
+        let mut s = PooledModuleScratch::take();
+        assert!(s.is_clean());
+        s.resp.set_status(418);
+        s.resp.set_content_type(b"text/plain");
+        s.resp.push_header(b"X-Dirty", b"1");
+        s.resp.set_body(b"dirty-body");
+        s.req_body.extend_from_slice(b"dirty-req");
+        s.wire.extend_from_slice(b"dirty-wire");
+        s.wire_headers.extend_from_slice(b"dirty-hdr");
+        assert!(!s.is_clean());
+
+        // Dropping resets and returns it to the pool cleanly.
+        drop(s);
+        let mut reused = PooledModuleScratch::take();
+        assert!(reused.is_clean());
+
+        // `reset_inline` restores cleanliness for hoisted pipelined bursts.
+        reused.resp.set_status(201);
+        reused.resp.set_content_type(b"application/json");
+        reused.resp.set_body(b"{}");
+        reused.req_body.extend_from_slice(b"in");
+        reused.wire.extend_from_slice(b"HTTP/1.1 201");
+        assert!(!reused.is_clean());
+        reused.reset_inline();
+        assert!(reused.is_clean());
     }
 }

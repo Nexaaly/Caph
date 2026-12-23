@@ -125,6 +125,9 @@ struct RequestState {
     announced: bool,
     /// The client cancelled it (counted once against the budget).
     cancelled: bool,
+    /// Whether this stream already received one non empty tiny DATA frame
+    /// without spending from the junk budget.
+    seen_tiny_data: bool,
 }
 
 struct RequestStream {
@@ -148,13 +151,15 @@ enum Uni {
 /// HTTP/2 reset budget).
 pub const CANCEL_BURST: f64 = 200.0;
 pub const CANCEL_RATE: f64 = 50.0;
-/// Non-productive frames (empty DATA, tiny non-final DATA, unknown/reserved
-/// types) a client may burst, then sustain per second (matching HTTP/2's junk
-/// budget; RFC 9114 section 10.8).
+/// Non productive frames (empty DATA, repeated tiny non final DATA on one
+/// stream, unknown or reserved types) a client may burst, then sustain per
+/// second (matching HTTP/2's junk budget; RFC 9114 section 10.8).
 pub const JUNK_BURST: f64 = 1000.0;
 pub const JUNK_RATE: f64 = 200.0;
-/// Non-final DATA frames strictly smaller than this threshold spend from the
-/// junk budget so one-byte DATA frame floods cannot amplify framing overhead.
+/// Non final DATA frames strictly smaller than this threshold spend from the
+/// junk budget starting at the second tiny DATA frame on a stream, blocking
+/// 1 byte DATA frame floods while leaving single frame small POSTs, segmented
+/// small bodies, and bodies followed by trailers uncharged.
 const TINY_DATA_FRAME: u64 = 64;
 
 pub struct Connection {
@@ -498,6 +503,7 @@ impl Connection {
                         trailers: Vec::new(),
                         announced: false,
                         cancelled: false,
+                        seen_tiny_data: false,
                     },
                 },
             );
@@ -649,10 +655,16 @@ impl Connection {
                         if content_length.is_some_and(|n| *received > n) {
                             Some(code::MESSAGE_ERROR)
                         } else {
-                            if let Some(len) = frame_len
-                                && (len == 0 || (len < TINY_DATA_FRAME && !(fin && at_boundary)))
-                            {
-                                spend_junk(junk, now)?;
+                            if let Some(len) = frame_len {
+                                if len == 0 {
+                                    spend_junk(junk, now)?;
+                                } else if len < TINY_DATA_FRAME && !(fin && at_boundary) {
+                                    if state.seen_tiny_data {
+                                        spend_junk(junk, now)?;
+                                    } else {
+                                        state.seen_tiny_data = true;
+                                    }
+                                }
                             }
                             if !payload.is_empty() {
                                 pending_data.extend_from_slice(payload);

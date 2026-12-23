@@ -214,6 +214,9 @@ struct WorkerListener {
     task: Arc<tasks::Task>,
     beat: Heartbeat,
     paused_until: Option<tokio::time::Instant>,
+    /// True only while paused for crash backoff (`State::Restarting`); false
+    /// during normal running and `ACCEPT_ERR_BACKOFF` (`State::Running`).
+    crashed: bool,
     crash_attempt: usize,
     started_at: Instant,
     stop_rx: watch::Receiver<bool>,
@@ -247,6 +250,7 @@ impl WorkerListener {
             task,
             beat,
             paused_until: None,
+            crashed: false,
             crash_attempt: 0,
             started_at: Instant::now(),
             stop_rx,
@@ -276,6 +280,32 @@ impl WorkerListener {
             None,
         );
         self.paused_until = Some(tokio::time::Instant::now() + wait);
+        self.crashed = true;
+    }
+}
+
+fn handle_worker_listener_tick(
+    entry: &mut WorkerListener,
+    now: tokio::time::Instant,
+    beat_due: bool,
+) {
+    if let Some(until) = entry.paused_until
+        && now >= until
+    {
+        entry.paused_until = None;
+        if entry.crashed {
+            entry.crashed = false;
+            entry.started_at = Instant::now();
+            entry.task.set_state(State::Running);
+        }
+    }
+    if beat_due && !entry.crashed {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            entry.beat.beat();
+        }));
+        if let Err(payload) = res {
+            entry.record_crash(payload);
+        }
     }
 }
 
@@ -407,21 +437,7 @@ pub(crate) async fn run_worker_accept_root(
                 next_beat = now + TICK;
             }
             for entry in &mut listeners {
-                if let Some(until) = entry.paused_until
-                    && now >= until
-                {
-                    entry.paused_until = None;
-                    entry.started_at = Instant::now();
-                    entry.task.set_state(State::Running);
-                }
-                if beat_due && entry.paused_until.is_none() {
-                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        entry.beat.beat();
-                    }));
-                    if let Err(payload) = res {
-                        entry.record_crash(payload);
-                    }
-                }
+                handle_worker_listener_tick(entry, now, beat_due);
             }
         }
 
@@ -477,6 +493,7 @@ pub(crate) async fn run_worker_accept_root(
                 if let Err(payload) = res {
                     entry.record_crash(payload);
                 } else if err_backoff {
+                    entry.crashed = false;
                     entry.paused_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
                 }
             }
@@ -5581,6 +5598,105 @@ mod tests {
                 poll_listener_stop_or_shutdown(&mut entry, &mut cx),
                 "rebuilt stop_fut must observe stop signal"
             );
+            entry.stop_task();
+        });
+    }
+
+    #[test]
+    fn worker_listener_accept_err_backoff_keeps_beating_and_preserves_started_at() {
+        use caph_obs::tasks::{State, snapshot};
+        use tokio::{net::TcpListener, sync::watch};
+
+        use super::{ACCEPT_ERR_BACKOFF, WorkerListener, handle_worker_listener_tick};
+        use crate::workers::WorkerListenerSpec;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let mut entry = WorkerListener::new(
+                91,
+                WorkerListenerSpec {
+                    id: 91,
+                    shared: Arc::clone(&shared),
+                    listener,
+                    port: 9091,
+                    tls: false,
+                    stop: stop_rx,
+                },
+            );
+            let initial_started = entry.started_at;
+            let task_name = entry.task.name().to_owned();
+
+            // Wait briefly so we can verify heartbeat refreshes `since_beat`.
+            std::thread::sleep(Duration::from_millis(25));
+            let before_beat = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            assert!(before_beat >= Duration::from_millis(20));
+
+            // Simulate active ACCEPT_ERR_BACKOFF (State::Running, crashed == false):
+            // a due heartbeat tick must still beat even while paused_until is in the future.
+            let now = tokio::time::Instant::now();
+            entry.crashed = false;
+            entry.paused_until = Some(now + ACCEPT_ERR_BACKOFF);
+            handle_worker_listener_tick(&mut entry, now, true);
+            assert!(entry.paused_until.is_some());
+            assert_eq!(entry.task.state(), State::Running);
+            let after_beat = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            assert!(
+                after_beat < before_beat,
+                "accept error backoff must still beat: before={before_beat:?}, after={after_beat:?}"
+            );
+
+            // Expiring ACCEPT_ERR_BACKOFF clears paused_until without resetting started_at.
+            handle_worker_listener_tick(&mut entry, now + ACCEPT_ERR_BACKOFF, false);
+            assert!(entry.paused_until.is_none());
+            assert_eq!(
+                entry.started_at, initial_started,
+                "transient accept error recovery must not reset started_at"
+            );
+
+            // Contrast with crash backoff: State::Restarting skips beats while
+            // crashed and resets started_at upon recovery.
+            entry.record_crash(Box::new("simulated crash"));
+            assert!(entry.crashed);
+            assert_eq!(entry.task.state(), State::Restarting);
+            let crash_until = entry.paused_until.expect("crash backoff");
+            std::thread::sleep(Duration::from_millis(25));
+            let before_crashed_tick = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            handle_worker_listener_tick(&mut entry, tokio::time::Instant::now(), true);
+            assert_eq!(entry.task.state(), State::Restarting);
+            let after_crashed_tick = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            assert!(
+                after_crashed_tick >= before_crashed_tick,
+                "crashed listener must not beat during Restarting backoff"
+            );
+
+            // Expiring crash backoff returns to Running and refreshes started_at.
+            handle_worker_listener_tick(&mut entry, crash_until, false);
+            assert!(!entry.crashed);
+            assert!(entry.paused_until.is_none());
+            assert_eq!(entry.task.state(), State::Running);
+            assert!(entry.started_at > initial_started);
             entry.stop_task();
         });
     }

@@ -182,9 +182,11 @@ enum InheritedUdp {
 
 /// Validates the old port set and classifies the new Caphfile's ports before
 /// any inherited socket is registered. A changed Caphfile may add or drop
-/// ports; every retained TCP port needs all worker sockets, and every
-/// inherited UDP port needs either one legacy V1 socket (`None`) or a complete
-/// V2 worker set (`0..workers`).
+/// ports; every inherited TCP port needs at least one valid unique worker
+/// socket in `0..workers` (missing worker slots are rebound with
+/// `SO_REUSEPORT` on retained ports during [`Listeners::reconcile_inherited`]),
+/// and every inherited UDP port needs either one legacy V1 socket (`None`) or
+/// a complete V2 worker set (`0..workers`).
 fn match_ports(
     workers: usize,
     tcp: &[(u16, usize)],
@@ -203,12 +205,6 @@ fn match_ports(
             ));
         }
         old.insert(port);
-    }
-    if old
-        .iter()
-        .any(|port| (0..workers).any(|index| !slots.contains(&(*port, index))))
-    {
-        return Err(io::Error::other("incomplete inherited TCP worker set"));
     }
     let mut udp_legacy = HashSet::new();
     let mut udp_worker_ports = HashSet::new();
@@ -477,11 +473,6 @@ impl Listeners {
                 return Err(io::Error::other("duplicate inherited TCP socket"));
             }
         }
-        for slots in tcp.values() {
-            if slots.iter().any(Option::is_none) {
-                return Err(io::Error::other("incomplete inherited TCP worker set"));
-            }
-        }
         let mut udp_workers: HashMap<u16, Vec<Option<std::net::UdpSocket>>> = HashMap::new();
         let mut udp_legacy: HashMap<u16, std::net::UdpSocket> = HashMap::new();
         for (port, worker, fd) in inherited.udp {
@@ -536,18 +527,28 @@ impl Listeners {
                 let mut sockets = Vec::with_capacity(inherited.workers);
                 for (index, fd) in slots.into_iter().enumerate() {
                     let _runtime = workers.handles().nth(index).expect("worker index").enter();
-                    let socket = std::net::TcpListener::from(fd.expect("validated socket set"));
-                    let _ = caph_sys::set_tcp_nodelay(socket.as_raw_fd(), true);
-                    let _ = caph_sys::set_tcp_user_timeout(
-                        socket.as_raw_fd(),
-                        caph_sys::DEFAULT_TCP_USER_TIMEOUT,
-                    );
-                    let _ = caph_sys::set_tcp_notsent_lowat(
-                        socket.as_raw_fd(),
-                        caph_sys::DEFAULT_TCP_NOTSENT_LOWAT,
-                    );
-                    socket.set_nonblocking(true)?;
-                    sockets.push(Arc::new(TcpListener::from_std(socket)?));
+                    let socket = if let Some(fd) = fd {
+                        let socket = std::net::TcpListener::from(fd);
+                        let _ = caph_sys::set_tcp_nodelay(socket.as_raw_fd(), true);
+                        let _ = caph_sys::set_tcp_user_timeout(
+                            socket.as_raw_fd(),
+                            caph_sys::DEFAULT_TCP_USER_TIMEOUT,
+                        );
+                        let _ = caph_sys::set_tcp_notsent_lowat(
+                            socket.as_raw_fd(),
+                            caph_sys::DEFAULT_TCP_NOTSENT_LOWAT,
+                        );
+                        socket.set_nonblocking(true)?;
+                        TcpListener::from_std(socket)?
+                    } else {
+                        caph_obs::info!(
+                            "rebinding missing inherited TCP worker {index} on port {port}"
+                        );
+                        bind_with(port, true).map_err(|e| {
+                            io::Error::new(e.kind(), format!("port {port}: {}", bind_hint(&e)))
+                        })?
+                    };
+                    sockets.push(Arc::new(socket));
                 }
                 sockets
             } else {
@@ -830,17 +831,7 @@ impl Listeners {
         inherited_udp: Option<InheritedUdp>,
         ready_timeout: Duration,
     ) {
-        caph_obs::info!(
-            "listening on port {port}{}",
-            if tls { " (TLS)" } else { "" }
-        );
         let (stop, stopped) = watch::channel(false);
-        let (quic_handover, quic_handover_rx) = watch::channel(false);
-        let (quic, udp, udp_legacy) = if tls {
-            self.provision_quic(shared, port, &stopped, &quic_handover_rx, inherited_udp)
-        } else {
-            (Vec::new(), Vec::new(), false)
-        };
         let (kept_listeners, tcp) = if let Some(workers) = self.workers.as_deref() {
             let mut pending = Vec::with_capacity(listeners.len());
             for (worker_idx, listener) in listeners {
@@ -926,6 +917,26 @@ impl Listeners {
                 })
                 .collect();
             (listeners, ActiveTcp::Supervised(tasks))
+        };
+        if kept_listeners.is_empty() {
+            stop.send_replace(true);
+            if tls {
+                shared.set_alt_svc(port, None);
+            }
+            caph_obs::warn!(
+                "no TCP listeners started on port {port}; skipping QUIC and leaving port inactive for reload retry"
+            );
+            return;
+        }
+        caph_obs::info!(
+            "listening on port {port}{}",
+            if tls { " (TLS)" } else { "" }
+        );
+        let (quic_handover, quic_handover_rx) = watch::channel(false);
+        let (quic, udp, udp_legacy) = if tls {
+            self.provision_quic(shared, port, &stopped, &quic_handover_rx, inherited_udp)
+        } else {
+            (Vec::new(), Vec::new(), false)
         };
         self.active.insert(
             port,
@@ -1053,7 +1064,18 @@ mod tests {
 
     #[test]
     fn incomplete_or_ambiguous_inherited_port_is_refused() {
-        assert!(match_ports(2, &[(80, 0)], &[], &[80]).is_err());
+        // Any non empty subset of valid unique TCP worker indices is accepted
+        // (missing worker slots are rebound with SO_REUSEPORT on handover).
+        assert_eq!(
+            match_ports(2, &[(80, 0)], &[], &[80]).unwrap(),
+            (vec![80], vec![], vec![])
+        );
+        assert_eq!(
+            match_ports(4, &[(80, 0), (80, 3)], &[], &[80]).unwrap(),
+            (vec![80], vec![], vec![])
+        );
+        assert!(match_ports(0, &[(80, 0)], &[], &[80]).is_err());
+        assert!(match_ports(2, &[(80, 2)], &[], &[80]).is_err());
         assert!(match_ports(2, &[(80, 0), (80, 0)], &[], &[80]).is_err());
         assert!(match_ports(1, &[(80, 0)], &[(443, None)], &[80]).is_err());
         assert!(match_ports(1, &[(80, 0)], &[(80, None), (80, None)], &[80]).is_err());
@@ -1404,6 +1426,177 @@ mod tests {
             let _ = release_tx.send(());
             drop(client);
             listeners.stop_all();
+        });
+    }
+
+    #[test]
+    fn sparse_inherited_tcp_handover_rebinds_missing_worker_slots() {
+        use std::os::fd::OwnedFd;
+
+        use caph_http::io::{read_buf, write_all};
+
+        use super::{ExportedKind, InheritedSockets, bind_with};
+        use crate::workers::Workers;
+
+        let port = StdListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg = caph_config::load_str(
+            "Caphfile",
+            &format!("{{\n  access_log off\n}}\nhttp://localhost:{port} {{\n  respond \"handover-ok\"\n}}\n"),
+            &|_| None,
+        )
+        .unwrap();
+        let shared = Shared::new(cfg).unwrap();
+        let workers = Arc::new(Workers::start(3).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Simulate a parent whose worker 1 died and had its socket dropped:
+            // only workers 0 and 2 are handed over on `[::]:port`.
+            let fd0 = OwnedFd::from(bind_with(port, true).unwrap().into_std().unwrap());
+            let fd2 = OwnedFd::from(bind_with(port, true).unwrap().into_std().unwrap());
+            let inherited = InheritedSockets {
+                tcp: vec![(port, 0, fd0), (port, 2, fd2)],
+                udp: Vec::new(),
+                workers: 3,
+            };
+
+            let mut listeners = Listeners::with_workers(Arc::clone(&workers));
+            listeners
+                .reconcile_inherited(&shared, inherited)
+                .await
+                .expect("sparse TCP handover must recover missing worker slots");
+
+            let exported_tcp: Vec<usize> = listeners
+                .socket_fds()
+                .into_iter()
+                .filter_map(|s| match (s.port == port, s.kind) {
+                    (true, ExportedKind::Tcp(idx)) => Some(idx),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                exported_tcp,
+                vec![0, 1, 2],
+                "child must rebind missing SO_REUSEPORT slot and export full worker set"
+            );
+
+            // Serve requests across all 3 workers cleanly.
+            for _ in 0..12 {
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                write_all(
+                    &mut stream,
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let mut reply = Vec::new();
+                while read_buf(&mut stream, &mut reply).await.unwrap() > 0 {}
+                assert!(
+                    reply.ends_with(b"handover-ok"),
+                    "unexpected response: {}",
+                    String::from_utf8_lossy(&reply)
+                );
+            }
+            listeners.stop_all();
+        });
+    }
+
+    #[test]
+    fn total_tcp_worker_failure_skips_quic_and_allows_future_reload_rebind() {
+        use tokio::{net::TcpListener, sync::mpsc};
+
+        use crate::workers::{WorkerCmd, Workers};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = StdListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let (tx0, rx0) = mpsc::unbounded_channel::<WorkerCmd>();
+            let (tx1, mut rx1) = mpsc::unbounded_channel::<WorkerCmd>();
+            // Worker 0 is dead before send_cmd; worker 1 drops ready without acking.
+            drop(rx0);
+            let w1 = tokio::spawn(async move {
+                if let Some(WorkerCmd::AddListener { spec, ready }) = rx1.recv().await {
+                    drop(spec);
+                    drop(ready);
+                }
+            });
+
+            let workers = Arc::new(Workers::with_test_cmd_channels(
+                tokio::runtime::Handle::current(),
+                vec![tx0, tx1],
+            ));
+            let config = caph_config::load_str(
+                "Caphfile",
+                &format!("http://localhost:{port} {{\n  respond \"ok\"\n}}\n"),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(config).unwrap();
+
+            let l0 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let l1 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+
+            let mut listeners = Listeners::with_workers(workers);
+            listeners
+                .start_with_timeout(
+                    &shared,
+                    port,
+                    true,
+                    vec![(0, Arc::clone(&l0)), (1, Arc::clone(&l1))],
+                    None,
+                    Duration::from_millis(80),
+                )
+                .await;
+
+            assert!(
+                !listeners.active.contains_key(&port),
+                "total TCP worker failure must not publish an empty Active port"
+            );
+            assert!(
+                listeners.socket_fds().is_empty(),
+                "total TCP failure must export neither TCP nor orphaned UDP sockets"
+            );
+            assert!(
+                shared.alt_svc(port).is_none(),
+                "total TCP failure must not advertise Alt-Svc"
+            );
+            // Confirm no UDP socket was bound for QUIC on `port`.
+            let probe_udp = caph_sys::bind_udp_dual_stack_reuseport(
+                port,
+                caph_sys::DEFAULT_UDP_BUF_SIZE,
+                caph_sys::DEFAULT_UDP_BUF_SIZE,
+                false,
+            );
+            assert!(
+                probe_udp.is_ok(),
+                "QUIC UDP port must remain unbound after total TCP failure: {probe_udp:?}"
+            );
+            drop(probe_udp);
+
+            // Because `self.active` stayed empty, a subsequent `prepare` retries
+            // binding `port` cleanly instead of skipping it as already active.
+            let prepared = listeners.prepare(&shared.current().config).unwrap();
+            assert!(
+                prepared.bound.contains_key(&port),
+                "future reload prepare must retry binding failed port"
+            );
+
+            w1.abort();
         });
     }
 }

@@ -2616,7 +2616,9 @@ fn ack_only_flood_keeps_packet_ledger_bounded_and_elicits_periodic_ping() {
             pair.server.recovery.ledger_packets(Space::Data)
         );
         assert!(pair.server.recovery.ledger_pages(Space::Data) <= 1);
-        assert!(pair.server.recovery.ack_only_len(Space::Data) <= 64);
+        assert!(
+            pair.server.recovery.ack_only_len(Space::Data) <= crate::recovery::ACK_ONLY_RING_CAP
+        );
     }
     assert!(
         saw_periodic_ping,

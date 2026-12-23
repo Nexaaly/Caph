@@ -636,7 +636,7 @@ impl SendStream {
 
     /// Section 3.1: abandon the stream. The final size is what was sent.
     pub fn reset(&mut self, error: u64) {
-        if self.reset.is_some() || self.fin_acked {
+        if self.reset.is_some() || self.is_done() {
             return;
         }
         self.reset = Some(Reset {
@@ -1175,5 +1175,50 @@ mod tests {
         s.on_acked(c2.offset, c2.len as u64, true);
         assert!(s.is_done());
         assert_eq!(Arc::strong_count(&body), 1);
+    }
+
+    #[test]
+    fn reset_after_out_of_order_fin_ack_still_emits_reset_stream_while_data_unacked() {
+        let mut s = SendStream::new(100);
+        s.write(&[0x42; 20]);
+        s.finish();
+        let (c0, _) = send(&mut s, 10, 100);
+        let (c1, _) = send(&mut s, 10, 100);
+        assert_eq!((c0.offset, c0.len, c0.fin), (0, 10, false));
+        assert_eq!((c1.offset, c1.len, c1.fin), (10, 10, true));
+
+        // Out of order ACK retires FIN packet first while bytes 0..10 remain unacked.
+        s.on_acked(10, 10, true);
+        assert!(!s.is_done());
+        assert_eq!(s.buffered(), 20);
+
+        // RFC 9000 sections 3.1 and 3.5: stream is still in Data Sent, so reset
+        // must transition to Reset Sent and emit RESET_STREAM with final_size 20.
+        s.reset(0x10c);
+        let reset = s
+            .reset_state()
+            .expect("reset must emit RESET_STREAM while earlier bytes remain unacked");
+        assert_eq!(
+            (reset.error, reset.final_size, reset.acked),
+            (0x10c, 20, false)
+        );
+        assert_eq!(s.buffered(), 0);
+        assert!(!s.is_done());
+
+        // Subsequent loss of the earlier packet must not retransmit data.
+        s.on_lost(0, 10, false);
+        assert_eq!(s.next_chunk(100, 100), None);
+        s.reset_state().unwrap().acked = true;
+        assert!(s.is_done());
+
+        // Once every byte and the FIN are acknowledged (Data Recvd), reset is a no op.
+        let mut done = SendStream::new(100);
+        done.write(b"done");
+        done.finish();
+        send(&mut done, 100, 100);
+        done.on_acked(0, 4, true);
+        assert!(done.is_done());
+        done.reset(0x10c);
+        assert!(done.reset_state().is_none());
     }
 }

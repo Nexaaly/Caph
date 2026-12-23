@@ -650,14 +650,16 @@ impl<'a> Iterator for PacketLedgerIter<'a> {
 }
 
 /// Bounded ring capacity for recent non in flight ACK only packets
-/// `(sent_pn, ack_largest)` used for RFC 9000 section 13.2.4 ACK truncation.
-const ACK_ONLY_RING_CAP: usize = 64;
+/// `(sent_pn, ack_largest, time_sent)` used for RFC 9000 section 13.2.4 ACK
+/// truncation and RFC 9002 section 5.1 RTT sampling on mixed ACKs.
+pub(crate) const ACK_ONLY_RING_CAP: usize = 128;
 
 #[derive(Default)]
 struct SpaceState {
     sent: PacketLedger,
-    /// Bounded ring of recent non in flight ACK only `(sent_pn, ack_largest)`.
-    ack_only: VecDeque<(u64, u64)>,
+    /// Bounded ring of recent non in flight ACK only
+    /// `(sent_pn, ack_largest, time_sent)`.
+    ack_only: VecDeque<(u64, u64, Instant)>,
     largest_sent: Option<u64>,
     largest_acked: Option<u64>,
     last_ack_eliciting: Option<Instant>,
@@ -667,11 +669,11 @@ struct SpaceState {
 
 impl SpaceState {
     #[inline]
-    fn record_ack_only(&mut self, pn: u64, ack_largest: u64) {
+    fn record_ack_only(&mut self, pn: u64, ack_largest: u64, time_sent: Instant) {
         if self.ack_only.len() == ACK_ONLY_RING_CAP {
             self.ack_only.pop_front();
         }
-        self.ack_only.push_back((pn, ack_largest));
+        self.ack_only.push_back((pn, ack_largest, time_sent));
     }
 
     #[inline]
@@ -810,15 +812,16 @@ impl Recovery {
         state.largest_sent = Some(state.largest_sent.map_or(packet.pn, |l| l.max(packet.pn)));
         if !packet.in_flight && !packet.ack_eliciting {
             // Non in flight ACK only packets never consume congestion window or
-            // pacer credit, never arm PTO or RTT samples, and never need
-            // retransmission on loss. Track only a small bounded ring of their
-            // `(pn, ack_largest)` pairs for RFC 9000 section 13.2.4 truncation
-            // so `PacketLedger` stays bounded when peers never ACK back.
+            // pacer credit, never arm PTO, and never need retransmission on
+            // loss. Track a bounded ring of `(pn, ack_largest, time_sent)` for
+            // RFC 9000 section 13.2.4 truncation and RFC 9002 section 5.1 RTT
+            // sampling on mixed ACKs while keeping `PacketLedger` bounded when
+            // peers never ACK back.
             if let Some(largest) = packet.frames.iter().find_map(|f| match *f {
                 SentFrame::Ack { largest } => Some(largest),
                 _ => None,
             }) {
-                state.record_ack_only(packet.pn, largest);
+                state.record_ack_only(packet.pn, largest, packet.time_sent);
             }
             return;
         }
@@ -932,9 +935,12 @@ impl Recovery {
             } else {
                 &spill_ranges[..]
             };
-            state.ack_only.retain(|&(pn, ack_largest)| {
+            state.ack_only.retain(|&(pn, ack_largest, time_sent)| {
                 if ranges.iter().any(|&(start, end)| pn >= start && pn <= end) {
                     ack_only_acked += 1;
+                    if pn == ack.largest {
+                        largest_newly_acked_sent = Some(time_sent);
+                    }
                     acked_ack_largest =
                         Some(acked_ack_largest.map_or(ack_largest, |prev| prev.max(ack_largest)));
                     false
@@ -1089,7 +1095,7 @@ impl Recovery {
         if !state.ack_only.is_empty()
             && let Some(pkt_thresh) = largest_acked.checked_sub(PACKET_THRESHOLD)
         {
-            state.ack_only.retain(|&(pn, _)| pn > pkt_thresh);
+            state.ack_only.retain(|&(pn, _, _)| pn > pkt_thresh);
         }
 
         if let Some(sent) = last_loss {
@@ -1563,5 +1569,71 @@ mod tests {
         r.record_sent_pn(Space::Data, 2_000);
         assert_eq!(r.ledger_pages(Space::Data), 0);
         assert!(on_ack(&mut r, Space::Data, &ack_frame(&[2_000..2_001], 0), t0).is_ok());
+    }
+
+    #[test]
+    fn mixed_ack_with_ack_only_largest_updates_rtt_per_rfc9002_5_1() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = Recovery::new(1200);
+
+        // Send an ack eliciting packet (pn 10) followed by a newer non in flight
+        // ACK only packet (pn 11).
+        r.on_packet_sent(Space::Data, packet(10, t0 + ms(10)));
+        r.on_packet_sent(
+            Space::Data,
+            SentPacket {
+                pn: 11,
+                time_sent: t0 + ms(25),
+                size: 40,
+                ack_eliciting: false,
+                in_flight: false,
+                pmtu_probe: false,
+                frames: SentFrames::from_frame(SentFrame::Ack { largest: 77 }),
+            },
+        );
+        assert_eq!(r.ack_only_len(Space::Data), 1);
+
+        // Peer ACK newly acknowledges both pn 10 (ack eliciting) and pn 11
+        // (ACK only, ack.largest) at t0 + 65ms -> latest RTT = 65 - 25 = 40ms.
+        let ack_bytes = ack_frame(&[10..12], 0);
+        let frame::Frame::Ack(ack) = frame::parse(&mut Reader::new(&ack_bytes)).unwrap() else {
+            panic!()
+        };
+        let summary = r
+            .on_ack_with(Space::Data, &ack, 3, true, t0 + ms(65), |_| {})
+            .unwrap();
+        assert_eq!(summary.acked, 2);
+        assert_eq!(summary.acked_ack_largest, Some(77));
+        assert_eq!(r.rtt.latest, ms(40));
+        assert_eq!(r.rtt.smoothed, ms(40));
+        assert_eq!(r.rtt.min, ms(40));
+        assert_eq!(r.ack_only_len(Space::Data), 0);
+
+        // A duplicate ACK for the same range must not alter RTT.
+        let dup = r
+            .on_ack_with(Space::Data, &ack, 3, true, t0 + ms(200), |_| {})
+            .unwrap();
+        assert_eq!(dup.acked, 0);
+        assert_eq!(r.rtt.latest, ms(40));
+        assert_eq!(r.rtt.smoothed, ms(40));
+
+        // Verify the ring retains up to 128 recent ACK only packets cleanly.
+        let mut cap_test = Recovery::new(1200);
+        for pn in 0..128u64 {
+            cap_test.on_packet_sent(
+                Space::Data,
+                SentPacket {
+                    pn,
+                    time_sent: t0 + ms(pn),
+                    size: 40,
+                    ack_eliciting: false,
+                    in_flight: false,
+                    pmtu_probe: false,
+                    frames: SentFrames::from_frame(SentFrame::Ack { largest: pn }),
+                },
+            );
+        }
+        assert_eq!(cap_test.ack_only_len(Space::Data), 128);
     }
 }

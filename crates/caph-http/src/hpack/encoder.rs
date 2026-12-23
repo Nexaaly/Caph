@@ -1,19 +1,28 @@
 //! Fields to header blocks (RFC 7541 section 6), for our responses.
 //!
-//! Policy:
-//! - an exact static or dynamic match is sent as a one-byte index;
-//! - otherwise the field is a literal that reuses an indexed name, and is
-//!   added to the dynamic table so repeats (the site's long security headers,
-//!   `content-type`, `vary`) cost a byte or two from then on;
-//! - values that change per response (`date`, `content-length`, `etag`, ...)
-//!   are not indexed, since they would only churn the table;
-//! - credentials (`set-cookie`, `authorization`, ...) are "never indexed"
-//!   (section 7.1.3), which also tells intermediaries not to index them.
+//! Policy (epoch-versioned, admission-controlled dynamic HPACK):
+//! - O(1) lookup of live dynamic entries via monotonic absolute insertion IDs
+//!   `a` (`wire_index = 62 + (N - a)`), backed by a compact 4-way set-associative
+//!   cache (64 sets × 4 ways = 256 slots) with a 64-bit overflow fallback mask
+//!   guaranteeing 100% recall.
+//! - Public non-volatile fields (`content-type`, `alt-svc`, `vary`,
+//!   `cache-control`, site security headers, ...) are admitted immediately when
+//!   they fit the peer's dynamic table policy.
+//! - Volatile-class public fields (`date`, `content-length`, `etag`,
+//!   `last-modified`, `content-range`, `age`, `expires`, `location`) use
+//!   adaptive reuse admission: one-off or two-off values stay literal without
+//!   churning the table, while repeated values (3+ observations, including
+//!   per-second `date` epochs, repeated `content-length`, and cached `etag`s)
+//!   are admitted when expected wire savings exceed displaced victim value.
+//! - Credentials (`set-cookie`, `authorization`, `proxy-authorization`,
+//!   `cookie`) are ALWAYS "never indexed" (RFC 7541 section 7.1.3) and never
+//!   read from or inserted into the dynamic table.
 //!
 //! Names are lowercased, as HTTP/2 requires (RFC 9113 section 8.2).
 
 use super::{
-    encode_int, encode_str,
+    encode_int, encode_str, huffman,
+    stateless::{cached_date_parts, connection_specific, format_status, trim_ows},
     table::{DynamicTable, ENTRY_OVERHEAD, find_static},
     tables::STATIC,
 };
@@ -21,26 +30,95 @@ use super::{
 /// The table size we use, even if the peer allows more.
 const TABLE_SIZE: usize = 4096;
 
-const VOLATILE: &[&[u8]] = &[
-    b"content-length",
-    b"date",
-    b"etag",
-    b"last-modified",
-    b"content-range",
-    b"age",
-    b"expires",
-    b"location",
-];
+/// Static table index for `date` (RFC 7541 Appendix A, `STATIC[32]`).
+const DATE_STATIC_INDEX: usize = 33;
 
-const SENSITIVE: &[&[u8]] = &[
-    b"set-cookie",
-    b"authorization",
-    b"proxy-authorization",
-    b"cookie",
-];
+/// Number of observations before a volatile-class field is eligible for
+/// dynamic table admission (prevents 1-off/2-off churn while admitting
+/// repeated per-second `date`, repeated `content-length`, and hot `etag`s).
+const VOLATILE_ADMIT_THRESHOLD: u16 = 3;
 
+/// Number of 4-way associative sets for O(1) dynamic `(name, value)` lookup.
+const PAIR_SETS: usize = 64;
+const PAIR_WAYS: usize = 4;
+const PAIR_SLOTS: usize = PAIR_SETS * PAIR_WAYS;
+
+/// Compact 16-slot candidate filter for volatile-class admission tracking.
+const CANDIDATE_SLOTS: usize = 16;
+
+#[inline]
 pub(super) fn is_sensitive(lower_name: &[u8]) -> bool {
-    SENSITIVE.contains(&lower_name)
+    match lower_name.len() {
+        6 => lower_name == b"cookie",
+        10 => lower_name == b"set-cookie",
+        13 => lower_name == b"authorization",
+        19 => lower_name == b"proxy-authorization",
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_volatile(lower_name: &[u8]) -> bool {
+    match lower_name.len() {
+        3 => lower_name == b"age",
+        4 => lower_name == b"date" || lower_name == b"etag",
+        7 => lower_name == b"expires",
+        8 => lower_name == b"location",
+        13 => lower_name == b"last-modified" || lower_name == b"content-range",
+        14 => lower_name == b"content-length",
+        _ => false,
+    }
+}
+
+#[inline]
+fn fnv1a_pair(name: &[u8], value: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in value {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    // Mix high bits down so set index (`h & 63`) and 32-bit tag are well spread.
+    h ^ (h >> 33)
+}
+
+#[inline]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (h >> 33)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VolatileCandidate {
+    hash: u64,
+    seen: u16,
+    last_block: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DateEpochSlot {
+    epoch_secs: i64,
+    abs_id: u64,
+    seen: u16,
+}
+
+impl Default for DateEpochSlot {
+    fn default() -> Self {
+        Self {
+            epoch_secs: i64::MIN,
+            abs_id: 0,
+            seen: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -48,7 +126,23 @@ pub struct Encoder {
     table: DynamicTable,
     /// Table size changes not yet signalled: the smallest, then the final.
     update: Option<(usize, usize)>,
+    /// Reusable fallback buffer for >128-byte uppercase header names.
     name: Vec<u8>,
+    /// Monotonic header-block counter for recency/eviction scoring.
+    block_seq: u32,
+    /// 64-set × 4-way O(1) index from `(name, value)` hash -> `abs_id`.
+    pair_hashes: [u32; PAIR_SLOTS],
+    pair_ids: [u64; PAIR_SLOTS],
+    /// Bit `set` is set if a live entry was displaced from `pair_*` set `set`,
+    /// enabling exact fallback scan with zero false misses.
+    pair_overflow: u64,
+    /// Direct-mapped cache for custom dynamic header names (64 slots).
+    name_hashes: [u32; 64],
+    name_ids: [u64; 64],
+    /// Dedicated O(1) 1-second epoch cache for the `date` response header.
+    date_slot: DateEpochSlot,
+    /// Small reuse filter for adaptive volatile-header admission.
+    candidates: [VolatileCandidate; CANDIDATE_SLOTS],
 }
 
 impl Default for Encoder {
@@ -64,6 +158,14 @@ impl Encoder {
             table: DynamicTable::new(TABLE_SIZE),
             update: None,
             name: Vec::new(),
+            block_seq: 0,
+            pair_hashes: [0; PAIR_SLOTS],
+            pair_ids: [0; PAIR_SLOTS],
+            pair_overflow: 0,
+            name_hashes: [0; 64],
+            name_ids: [0; 64],
+            date_slot: DateEpochSlot::default(),
+            candidates: [VolatileCandidate::default(); CANDIDATE_SLOTS],
         }
     }
 
@@ -74,6 +176,10 @@ impl Encoder {
             return;
         }
         self.table.set_max(size);
+        if self.table.is_empty() {
+            self.pair_overflow = 0;
+            self.date_slot.abs_id = 0;
+        }
         self.update = Some(match self.update {
             Some((smallest, _)) => (smallest.min(size), size),
             None => (size, size),
@@ -83,6 +189,12 @@ impl Encoder {
     /// The encoder's current dynamic table.
     pub fn table(&self) -> &DynamicTable {
         &self.table
+    }
+
+    /// Current effective dynamic table capacity (clamped by peer SETTINGS).
+    #[inline]
+    pub fn max_table_size(&self) -> usize {
+        self.table.max()
     }
 
     /// Writes any pending dynamic table size updates (RFC 7541 sections 4.2
@@ -105,60 +217,443 @@ impl Encoder {
         fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
         out: &mut Vec<u8>,
     ) {
+        self.block_seq = self.block_seq.wrapping_add(1);
         self.flush_table_size_updates(out);
         for (name, value) in fields {
             self.field(name, value, out);
         }
     }
 
+    /// Encodes a complete HTTP/2 response header block (`:status`, sanitized
+    /// `fields` with connection-specific headers stripped and OWS trimmed, and
+    /// optional epoch-versioned `date`) through the live dynamic HPACK table,
+    /// flushing any pending table size updates at byte 0.
+    pub fn encode_response<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        out: &mut Vec<u8>,
+    ) {
+        self.block_seq = self.block_seq.wrapping_add(1);
+        self.flush_table_size_updates(out);
+        self.encode_status_field(status, out);
+        for (name, value) in fields {
+            if connection_specific(name) {
+                continue;
+            }
+            self.field(name, trim_ows(value), out);
+        }
+        if let Some(epoch) = date_epoch {
+            self.encode_date_epoch(epoch, out);
+        }
+    }
+
+    /// Encodes an HTTP `date` header keyed by 1-second Unix `epoch_secs` using
+    /// the live dynamic table (O(1) cached hit -> 1-byte indexed field once
+    /// admitted within the second). Caller must flush pending table size
+    /// updates at offset 0 of the block first.
+    pub fn encode_date_epoch(&mut self, epoch_secs: i64, out: &mut Vec<u8>) {
+        if self.date_slot.epoch_secs == epoch_secs && self.date_slot.abs_id != 0 {
+            if let Some(wire_idx) = self.table.wire_index(self.date_slot.abs_id) {
+                self.table
+                    .touch_by_id(self.date_slot.abs_id, self.block_seq);
+                encode_int(out, 0x80, 7, wire_idx as u64);
+                return;
+            }
+            self.date_slot.abs_id = 0;
+        }
+
+        let (imf, val_buf, val_len) = cached_date_parts(epoch_secs);
+        let h = fnv1a_pair(b"date", &imf);
+        if let Some((wire_idx, abs_id)) = self.lookup_dynamic_pair(b"date", &imf, h) {
+            self.table.touch_by_id(abs_id, self.block_seq);
+            self.date_slot = DateEpochSlot {
+                epoch_secs,
+                abs_id,
+                seen: VOLATILE_ADMIT_THRESHOLD,
+            };
+            encode_int(out, 0x80, 7, wire_idx as u64);
+            return;
+        }
+
+        if self.date_slot.epoch_secs == epoch_secs {
+            self.date_slot.seen = self.date_slot.seen.saturating_add(1);
+        } else {
+            self.date_slot = DateEpochSlot {
+                epoch_secs,
+                abs_id: 0,
+                seen: 1,
+            };
+        }
+
+        let cost = 4 + imf.len() + ENTRY_OVERHEAD; // 65 bytes
+        let literal_bytes = 2 + val_len;
+        if self.date_slot.seen >= VOLATILE_ADMIT_THRESHOLD
+            && self.should_admit(cost, literal_bytes, self.date_slot.seen, true)
+        {
+            // RFC 7541 §6.2.1: Incremental Indexing (0x40), 6-bit prefix,
+            // static name index 33 (`date`): 0x40 | 33 = 0x61 (1 byte).
+            out.push(0x40 | (DATE_STATIC_INDEX as u8));
+            out.extend_from_slice(&val_buf[..val_len]);
+            if let Some(abs_id) = self.insert_dynamic(b"date", &imf, h) {
+                self.date_slot.abs_id = abs_id;
+            }
+        } else {
+            // RFC 7541 §6.2.2: Literal without Indexing (0x00), 4-bit prefix,
+            // static name index 33 (`date`): 0x0f, 33 - 15 = 18.
+            out.push(0x0f);
+            out.push((DATE_STATIC_INDEX - 15) as u8);
+            out.extend_from_slice(&val_buf[..val_len]);
+        }
+    }
+
+    /// Read-only conservative upper bound (in bytes) for `encode_response`,
+    /// mutating ZERO encoder or dynamic table state.
+    pub(crate) fn estimate_response_block_len<'f>(
+        &self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        has_date: bool,
+    ) -> usize {
+        // Pending table size updates (<= 6 B) + status (<= 6 B) + optional date (<= 35 B).
+        let mut total = if self.update.is_some() { 6usize } else { 0 };
+        total += match status {
+            200 | 204 | 206 | 304 | 400 | 404 | 500 => 1,
+            _ => 6,
+        };
+        if has_date {
+            total += 35;
+        }
+        for (name, value) in fields {
+            if connection_specific(name) {
+                continue;
+            }
+            // Worst-case literal without compression:
+            // up to 5 B name-int + 5 B name-len + name + 5 B val-len + value.
+            total = total
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(16);
+        }
+        total
+    }
+
+    /// Read-only tighter upper bound (in bytes) checking static and live
+    /// dynamic hits without mutating any encoder or dynamic table state.
+    pub(crate) fn estimate_response_block_len_tight<'f>(
+        &self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+    ) -> usize {
+        let mut total = if self.update.is_some() { 6usize } else { 0 };
+        total += match status {
+            200 | 204 | 206 | 304 | 400 | 404 | 500 => 1,
+            _ => 6,
+        };
+        if let Some(epoch) = date_epoch {
+            if self.date_slot.epoch_secs == epoch
+                && self.date_slot.abs_id != 0
+                && self.table.wire_index(self.date_slot.abs_id).is_some()
+            {
+                total += 2;
+            } else {
+                total += 35;
+            }
+        }
+        let mut stack_name = [0u8; 128];
+        for (name, raw_value) in fields {
+            if connection_specific(name) {
+                continue;
+            }
+            let value = trim_ows(raw_value);
+            let mut heap_name = Vec::new();
+            let lower: &[u8] = if !name.iter().any(u8::is_ascii_uppercase) {
+                name
+            } else if name.len() <= stack_name.len() {
+                for (dst, &src) in stack_name.iter_mut().zip(name.iter()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                &stack_name[..name.len()]
+            } else {
+                heap_name.extend(name.iter().map(u8::to_ascii_lowercase));
+                &heap_name
+            };
+            if !is_sensitive(lower) {
+                let (exact, _) = find_static(lower, value);
+                if exact.is_some() {
+                    total += 1;
+                    continue;
+                }
+                let h = fnv1a_pair(lower, value);
+                if self.lookup_dynamic_pair(lower, value, h).is_some() {
+                    total += 2;
+                    continue;
+                }
+            }
+            total = total
+                .saturating_add(lower.len())
+                .saturating_add(value.len())
+                .saturating_add(16);
+        }
+        total
+    }
+
+    #[inline]
+    fn encode_status_field(&mut self, status: u16, out: &mut Vec<u8>) {
+        let static_idx = match status {
+            200 => Some(8u8),
+            204 => Some(9),
+            206 => Some(10),
+            304 => Some(11),
+            400 => Some(12),
+            404 => Some(13),
+            500 => Some(14),
+            _ => None,
+        };
+        if let Some(idx) = static_idx {
+            out.push(0x80 | idx);
+            return;
+        }
+        let mut buf = [0u8; 5];
+        let text = format_status(status, &mut buf);
+        self.field(b":status", text, out);
+    }
+
     fn field(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) {
-        self.name.clear();
-        self.name.extend(name.iter().map(u8::to_ascii_lowercase));
-        let name = &self.name;
-        let sensitive = SENSITIVE.contains(&name.as_slice());
-        let (exact, static_name) = find_static(name, value);
+        if !name.iter().any(u8::is_ascii_uppercase) {
+            self.field_lower(name, value, out);
+            return;
+        }
+        let mut stack_name = [0u8; 128];
+        if name.len() <= stack_name.len() {
+            for (dst, &src) in stack_name[..name.len()].iter_mut().zip(name.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            self.field_lower(&stack_name[..name.len()], value, out);
+            return;
+        }
+        let mut owned = std::mem::take(&mut self.name);
+        owned.clear();
+        owned.extend(name.iter().map(u8::to_ascii_lowercase));
+        self.field_lower(&owned, value, out);
+        self.name = owned;
+    }
+
+    fn field_lower(&mut self, name_bytes: &[u8], value: &[u8], out: &mut Vec<u8>) {
+        let sensitive = is_sensitive(name_bytes);
+        let (exact, static_name) = find_static(name_bytes, value);
         if !sensitive {
             if let Some(index) = exact {
                 encode_int(out, 0x80, 7, index as u64);
                 return;
             }
-            if let Some(i) = self
-                .table
-                .iter()
-                .position(|(n, v)| n == name.as_slice() && v == value)
+            let pair_hash = fnv1a_pair(name_bytes, value);
+            if let Some((wire_idx, abs_id)) = self.lookup_dynamic_pair(name_bytes, value, pair_hash)
             {
-                encode_int(out, 0x80, 7, (STATIC.len() + 1 + i) as u64);
+                self.table.touch_by_id(abs_id, self.block_seq);
+                encode_int(out, 0x80, 7, wire_idx as u64);
                 return;
             }
+            let name_index = static_name.or_else(|| self.lookup_dynamic_name(name_bytes));
+            let volatile = is_volatile(name_bytes);
+            let cost = name_bytes.len() + value.len() + ENTRY_OVERHEAD;
+            let seen = if volatile {
+                self.observe_volatile(pair_hash)
+            } else {
+                VOLATILE_ADMIT_THRESHOLD
+            };
+            let literal_bytes = estimate_literal_len(name_bytes, value, name_index);
+            let index_it = (!volatile || seen >= VOLATILE_ADMIT_THRESHOLD)
+                && self.should_admit(cost, literal_bytes, seen, volatile);
+            let (flags, prefix) = if index_it { (0x40, 6) } else { (0x00, 4) };
+            match name_index {
+                Some(index) => encode_int(out, flags, prefix, index as u64),
+                None => {
+                    encode_int(out, flags, prefix, 0);
+                    encode_str(out, 0, 7, name_bytes);
+                }
+            }
+            encode_str(out, 0, 7, value);
+            if index_it {
+                let _ = self.insert_dynamic(name_bytes, value, pair_hash);
+            }
+            return;
         }
-        let name_index = static_name.or_else(|| {
-            self.table
-                .iter()
-                .position(|(n, _)| n == name.as_slice())
-                .map(|i| STATIC.len() + 1 + i)
-        });
-        let index_it = !sensitive
-            && !VOLATILE.contains(&name.as_slice())
-            && name.len() + value.len() + ENTRY_OVERHEAD <= self.table.max() / 2;
-        let (flags, prefix) = match (index_it, sensitive) {
-            (true, _) => (0x40, 6),
-            (false, true) => (0x10, 4),
-            (false, false) => (0x00, 4),
-        };
+
+        // Sensitive credentials: strictly Literal Never Indexed (0x10), never
+        // touching or referencing dynamic table values.
+        let name_index = static_name.or_else(|| self.lookup_dynamic_name(name_bytes));
         match name_index {
-            Some(index) => encode_int(out, flags, prefix, index as u64),
+            Some(index) => encode_int(out, 0x10, 4, index as u64),
             None => {
-                encode_int(out, flags, prefix, 0);
-                encode_str(out, 0, 7, name);
+                encode_int(out, 0x10, 4, 0);
+                encode_str(out, 0, 7, name_bytes);
             }
         }
         encode_str(out, 0, 7, value);
-        if index_it {
-            let name = std::mem::take(&mut self.name);
-            self.table.insert(&name, value);
-            self.name = name;
-        }
     }
+
+    fn lookup_dynamic_pair(&self, name: &[u8], value: &[u8], hash: u64) -> Option<(usize, u64)> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let set = (hash as usize) & (PAIR_SETS - 1);
+        let tag = (hash >> 32) as u32;
+        let base = set * PAIR_WAYS;
+        for slot in base..base + PAIR_WAYS {
+            let abs_id = self.pair_ids[slot];
+            if abs_id == 0 || self.pair_hashes[slot] != tag {
+                continue;
+            }
+            if let Some(wire_idx) = self.table.wire_index(abs_id)
+                && self.table.get_by_id(abs_id) == Some((name, value))
+            {
+                return Some((wire_idx, abs_id));
+            }
+        }
+        if (self.pair_overflow >> set) & 1 != 0 {
+            for (i, (n, v)) in self.table.iter().enumerate() {
+                if n == name && v == value {
+                    let abs_id = self.table.abs_id_at(i)?;
+                    return Some((STATIC.len() + 1 + i, abs_id));
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_dynamic_name(&self, name: &[u8]) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let hash = fnv1a_bytes(name);
+        let slot = (hash as usize) & 63;
+        let tag = (hash >> 32) as u32;
+        let abs_id = self.name_ids[slot];
+        if abs_id != 0
+            && self.name_hashes[slot] == tag
+            && let Some(wire_idx) = self.table.wire_index(abs_id)
+            && self.table.get_by_id(abs_id).is_some_and(|(n, _)| n == name)
+        {
+            return Some(wire_idx);
+        }
+        self.table
+            .iter()
+            .position(|(n, _)| n == name)
+            .map(|i| STATIC.len() + 1 + i)
+    }
+
+    fn insert_dynamic(&mut self, name: &[u8], value: &[u8], pair_hash: u64) -> Option<u64> {
+        let abs_id = self.table.insert_id_at(name, value, self.block_seq)?;
+        let set = (pair_hash as usize) & (PAIR_SETS - 1);
+        let tag = (pair_hash >> 32) as u32;
+        let base = set * PAIR_WAYS;
+
+        // Prefer an empty or evicted slot; otherwise overwrite the oldest live
+        // way and mark `pair_overflow` for that set so recall stays 100%.
+        let mut chosen = base;
+        let mut oldest_id = u64::MAX;
+        let mut displaced_live = true;
+        for slot in base..base + PAIR_WAYS {
+            let existing = self.pair_ids[slot];
+            if existing == 0 || self.table.wire_index(existing).is_none() {
+                chosen = slot;
+                displaced_live = false;
+                break;
+            }
+            if existing < oldest_id {
+                oldest_id = existing;
+                chosen = slot;
+            }
+        }
+        if displaced_live {
+            self.pair_overflow |= 1u64 << set;
+        }
+        self.pair_hashes[chosen] = tag;
+        self.pair_ids[chosen] = abs_id;
+
+        // Record custom name in the 64-slot name cache.
+        let name_hash = fnv1a_bytes(name);
+        let name_slot = (name_hash as usize) & 63;
+        self.name_hashes[name_slot] = (name_hash >> 32) as u32;
+        self.name_ids[name_slot] = abs_id;
+
+        Some(abs_id)
+    }
+
+    fn observe_volatile(&mut self, hash: u64) -> u16 {
+        const WINDOW: u32 = 4096;
+        let now = self.block_seq;
+        let mut victim = 0usize;
+        let mut oldest_age = 0u32;
+        for (i, slot) in self.candidates.iter_mut().enumerate() {
+            if slot.hash == hash && slot.seen > 0 {
+                let age = now.wrapping_sub(slot.last_block);
+                if age <= WINDOW {
+                    slot.seen = slot.seen.saturating_add(1);
+                } else {
+                    slot.seen = 1;
+                }
+                slot.last_block = now;
+                return slot.seen;
+            }
+            if slot.seen == 0 {
+                victim = i;
+                oldest_age = u32::MAX;
+            } else if oldest_age < u32::MAX {
+                let age = now.wrapping_sub(slot.last_block);
+                if age >= oldest_age {
+                    oldest_age = age;
+                    victim = i;
+                }
+            }
+        }
+        self.candidates[victim] = VolatileCandidate {
+            hash,
+            seen: 1,
+            last_block: now,
+        };
+        1
+    }
+
+    /// Adaptive admission decision:
+    /// `benefit = expected_reuses * (literal - indexed) - insert_cost - displaced_value`.
+    fn should_admit(&self, cost: usize, literal_bytes: usize, seen: u16, volatile: bool) -> bool {
+        let max = self.table.max();
+        if max == 0 || cost > max / 2 {
+            return false;
+        }
+        // If there is free room in the dynamic table, no live entry is displaced.
+        if self.table.size().saturating_add(cost) <= max {
+            return true;
+        }
+        let indexed_bytes = if self.table.len() < 65 { 1usize } else { 2 };
+        let saving = literal_bytes.saturating_sub(indexed_bytes);
+        if saving == 0 {
+            return false;
+        }
+        // Non-volatile public headers expect steady reuse; volatile headers
+        // earn credit proportional to observed repeats.
+        let expected_reuses: u32 = if volatile { u32::from(seen).min(16) } else { 8 };
+        let benefit = expected_reuses.saturating_mul(saving as u32);
+        let displaced = self
+            .table
+            .displaced_value(cost, self.block_seq, self.date_slot.abs_id);
+        benefit > displaced
+    }
+}
+
+#[inline]
+fn estimate_literal_len(name: &[u8], value: &[u8], name_index: Option<usize>) -> usize {
+    let name_bytes = match name_index {
+        Some(idx) if idx < 15 => 1,
+        Some(_) => 2,
+        None => 2 + huffman::encoded_len(name).min(name.len()),
+    };
+    let val_bytes = 1 + huffman::encoded_len(value).min(value.len());
+    name_bytes + val_bytes
 }
 
 #[cfg(test)]
@@ -279,5 +774,287 @@ mod tests {
         let mut out = FieldList::default();
         d.decode(&block, 1 << 20, &mut out).unwrap();
         assert_eq!(d.table().max(), 1024);
+    }
+
+    #[test]
+    fn adaptive_epoch_admission_compresses_repeated_public_fields_and_protects_sensitive() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let epoch = 1_766_467_200i64;
+        let expected_date = super::super::imf_fixdate_at(epoch);
+
+        let mut steady_len = 0usize;
+        for i in 0..10 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                    (b"content-length", b"2"),
+                    (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                ]
+                .into_iter(),
+                Some(epoch),
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+            let got: Vec<(&[u8], &[u8])> = out.iter().collect();
+            assert_eq!(
+                got,
+                [
+                    (&b":status"[..], &b"200"[..]),
+                    (b"content-type", b"text/plain"),
+                    (b"content-length", b"2"),
+                    (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                    (b"date", &expected_date[..]),
+                ]
+            );
+            if i >= 3 {
+                // Every single field is a 1-byte static or dynamic index!
+                assert_eq!(block.len(), 5, "steady-state block #{i}: {block:02x?}");
+                steady_len = block.len();
+            }
+        }
+        assert_eq!(steady_len, 5);
+
+        // Next second rolls epoch cleanly and compresses to 5 bytes again.
+        let next_epoch = epoch + 1;
+        let next_date = super::super::imf_fixdate_at(next_epoch);
+        for i in 0..6 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                    (b"content-length", b"2"),
+                    (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                ]
+                .into_iter(),
+                Some(next_epoch),
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+            let got: Vec<(&[u8], &[u8])> = out.iter().collect();
+            assert_eq!(got[4], (&b"date"[..], &next_date[..]));
+            if i >= 3 {
+                assert_eq!(block.len(), 5, "next epoch steady-state #{i}");
+            }
+        }
+
+        // Sensitive headers MUST stay Literal Never Indexed (0x10) even after
+        // 10 identical repeats, and never enter the dynamic table.
+        for _ in 0..10 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [
+                    (&b"Authorization"[..], &b"Bearer topsecret"[..]),
+                    (b"Cookie", b"sid=abc123"),
+                    (b"Set-Cookie", b"sid=xyz789; HttpOnly"),
+                    (b"Proxy-Authorization", b"Basic dXNlcjpwYXNz"),
+                ]
+                .into_iter(),
+                None,
+                &mut block,
+            );
+            // Byte 0 is :status 200 (0x88); next byte is Authorization with 0x10 opcode.
+            assert_eq!(block[0], 0x88);
+            assert_eq!(block[1] & 0xf0, 0x10, "authorization must be never-indexed");
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+            assert_eq!(out.len(), 5);
+        }
+        assert!(
+            !dec.table().iter().any(|(n, _)| is_sensitive(n)),
+            "no sensitive header may ever enter the dynamic table"
+        );
+    }
+
+    #[test]
+    fn peer_table_size_zero_disables_indexing_and_flushes_update() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        enc.set_peer_max(0);
+        assert_eq!(enc.max_table_size(), 0);
+
+        for i in 0..8 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                    (b"content-length", b"2"),
+                    (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                ]
+                .into_iter(),
+                Some(1_766_467_200),
+                &mut block,
+            );
+            if i == 0 {
+                assert_eq!(block[0], 0x20, "table size update to 0 at byte 0");
+            }
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+            assert_eq!(out.len(), 5);
+            assert!(enc.table().is_empty());
+            assert!(dec.table().is_empty());
+        }
+    }
+
+    #[test]
+    fn unique_volatile_values_do_not_churn_hot_dynamic_entries() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+
+        // Populate hot static headers first.
+        for _ in 0..5 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                    (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                ]
+                .into_iter(),
+                Some(1_766_467_200),
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+        }
+        let table_size_before = enc.table().size();
+
+        // Send 50 unique one-off etag and content-length values.
+        for i in 0..50usize {
+            let etag = format!("\"unique-etag-{i:04}\"");
+            let cl = format!("{}", 1000 + i);
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                    (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                    (b"etag", etag.as_bytes()),
+                    (b"content-length", cl.as_bytes()),
+                ]
+                .into_iter(),
+                Some(1_766_467_200),
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+        }
+        assert_eq!(
+            enc.table().size(),
+            table_size_before,
+            "one-off volatile headers must not pollute the dynamic table"
+        );
+    }
+
+    #[test]
+    fn property_randomized_interleaved_dynamic_stateless_and_resizes_stay_bit_exact() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let mut stateless_block = Vec::new();
+        super::super::encode_stateless_status(200, &mut stateless_block);
+        super::super::encode_stateless_field(
+            b"content-type",
+            b"application/octet-stream",
+            false,
+            &mut stateless_block,
+        );
+
+        let mut epoch = 1_766_467_200i64;
+        for step in 0..500usize {
+            let r = next();
+            if r % 23 == 0 {
+                let sizes = [0usize, 64, 128, 256, 1024, 4096];
+                enc.set_peer_max(sizes[(r as usize / 23) % sizes.len()]);
+            }
+            if r % 41 == 0 {
+                epoch += 1;
+            }
+
+            let mut block = Vec::new();
+            match step % 4 {
+                0 => {
+                    // Repeated + unique + sensitive + non-static status.
+                    let ct = if r & 1 == 0 {
+                        &b"text/plain"[..]
+                    } else {
+                        &b"application/json"[..]
+                    };
+                    let cl = format!("{}", 2 + (r % 3));
+                    let etag = format!("\"e-{}\"", r % 8);
+                    let custom_name = format!("X-Hdr-{}", r % 80);
+                    let custom_val = format!("v-{}", r % 120);
+                    let status = if r % 11 == 0 { 201 } else { 200 };
+                    let fields: [(&[u8], &[u8]); 6] = [
+                        (b"Content-Type", ct),
+                        (b"content-length", cl.as_bytes()),
+                        (b"etag", etag.as_bytes()),
+                        (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+                        (custom_name.as_bytes(), custom_val.as_bytes()),
+                        (b"Set-Cookie", b"tok=secret"),
+                    ];
+                    enc.encode_response(status, fields.into_iter(), Some(epoch), &mut block);
+                    dec.decode(&block, 64 * 1024, &mut out).unwrap();
+                    let decoded: Vec<(&[u8], &[u8])> = out.iter().collect();
+                    assert_eq!(decoded.len(), 8, "step {step}");
+                    assert_eq!(decoded[0].0, b":status");
+                    assert_eq!(decoded[1], (&b"content-type"[..], ct));
+                    assert_eq!(decoded[2], (&b"content-length"[..], cl.as_bytes()));
+                    assert_eq!(decoded[3], (&b"etag"[..], etag.as_bytes()));
+                    assert_eq!(decoded[6], (&b"set-cookie"[..], &b"tok=secret"[..]));
+                    assert_eq!(decoded[7].0, b"date");
+                }
+                1 => {
+                    // Stateless block interleaved with table size update flush.
+                    enc.flush_table_size_updates(&mut block);
+                    block.extend_from_slice(&stateless_block);
+                    dec.decode(&block, 64 * 1024, &mut out).unwrap();
+                    assert_eq!(out.len(), 2, "stateless step {step}");
+                }
+                2 => {
+                    // Stress >64 distinct entries to exercise 4-way set overflow fallback.
+                    let k = format!("x-k-{}", step % 95);
+                    let v = format!("val-{}", step % 95);
+                    let fields: [(&[u8], &[u8]); 2] =
+                        [(b":status", b"200"), (k.as_bytes(), v.as_bytes())];
+                    enc.encode(fields.into_iter(), &mut block);
+                    dec.decode(&block, 64 * 1024, &mut out).unwrap();
+                    let decoded: Vec<(&[u8], &[u8])> = out.iter().collect();
+                    assert_eq!(decoded, fields, "overflow stress step {step}");
+                }
+                _ => {
+                    // Pure repeated epoch baseline response.
+                    let fields: [(&[u8], &[u8]); 2] =
+                        [(b"content-type", b"text/plain"), (b"content-length", b"2")];
+                    enc.encode_response(200, fields.into_iter(), Some(epoch), &mut block);
+                    dec.decode(&block, 64 * 1024, &mut out).unwrap();
+                    assert_eq!(out.len(), 4);
+                }
+            }
+
+            // Hard invariant at EVERY step: encoder and decoder tables match bit-for-bit,
+            // and no sensitive header ever entered the dynamic table.
+            assert_eq!(enc.table().max(), dec.table().max(), "max step {step}");
+            assert_eq!(enc.table().size(), dec.table().size(), "size step {step}");
+            let enc_entries: Vec<(&[u8], &[u8])> = enc.table().iter().collect();
+            let dec_entries: Vec<(&[u8], &[u8])> = dec.table().iter().collect();
+            assert_eq!(enc_entries, dec_entries, "entries step {step}");
+            assert!(
+                !dec.table().iter().any(|(n, _)| is_sensitive(n)),
+                "sensitive header leaked at step {step}"
+            );
+        }
     }
 }

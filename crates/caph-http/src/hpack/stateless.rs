@@ -116,6 +116,52 @@ pub fn encode_stateless_field(name: &[u8], value: &[u8], sensitive: bool, out: &
     encode_str(out, 0, 7, value);
 }
 
+/// Current Unix epoch timestamp in whole seconds.
+#[inline]
+pub fn unix_seconds_now() -> i64 {
+    unix_seconds(SystemTime::now())
+}
+
+/// Formats `seconds` (Unix epoch) as a 29-byte IMF-fixdate (RFC 9110 §5.6.7)
+/// with zero heap allocation.
+#[inline]
+pub fn imf_fixdate_at(seconds: i64) -> [u8; 29] {
+    imf_fixdate_bytes(seconds)
+}
+
+/// Returns `(imf_bytes, encoded_value_buf, encoded_value_len)` for `seconds`,
+/// cached per thread for the current second with zero heap allocation.
+/// `&encoded_value_buf[..encoded_value_len]` is the RFC 7541 §5.2 string
+/// literal (H flag + 7-bit length + Huffman/raw bytes) for the `date` value.
+pub(super) fn cached_date_parts(seconds: i64) -> ([u8; 29], [u8; 32], usize) {
+    thread_local! {
+        static CACHED_PARTS: Cell<(i64, [u8; 29], [u8; 32], usize)> = const {
+            Cell::new((i64::MIN, [0u8; 29], [0u8; 32], 0))
+        };
+    }
+    CACHED_PARTS.with(|cell| {
+        let (cached_sec, imf, val_buf, val_len) = cell.get();
+        if cached_sec == seconds && val_len > 0 {
+            return (imf, val_buf, val_len);
+        }
+        let fresh_imf = imf_fixdate_bytes(seconds);
+        let mut fresh_buf = [0u8; 32];
+        let hlen = huffman::encoded_len(&fresh_imf);
+        let fresh_len = if hlen < fresh_imf.len() {
+            fresh_buf[0] = 0x80 | (hlen as u8);
+            let written = huffman::encode_into(&fresh_imf, &mut fresh_buf[1..]);
+            debug_assert_eq!(written, hlen);
+            1 + written
+        } else {
+            fresh_buf[0] = fresh_imf.len() as u8;
+            fresh_buf[1..1 + fresh_imf.len()].copy_from_slice(&fresh_imf);
+            1 + fresh_imf.len()
+        };
+        cell.set((seconds, fresh_imf, fresh_buf, fresh_len));
+        (fresh_imf, fresh_buf, fresh_len)
+    })
+}
+
 /// Current HTTP `date` header field pre-encoded as stateless HPACK bytes
 /// (RFC 7541 section 6.2.2, Literal without Indexing, static name index 33),
 /// cached per thread for the current second with zero heap allocation.
@@ -197,7 +243,7 @@ pub fn encode_stateless_response_block<'f>(
 }
 
 #[inline]
-fn trim_ows(mut value: &[u8]) -> &[u8] {
+pub(super) fn trim_ows(mut value: &[u8]) -> &[u8] {
     while let Some(&b) = value.first() {
         if b == b' ' || b == b'\t' {
             value = &value[1..];
@@ -216,7 +262,7 @@ fn trim_ows(mut value: &[u8]) -> &[u8] {
 }
 
 #[inline]
-fn connection_specific(name: &[u8]) -> bool {
+pub(super) fn connection_specific(name: &[u8]) -> bool {
     match name.len() {
         2 => name.eq_ignore_ascii_case(b"te"),
         7 => name.eq_ignore_ascii_case(b"upgrade"),
@@ -241,7 +287,7 @@ fn format_decimal(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
     }
 }
 
-fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
+pub(super) fn format_status(mut status: u16, buf: &mut [u8; 5]) -> &[u8] {
     if (100..=999).contains(&status) {
         buf[0] = b'0' + (status / 100) as u8;
         buf[1] = b'0' + ((status / 10) % 10) as u8;

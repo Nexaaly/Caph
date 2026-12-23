@@ -29,6 +29,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    io::IoSlice,
     panic::Location,
     sync::Arc,
     time::{Duration, Instant},
@@ -187,6 +188,300 @@ impl Stream {
     fn has_output(&self) -> bool {
         !self.pending.is_empty() || self.end.is_some()
     }
+
+    /// True when the stream can make wire progress right now without blocking
+    /// on peer stream or connection flow control (RFC 9113 section 6.9.1:
+    /// empty `END_STREAM` and trailers require zero window).
+    fn is_runnable(&self, conn_window: i64) -> bool {
+        if !self.send_open || self.closed_by.is_some() || !self.has_output() {
+            return false;
+        }
+        self.pending.is_empty() || (self.send_window > 0 && conn_window > 0)
+    }
+}
+
+/// Segment in the connection's segmented record-aware output queue.
+#[derive(Debug)]
+enum OutputSegment {
+    /// Byte slice `[start..end]` inside [`OutputQueue::inline`].
+    Inline { start: usize, end: usize },
+    /// Zero-copy slice `[start..end]` of a shared immutable buffer (e.g. cached static file).
+    Shared {
+        data: Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
+}
+
+/// Two-class HTTP/2 output queue:
+/// - **Pure-inline fast mode** (`segments.is_empty()`): all pending bytes sit
+///   contiguously in `&inline[inline_offset..]`, keeping tiny-response paths
+///   (`baseline-h2`) zero-overhead.
+/// - **Segmented zero-copy mode** (`!segments.is_empty()`): mixes small
+///   `Inline` frame headers/control frames with zero-copy `Shared` `Arc<[u8]>`
+///   payload slices for vectored TLS writes via [`Connection::fill_output_slices`].
+#[derive(Debug)]
+pub(super) struct OutputQueue {
+    inline: Vec<u8>,
+    inline_offset: usize,
+    segments: VecDeque<OutputSegment>,
+    segmented_len: usize,
+    inline_segments: usize,
+}
+
+impl OutputQueue {
+    fn new() -> Self {
+        Self {
+            inline: Vec::with_capacity(16 * 1024),
+            inline_offset: 0,
+            segments: VecDeque::new(),
+            segmented_len: 0,
+            inline_segments: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn pending_len(&self) -> usize {
+        if self.segments.is_empty() {
+            self.inline.len() - self.inline_offset
+        } else {
+            self.segmented_len
+        }
+    }
+
+    #[inline]
+    pub(super) fn inline_write(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        if self.segments.is_empty() {
+            write(&mut self.inline);
+            return;
+        }
+        let start = self.inline.len();
+        write(&mut self.inline);
+        let end = self.inline.len();
+        let added = end - start;
+        if added == 0 {
+            return;
+        }
+        if let Some(OutputSegment::Inline { end: prev_end, .. }) = self.segments.back_mut()
+            && *prev_end == start
+        {
+            *prev_end = end;
+        } else {
+            self.segments
+                .push_back(OutputSegment::Inline { start, end });
+            self.inline_segments += 1;
+        }
+        self.segmented_len += added;
+    }
+
+    /// Appends `&data[start..end]` to the output queue without copying payload bytes.
+    pub(super) fn push_shared(&mut self, data: Arc<[u8]>, start: usize, end: usize) {
+        debug_assert!(start <= end && end <= data.len());
+        let len = end - start;
+        if len == 0 {
+            return;
+        }
+        if self.segments.is_empty() {
+            if self.inline_offset < self.inline.len() {
+                self.segments.push_back(OutputSegment::Inline {
+                    start: self.inline_offset,
+                    end: self.inline.len(),
+                });
+                self.segmented_len = self.inline.len() - self.inline_offset;
+                self.inline_segments = 1;
+                self.inline_offset = 0;
+            } else {
+                self.inline.clear();
+                self.inline_offset = 0;
+                self.segmented_len = 0;
+                self.inline_segments = 0;
+            }
+        }
+        if let Some(OutputSegment::Shared {
+            data: prev_data,
+            end: prev_end,
+            ..
+        }) = self.segments.back_mut()
+            && Arc::ptr_eq(prev_data, &data)
+            && *prev_end == start
+        {
+            *prev_end = end;
+        } else {
+            self.segments
+                .push_back(OutputSegment::Shared { data, start, end });
+        }
+        self.segmented_len += len;
+    }
+
+    /// Linearizes all pending segments into `inline` (starting at index 0)
+    /// so legacy `&mut Vec<u8>` callers remain 100% consistent even if they
+    /// mutate, clear, or `std::mem::take` the returned vector.
+    fn linearize_mut(&mut self) -> &mut Vec<u8> {
+        if self.segments.is_empty() {
+            if self.inline_offset > 0 {
+                self.inline.copy_within(self.inline_offset.., 0);
+                self.inline.truncate(self.inline.len() - self.inline_offset);
+                self.inline_offset = 0;
+            }
+            return &mut self.inline;
+        }
+        let mut flat = Vec::with_capacity(self.segmented_len);
+        for seg in self.segments.drain(..) {
+            match seg {
+                OutputSegment::Inline { start, end } => {
+                    flat.extend_from_slice(&self.inline[start..end]);
+                }
+                OutputSegment::Shared { data, start, end } => {
+                    flat.extend_from_slice(&data[start..end]);
+                }
+            }
+        }
+        self.inline = flat;
+        self.inline_offset = 0;
+        self.segmented_len = 0;
+        self.inline_segments = 0;
+        &mut self.inline
+    }
+
+    #[inline]
+    fn front_slice(&self) -> &[u8] {
+        if self.segments.is_empty() {
+            return &self.inline[self.inline_offset..];
+        }
+        match self.segments.front() {
+            Some(OutputSegment::Inline { start, end }) => &self.inline[*start..*end],
+            Some(OutputSegment::Shared { data, start, end }) => &data[*start..*end],
+            None => &[],
+        }
+    }
+
+    /// Populates `dst` with up to `TLS_RECORD_CHUNK` (16 KiB) bytes of pending
+    /// output slices for vectored TLS writes.
+    fn fill_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        if self.segments.is_empty() {
+            let slice = &self.inline[self.inline_offset..];
+            if slice.is_empty() {
+                return 0;
+            }
+            let take = slice.len().min(TLS_RECORD_CHUNK);
+            dst[0] = IoSlice::new(&slice[..take]);
+            return 1;
+        }
+        let mut count = 0usize;
+        let mut total = 0usize;
+        for seg in &self.segments {
+            if count == dst.len() || total >= TLS_RECORD_CHUNK {
+                break;
+            }
+            let slice: &'a [u8] = match seg {
+                OutputSegment::Inline { start, end } => &self.inline[*start..*end],
+                OutputSegment::Shared { data, start, end } => &data[*start..*end],
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            let take = slice.len().min(TLS_RECORD_CHUNK - total);
+            dst[count] = IoSlice::new(&slice[..take]);
+            count += 1;
+            total += take;
+        }
+        count
+    }
+
+    fn advance(&mut self, n: usize) {
+        if self.segments.is_empty() {
+            self.inline_offset = self.inline_offset.saturating_add(n).min(self.inline.len());
+            self.compact_pure_inline();
+            return;
+        }
+        let mut rem = n.min(self.segmented_len);
+        self.segmented_len -= rem;
+        while rem > 0 {
+            let pop = match self.segments.front_mut() {
+                Some(OutputSegment::Inline { start, end }) => {
+                    let avail = *end - *start;
+                    if rem < avail {
+                        *start += rem;
+                        rem = 0;
+                        false
+                    } else {
+                        rem -= avail;
+                        self.inline_segments -= 1;
+                        true
+                    }
+                }
+                Some(OutputSegment::Shared { start, end, .. }) => {
+                    let avail = *end - *start;
+                    if rem < avail {
+                        *start += rem;
+                        rem = 0;
+                        false
+                    } else {
+                        rem -= avail;
+                        true
+                    }
+                }
+                None => break,
+            };
+            if pop {
+                self.segments.pop_front();
+            }
+        }
+        if self.segments.is_empty() {
+            self.inline.clear();
+            self.inline_offset = 0;
+            self.segmented_len = 0;
+            self.inline_segments = 0;
+            return;
+        }
+        if self.inline_segments == 0 {
+            self.inline.clear();
+            return;
+        }
+        if self.segments.len() == 1
+            && let Some(&OutputSegment::Inline { start, end }) = self.segments.front()
+            && end == self.inline.len()
+        {
+            self.segments.clear();
+            self.inline_offset = start;
+            self.segmented_len = 0;
+            self.inline_segments = 0;
+            self.compact_pure_inline();
+            return;
+        }
+        if self.inline.len() >= OUTPUT_HIGH_WATER / 2
+            && let Some(first_start) = self.segments.iter().find_map(|seg| match seg {
+                &OutputSegment::Inline { start, .. } => Some(start),
+                OutputSegment::Shared { .. } => None,
+            })
+            && first_start >= OUTPUT_HIGH_WATER / 2
+        {
+            self.inline.copy_within(first_start.., 0);
+            self.inline.truncate(self.inline.len() - first_start);
+            for seg in &mut self.segments {
+                if let OutputSegment::Inline { start, end } = seg {
+                    *start -= first_start;
+                    *end -= first_start;
+                }
+            }
+        }
+    }
+
+    fn compact_pure_inline(&mut self) {
+        if self.inline_offset == self.inline.len() {
+            self.inline.clear();
+            self.inline_offset = 0;
+        } else if self.inline_offset >= OUTPUT_HIGH_WATER / 2
+            || (self.inline_offset >= 64 * 1024 && self.inline_offset >= self.inline.len() / 2)
+        {
+            self.inline.copy_within(self.inline_offset.., 0);
+            self.inline.truncate(self.inline.len() - self.inline_offset);
+            self.inline_offset = 0;
+        }
+    }
 }
 
 /// A field block being reassembled from HEADERS and CONTINUATION frames.
@@ -214,13 +509,22 @@ const CLOSED_MEMORY: usize = 512;
 const OUTPUT_HIGH_WATER: usize = 256 * 1024;
 /// Bytes one stream may send before the next stream gets a turn.
 const QUANTUM: usize = 16 * 1024;
+/// Target chunk size coalesced per [`Connection::fill_output_slices`] call
+/// (matches TLS 1.3 maximum plaintext record length of 16 KiB).
+pub const TLS_RECORD_CHUNK: usize = 16 * 1024;
+
+/// Fairness bypass credit parameters while `ready` is non-empty:
+/// `bypass_immediate_bytes <= BYPASS_INITIAL_BURST + (alpha_num / alpha_den) * serviced_queued_bytes`
+/// and `bypass_head_age < BYPASS_MAX_HEAD_AGE`.
+const BYPASS_INITIAL_BURST: u64 = 64 * 1024;
+const BYPASS_ALPHA_NUM: u64 = 1;
+const BYPASS_ALPHA_DEN: u64 = 1;
+const BYPASS_MAX_HEAD_AGE: u32 = 16;
 
 pub struct Connection {
     config: Config,
     phase: Phase,
-    out: Vec<u8>,
-    /// Read cursor into `out` for amortized partial socket writes.
-    out_offset: usize,
+    out: OutputQueue,
     /// Set when an inline response declined for output backpressure below
     /// `OUTPUT_HIGH_WATER`; pauses further frame intake until output drains to
     /// half of `OUTPUT_HIGH_WATER` so pipelined bursts never spin into the slow path.
@@ -241,8 +545,17 @@ pub struct Connection {
     closed: VecDeque<(u32, ClosedBy)>,
     continuation: Option<Continuation>,
     events: VecDeque<Event>,
-    /// Streams with body data to send, in turn order.
+    /// Runnable streams with body data or ending to send, in turn order.
     ready: VecDeque<u32>,
+    /// Inline payload bytes bypassed ahead of a non-empty `ready` queue.
+    bypass_immediate_bytes: u64,
+    /// Queued payload bytes serviced from `ready` since `ready` became non-empty.
+    bypass_serviced_queued_bytes: u64,
+    /// Consecutive inline responses bypassed since `ready`'s head was last serviced.
+    bypass_head_age: u32,
+    /// Aggregated drained `DATA` bytes for completed inline responses (and
+    /// `app_done` streams flushed via [`Connection::flush_batched`]).
+    direct_drained_bytes: usize,
     /// The last stream id announced in our GOAWAY (graceful shutdown).
     goaway: Option<u32>,
     /// A graceful shutdown waits for this PING's ACK before naming the last stream.
@@ -260,29 +573,30 @@ impl Connection {
     /// A new connection; the server preface (SETTINGS, then the connection
     /// window) is already in the output.
     pub fn new(config: Config) -> Connection {
-        let mut out = Vec::with_capacity(16 * 1024);
-        frame::settings(
-            &mut out,
-            &[
-                (setting::ENABLE_PUSH, 0),
-                (
-                    setting::MAX_CONCURRENT_STREAMS,
-                    config.max_concurrent_streams,
-                ),
-                (setting::INITIAL_WINDOW_SIZE, config.stream_window),
-                (setting::MAX_HEADER_LIST_SIZE, config.max_header_list as u32),
-                // RFC 8441: clients may open WebSockets as extended CONNECT.
-                (setting::ENABLE_CONNECT_PROTOCOL, 1),
-            ],
-        );
-        if config.connection_window > DEFAULT_WINDOW {
-            frame::window_update(&mut out, 0, config.connection_window - DEFAULT_WINDOW);
-        }
+        let mut out = OutputQueue::new();
+        out.inline_write(|buf| {
+            frame::settings(
+                buf,
+                &[
+                    (setting::ENABLE_PUSH, 0),
+                    (
+                        setting::MAX_CONCURRENT_STREAMS,
+                        config.max_concurrent_streams,
+                    ),
+                    (setting::INITIAL_WINDOW_SIZE, config.stream_window),
+                    (setting::MAX_HEADER_LIST_SIZE, config.max_header_list as u32),
+                    // RFC 8441: clients may open WebSockets as extended CONNECT.
+                    (setting::ENABLE_CONNECT_PROTOCOL, 1),
+                ],
+            );
+            if config.connection_window > DEFAULT_WINDOW {
+                frame::window_update(buf, 0, config.connection_window - DEFAULT_WINDOW);
+            }
+        });
         Connection {
             config,
             phase: Phase::Preface,
             out,
-            out_offset: 0,
             output_paused: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
@@ -300,6 +614,10 @@ impl Connection {
             continuation: None,
             events: VecDeque::new(),
             ready: VecDeque::new(),
+            bypass_immediate_bytes: 0,
+            bypass_serviced_queued_bytes: 0,
+            bypass_head_age: 0,
+            direct_drained_bytes: 0,
             goaway: None,
             shutdown_ping: None,
             peer_gone: false,
@@ -319,43 +637,118 @@ impl Connection {
         &self.trace
     }
 
-    fn pending_output_len(&self) -> usize {
-        self.out.len() - self.out_offset
+    /// Total unwritten wire bytes currently queued across all output segments.
+    #[inline]
+    pub fn pending_output_len(&self) -> usize {
+        self.out.pending_len()
     }
 
-    /// Bytes to write to the socket; compacts any cursor-consumed prefix first
-    /// so direct callers always observe unwritten bytes from index 0.
+    /// True when at least one unwritten wire byte is queued for the transport.
+    #[inline]
+    pub fn has_buffered_output(&self) -> bool {
+        self.out.pending_len() > 0
+    }
+
+    /// Bytes to write to the socket; linearizes any segmented zero-copy output
+    /// into a contiguous buffer starting at index 0 for legacy callers/tests.
     pub fn output(&mut self) -> &mut Vec<u8> {
-        if self.out_offset > 0 {
-            self.out.copy_within(self.out_offset.., 0);
-            self.out.truncate(self.out.len() - self.out_offset);
-            self.out_offset = 0;
-        }
-        &mut self.out
+        self.out.linearize_mut()
     }
 
-    /// Unwritten bytes queued for the socket. Pair with
-    /// [`Connection::advance_output`] to consume partial writes without
-    /// shifting the remaining buffer on every call.
+    /// Front contiguous slice of unwritten bytes queued for the socket. Pair
+    /// with [`Connection::advance_output`] in a loop until empty, or prefer
+    /// [`Connection::fill_output_slices`] for zero-copy vectored writes.
+    #[inline]
     pub fn output_slice(&self) -> &[u8] {
-        &self.out[self.out_offset..]
+        self.out.front_slice()
     }
 
-    /// Marks `n` bytes of [`Connection::output_slice`] as written.
+    /// Populates `dst` with [`IoSlice`] descriptors covering up to 16 KiB
+    /// ([`TLS_RECORD_CHUNK`]) of unwritten wire bytes without copying shared
+    /// `Arc<[u8]>` bodies. Returns the number of slices written into `dst`.
+    /// Pair with [`Connection::advance_output`] after `poll_write_vectored`.
+    #[inline]
+    pub fn fill_output_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+        self.out.fill_slices(dst)
+    }
+
+    /// Marks `n` bytes from [`Connection::output_slice`] or
+    /// [`Connection::fill_output_slices`] as written.
     pub fn advance_output(&mut self, n: usize) {
-        self.out_offset = self.out_offset.saturating_add(n).min(self.out.len());
-        if self.out_offset == self.out.len() {
-            self.out.clear();
-            self.out_offset = 0;
-        } else if self.out_offset >= OUTPUT_HIGH_WATER / 2
-            || (self.out_offset >= 64 * 1024 && self.out_offset >= self.out.len() / 2)
-        {
-            self.out.copy_within(self.out_offset.., 0);
-            self.out.truncate(self.out.len() - self.out_offset);
-            self.out_offset = 0;
-        }
+        self.out.advance(n);
         if self.output_paused && self.pending_output_len() <= OUTPUT_HIGH_WATER / 2 {
             self.output_paused = false;
+        }
+    }
+
+    /// Returns and resets aggregated `DATA` payload bytes drained by completed
+    /// inline responses (and by `app_done` streams flushed via
+    /// [`Connection::flush_batched`]), eliminating per-stream `Event::Drained`
+    /// churn.
+    #[inline]
+    pub fn take_direct_drained(&mut self) -> usize {
+        std::mem::take(&mut self.direct_drained_bytes)
+    }
+
+    #[inline]
+    pub(super) fn record_direct_drained(&mut self, bytes: usize) {
+        self.direct_drained_bytes = self.direct_drained_bytes.saturating_add(bytes);
+    }
+
+    #[inline]
+    fn bypass_budget(&self) -> u64 {
+        BYPASS_INITIAL_BURST.saturating_add(
+            self.bypass_serviced_queued_bytes
+                .saturating_mul(BYPASS_ALPHA_NUM)
+                / BYPASS_ALPHA_DEN,
+        )
+    }
+
+    /// True when an inline handler may execute ahead of `ready` without
+    /// violating byte-credit or queued-head-age fairness bounds.
+    #[inline]
+    pub(super) fn can_bypass_ready_probe(&self) -> bool {
+        self.ready.is_empty()
+            || (self.bypass_head_age < BYPASS_MAX_HEAD_AGE
+                && self.bypass_immediate_bytes < self.bypass_budget())
+    }
+
+    /// True when an inline response with `payload_len` `DATA` bytes may bypass
+    /// a non-empty `ready` queue while preserving starvation-freedom.
+    #[inline]
+    pub(super) fn can_bypass_ready(&self, payload_len: usize) -> bool {
+        self.ready.is_empty()
+            || (self.bypass_head_age < BYPASS_MAX_HEAD_AGE
+                && self
+                    .bypass_immediate_bytes
+                    .saturating_add(payload_len as u64)
+                    <= self.bypass_budget())
+    }
+
+    #[inline]
+    pub(super) fn record_bypass(&mut self, payload_len: usize) {
+        if !self.ready.is_empty() {
+            self.bypass_immediate_bytes = self
+                .bypass_immediate_bytes
+                .saturating_add(payload_len as u64);
+            self.bypass_head_age = self.bypass_head_age.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_queued_serviced(&mut self, bytes: usize) {
+        self.bypass_serviced_queued_bytes = self
+            .bypass_serviced_queued_bytes
+            .saturating_add(bytes as u64);
+        self.bypass_head_age = 0;
+    }
+
+    #[inline]
+    pub(super) fn reset_bypass_if_idle(&mut self) {
+        if self.ready.is_empty() {
+            self.bypass_immediate_bytes = 0;
+            self.bypass_serviced_queued_bytes = 0;
+            self.bypass_head_age = 0;
         }
     }
 
@@ -578,7 +971,8 @@ impl Connection {
             u64::from(id),
             u64::from(code.to_u32()),
         );
-        frame::rst_stream(&mut self.out, id, code);
+        self.out
+            .inline_write(|out| frame::rst_stream(out, id, code));
         match self.streams.get_mut(&id) {
             Some(stream) => {
                 let was_open = !stream.closed();
@@ -614,7 +1008,7 @@ impl Connection {
         self.phase = Phase::Failed;
         // RFC 9113 section 6.8: never increase last_stream_id across GOAWAYs.
         let last = self.goaway.map_or(self.highest, |g| g.min(self.highest));
-        frame::goaway(&mut self.out, last, code);
+        self.out.inline_write(|out| frame::goaway(out, last, code));
         for (&id, stream) in &self.streams {
             if !stream.app_done && !stream.closed() {
                 self.events.push_back(Event::Reset { stream: id, code });
@@ -646,7 +1040,9 @@ impl Connection {
         }
         let threshold = (self.config.connection_window / 4).max(1);
         if self.recv_credit >= threshold {
-            frame::window_update(&mut self.out, 0, self.recv_credit);
+            let credit = self.recv_credit;
+            self.out
+                .inline_write(|out| frame::window_update(out, 0, credit));
             self.recv_window += i64::from(self.recv_credit);
             self.recv_credit = 0;
         }
@@ -658,15 +1054,18 @@ impl Connection {
             && stream.recv_open
             && stream.recv_credit >= threshold
         {
-            frame::window_update(&mut self.out, id, stream.recv_credit);
-            stream.recv_window += i64::from(stream.recv_credit);
+            let credit = stream.recv_credit;
+            stream.recv_window += i64::from(credit);
             stream.recv_credit = 0;
+            self.out
+                .inline_write(|out| frame::window_update(out, id, credit));
         }
     }
 
     fn schedule_blocked(&mut self) {
+        let conn_window = self.send_window;
         for (&id, stream) in self.streams.iter_mut() {
-            if stream.has_output() && !stream.scheduled {
+            if !stream.scheduled && stream.is_runnable(conn_window) {
                 stream.scheduled = true;
                 self.ready.push_back(id);
             }

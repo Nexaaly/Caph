@@ -55,13 +55,10 @@ impl Connection {
         );
         self.block.clear();
         self.encoder.encode(fields, &mut self.block);
-        frame::headers(
-            &mut self.out,
-            id,
-            &self.block,
-            end_stream,
-            self.peer_max_frame,
-        );
+        let max_frame = self.peer_max_frame;
+        let block = &self.block;
+        self.out
+            .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
         self.trace.record(
             "tx HEADERS stream={a} status={b}",
             u64::from(id),
@@ -183,6 +180,7 @@ impl Connection {
         self.send_window -= body_len;
         self.write_preencoded_headers(stream_id, blocks, false);
         self.write_data_frames_end_stream(stream_id, payload);
+        self.record_direct_drained(payload.len());
         self.ended(stream_id);
         Ok(Some(payload.len()))
     }
@@ -193,6 +191,34 @@ impl Connection {
         let header_bytes = blocks
             .iter()
             .fold(6usize, |acc, b| acc.saturating_add(b.len()));
+        let header_frames = header_bytes.max(1).div_ceil(max_frame);
+        header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN))
+    }
+
+    pub(super) fn dynamic_headers_wire_upper_bound<'f>(
+        &self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        has_date: bool,
+    ) -> usize {
+        let max_frame = self.peer_max_frame.max(1);
+        let header_bytes = self
+            .encoder
+            .estimate_response_block_len(status, fields, has_date);
+        let header_frames = header_bytes.max(1).div_ceil(max_frame);
+        header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN))
+    }
+
+    pub(super) fn dynamic_headers_wire_tight_bound<'f>(
+        &self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+    ) -> usize {
+        let max_frame = self.peer_max_frame.max(1);
+        let header_bytes = self
+            .encoder
+            .estimate_response_block_len_tight(status, fields, date_epoch);
         let header_frames = header_bytes.max(1).div_ceil(max_frame);
         header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN))
     }
@@ -208,10 +234,62 @@ impl Connection {
 
     pub(super) fn write_data_frames_end_stream(&mut self, stream_id: u32, payload: &[u8]) {
         let max_frame = self.peer_max_frame.max(1);
-        let mut chunks = payload.chunks(max_frame).peekable();
-        while let Some(chunk) = chunks.next() {
-            frame::data(&mut self.out, stream_id, chunk, chunks.peek().is_none());
+        self.out.inline_write(|out| {
+            let mut chunks = payload.chunks(max_frame).peekable();
+            while let Some(chunk) = chunks.next() {
+                frame::data(out, stream_id, chunk, chunks.peek().is_none());
+            }
+        });
+    }
+
+    /// Writes `DATA` frames covering all of `payload` (ending with `END_STREAM`)
+    /// without copying payload bytes: only each 9-byte H2 frame header enters
+    /// the inline staging buffer, while the body slices are queued zero-copy as
+    /// shared output segments.
+    pub(super) fn write_data_frames_end_stream_shared(
+        &mut self,
+        stream_id: u32,
+        payload: Arc<[u8]>,
+    ) {
+        let max_frame = self.peer_max_frame.max(1);
+        let total = payload.len();
+        let mut pos = 0usize;
+        while pos < total {
+            let end = (pos + max_frame).min(total);
+            let is_last = end == total;
+            let flags = if is_last { frame::END_STREAM } else { 0 };
+            self.out.inline_write(|out| {
+                frame::write_header(out, end - pos, frame::DATA, flags, stream_id);
+            });
+            if is_last {
+                self.out.push_shared(payload, pos, end);
+                break;
+            }
+            self.out.push_shared(Arc::clone(&payload), pos, end);
+            pos = end;
         }
+    }
+
+    pub(super) fn write_dynamic_headers<'f>(
+        &mut self,
+        id: u32,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        end_stream: bool,
+    ) {
+        self.block.clear();
+        self.encoder
+            .encode_response(status, fields, date_epoch, &mut self.block);
+        let max_frame = self.peer_max_frame;
+        let block = &self.block;
+        self.out
+            .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
+        self.trace.record(
+            "tx HEADERS stream={a} status={b}",
+            u64::from(id),
+            u64::from(status),
+        );
     }
 
     pub(super) fn write_preencoded_headers(&mut self, id: u32, blocks: &[&[u8]], end_stream: bool) {
@@ -224,27 +302,27 @@ impl Connection {
             .iter()
             .fold(0usize, |acc, b| acc.saturating_add(b.len()));
         let total_len = update_len.saturating_add(blocks_len);
-        if total_len <= self.peer_max_frame {
+        let max_frame = self.peer_max_frame;
+        if total_len <= max_frame {
             let flags = frame::END_HEADERS | if end_stream { frame::END_STREAM } else { 0 };
-            frame::write_header(&mut self.out, total_len, frame::HEADERS, flags, id);
-            if update_len > 0 {
-                self.out.extend_from_slice(&self.block);
-            }
-            for block in blocks {
-                self.out.extend_from_slice(block);
-            }
+            let update_slice = &self.block;
+            self.out.inline_write(|out| {
+                frame::write_header(out, total_len, frame::HEADERS, flags, id);
+                if update_len > 0 {
+                    out.extend_from_slice(update_slice);
+                }
+                for block in blocks {
+                    out.extend_from_slice(block);
+                }
+            });
         } else {
             self.block.reserve(blocks_len);
             for block in blocks {
                 self.block.extend_from_slice(block);
             }
-            frame::headers(
-                &mut self.out,
-                id,
-                &self.block,
-                end_stream,
-                self.peer_max_frame,
-            );
+            let block = &self.block;
+            self.out
+                .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
         }
         self.trace.record(
             "tx HEADERS stream={a} preencoded={b}",
@@ -278,6 +356,7 @@ impl Connection {
         if offset > len {
             return false;
         }
+        let conn_window = self.send_window;
         let Some(stream) = self.sendable(id) else {
             return false;
         };
@@ -289,7 +368,7 @@ impl Connection {
                 data,
                 start: offset,
             });
-            if !stream.scheduled {
+            if !stream.scheduled && stream.is_runnable(conn_window) {
                 stream.scheduled = true;
                 self.ready.push_back(id);
             }
@@ -303,6 +382,7 @@ impl Connection {
         id: u32,
         trailers: impl Iterator<Item = (&'f [u8], &'f [u8])>,
     ) -> bool {
+        let conn_window = self.send_window;
         let Some(stream) = self.sendable(id) else {
             return false;
         };
@@ -320,7 +400,7 @@ impl Connection {
         } else {
             End::Trailers(packed)
         });
-        if !stream.scheduled {
+        if !stream.scheduled && stream.is_runnable(conn_window) {
             stream.scheduled = true;
             self.ready.push_back(id);
         }
@@ -344,7 +424,8 @@ impl Connection {
     pub fn reset(&mut self, id: u32, code: ErrorCode) {
         if self.streams.get(&id).is_some_and(|s| !s.closed()) {
             // Our own decision, not the peer's doing: no reset token spent.
-            frame::rst_stream(&mut self.out, id, code);
+            self.out
+                .inline_write(|out| frame::rst_stream(out, id, code));
             let stream = self.streams.get_mut(&id).expect("present");
             stream.closed_by = Some(ClosedBy::Us);
             stream.recv_open = false;
@@ -378,7 +459,8 @@ impl Connection {
     }
 
     fn stop_request_body(&mut self, id: u32) {
-        frame::rst_stream(&mut self.out, id, ErrorCode::NoError);
+        self.out
+            .inline_write(|out| frame::rst_stream(out, id, ErrorCode::NoError));
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.recv_open = false;
             stream.closed_by = Some(ClosedBy::Us);
@@ -400,8 +482,22 @@ impl Connection {
     }
 
     /// Writes queued body data as far as flow control and the output budget
-    /// allow, one quantum per stream in turn.
+    /// allow, one quantum per stream in turn. Emits [`Event::Drained`] for
+    /// every drained stream (preserving compatibility with existing drivers).
     pub fn flush(&mut self) {
+        self.flush_inner(false);
+    }
+
+    /// Like [`Connection::flush`], except streams whose handler is already
+    /// complete (`app_done == true`, such as flow-controlled fast-path static
+    /// or module responses) aggregate their drained byte count into
+    /// [`Connection::take_direct_drained`] instead of emitting per-stream
+    /// [`Event::Drained`] events.
+    pub fn flush_batched(&mut self) {
+        self.flush_inner(true);
+    }
+
+    fn flush_inner(&mut self, batch_app_done: bool) {
         let mut turns = self.ready.len();
         while turns > 0 && self.pending_output_len() < OUTPUT_HIGH_WATER {
             turns -= 1;
@@ -416,6 +512,7 @@ impl Connection {
             if !stream.send_open || stream.closed_by.is_some() {
                 continue;
             }
+            let stream_app_done = stream.app_done;
             let mut sent = 0;
             let mut finished = false;
             loop {
@@ -424,24 +521,48 @@ impl Connection {
                     if available <= 0 || sent >= QUANTUM {
                         break;
                     }
-                    let slice = front.data.as_slice();
-                    let rest = &slice[front.start + stream.offset..];
-                    let n = rest
-                        .len()
+                    let slice_len = front.data.len();
+                    let seg_start = front.start + stream.offset;
+                    let remaining = slice_len - seg_start;
+                    let n = remaining
                         .min(available as usize)
                         .min(max_frame)
                         .min(QUANTUM - sent);
-                    let last = n == rest.len() && stream.pending.len() == 1;
+                    let seg_end = seg_start + n;
+                    let chunk_done = seg_end == slice_len;
+                    let last = chunk_done && stream.pending.len() == 1;
                     let end_here = last && matches!(stream.end, Some(End::Plain));
-                    frame::data(&mut self.out, id, &rest[..n], end_here);
+                    match &front.data {
+                        ChunkBytes::Owned(buf) => {
+                            self.out.inline_write(|out| {
+                                frame::data(out, id, &buf[seg_start..seg_end], end_here);
+                            });
+                            stream.offset += n;
+                            if chunk_done {
+                                stream.pending.pop_front();
+                                stream.offset = 0;
+                            }
+                        }
+                        ChunkBytes::Shared(arc) => {
+                            let flags = if end_here { frame::END_STREAM } else { 0 };
+                            self.out.inline_write(|out| {
+                                frame::write_header(out, n, frame::DATA, flags, id);
+                            });
+                            if chunk_done {
+                                let popped = stream.pending.pop_front().expect("checked front");
+                                stream.offset = 0;
+                                if let ChunkBytes::Shared(owned_arc) = popped.data {
+                                    self.out.push_shared(owned_arc, seg_start, seg_end);
+                                }
+                            } else {
+                                self.out.push_shared(Arc::clone(arc), seg_start, seg_end);
+                                stream.offset += n;
+                            }
+                        }
+                    }
                     stream.send_window -= n as i64;
                     self.send_window -= n as i64;
                     sent += n;
-                    stream.offset += n;
-                    if front.start + stream.offset == slice.len() {
-                        stream.pending.pop_front();
-                        stream.offset = 0;
-                    }
                     if end_here {
                         stream.end = None;
                         finished = true;
@@ -452,35 +573,44 @@ impl Connection {
                 // All data is out: END_STREAM needs no window (section 6.9.1).
                 match stream.end.take() {
                     Some(End::Plain) => {
-                        frame::data(&mut self.out, id, &[], true);
+                        self.out.inline_write(|out| frame::data(out, id, &[], true));
                         finished = true;
                     }
                     Some(End::Trailers(fields)) => {
                         self.block.clear();
                         self.encoder.encode(fields.iter(), &mut self.block);
-                        frame::headers(&mut self.out, id, &self.block, true, max_frame);
+                        let block = &self.block;
+                        self.out
+                            .inline_write(|out| frame::headers(out, id, block, true, max_frame));
                         finished = true;
                     }
                     None => {}
                 }
                 break;
             }
-            let more = stream.has_output() && !finished;
-            let unblocked = stream.send_window > 0 && self.send_window > 0;
-            if more && unblocked {
+            let reschedule = !finished && stream.is_runnable(self.send_window);
+            if reschedule {
                 stream.scheduled = true;
                 self.ready.push_back(id);
             }
+            if sent > 0 || finished {
+                self.record_queued_serviced(sent);
+            }
             if sent > 0 {
-                self.events.push_back(Event::Drained {
-                    stream: id,
-                    bytes: sent,
-                });
+                if batch_app_done && stream_app_done {
+                    self.record_direct_drained(sent);
+                } else {
+                    self.events.push_back(Event::Drained {
+                        stream: id,
+                        bytes: sent,
+                    });
+                }
             }
             if finished {
                 self.ended(id);
             }
         }
+        self.reset_bypass_if_idle();
     }
 
     /// Starts a graceful shutdown (section 6.8): GOAWAY naming the highest
@@ -490,9 +620,11 @@ impl Connection {
         if self.phase == Phase::Failed || self.goaway.is_some() || self.shutdown_ping.is_some() {
             return;
         }
-        frame::goaway(&mut self.out, 0x7fff_ffff, ErrorCode::NoError);
         let marker = *b"nxgshut\0";
-        frame::ping(&mut self.out, marker, false);
+        self.out.inline_write(|out| {
+            frame::goaway(out, 0x7fff_ffff, ErrorCode::NoError);
+            frame::ping(out, marker, false);
+        });
         self.shutdown_ping = Some(marker);
     }
 
@@ -503,7 +635,9 @@ impl Connection {
         }
         self.shutdown_ping = None;
         self.goaway = Some(self.highest);
-        frame::goaway(&mut self.out, self.highest, ErrorCode::NoError);
+        let highest = self.highest;
+        self.out
+            .inline_write(|out| frame::goaway(out, highest, ErrorCode::NoError));
     }
 }
 
@@ -732,8 +866,11 @@ mod tests {
         let mut wire = Vec::new();
         for _ in 0..8 {
             conn.flush();
-            wire.extend_from_slice(conn.output_slice());
-            conn.advance_output(conn.output_slice().len());
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
         }
         let mut rest = wire.as_slice();
         let mut body = Vec::new();
@@ -820,8 +957,12 @@ mod tests {
                           frame_order: &mut Vec<u32>,
                           saw_reset3: &mut bool| {
             conn.flush();
-            let wire = conn.output_slice().to_vec();
-            conn.advance_output(wire.len());
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
             let mut rest = wire.as_slice();
             while rest.len() >= frame::HEADER_LEN {
                 let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());

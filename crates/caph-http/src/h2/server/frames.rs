@@ -351,10 +351,14 @@ impl Connection {
             [(&b":status"[..], &b"431"[..])].into_iter(),
             &mut self.scratch,
         );
-        frame::headers(&mut self.out, id, &self.scratch, true, self.peer_max_frame);
-        if !end_stream {
-            frame::rst_stream(&mut self.out, id, ErrorCode::NoError);
-        }
+        let max_frame = self.peer_max_frame;
+        let block = &self.scratch;
+        self.out.inline_write(|out| {
+            frame::headers(out, id, block, true, max_frame);
+            if !end_stream {
+                frame::rst_stream(out, id, ErrorCode::NoError);
+            }
+        });
         self.remember_closed(id, ClosedBy::Us);
     }
 
@@ -509,7 +513,7 @@ impl Connection {
                 _ => {}
             }
         }
-        frame::settings_ack(&mut self.out);
+        self.out.inline_write(frame::settings_ack);
     }
 
     pub(super) fn on_ping(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
@@ -524,12 +528,14 @@ impl Connection {
                 // A round trip since the first GOAWAY: name the last stream.
                 self.shutdown_ping = None;
                 self.goaway = Some(self.highest);
-                frame::goaway(&mut self.out, self.highest, ErrorCode::NoError);
+                let highest = self.highest;
+                self.out
+                    .inline_write(|out| frame::goaway(out, highest, ErrorCode::NoError));
             }
             return;
         }
         self.spend_junk(now);
-        frame::ping(&mut self.out, opaque, true);
+        self.out.inline_write(|out| frame::ping(out, opaque, true));
     }
 
     pub(super) fn on_goaway(&mut self, header: FrameHeader, payload: &[u8]) {
@@ -575,6 +581,7 @@ impl Connection {
         if id > self.highest {
             return self.connection_error(ErrorCode::Protocol);
         }
+        let conn_window = self.send_window;
         match self.streams.get_mut(&id).filter(|s| !s.closed()) {
             Some(stream) => {
                 if increment == 0 {
@@ -584,7 +591,7 @@ impl Connection {
                 if stream.send_window > MAX_WINDOW {
                     return self.stream_error(id, ErrorCode::FlowControl, now);
                 }
-                if stream.has_output() && !stream.scheduled {
+                if !stream.scheduled && stream.is_runnable(conn_window) {
                     stream.scheduled = true;
                     self.ready.push_back(id);
                 }

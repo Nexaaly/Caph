@@ -2405,3 +2405,602 @@ fn connection_send_preencoded_inline_covers_bodies_windows_backpressure_and_rfc_
     queued.output();
     assert_eq!(queued.conn.active_streams(), 0);
 }
+
+#[test]
+fn baseline_h2_dynamic_hpack_wire_footprint_and_rfc_round_trip() {
+    let mut client = Client::new();
+    client.output();
+    // Grant large windows so 200 pipelined requests complete inline without stall.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]); // 1 MiB stream window
+    client.frame(
+        frame::WINDOW_UPDATE,
+        0,
+        0,
+        &(2 * 1024 * 1024u32).to_be_bytes(),
+    );
+    client.output();
+
+    let epoch = 1_766_467_200i64;
+    let body = b"ok";
+    let resp_fields: [(&[u8], &[u8]); 3] = [
+        (b"content-type", b"text/plain"),
+        (b"content-length", b"2"),
+        (b"alt-svc", b"h3=\":443\"; ma=2592000"),
+    ];
+
+    let mut steady_wire_total = 0usize;
+    let mut steady_count = 0usize;
+    let mut next_sid = 1u32;
+
+    for i in 0..100usize {
+        let cur_epoch = if i < 60 { epoch } else { epoch + 1 };
+        let expected_date = crate::hpack::imf_fixdate_at(cur_epoch);
+        let req_block = client.block(&get_fields("/baseline2"));
+        let mut wire_in = Vec::new();
+        frame::write_header(
+            &mut wire_in,
+            req_block.len(),
+            frame::HEADERS,
+            frame::END_HEADERS | frame::END_STREAM,
+            next_sid,
+        );
+        wire_in.extend_from_slice(&req_block);
+
+        let mut handled = false;
+        let used = client
+            .conn
+            .recv_with_fast_path(&wire_in, client.now, |_req, resp| {
+                handled = resp.send_dynamic_headers_with_date(
+                    200,
+                    resp_fields.iter().copied(),
+                    Some(cur_epoch),
+                    Some(body),
+                );
+            });
+        assert_eq!(used, wire_in.len());
+        assert!(handled);
+        assert_eq!(client.conn.active_streams(), 0);
+
+        let raw_len = client.conn.pending_output_len();
+        // Steady-state requests within an epoch (after warmup requests 0..3 and 60..63).
+        if (4..60).contains(&i) || i >= 64 {
+            // 9B HEADERS hdr + 5B dynamic HPACK + 9B DATA hdr + 2B body = 25 B/req!
+            assert_eq!(
+                raw_len, 25,
+                "expected 25 B/req steady-state baseline-h2 wire size at req {i}, got {raw_len}"
+            );
+            steady_wire_total += raw_len;
+            steady_count += 1;
+        }
+        let frames = client.output();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].header.kind, frame::HEADERS);
+        let decoded = client.fields(&frames[0].payload);
+        assert_eq!(
+            decoded,
+            [
+                (":status".into(), "200".into()),
+                ("content-type".into(), "text/plain".into()),
+                ("content-length".into(), "2".into()),
+                ("alt-svc".into(), "h3=\":443\"; ma=2592000".into()),
+                (
+                    "date".into(),
+                    std::str::from_utf8(&expected_date).unwrap().into()
+                ),
+            ]
+        );
+        assert_eq!(frames[1].header.kind, frame::DATA);
+        assert!(frames[1].header.has(frame::END_STREAM));
+        assert_eq!(frames[1].payload, body);
+        next_sid += 2;
+    }
+
+    let avg_steady = steady_wire_total as f64 / steady_count as f64;
+    assert!(
+        (23.0..=28.0).contains(&avg_steady),
+        "steady-state baseline-h2 wire bytes/req {avg_steady:.2} outside 23..=28 target"
+    );
+    assert_eq!(client.conn.take_direct_drained(), 100 * body.len());
+
+    // Peer shrinks SETTINGS_HEADER_TABLE_SIZE to 0, then restores 256:
+    // table size updates MUST flush at byte 0 of send_dynamic_headers and
+    // table size 0 must emit zero dynamic insertions.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0]);
+    client.output(); // SETTINGS ACK
+    let req_zero = client.block(&get_fields("/zero-table"));
+    let mut wire_in = Vec::new();
+    frame::write_header(
+        &mut wire_in,
+        req_zero.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        next_sid,
+    );
+    wire_in.extend_from_slice(&req_zero);
+    let mut zero_ok = false;
+    client
+        .conn
+        .recv_with_fast_path(&wire_in, client.now, |_req, resp| {
+            zero_ok = resp.send_dynamic_headers(
+                200,
+                &[
+                    (b"content-type", b"text/plain"),
+                    (b"set-cookie", b"sid=secret"),
+                ],
+                Some(b"ok"),
+            );
+        });
+    assert!(zero_ok);
+    let frames = client.output();
+    assert_eq!(frames[0].payload[0], 0x20, "size update to 0 at byte 0");
+    let decoded = client.fields(&frames[0].payload);
+    assert_eq!(
+        decoded,
+        [
+            (":status".into(), "200".into()),
+            ("content-type".into(), "text/plain".into()),
+            ("set-cookie".into(), "sid=secret".into()),
+        ]
+    );
+    assert!(client.decoder.table().is_empty());
+    assert_eq!(client.decoder.table().max(), 0);
+    next_sid += 2;
+
+    // Declined send_dynamic_headers (body > peer window) MUST NOT mutate
+    // encoder dynamic table or lose pending table size updates!
+    client.frame(frame::SETTINGS, 0, 0, &[0, 1, 0, 0, 1, 0]); // table size = 256
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 4]); // initial stream window = 4
+    client.output(); // SETTINGS ACKs
+    let req_decline = client.block(&get_fields("/decline"));
+    let mut wire_decline = Vec::new();
+    frame::write_header(
+        &mut wire_decline,
+        req_decline.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        next_sid,
+    );
+    wire_decline.extend_from_slice(&req_decline);
+    let mut declined = false;
+    client
+        .conn
+        .recv_with_fast_path(&wire_decline, client.now, |_req, resp| {
+            assert!(!resp.send_dynamic_headers(
+                200,
+                &[(b"x-should-not-index", b"nope")],
+                Some(b"12345678"),
+            ));
+            assert!(!resp.is_handled());
+            declined = true;
+        });
+    assert!(declined);
+    assert!(client.output().is_empty());
+    // Falls back cleanly to Event::Request and still flushes the pending 256-byte size update!
+    let evs = client.events();
+    assert!(matches!(evs.as_slice(), [Event::Request { stream, .. }] if *stream == next_sid));
+    assert!(
+        client
+            .conn
+            .send_response(next_sid, 200, std::iter::empty(), true)
+    );
+    client.conn.app_done(next_sid);
+    let f_fb = client.output();
+    assert_eq!(f_fb[0].payload[0] & 0xe0, 0x20, "pending update preserved");
+    let _ = client.fields(&f_fb[0].payload);
+    assert_eq!(client.decoder.table().max(), 256);
+    assert!(
+        !client
+            .decoder
+            .table()
+            .iter()
+            .any(|(n, _)| n == b"x-should-not-index")
+    );
+}
+
+#[test]
+fn segmented_output_zero_copy_vectored_16k_tls_records_and_partial_advance() {
+    use std::io::IoSlice;
+
+    let mut client = Client::new();
+    client.output();
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]); // 1 MiB stream window
+    client.frame(frame::WINDOW_UPDATE, 0, 0, &(1024 * 1024u32).to_be_bytes());
+    client.output();
+
+    // 45,000-byte shared static asset sent inline zero-copy via send_dynamic_shared.
+    let asset: Arc<[u8]> = Arc::from(
+        (0..45_000usize)
+            .map(|i| ((i.wrapping_mul(31) + 7) % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let asset_base = asset.as_ptr() as usize;
+    let asset_end = asset_base + asset.len();
+
+    let req = client.block(&get_fields("/bundle.js"));
+    let mut wire_in = Vec::new();
+    frame::write_header(
+        &mut wire_in,
+        req.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        1,
+    );
+    wire_in.extend_from_slice(&req);
+
+    let mut sent = false;
+    client
+        .conn
+        .recv_with_fast_path(&wire_in, client.now, |_req, resp| {
+            sent = resp.send_dynamic_shared(
+                200,
+                &[
+                    (b"content-type", b"application/javascript"),
+                    (b"content-length", b"45000"),
+                ],
+                Some(Arc::clone(&asset)),
+            );
+        });
+    assert!(sent);
+    assert_eq!(client.conn.active_streams(), 0);
+    assert!(client.conn.has_buffered_output());
+
+    // Drain via fill_output_slices with mixed partial advances (simulating
+    // vectored TLS writes and partial socket drains).
+    let mut reassembled_wire = Vec::new();
+    let mut saw_zero_copy_ptr = false;
+    let mut saw_exact_16k_chunk = false;
+    let partial_steps = [16_384usize, 7, 13, 509, 16_384, 4096, 16_384, 16_384];
+    let mut step_idx = 0usize;
+
+    while client.conn.has_buffered_output() {
+        let mut iov = [IoSlice::new(&[]); 16];
+        let n_slices = client.conn.fill_output_slices(&mut iov);
+        assert!(n_slices > 0);
+        let chunk_bytes: usize = iov[..n_slices].iter().map(|s| s.len()).sum();
+        assert!(
+            chunk_bytes <= TLS_RECORD_CHUNK,
+            "fill_output_slices must cap at 16 KiB TLS record chunk, got {chunk_bytes}"
+        );
+        if client.conn.pending_output_len() >= TLS_RECORD_CHUNK {
+            assert_eq!(
+                chunk_bytes, TLS_RECORD_CHUNK,
+                "non-final vectored batch must coalesce to exact 16 KiB TLS record"
+            );
+            saw_exact_16k_chunk = true;
+        }
+        for s in &iov[..n_slices] {
+            let ptr = s.as_ptr() as usize;
+            if ptr >= asset_base && ptr + s.len() <= asset_end && !s.is_empty() {
+                saw_zero_copy_ptr = true;
+            }
+        }
+        let step = partial_steps[step_idx % partial_steps.len()].min(chunk_bytes);
+        step_idx += 1;
+        let mut left = step;
+        for s in &iov[..n_slices] {
+            if left == 0 {
+                break;
+            }
+            let take = s.len().min(left);
+            reassembled_wire.extend_from_slice(&s[..take]);
+            left -= take;
+        }
+        client.conn.advance_output(step);
+    }
+
+    assert!(
+        saw_zero_copy_ptr,
+        "IoSlice must point directly into Arc<[u8]> without copying payload"
+    );
+    assert!(
+        saw_exact_16k_chunk,
+        "expected exact 16 KiB TLS-record-sized coalesced vectored batch"
+    );
+    assert!(client.conn.output_slice().is_empty());
+
+    // Parse every frame from reassembled wire bytes and verify body integrity.
+    let mut rest = reassembled_wire.as_slice();
+    let mut body_out = Vec::new();
+    let mut saw_headers = false;
+    let mut saw_end = false;
+    while rest.len() >= HEADER_LEN {
+        let hdr = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + hdr.length as usize;
+        let payload = &rest[HEADER_LEN..end];
+        rest = &rest[end..];
+        match hdr.kind {
+            frame::HEADERS => {
+                let fields = client.fields(payload);
+                assert_eq!(fields[0], (":status".into(), "200".into()));
+                saw_headers = true;
+            }
+            frame::DATA => {
+                body_out.extend_from_slice(payload);
+                saw_end |= hdr.has(frame::END_STREAM);
+            }
+            _ => {}
+        }
+    }
+    assert!(rest.is_empty());
+    assert!(saw_headers && saw_end);
+    assert_eq!(body_out.as_slice(), asset.as_ref());
+
+    // Verify legacy `output()` linearizes segmented shared data and stays
+    // consistent after `std::mem::take(conn.output())`.
+    let req2 = client.block(&get_fields("/bundle2.js"));
+    let mut wire2 = Vec::new();
+    frame::write_header(
+        &mut wire2,
+        req2.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        3,
+    );
+    wire2.extend_from_slice(&req2);
+    client
+        .conn
+        .recv_with_fast_path(&wire2, client.now, |_req, resp| {
+            assert!(resp.send_dynamic_shared(200, &[], Some(Arc::clone(&asset))));
+        });
+    let frames = client.output();
+    assert_eq!(frames.len(), 4, "1 HEADERS + 3 DATA frames");
+    assert_eq!(client.conn.pending_output_len(), 0);
+    assert!(client.conn.output_slice().is_empty());
+}
+
+#[test]
+fn credit_aware_non_poisoning_scheduler_and_batched_drained_prevent_starvation() {
+    let mut client = Client::new();
+    client.output();
+    // Connection window = 1 MiB; per-stream initial window = 65,535 (default).
+    client.frame(frame::WINDOW_UPDATE, 0, 0, &(1024 * 1024u32).to_be_bytes());
+    client.output();
+
+    let send_fast =
+        |client: &mut Client,
+         sid: u32,
+         path: &str,
+         on_fast: &mut dyn FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>)| {
+            let block = client.block(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":authority", "static.test"),
+                (":path", path),
+            ]);
+            let mut wire = Vec::new();
+            frame::write_header(
+                &mut wire,
+                block.len(),
+                frame::HEADERS,
+                frame::END_HEADERS | frame::END_STREAM,
+                sid,
+            );
+            wire.extend_from_slice(&block);
+            assert_eq!(
+                client.conn.recv_with_fast_path(&wire, client.now, on_fast),
+                wire.len()
+            );
+        };
+
+    // 1. Stream 1: large 70 KiB static file exceeds 65,535 initial stream window,
+    // so it queues into `ready` with app_done=true.
+    let large: Arc<[u8]> = Arc::from(vec![b'L'; 70_000]);
+    send_fast(&mut client, 1, "/vendor.js.br", &mut |_req, resp| {
+        assert!(resp.send_dynamic_shared(200, &[], Some(Arc::clone(&large))));
+    });
+    assert_eq!(client.conn.active_streams(), 1);
+    assert!(client.conn.has_pending_output());
+
+    // 2. While stream 1 is queued in `ready`, small inline responses MUST NOT
+    // be poisoned — they complete directly inline up to the bounded fairness
+    // head-age cap (16) and byte burst (64 KiB), then STOP bypassing so
+    // stream 1 can never starve!
+    let small_body = vec![b's'; 512];
+    let mut inline_bypassed = 0usize;
+    let mut stopped_by_fairness = false;
+    let mut next_sid = 3u32;
+
+    for _ in 0..24 {
+        send_fast(&mut client, next_sid, "/small.json", &mut |_req, resp| {
+            if resp.can_try_inline() && resp.send_dynamic_headers(200, &[], Some(&small_body)) {
+                inline_bypassed += 1;
+            } else {
+                stopped_by_fairness = true;
+                // Decline cleanly; test will handle slow fallback below.
+            }
+        });
+        // Drain any fallback Event::Request on the slow path cleanly.
+        for ev in client.events() {
+            if let Event::Request { stream, .. } = ev {
+                assert!(
+                    client
+                        .conn
+                        .send_response(stream, 200, std::iter::empty(), true)
+                );
+                client.conn.app_done(stream);
+            }
+        }
+        next_sid += 2;
+    }
+
+    assert_eq!(
+        inline_bypassed, 16,
+        "exactly BYPASS_MAX_HEAD_AGE (16) small inline responses may bypass before flush"
+    );
+    assert!(
+        stopped_by_fairness,
+        "scheduler must cap bypass streak to guarantee starvation-freedom for queued stream 1"
+    );
+    assert_eq!(
+        client.conn.take_direct_drained(),
+        inline_bypassed * small_body.len()
+    );
+    client.output();
+
+    // 3. Flushing stream 1 via `flush_batched()` services a 16 KiB quantum,
+    // resets the head-age counter, replenishes bypass credit, and aggregates
+    // drained bytes WITHOUT emitting per-stream Event::Drained!
+    client.conn.flush_batched();
+    assert!(
+        client.events().is_empty(),
+        "flush_batched must NOT emit Event::Drained for app_done=true streams"
+    );
+    assert_eq!(client.conn.take_direct_drained(), 16 * 1024);
+    client.output();
+
+    // Small inline response is immediately allowed again after stream 1 was serviced!
+    let mut resumed_inline = false;
+    send_fast(
+        &mut client,
+        next_sid,
+        "/small-after-flush",
+        &mut |_req, resp| {
+            assert!(resp.can_try_inline());
+            resumed_inline = resp.send_dynamic_headers(200, &[], Some(&small_body));
+        },
+    );
+    assert!(resumed_inline);
+    assert_eq!(client.conn.take_direct_drained(), small_body.len());
+    client.output();
+    next_sid += 2;
+
+    // 4. Drain stream 1 until its 65,535-byte stream window hits 0 (stream-blocked).
+    // Once stream-blocked, stream 1 leaves `ready` completely, so unlimited small
+    // inline responses run unpoisoned while stream 1 waits on WINDOW_UPDATE!
+    for _ in 0..8 {
+        client.conn.flush_batched();
+        client.output();
+    }
+    let drained_before_block = client.conn.take_direct_drained();
+    assert_eq!(drained_before_block, 65_535 - 16 * 1024);
+    assert_eq!(client.conn.active_streams(), 1);
+    assert!(client.events().is_empty());
+
+    // 30 consecutive small inline responses succeed while stream 1 is stream-blocked!
+    for _ in 0..30 {
+        let mut ok = false;
+        send_fast(&mut client, next_sid, "/unpoisoned", &mut |_req, resp| {
+            assert!(resp.can_try_inline());
+            ok = resp.send_dynamic_headers(200, &[], Some(&small_body));
+        });
+        assert!(
+            ok,
+            "stream-blocked stream 1 must never poison inline responses"
+        );
+        next_sid += 2;
+    }
+    assert_eq!(client.conn.take_direct_drained(), 30 * small_body.len());
+    client.output();
+
+    // 5. Grant remaining WINDOW_UPDATE for stream 1 -> finishes cleanly and
+    // auto-reclaims to 0 active streams with zero Event::Drained churn.
+    client.frame(frame::WINDOW_UPDATE, 0, 1, &10_000u32.to_be_bytes());
+    client.conn.flush_batched();
+    assert!(client.events().is_empty());
+    assert_eq!(client.conn.take_direct_drained(), 70_000 - 65_535);
+    assert_eq!(client.conn.active_streams(), 0);
+    assert!(!client.conn.has_pending_output());
+    client.output();
+
+    // 6. Non-app_done normal streams MUST still emit Event::Drained under flush_batched!
+    client.get(next_sid);
+    client.events();
+    assert!(
+        client
+            .conn
+            .send_response(next_sid, 200, std::iter::empty(), false)
+    );
+    assert!(client.conn.queue_data(next_sid, vec![b'n'; 128]));
+    assert!(client.conn.queue_end(next_sid, std::iter::empty()));
+    client.conn.flush_batched();
+    assert!(matches!(
+        client.events().as_slice(),
+        [Event::Drained { stream, bytes: 128 }] if *stream == next_sid
+    ));
+    assert_eq!(client.conn.take_direct_drained(), 0);
+    client.conn.app_done(next_sid);
+    client.output();
+    assert_eq!(client.conn.active_streams(), 0);
+
+    // 7. Byte-credit bound (BYPASS_INITIAL_BURST = 64 KiB) halts bypass even
+    // when fewer than 16 responses have bypassed, and `queue_dynamic_with_date`
+    // unconditionally commits a declined response with exact wire-order HPACK.
+    let sid_q = next_sid + 2;
+    send_fast(&mut client, sid_q, "/large-queued", &mut |_req, resp| {
+        assert!(resp.send_dynamic_shared_with_date(
+            200,
+            [(&b"content-type"[..], &b"application/octet-stream"[..])].into_iter(),
+            Some(1_766_467_300),
+            Some(Arc::clone(&large)),
+        ));
+    });
+    assert_eq!(client.conn.active_streams(), 1);
+    let med = vec![b'm'; 24 * 1024];
+    let mut bypassed_med = 0usize;
+    let mut queued_via_fallback = 0usize;
+    let mut cur_sid = sid_q + 2;
+    for _ in 0..4 {
+        send_fast(&mut client, cur_sid, "/med", &mut |_req, resp| {
+            if resp.send_dynamic_headers_with_date(
+                200,
+                [(&b"content-type"[..], &b"application/octet-stream"[..])].into_iter(),
+                Some(1_766_467_300),
+                Some(&med),
+            ) {
+                bypassed_med += 1;
+            } else {
+                // Commit unconditionally via queue_dynamic_with_date (no Event::Request!).
+                resp.queue_dynamic_with_date(
+                    200,
+                    [(&b"content-type"[..], &b"application/octet-stream"[..])].into_iter(),
+                    Some(1_766_467_300),
+                    Some(Arc::from(med.as_slice())),
+                );
+                queued_via_fallback += 1;
+            }
+        });
+        cur_sid += 2;
+    }
+    // 2 * 24 KiB = 48 KiB <= 64 KiB fits; 3rd (72 KiB > 64 KiB) MUST NOT bypass!
+    assert_eq!(bypassed_med, 2);
+    assert_eq!(queued_via_fallback, 2);
+    assert!(
+        client.events().is_empty(),
+        "queue_dynamic_with_date must never fall back to Event::Request"
+    );
+    assert_eq!(client.conn.take_direct_drained(), 2 * med.len());
+    // Drain all queued streams to completion and verify all HEADERS decode cleanly.
+    client.frame(frame::WINDOW_UPDATE, 0, sid_q, &10_000u32.to_be_bytes());
+    let mut total_wire = Vec::new();
+    for _ in 0..32 {
+        client.conn.flush_batched();
+        while !client.conn.output_slice().is_empty() {
+            let n = client.conn.output_slice().len();
+            total_wire.extend_from_slice(client.conn.output_slice());
+            client.conn.advance_output(n);
+        }
+    }
+    assert_eq!(client.conn.active_streams(), 0);
+    assert_eq!(
+        client.conn.take_direct_drained(),
+        large.len() + 2 * med.len()
+    );
+    assert!(client.events().is_empty());
+    // Decode every HEADERS frame in wire order to prove HPACK lockstep across
+    // inline dynamic + queued dynamic + batched flush.
+    let mut rest = total_wire.as_slice();
+    let mut decoded_headers = 0usize;
+    while rest.len() >= HEADER_LEN {
+        let hdr = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + hdr.length as usize;
+        let payload = &rest[HEADER_LEN..end];
+        rest = &rest[end..];
+        if hdr.kind == frame::HEADERS {
+            let f = client.fields(payload);
+            assert_eq!(f[0], (":status".into(), "200".into()));
+            decoded_headers += 1;
+        }
+    }
+    assert!(rest.is_empty());
+    assert_eq!(decoded_headers, 5);
+}

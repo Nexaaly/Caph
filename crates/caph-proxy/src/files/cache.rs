@@ -5,6 +5,7 @@
 
 use std::{
     borrow::Borrow,
+    cell::RefCell,
     collections::HashMap,
     hash::{Hash, Hasher},
     path::Path,
@@ -14,7 +15,12 @@ use std::{
 
 use caph_config::{Coding, Encode, HeaderOp};
 use caph_files::{
-    Conditions, FileIdentity, Outcome as FileOutcome, Validators, mime,
+    Conditions, FileIdentity, Outcome as FileOutcome, Validators,
+    front::{
+        AcceptEncodingMemo, CacheEpoch, Coding as FrontCoding, CodingKey, CodingWeights, FrontKey,
+        Lease, MAX_FRONT_CACHE_PATH, StaticFrontCache, hash_path,
+    },
+    mime,
     resolve::is_precompressed_extension,
 };
 
@@ -552,14 +558,21 @@ impl Drop for RevalidateGuard {
         if !self.active {
             return;
         }
-        let mut cache = lock_cache(&self.cache);
-        if cache.instance == self.key.instance && cache.generation == self.key.generation {
-            let lookup = LookupKey(self.key, &self.path);
-            if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)
-                && entry.inflight.is_some_and(|(t, _)| t == self.token)
-            {
-                entry.inflight = None;
+        let mut cleared = false;
+        {
+            let mut cache = lock_cache(&self.cache);
+            if cache.instance == self.key.instance && cache.generation == self.key.generation {
+                let lookup = LookupKey(self.key, &self.path);
+                if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)
+                    && entry.inflight.is_some_and(|(t, _)| t == self.token)
+                {
+                    entry.inflight = None;
+                    cleared = true;
+                }
             }
+        }
+        if cleared {
+            front_invalidate_path(self.key, &self.path);
         }
     }
 }
@@ -711,6 +724,7 @@ impl FileCache {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
             self.record_tombstone(key, path, removed.start_seq);
             self.maybe_shrink();
+            front_invalidate_path(key, path);
         }
     }
 
@@ -765,6 +779,7 @@ impl FileCache {
             if let Some(removed) = self.entries.remove(&slot) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
                 self.record_tombstone(slot.key, &slot.path, removed.start_seq);
+                front_invalidate_path(slot.key, &slot.path);
                 evicted_any = true;
             }
         }
@@ -777,6 +792,197 @@ impl FileCache {
 thread_local! {
     static FILE_CACHE: Arc<Mutex<FileCache>> =
         Arc::new(Mutex::new(FileCache::new(worker_cache_budget())));
+    static FRONT_CACHE: RefCell<(StaticFrontCache<FastStaticHit>, AcceptEncodingMemo)> =
+        RefCell::new((StaticFrontCache::new(), AcceptEncodingMemo::new()));
+}
+
+#[inline]
+const fn to_front_coding(c: Coding) -> FrontCoding {
+    match c {
+        Coding::Zstd => FrontCoding::Zstd,
+        Coding::Br => FrontCoding::Br,
+        Coding::Gzip => FrontCoding::Gzip,
+        Coding::Deflate => FrontCoding::Deflate,
+    }
+}
+
+#[inline]
+const fn from_front_coding(c: FrontCoding) -> Coding {
+    match c {
+        FrontCoding::Zstd => Coding::Zstd,
+        FrontCoding::Br => Coding::Br,
+        FrontCoding::Gzip => Coding::Gzip,
+        FrontCoding::Deflate => Coding::Deflate,
+    }
+}
+
+/// Losslessly packs `(site, route, can_stream)` into the front cache's `u64`
+/// `site_id`, returning `None` only on out-of-range indices (which bypass the
+/// front cache and fall through directly to `FileCache`).
+#[inline]
+fn front_site_id(key: FileCacheKey, can_stream: bool) -> Option<u64> {
+    let site = u64::try_from(key.site).ok()?;
+    let route = u64::try_from(key.route).ok()?;
+    if site > 0x7fff_ffff || route > 0xffff_ffff {
+        return None;
+    }
+    Some((site << 33) | (route << 1) | u64::from(can_stream))
+}
+
+/// Server-side tie-break preference order for precompressed sidecars as
+/// `caph_files::front::Coding`, plus whether it matches `DEFAULT_SIDECAR_ORDER`.
+#[inline]
+fn front_sidecar_preference(encode: Option<&Encode>) -> ([FrontCoding; 3], bool) {
+    let Some(enc) = encode else {
+        return (FrontCoding::DEFAULT_SIDECAR_ORDER, true);
+    };
+    let mut out = [FrontCoding::Zstd; 3];
+    let mut count = 0usize;
+    for &c in &enc.codings {
+        if c.sidecar_ext().is_some() {
+            let fc = to_front_coding(c);
+            if !out[..count].contains(&fc) {
+                out[count] = fc;
+                count += 1;
+            }
+        }
+    }
+    for fc in FrontCoding::DEFAULT_SIDECAR_ORDER {
+        if !out[..count].contains(&fc) {
+            out[count] = fc;
+            count += 1;
+        }
+    }
+    let is_default = out == FrontCoding::DEFAULT_SIDECAR_ORDER;
+    (out, is_default)
+}
+
+#[inline]
+fn coding_key_from_weights(
+    weights: &CodingWeights,
+    pref: &[FrontCoding; 3],
+    needs_deflate_tag: bool,
+) -> CodingKey {
+    let (mut order, mut n) = weights.negotiate_order(pref);
+    if needs_deflate_tag && weights.weight(FrontCoding::Deflate) > 0 && n < order.len() {
+        order[n] = FrontCoding::Deflate;
+        n += 1;
+    }
+    CodingKey::from_order(&order[..n])
+}
+
+#[inline]
+fn peek_front_coding_key(
+    memo: &AcceptEncodingMemo,
+    encode: Option<&Encode>,
+    accept_encoding: Option<&[u8]>,
+) -> Option<CodingKey> {
+    let Some(enc) = encode else {
+        return memo.peek_default_coding_key(accept_encoding);
+    };
+    let (pref, is_default) = front_sidecar_preference(Some(enc));
+    let needs_deflate_tag = enc.codings.contains(&Coding::Deflate);
+    if is_default && !needs_deflate_tag {
+        return memo.peek_default_coding_key(accept_encoding);
+    }
+    let weights = memo.peek_weights(accept_encoding)?;
+    Some(coding_key_from_weights(&weights, &pref, needs_deflate_tag))
+}
+
+fn resolve_coding_key_and_sidecars(
+    memo: &mut AcceptEncodingMemo,
+    encode: Option<&Encode>,
+    accept_encoding: Option<&[u8]>,
+) -> (CodingKey, [Coding; Coding::ALL.len()], usize) {
+    let mut sidecars = [Coding::Gzip; Coding::ALL.len()];
+    let Some(enc) = encode else {
+        let (order, n) = memo.negotiate_default_sidecars(accept_encoding);
+        let key = memo.default_coding_key(accept_encoding);
+        for i in 0..n {
+            sidecars[i] = from_front_coding(order[i]);
+        }
+        return (key, sidecars, n);
+    };
+    let (pref, is_default) = front_sidecar_preference(Some(enc));
+    let needs_deflate_tag = enc.codings.contains(&Coding::Deflate);
+    if is_default && !needs_deflate_tag {
+        let (order, n) = memo.negotiate_default_sidecars(accept_encoding);
+        let key = memo.default_coding_key(accept_encoding);
+        for i in 0..n {
+            sidecars[i] = from_front_coding(order[i]);
+        }
+        return (key, sidecars, n);
+    }
+    let weights = memo.lookup_weights(accept_encoding);
+    let (mut order, sidecar_n) = weights.negotiate_order(&pref);
+    for i in 0..sidecar_n {
+        sidecars[i] = from_front_coding(order[i]);
+    }
+    let mut key_n = sidecar_n;
+    if needs_deflate_tag && weights.weight(FrontCoding::Deflate) > 0 && key_n < order.len() {
+        order[key_n] = FrontCoding::Deflate;
+        key_n += 1;
+    }
+    (CodingKey::from_order(&order[..key_n]), sidecars, sidecar_n)
+}
+
+/// Ordered accepted sidecar codings using the worker-local `AcceptEncodingMemo`.
+pub(super) fn negotiate_sidecars_memo(
+    encode: Option<&Encode>,
+    accept_encoding: Option<&[u8]>,
+) -> ([Coding; Coding::ALL.len()], usize) {
+    FRONT_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (_, sidecars, n) =
+            resolve_coding_key_and_sidecars(&mut guard.1, encode, accept_encoding);
+        (sidecars, n)
+    })
+}
+
+/// Clears any front-cache slots matching `(key, path)` on the current thread
+/// without disturbing unrelated server instances or rolling back newer config
+/// generations.
+fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
+    let epoch = CacheEpoch::new(key.instance, key.generation);
+    let (Some(site_stream), Some(site_nostream)) =
+        (front_site_id(key, true), front_site_id(key, false))
+    else {
+        return;
+    };
+    let path_hash = hash_path(path);
+    let _ = FRONT_CACHE.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let front = &mut guard.0;
+        if front.epoch() == epoch {
+            front.invalidate_path_with_hash(epoch, site_stream, path, path_hash);
+            front.invalidate_path_with_hash(epoch, site_nostream, path, path_hash);
+        } else if front.epoch().instance == epoch.instance
+            && epoch.generation > front.epoch().generation
+        {
+            front.sync_epoch(epoch);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn front_cache_len() -> usize {
+    FRONT_CACHE.with(|cell| cell.borrow().0.len())
+}
+
+#[cfg(test)]
+pub(super) fn front_cache_epoch() -> CacheEpoch {
+    FRONT_CACHE.with(|cell| cell.borrow().0.epoch())
+}
+
+#[cfg(test)]
+pub(super) fn front_cache_clear() {
+    FRONT_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.clear();
+        guard.1.clear();
+    });
 }
 
 pub(super) fn current_cache() -> Arc<Mutex<FileCache>> {
@@ -1086,15 +1292,124 @@ pub(super) fn lookup_cache_at(
     }
 }
 
+pub(super) struct FastLookupResult {
+    /// Ready-to-emit hit for the caller (`body: None` for `HEAD` or 0-byte).
+    pub(super) hit: FastStaticHit,
+    /// Front-cache entry retaining cached `body` bytes even when warmed by
+    /// `HEAD` so subsequent `GET` requests hit the front cache directly.
+    pub(super) front_hit: FastStaticHit,
+    pub(super) lease: Lease,
+    /// True iff `FileCache` uses the standard `(1s, 2s)` intervals matching
+    /// `StaticFrontCache::new()`.
+    pub(super) standard_timeouts: bool,
+}
+
+#[inline]
+fn project_front_hit(cached: &FastStaticHit, head_only: bool) -> Option<FastStaticHit> {
+    if head_only {
+        return Some(FastStaticHit {
+            heads: cached.heads.clone(),
+            body: None,
+            body_len: cached.body_len,
+        });
+    }
+    if cached.body_len == 0 {
+        return Some(FastStaticHit {
+            heads: cached.heads.clone(),
+            body: None,
+            body_len: 0,
+        });
+    }
+    let body = cached.body.as_ref()?;
+    if body.len() as u64 != cached.body_len {
+        return None;
+    }
+    Some(FastStaticHit {
+        heads: cached.heads.clone(),
+        body: Some(Arc::clone(body)),
+        body_len: cached.body_len,
+    })
+}
+
+/// Lock-free worker-local static front-cache + `Accept-Encoding` memo lookup
+/// backed by the authoritative `FILE_CACHE` on miss or lease expiry.
+pub(super) fn lookup_fast_front(q: &FastStaticQuery<'_>, now: Instant) -> Option<FastStaticHit> {
+    let epoch = CacheEpoch::new(q.key.instance, q.key.generation);
+    let front_eligible =
+        q.path.len() <= MAX_FRONT_CACHE_PATH && front_site_id(q.key, q.can_stream).is_some();
+
+    if front_eligible {
+        let site_id = front_site_id(q.key, q.can_stream).expect("checked");
+        let path_hash = hash_path(q.path);
+
+        // Hot path: shared RefCell borrow, zero Mutex lock, zero SipHash,
+        // zero SystemTime::now(), and zero Accept-Encoding reparsing.
+        let hot = FRONT_CACHE.with(|cell| {
+            let guard = cell.borrow();
+            if guard.0.epoch() != epoch {
+                return None;
+            }
+            let coding = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
+            let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
+            let (cached, _lease) = guard.0.get_with_lease(front_key, now)?;
+            project_front_hit(cached, q.head_only)
+        });
+        if hot.is_some() {
+            return hot;
+        }
+
+        // Front miss, memo miss, reload generation change, or lease expiry:
+        // sync epoch (clearing old generation immediately) and warm memo.
+        let (epoch_ok, coding, sidecars, sidecar_n) = FRONT_CACHE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let epoch_ok = guard.0.sync_epoch(epoch);
+            let (coding, sidecars, n) =
+                resolve_coding_key_and_sidecars(&mut guard.1, q.encode, q.accept_encoding);
+            (epoch_ok, coding, sidecars, n)
+        });
+        if !epoch_ok {
+            return None;
+        }
+
+        let result = with_current_cache(|cache_arc| {
+            lookup_fast_with_lease_at(cache_arc, q, &sidecars[..sidecar_n], now)
+        })?;
+        if result.standard_timeouts {
+            let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
+            FRONT_CACHE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                guard
+                    .0
+                    .insert(front_key, result.lease, result.front_hit, now);
+            });
+        }
+        return Some(result.hit);
+    }
+
+    let (sidecars, sidecar_n) = negotiate_sidecars_memo(q.encode, q.accept_encoding);
+    with_current_cache(|cache_arc| lookup_fast_at(cache_arc, q, &sidecars[..sidecar_n], now))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lookup_fast_at(
     cache_arc: &Mutex<FileCache>,
     q: &FastStaticQuery<'_>,
     sidecar_cands: &[Coding],
     now: Instant,
 ) -> Option<FastStaticHit> {
+    lookup_fast_with_lease_at(cache_arc, q, sidecar_cands, now).map(|res| res.hit)
+}
+
+pub(super) fn lookup_fast_with_lease_at(
+    cache_arc: &Mutex<FileCache>,
+    q: &FastStaticQuery<'_>,
+    sidecar_cands: &[Coding],
+    now: Instant,
+) -> Option<FastLookupResult> {
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
+    let standard_timeouts = revalidate == REVALIDATE_INTERVAL && max_stale_age == MAX_STALE_AGE;
     let tick = cache.next_tick();
     if !cache.sync_generation(q.key.instance, q.key.generation) {
         return None;
@@ -1102,13 +1417,18 @@ pub(super) fn lookup_fast_at(
     let lookup = LookupKey(q.key, q.path);
     let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
 
-    let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until);
+    let inflight_until = entry
+        .inflight
+        .map(|(_, until)| until)
+        .filter(|&until| now < until);
+    let inflight_active = inflight_until.is_some();
     let base_age = now.saturating_duration_since(entry.base_checked_at);
     if base_age >= max_stale_age || (base_age >= revalidate && !inflight_active) {
         return None;
     }
 
     entry.last_used = tick;
+    let mut effective_checked_at = entry.base_checked_at;
 
     // 1. Precompressed sidecar selection (exact parity with `lookup_cache_at`).
     if !entry.already_compressed && entry.base_id.len > 0 {
@@ -1122,20 +1442,36 @@ pub(super) fn lookup_fast_at(
                     if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
                         return None;
                     }
+                    effective_checked_at = effective_checked_at.min(sc.checked_at);
                     let heads = sc.fast_heads.as_ref()?;
+                    let cached_body = sc
+                        .bytes
+                        .as_ref()
+                        .filter(|bytes| bytes.len() as u64 == sc.id.len)
+                        .map(Arc::clone);
+                    if !q.head_only && sc.id.len > 0 && cached_body.is_none() {
+                        return None;
+                    }
                     let body = if q.head_only || sc.id.len == 0 {
                         None
                     } else {
-                        let bytes = sc.bytes.as_ref()?;
-                        if bytes.len() as u64 != sc.id.len {
-                            return None;
-                        }
-                        Some(Arc::clone(bytes))
+                        cached_body.as_ref().map(Arc::clone)
                     };
-                    return Some(FastStaticHit {
+                    let hit = FastStaticHit {
                         heads: heads.clone(),
                         body,
                         body_len: sc.id.len,
+                    };
+                    let front_hit = FastStaticHit {
+                        heads: heads.clone(),
+                        body: if sc.id.len == 0 { None } else { cached_body },
+                        body_len: sc.id.len,
+                    };
+                    return Some(FastLookupResult {
+                        hit,
+                        front_hit,
+                        lease: Lease::with_inflight(effective_checked_at, inflight_until),
+                        standard_timeouts,
                     });
                 }
                 SidecarState::Missing { checked_at, .. } => {
@@ -1143,6 +1479,7 @@ pub(super) fn lookup_fast_at(
                     if sc_age >= max_stale_age || (sc_age >= revalidate && !inflight_active) {
                         return None;
                     }
+                    effective_checked_at = effective_checked_at.min(*checked_at);
                     continue;
                 }
                 SidecarState::Unknown => return None,
@@ -1166,19 +1503,38 @@ pub(super) fn lookup_fast_at(
 
     // 3. Identity fast hit.
     let heads = entry.identity_heads.as_ref()?;
+    let cached_body = entry
+        .identity
+        .as_ref()
+        .filter(|bytes| bytes.len() as u64 == entry.base_id.len)
+        .map(Arc::clone);
+    if !q.head_only && entry.base_id.len > 0 && cached_body.is_none() {
+        return None;
+    }
     let body = if q.head_only || entry.base_id.len == 0 {
         None
     } else {
-        let bytes = entry.identity.as_ref()?;
-        if bytes.len() as u64 != entry.base_id.len {
-            return None;
-        }
-        Some(Arc::clone(bytes))
+        cached_body.as_ref().map(Arc::clone)
     };
-    Some(FastStaticHit {
+    let hit = FastStaticHit {
         heads: heads.clone(),
         body,
         body_len: entry.base_id.len,
+    };
+    let front_hit = FastStaticHit {
+        heads: heads.clone(),
+        body: if entry.base_id.len == 0 {
+            None
+        } else {
+            cached_body
+        },
+        body_len: entry.base_id.len,
+    };
+    Some(FastLookupResult {
+        hit,
+        front_hit,
+        lease: Lease::with_inflight(effective_checked_at, inflight_until),
+        standard_timeouts,
     })
 }
 
@@ -1190,6 +1546,7 @@ pub(super) fn invalidate_cache(
     guard_token: Option<u64>,
 ) {
     lock_cache(cache_arc).invalidate(key, path, done_seq, guard_token);
+    front_invalidate_path(key, path);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1208,6 +1565,8 @@ pub(super) fn update_cache(
     }
     if loaded.rewritten {
         cache.invalidate(key, path, loaded.done_seq, guard_token);
+        drop(cache);
+        front_invalidate_path(key, path);
         return;
     }
 
@@ -1380,4 +1739,6 @@ pub(super) fn update_cache(
     } else {
         cache.evict_if_needed(key, path);
     }
+    drop(cache);
+    front_invalidate_path(key, path);
 }

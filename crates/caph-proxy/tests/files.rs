@@ -922,3 +922,171 @@ fn h1_fast_path_cold_warm_parity_multi_port_isolation_and_gate_bailouts() {
         let _ = std::fs::remove_dir_all(&root);
     });
 }
+
+#[test]
+fn front_cache_accept_encoding_memo_disk_revalidation_reload_and_12k_head_keep_alive() {
+    block_on(async {
+        let root =
+            std::env::temp_dir().join(format!("caph-files-front-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("asset.js"), b"RAW_ASSET_V1").unwrap();
+        std::fs::write(root.join("asset.js.zst"), b"ZST_ASSET_V1").unwrap();
+        std::fs::write(root.join("asset.js.br"), b"BR_ASSET_V1").unwrap();
+        std::fs::write(root.join("asset.js.gz"), b"GZ_ASSET_V1").unwrap();
+
+        let make_cfg = |access_log: &str, gen_tag: &str| {
+            format!(
+                "{{\n  access_log {access_log}\n}}\nhttp://front.test:8080 {{\n  header X-Gen {gen_tag}\n  files {}\n}}\n",
+                root.display()
+            )
+        };
+        let config =
+            caph_config::load_str("Caphfile", &make_cfg("off", "gen1"), &|_| None).unwrap();
+        let shared = Shared::new(config).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let server = tokio::spawn(accept_loop(
+            std::sync::Arc::clone(&shared),
+            listener,
+            8080,
+            false,
+            stopped,
+        ));
+
+        let mut conn = TcpStream::connect(addr).await.unwrap();
+        let mut buf = Vec::new();
+
+        // Helper for one persistent HTTP/1.1 keep-alive exchange.
+        async fn send_ka(conn: &mut TcpStream, buf: &mut Vec<u8>, req: &str) -> (String, Vec<u8>) {
+            write_all(conn, req.as_bytes()).await.unwrap();
+            let split = loop {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(conn, buf))
+                    .await
+                    .expect("head timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF");
+            };
+            let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+            buf.drain(..split);
+            let cl = header(&head, "content-length")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < cl {
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(conn, buf))
+                    .await
+                    .expect("body timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF");
+            }
+            let body: Vec<u8> = buf.drain(..cl).collect();
+            (head, body)
+        }
+
+        // 1. Accept-Encoding memo precedence across repeated warm front-cache hits.
+        let cases = [
+            (
+                "Accept-Encoding: gzip, deflate, br, zstd\r\n",
+                Some("zstd"),
+                &b"ZST_ASSET_V1"[..],
+            ),
+            (
+                "Accept-Encoding: gzip, br\r\n",
+                Some("br"),
+                &b"BR_ASSET_V1"[..],
+            ),
+            (
+                "Accept-Encoding: gzip\r\n",
+                Some("gzip"),
+                &b"GZ_ASSET_V1"[..],
+            ),
+            (
+                "Accept-Encoding: zstd;q=0.2, br;q=0.7, gzip;q=0.9\r\n",
+                Some("gzip"),
+                &b"GZ_ASSET_V1"[..],
+            ),
+            (
+                "Accept-Encoding: zstd;q=0, br;q=0.8, gzip;q=0.8\r\n",
+                Some("br"),
+                &b"BR_ASSET_V1"[..],
+            ),
+            ("", None, &b"RAW_ASSET_V1"[..]),
+        ];
+        for _round in 0..3 {
+            for &(ae_hdr, expected_enc, expected_body) in &cases {
+                let req = format!("GET /asset.js HTTP/1.1\r\nHost: front.test\r\n{ae_hdr}\r\n");
+                let (head, body) = send_ka(&mut conn, &mut buf, &req).await;
+                assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+                assert_eq!(header(&head, "content-encoding").as_deref(), expected_enc);
+                assert_eq!(header(&head, "x-gen").as_deref(), Some("gen1"));
+                assert_eq!(body.as_slice(), expected_body);
+            }
+        }
+
+        // 2. 12 KiB header request followed by a normal keep-alive request works cleanly.
+        let pad_12k = "p".repeat(12 * 1024);
+        let big_req =
+            format!("GET /asset.js HTTP/1.1\r\nHost: front.test\r\nX-Pad: {pad_12k}\r\n\r\n");
+        let (h_big, b_big) = send_ka(&mut conn, &mut buf, &big_req).await;
+        assert!(h_big.starts_with("HTTP/1.1 200"), "{h_big}");
+        assert_eq!(b_big, b"RAW_ASSET_V1");
+        let (h_small, b_small) = send_ka(
+            &mut conn,
+            &mut buf,
+            "GET /asset.js HTTP/1.1\r\nHost: front.test\r\n\r\n",
+        )
+        .await;
+        assert!(h_small.starts_with("HTTP/1.1 200"), "{h_small}");
+        assert_eq!(b_small, b"RAW_ASSET_V1");
+
+        // 3. Modifying file on disk appears within ~1s revalidation lease expiry.
+        let tmp = root.join("asset.js.tmp");
+        std::fs::write(&tmp, b"RAW_ASSET_V2_UPDATED").unwrap();
+        std::fs::rename(&tmp, root.join("asset.js")).unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (h_v2, b_v2) = send_ka(
+            &mut conn,
+            &mut buf,
+            "GET /asset.js HTTP/1.1\r\nHost: front.test\r\n\r\n",
+        )
+        .await;
+        assert!(h_v2.starts_with("HTTP/1.1 200"), "{h_v2}");
+        assert_eq!(b_v2, b"RAW_ASSET_V2_UPDATED");
+
+        // 4. Config reload immediately invalidates front cache on live keep-alive socket.
+        shared
+            .reload(caph_config::load_str("Caphfile", &make_cfg("off", "gen2"), &|_| None).unwrap())
+            .unwrap();
+        let (h_gen2, b_gen2) = send_ka(
+            &mut conn,
+            &mut buf,
+            "GET /asset.js HTTP/1.1\r\nHost: front.test\r\n\r\n",
+        )
+        .await;
+        assert!(h_gen2.starts_with("HTTP/1.1 200"), "{h_gen2}");
+        assert_eq!(header(&h_gen2, "x-gen").as_deref(), Some("gen2"));
+        assert_eq!(b_gen2, b"RAW_ASSET_V2_UPDATED");
+
+        // 5. Enabling access_log bypasses static fast path cleanly while preserving responses.
+        shared
+            .reload(caph_config::load_str("Caphfile", &make_cfg("on", "gen3"), &|_| None).unwrap())
+            .unwrap();
+        let (h_gen3, b_gen3) = send_ka(
+            &mut conn,
+            &mut buf,
+            "GET /asset.js HTTP/1.1\r\nHost: front.test\r\n\r\n",
+        )
+        .await;
+        assert!(h_gen3.starts_with("HTTP/1.1 200"), "{h_gen3}");
+        assert_eq!(header(&h_gen3, "x-gen").as_deref(), Some("gen3"));
+        assert_eq!(b_gen3, b"RAW_ASSET_V2_UPDATED");
+
+        let _ = stop.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&root);
+    });
+}

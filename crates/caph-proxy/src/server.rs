@@ -827,6 +827,11 @@ async fn serve_plain_active(
     ));
     // The pause before the last request served: its rhythm.
     let mut rhythm: Option<Duration> = None;
+    // Reuse `completed` as a batch-scoped monotonic timestamp across up to
+    // `MAX_BATCH_REUSE` already-buffered pipelined requests in `client.buf`
+    // (zero extra `Option<Instant>` in the generator frame).
+    const MAX_BATCH_REUSE: u8 = 16;
+    let mut batch_count: u8 = 0;
     let park = loop {
         if runtime.generation != shared.generation() {
             runtime = shared.current();
@@ -834,33 +839,45 @@ async fn serve_plain_active(
         let timeouts = runtime.config.global.timeouts;
         // Waiting for the first byte belongs to the compact outer task.
         // After each response, stay active briefly for request bursts.
-        let head = if !client.buf.is_empty() {
+        let (head, from_buf) = if !client.buf.is_empty() {
             // RFC 9112 section 9.3: pipelined bytes may already contain a
             // complete head. No wait means no header timer is needed yet.
             match client.try_buffered_head(&limits) {
-                Some(head) => head,
-                None => client.read_head(&timeouts, &limits).await,
+                Some(head) => (head, true),
+                None => {
+                    batch_count = 0;
+                    (client.read_head(&timeouts, &limits).await, false)
+                }
             }
         } else if served {
+            batch_count = 0;
             let (_, quiet) =
                 idle_deadline.expect("a served keep-alive response has an idle deadline");
             let quiet = match quiet {
                 Some(until) => Quiet::Until(until, quiet_timer.as_mut()),
                 None => Quiet::Now,
             };
-            client.read_head_park(&timeouts, &limits, quiet).await
+            (
+                client.read_head_park(&timeouts, &limits, quiet).await,
+                false,
+            )
         } else if let Some(at) = parked_until {
+            batch_count = 0;
             // A resumed socket's idle clock started at its last response;
             // waking it (possibly for nothing) must not restart it.
-            client.read_head_until(&timeouts, &limits, at).await
+            (client.read_head_until(&timeouts, &limits, at).await, false)
         } else {
+            batch_count = 0;
             // Brand-new silent connection before its first request: bound the
             // wait by `read_header` (10s default) rather than `idle` (60s) so
             // silent Slowloris sockets release their task and slot promptly.
             let limit = timeouts.read_header.min(timeouts.idle);
-            client
-                .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
-                .await
+            (
+                client
+                    .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                    .await,
+                false,
+            )
         };
         let head = if matches!(head, HeadRead::Park) && shared.is_shutting_down() {
             // This response was active when shutdown began and may have
@@ -894,22 +911,40 @@ async fn serve_plain_active(
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        let started = Instant::now();
-        let gap = completed.map(|at| started.saturating_duration_since(at));
+        let started = match completed {
+            Some(ts) if from_buf && batch_count > 0 && batch_count < MAX_BATCH_REUSE => {
+                batch_count += 1;
+                ts
+            }
+            _ => {
+                batch_count = 1;
+                Instant::now()
+            }
+        };
+        let gap = if from_buf {
+            Some(Duration::ZERO)
+        } else {
+            completed.map(|at| started.saturating_duration_since(at))
+        };
+        completed = Some(started);
         rhythm = gap;
         client.configure_write_watch(&timeouts);
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
         let shed_keep_alive = crate::workers::should_shed_keep_alive();
-        let keep_alive = match try_h1_fast(
-            shutting_down,
-            shed_keep_alive,
-            &runtime,
-            &client,
-            &mut last_host,
-            Some(started),
-        ) {
+        let fast = {
+            let mut req_now = Some(started);
+            try_h1_fast(
+                shutting_down,
+                shed_keep_alive,
+                &runtime,
+                &client,
+                &mut last_host,
+                &mut req_now,
+            )
+        };
+        let keep_alive = match fast {
             Some(H1FastDispatch::Static {
                 hit,
                 head_only,
@@ -932,11 +967,17 @@ async fn serve_plain_active(
             }
             Some(H1FastDispatch::Module(fast_mod)) => {
                 match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
-                    Ok(keep_alive) => keep_alive,
+                    Ok((keep_alive, async_body)) => {
+                        if async_body {
+                            batch_count = 0;
+                        }
+                        keep_alive
+                    }
                     Err(_) => break None,
                 }
             }
             None => {
+                batch_count = 0;
                 let outcome = match serve_request_boxed(shared, &runtime, &mut client).await {
                     Ok(outcome) => outcome,
                     Err(_) => break None,
@@ -953,17 +994,20 @@ async fn serve_plain_active(
         // next request; its head timeout, not an idle clock, bounds reading.
         // Only an empty buffer starts the keep-alive clock at response
         // completion (never restart it when the socket enters epoll).
-        let now = Instant::now();
-        completed = Some(now);
-        idle_deadline = client.buf.is_empty().then(|| {
+        if client.buf.is_empty() {
+            batch_count = 0;
+            let now = Instant::now();
+            completed = Some(now);
             let window = timeouts
                 .idle
                 .min(quiet_window_for_load(gap, crate::workers::active_conns()));
-            (
+            idle_deadline = Some((
                 deadline_after(now, timeouts.idle),
                 (!window.is_zero()).then(|| deadline_after(now, window)),
-            )
-        });
+            ));
+        } else {
+            idle_deadline = None;
+        }
     };
     let aborted_slow = client.was_aborted_slow();
     (client.stream, park, aborted_slow)
@@ -1145,17 +1189,33 @@ async fn serve_connection_with_shutdown<S: Stream>(
     let limits = Limits::default();
     let mut served = false;
     let mut last_host = LastFastHost::empty();
+    const MAX_BATCH_REUSE: u8 = 16;
+    let mut batch_now: Option<Instant> = None;
+    let mut batch_count: u8 = 0;
     loop {
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        let head = if !served && client.buf.is_empty() {
+        let head = if !client.buf.is_empty() {
+            match client.try_buffered_head(&limits) {
+                Some(head) => head,
+                None => {
+                    batch_now = None;
+                    batch_count = 0;
+                    client.read_head(&timeouts, &limits).await
+                }
+            }
+        } else if !served {
+            batch_now = None;
+            batch_count = 0;
             let limit = timeouts.read_header.min(timeouts.idle);
             client
                 .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
                 .await
         } else {
+            batch_now = None;
+            batch_count = 0;
             client.read_head(&timeouts, &limits).await
         };
         match head {
@@ -1180,19 +1240,27 @@ async fn serve_connection_with_shutdown<S: Stream>(
             shutting_down = *shutdown_rx.borrow_and_update();
         }
         let shed_keep_alive = crate::workers::should_shed_keep_alive();
+        if batch_count >= MAX_BATCH_REUSE {
+            batch_now = None;
+            batch_count = 0;
+        }
+        let prev_batch = batch_now.is_some();
         let keep_alive = match try_h1_fast(
             shutting_down,
             shed_keep_alive,
             &runtime,
             &client,
             &mut last_host,
-            None,
+            &mut batch_now,
         ) {
             Some(H1FastDispatch::Static {
                 hit,
                 head_only,
                 keep_alive,
             }) => {
+                if batch_now.is_some() {
+                    batch_count = if prev_batch { batch_count + 1 } else { 1 };
+                }
                 if send_h1_fast_static(
                     &mut client,
                     &hit,
@@ -1210,11 +1278,19 @@ async fn serve_connection_with_shutdown<S: Stream>(
             }
             Some(H1FastDispatch::Module(fast_mod)) => {
                 match serve_h1_fast_module(&mut client, fast_mod, &alt_svc_h1, &timeouts).await {
-                    Ok(keep_alive) => keep_alive,
+                    Ok((keep_alive, async_body)) => {
+                        if async_body {
+                            batch_now = None;
+                            batch_count = 0;
+                        }
+                        keep_alive
+                    }
                     Err(_) => break,
                 }
             }
             None => {
+                batch_now = None;
+                batch_count = 0;
                 let started = (runtime.config.global.access_log && caph_obs::log::access_enabled())
                     .then(Instant::now);
                 let outcome = match serve_request_boxed(&shared, &runtime, &mut client).await {
@@ -1228,6 +1304,10 @@ async fn serve_connection_with_shutdown<S: Stream>(
             }
         };
         served = true;
+        if client.buf.is_empty() {
+            batch_now = None;
+            batch_count = 0;
+        }
         // A response that promised keep-alive is honored even when shutdown
         // began meanwhile: closing now would race the client's next request
         // (RFC 9112 section 9.6 wants the close announced). That request is
@@ -2326,7 +2406,7 @@ fn try_h1_fast<'r, S: Stream>(
     runtime: &'r Runtime,
     client: &Client<S>,
     last_host: &mut LastFastHost,
-    now: Option<Instant>,
+    now: &mut Option<Instant>,
 ) -> Option<H1FastDispatch<'r>> {
     if shutting_down || runtime.config.global.access_log {
         return None;
@@ -2406,6 +2486,7 @@ fn try_h1_fast<'r, S: Stream>(
                     site: site_index,
                     route: route_index,
                 };
+                let ts = *now.get_or_insert_with(Instant::now);
                 let hit = files::try_fast_static_hit(
                     &files::FastStaticQuery {
                         key: cache_key,
@@ -2416,7 +2497,7 @@ fn try_h1_fast<'r, S: Stream>(
                         encode: site.encode.as_ref(),
                         rules: &site.response_headers,
                     },
-                    now.unwrap_or_else(Instant::now),
+                    ts,
                 )?;
                 let keep_alive = head.keep_alive() && !shed_keep_alive;
                 return Some(H1FastDispatch::Static {
@@ -2629,7 +2710,10 @@ async fn read_module_body<D: Downstream>(
     if client.head().expect_continue() && client.continue_100().await.is_err() {
         return Err(BodyReadError::Malformed);
     }
-    let mut rate = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
+    // Lazily initialize `RateWatch` only when the body actually waits for
+    // network reads (`RateWatch::new` begins at full `max_credit`, so already
+    // buffered bytes prior to the first stall need no credit adjustment).
+    let mut rate: Option<RateWatch> = None;
     let idle = timeouts.body_idle;
     out.clear();
     loop {
@@ -2638,17 +2722,22 @@ async fn read_module_body<D: Downstream>(
                 if out.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(BodyReadError::TooLarge);
                 }
-                rate.credit_bytes(chunk.len());
+                if let Some(watch) = rate.as_mut() {
+                    watch.credit_bytes(chunk.len());
+                }
                 out.extend_from_slice(chunk);
             }
             Ok(Next::End) => return Ok(()),
             Ok(Next::Wait) => {
-                let wait = rate.next_wait(idle);
-                let started = rate.is_enabled().then(Instant::now);
+                let watch = rate.get_or_insert_with(|| {
+                    RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle)
+                });
+                let wait = watch.next_wait(idle);
+                let started = watch.is_enabled().then(Instant::now);
                 match client.fill(wait).await {
                     Ok(()) => {
                         if let Some(started) = started
-                            && !rate.charge(started.elapsed())
+                            && !watch.charge(started.elapsed())
                         {
                             client.mark_aborted_slow();
                             return Err(BodyReadError::SlowOrTimeout);
@@ -2656,7 +2745,7 @@ async fn read_module_body<D: Downstream>(
                     }
                     Err(e) => {
                         if e.timed_out {
-                            if rate.is_enabled() {
+                            if watch.is_enabled() {
                                 client.mark_aborted_slow();
                             }
                             return Err(BodyReadError::SlowOrTimeout);
@@ -2722,24 +2811,34 @@ fn format_h1_module_head(
 
 /// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
 /// worker-local scratch buffers and writes head + body vectored with per-chunk
-/// slow-read timeouts.
+/// slow-read timeouts. Returns `(keep_alive, async_body_read)`.
 async fn serve_h1_fast_module<S: Stream>(
     client: &mut Client<S>,
     matched: H1FastModuleMatch<'_>,
     alt_svc_h1: &[u8],
     timeouts: &ServerTimeouts,
-) -> io::Result<bool> {
+) -> io::Result<(bool, bool)> {
     let mut scratch_guard = PooledModuleScratch::take();
     let scratch = &mut *scratch_guard;
+    let mut async_body_read = false;
     if matched.bodyful {
-        if let Err(err) = read_module_body(
-            client,
-            matched.module.max_body_bytes(),
-            timeouts,
-            &mut scratch.req_body,
-        )
-        .await
+        let max_bytes = matched.module.max_body_bytes();
+        let body_res = match client.try_take_buffered_length_body(max_bytes, &mut scratch.req_body)
         {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                async_body_read = true;
+                Box::pin(read_module_body(
+                    client,
+                    max_bytes,
+                    timeouts,
+                    &mut scratch.req_body,
+                ))
+                .await
+            }
+            Err(()) => Err(BodyReadError::TooLarge),
+        };
+        if let Err(err) = body_res {
             let status = match err {
                 BodyReadError::TooLarge => 413,
                 BodyReadError::SlowOrTimeout => 408,
@@ -2753,7 +2852,7 @@ async fn serve_h1_fast_module<S: Stream>(
                 timeouts.body_idle,
             ))
             .await;
-            return Ok(false);
+            return Ok((false, async_body_read));
         }
     } else {
         scratch.req_body.clear();
@@ -2795,7 +2894,7 @@ async fn serve_h1_fast_module<S: Stream>(
             timeouts.body_idle,
         ))
         .await?;
-        return Ok(matched.keep_alive);
+        return Ok((matched.keep_alive, async_body_read));
     }
     // Release request body bytes right after `Module::handle` so uploads are
     // not held across a potentially slow response write.
@@ -2832,7 +2931,7 @@ async fn serve_h1_fast_module<S: Stream>(
             files::h1_static_chunk_size(body.len()),
         )
         .await?;
-    Ok(matched.keep_alive)
+    Ok((matched.keep_alive, async_body_read))
 }
 
 /// General `Handler::Module` execution path for `serve_request` (covers
@@ -4394,5 +4493,185 @@ mod tests {
             req_bytes <= 2048,
             "serve_request future bloated: {req_bytes} B (expected <= 2048 B)"
         );
+    }
+
+    #[test]
+    fn buffered_post_module_matches_split_and_chunked_byte_for_byte_with_pipelining() {
+        use std::io::Write as _;
+
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::watch,
+        };
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        struct EchoPostModule;
+        impl Module for EchoPostModule {
+            fn accepts_body(&self) -> bool {
+                true
+            }
+            fn max_body_bytes(&self) -> usize {
+                4096
+            }
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.push_header(b"X-Echo-Len", req.body.len().to_string().as_bytes());
+                let _ = write!(
+                    resp.body_mut(),
+                    "{}:{}:",
+                    String::from_utf8_lossy(req.method),
+                    String::from_utf8_lossy(req.path)
+                );
+                resp.body_mut().extend_from_slice(req.body);
+            }
+        }
+
+        async fn read_one_h1(
+            stream: &mut TcpStream,
+            buf: &mut Vec<u8>,
+        ) -> (u16, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>) {
+            let mut head = ResponseHead::new();
+            let consumed = loop {
+                if let Some(n) = head.parse(buf, &Limits::default()).unwrap() {
+                    break n;
+                }
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("head timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF while reading response head");
+            };
+            buf.drain(..consumed);
+            let status = head.status();
+            let cl = head
+                .header(b"content-length")
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < cl {
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("body timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF while reading body");
+            }
+            let body: Vec<u8> = buf.drain(..cl).collect();
+            let headers: Vec<(Vec<u8>, Vec<u8>)> = head
+                .headers()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(b"date"))
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_vec()))
+                .collect();
+            (status, headers, body)
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reg = ModuleRegistry::new();
+            reg.register("echo_post", Arc::new(EchoPostModule));
+            let config = caph_config::load_str(
+                "Caphfile",
+                "{\n  access_log off\n}\nhttp://localhost:8080 {\n  header X-Site ok\n  module /echo echo_post\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(config, reg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(accept_loop(shared, listener, 8080, false, stopped));
+
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+            let payload = b"baseline11-payload-0123456789-abcdefghijkl";
+
+            // 1. Synchronous already-buffered Content-Length POST (head + body in one write).
+            let req_sync = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                std::str::from_utf8(payload).unwrap()
+            );
+            write_all(&mut conn, req_sync.as_bytes()).await.unwrap();
+            let (st_sync, hdr_sync, body_sync) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!(st_sync, 200);
+            assert_eq!(
+                body_sync,
+                format!("POST:/echo:{}", std::str::from_utf8(payload).unwrap()).as_bytes()
+            );
+
+            // 2. Split TCP POST on the SAME keep-alive socket (head first, then body in 2 pieces).
+            let head_only = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            write_all(&mut conn, head_only.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            write_all(&mut conn, &payload[..17]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            write_all(&mut conn, &payload[17..]).await.unwrap();
+            let (st_split, hdr_split, body_split) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((st_split, hdr_split, body_split), (st_sync, hdr_sync.clone(), body_sync.clone()));
+
+            // 3. Chunked POST on the SAME keep-alive socket.
+            let chunked = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                17,
+                std::str::from_utf8(&payload[..17]).unwrap(),
+                payload.len() - 17,
+                std::str::from_utf8(&payload[17..]).unwrap(),
+            );
+            write_all(&mut conn, chunked.as_bytes()).await.unwrap();
+            let (st_chunk, hdr_chunk, body_chunk) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((st_chunk, hdr_chunk, body_chunk), (st_sync, hdr_sync, body_sync));
+
+            // 4. Pipelined burst in ONE single write: POST + POST + GET on the same TCP socket.
+            let pipeline = concat!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nfirst-body!",
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\nsecond-body?",
+                "GET /echo HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            write_all(&mut conn, pipeline.as_bytes()).await.unwrap();
+            let (s1, _, b1) = read_one_h1(&mut conn, &mut buf).await;
+            let (s2, _, b2) = read_one_h1(&mut conn, &mut buf).await;
+            let (s3, _, b3) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((s1, b1.as_slice()), (200, b"POST:/echo:first-body!".as_slice()));
+            assert_eq!((s2, b2.as_slice()), (200, b"POST:/echo:second-body?".as_slice()));
+            assert_eq!((s3, b3.as_slice()), (200, b"GET:/echo:".as_slice()));
+
+            // 5. Expect: 100-continue still takes the async 100-continue path cleanly.
+            write_all(
+                &mut conn,
+                b"POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (st_100, _, _) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!(st_100, 100);
+            write_all(&mut conn, b"later").await.unwrap();
+            let (st_after, _, body_after) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((st_after, body_after.as_slice()), (200, b"POST:/echo:later".as_slice()));
+
+            // 6. Content-Length > max_body_bytes returns 413 and closes the connection.
+            let huge = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n{}",
+                "z".repeat(5000)
+            );
+            write_all(&mut conn, huge.as_bytes()).await.unwrap();
+            let (st_413, _, _) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!(st_413, 413);
+            assert_eq!(read_buf(&mut conn, &mut buf).await.unwrap(), 0);
+
+            let _ = stop.send(true);
+            server.await.unwrap();
+        });
     }
 }

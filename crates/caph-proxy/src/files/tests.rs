@@ -3525,3 +3525,361 @@ fn try_fast_static_hit_enforces_staleness_sidecars_dynamic_encode_head_and_reloa
     assert!(super::cache::lookup_fast_at(&cache, &q_next, &[], t0).is_none());
     assert!(lock_cache(&cache).entries.is_empty());
 }
+
+#[test]
+fn front_cache_hit_path_reload_leases_head_get_invalidation_and_accept_encoding_memo() {
+    use caph_config::{HeaderAction, HeaderOp, Pos, Template};
+    use caph_files::front::CacheEpoch;
+
+    let dir = TempDir::new("front-cache");
+    let app_bytes = b"console.log('front-cache-v1');".repeat(16);
+    let app_path = dir.write("app.js", &app_bytes);
+    let zst_path = dir.write("app.js.zst", b"ZSTD_PACKED_V1");
+    let br_path = dir.write("app.js.br", b"BROTLI_PACKED_V1");
+    let gz_path = dir.write("app.js.gz", b"GZIP_PACKED_V1");
+    let big_path = dir.write("big.bin", &vec![b'M'; 600 * 1024]);
+    let dyn_path = dir.write("dyn.js", &app_bytes);
+
+    let key = FileCacheKey {
+        instance: 9101,
+        generation: 1,
+        site: 0,
+        route: 0,
+    };
+    let t0 = Instant::now();
+    let cache = current_cache();
+    super::cache::front_cache_clear();
+
+    // Populate authoritative thread-local FILE_CACHE with /app.js (identity + zst/br/gz).
+    let id_loaded = sample_loaded(&app_path, &app_bytes, t0, 1, 2);
+    update_cache(&cache, key, b"/app.js", &id_loaded, &[], &[], None);
+
+    let base_id = FileIdentity::from_metadata(&std::fs::metadata(&app_path).unwrap()).unwrap();
+    for (seq, (coding, sc_path, payload, ext)) in [
+        (Coding::Zstd, &zst_path, &b"ZSTD_PACKED_V1"[..], "zst"),
+        (Coding::Br, &br_path, &b"BROTLI_PACKED_V1"[..], "br"),
+        (Coding::Gzip, &gz_path, &b"GZIP_PACKED_V1"[..], "gz"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sc_id = FileIdentity::from_metadata(&std::fs::metadata(sc_path).unwrap()).unwrap();
+        let sc_val = caph_files::Validators::for_sidecar_identity(&base_id, &sc_id, ext);
+        let s = 10 + (seq as u64) * 2;
+        let sc_loaded = LoadedFile {
+            checked_at: t0,
+            start_seq: s,
+            done_seq: s + 1,
+            rewritten: false,
+            base_id,
+            base_path: app_path.clone(),
+            content_type: caph_files::mime::content_type(&app_path),
+            base_body: OwnedBody::Empty,
+            base_cacheable: false,
+            rep: SelectedRep::Sidecar {
+                coding,
+                id: sc_id,
+                validators: sc_val.clone(),
+                etag: sc_val.etag(),
+                last_modified: sc_val.last_modified(),
+                body: OwnedBody::Memory(Arc::from(payload)),
+                cacheable: true,
+            },
+            outcome: FileOutcome::Full,
+            missing_sidecars: 0,
+        };
+        update_cache(&cache, key, b"/app.js", &sc_loaded, &[coding], &[], None);
+    }
+
+    // Populate metadata-only >512 KiB file /big.bin.
+    let big_id = FileIdentity::from_metadata(&std::fs::metadata(&big_path).unwrap()).unwrap();
+    let big_val = caph_files::Validators::from_identity(&big_id);
+    let big_loaded = LoadedFile {
+        checked_at: t0,
+        start_seq: 30,
+        done_seq: 31,
+        rewritten: false,
+        base_id: big_id,
+        base_path: big_path.clone(),
+        content_type: caph_files::mime::content_type(&big_path),
+        base_body: OwnedBody::Empty,
+        base_cacheable: false,
+        rep: SelectedRep::Identity {
+            etag: big_val.etag(),
+            last_modified: big_val.last_modified(),
+        },
+        outcome: FileOutcome::Full,
+        missing_sidecars: 0,
+    };
+    update_cache(&cache, key, b"/big.bin", &big_loaded, &[], &[], None);
+
+    // Populate /dyn.js with all sidecars missing for deflate dynamic encode check.
+    let mut dyn_loaded = sample_loaded(&dyn_path, &app_bytes, t0, 32, 33);
+    dyn_loaded.missing_sidecars = 3;
+    update_cache(
+        &cache,
+        key,
+        b"/dyn.js",
+        &dyn_loaded,
+        &[Coding::Zstd, Coding::Br, Coding::Gzip],
+        &[],
+        None,
+    );
+
+    let make_q =
+        |path: &'static [u8], ae: Option<&'static [u8]>, head_only: bool| super::FastStaticQuery {
+            key,
+            path,
+            head_only,
+            can_stream: true,
+            accept_encoding: ae,
+            encode: None,
+            rules: &[],
+        };
+
+    // 1. Accept-Encoding memo precedence (zstd > br > gzip, q-values, q=0 refusal, identity).
+    let cases: &[(Option<&'static [u8]>, &[u8])] = &[
+        (Some(b"gzip, deflate, br, zstd"), b"ZSTD_PACKED_V1"),
+        (Some(b"gzip, br"), b"BROTLI_PACKED_V1"),
+        (Some(b"gzip"), b"GZIP_PACKED_V1"),
+        (Some(b"zstd;q=0.4, br;q=0.8, gzip;q=0.9"), b"GZIP_PACKED_V1"),
+        (Some(b"zstd;q=0, br;q=0.7, gzip;q=0.5"), b"BROTLI_PACKED_V1"),
+        (None, app_bytes.as_slice()),
+    ];
+    for &(ae, expected) in cases {
+        let q = make_q(b"/app.js", ae, false);
+        let warm = super::try_fast_static_hit(&q, t0 + Duration::from_millis(50))
+            .expect("backing FILE_CACHE hit warms front cache");
+        assert_eq!(warm.body.as_deref(), Some(expected));
+    }
+    // `"gzip, br"` and `"zstd;q=0, br;q=0.7, gzip;q=0.5"` both normalize to
+    // the exact same canonical `CodingKey([Br, Gzip])` and share 1 slot, so
+    // the 6 cases occupy exactly 5 canonical front-cache slots.
+    assert_eq!(super::cache::front_cache_len(), 5);
+    assert_eq!(
+        super::cache::front_cache_epoch(),
+        CacheEpoch::new(key.instance, key.generation)
+    );
+
+    // 2. Lock-free front-cache hits MUST NOT lock or touch FILE_CACHE (clock stays flat!).
+    let clock_after_warm = lock_cache(&cache).clock;
+    for &(ae, expected) in cases {
+        let q = make_q(b"/app.js", ae, false);
+        let hit = super::try_fast_static_hit(&q, t0 + Duration::from_millis(999))
+            .expect("fresh front-cache hit at 999ms");
+        assert_eq!(hit.body.as_deref(), Some(expected));
+        assert!(!hit.h1_head().is_empty());
+        assert!(!hit.h2_head().is_empty());
+        assert!(!hit.h3_head().is_empty());
+        assert!(hit.h3_field_section_size() > 0);
+
+        // HEAD reuses the same warm front-cache slot with body = None.
+        let q_head = make_q(b"/app.js", ae, true);
+        let head_hit = super::try_fast_static_hit(&q_head, t0 + Duration::from_millis(999))
+            .expect("HEAD reuses warm front-cache slot");
+        assert!(head_hit.body.is_none());
+        assert_eq!(head_hit.body_len, expected.len() as u64);
+    }
+    assert_eq!(
+        lock_cache(&cache).clock,
+        clock_after_warm,
+        "hot front-cache hits must never acquire FILE_CACHE or advance its clock"
+    );
+
+    // 3. Metadata-only >512 KiB file: HEAD hits front cache, GET must miss!
+    let q_big_head = make_q(b"/big.bin", None, true);
+    let big_h1 = super::try_fast_static_hit(&q_big_head, t0 + Duration::from_millis(100))
+        .expect("HEAD /big.bin warms front cache");
+    assert!(big_h1.body.is_none());
+    assert_eq!(big_h1.body_len, 600 * 1024);
+    let clock_big = lock_cache(&cache).clock;
+    let big_h2 = super::try_fast_static_hit(&q_big_head, t0 + Duration::from_millis(200))
+        .expect("second HEAD /big.bin hits front cache");
+    assert_eq!(big_h2.body_len, 600 * 1024);
+    assert_eq!(lock_cache(&cache).clock, clock_big);
+    assert!(
+        super::try_fast_static_hit(
+            &make_q(b"/big.bin", None, false),
+            t0 + Duration::from_millis(200)
+        )
+        .is_none(),
+        "GET /big.bin must miss metadata-only front-cache entry"
+    );
+
+    // 4. Dynamic `deflate` encode must not collide with identity front-cache entry.
+    let deflate_enc = Encode {
+        codings: vec![Coding::Deflate],
+        minimum_length: 64,
+    };
+    let q_dyn_id = super::FastStaticQuery {
+        key,
+        path: b"/dyn.js",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: None,
+        encode: Some(&deflate_enc),
+        rules: &[],
+    };
+    let dyn_id_hit = super::try_fast_static_hit(&q_dyn_id, t0 + Duration::from_millis(100))
+        .expect("identity hit under deflate encode");
+    assert_eq!(dyn_id_hit.body.as_deref(), Some(app_bytes.as_slice()));
+    let q_dyn_deflate = super::FastStaticQuery {
+        accept_encoding: Some(b"deflate"),
+        ..q_dyn_id
+    };
+    assert!(
+        super::try_fast_static_hit(&q_dyn_deflate, t0 + Duration::from_millis(100)).is_none(),
+        "Accept-Encoding: deflate must bail to dynamic compression instead of hitting identity front cache"
+    );
+
+    // 5. Non-static header rules (dynamic `{path}` template) bypass front cache.
+    let dynamic_rules = [HeaderOp {
+        action: HeaderAction::Set,
+        name: "X-Path".to_owned(),
+        value: Template::parse("{path}", &Pos::default()).unwrap(),
+    }];
+    let q_dyn_rule = super::FastStaticQuery {
+        rules: &dynamic_rules,
+        ..make_q(b"/app.js", Some(b"gzip, br"), false)
+    };
+    assert!(
+        super::try_fast_static_hit(&q_dyn_rule, t0 + Duration::from_millis(100)).is_none(),
+        "dynamic header rules must never serve from front cache"
+    );
+
+    // 6. 1s revalidation / 250ms inflight lease / 2s hard max-stale cap.
+    let q_zst = make_q(b"/app.js", Some(b"gzip, deflate, br, zstd"), false);
+    assert!(
+        super::try_fast_static_hit(&q_zst, t0 + REVALIDATE_INTERVAL).is_none(),
+        "at exact 1s without inflight lease, front + backing cache must miss"
+    );
+    // Simulate active single-flight revalidation lease in FILE_CACHE until t0 + 1250ms.
+    {
+        let mut c = lock_cache(&cache);
+        let entry = c
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.key == key && k.path.as_ref() == b"/app.js")
+            .unwrap()
+            .1;
+        entry.inflight = Some((77, t0 + Duration::from_millis(1250)));
+    }
+    let clock_before_inflight = lock_cache(&cache).clock;
+    let stale_warm = super::try_fast_static_hit(&q_zst, t0 + Duration::from_millis(1100))
+        .expect("stale hit under active inflight lease refreshes front cache");
+    assert_eq!(stale_warm.body.as_deref(), Some(&b"ZSTD_PACKED_V1"[..]));
+    let clock_after_inflight = lock_cache(&cache).clock;
+    assert_eq!(clock_after_inflight, clock_before_inflight + 1);
+    // Subsequent hit inside the 250ms inflight window serves from front cache lock-free!
+    let stale_front = super::try_fast_static_hit(&q_zst, t0 + Duration::from_millis(1249))
+        .expect("subsequent hit during inflight window serves lock-free from front cache");
+    assert_eq!(stale_front.body.as_deref(), Some(&b"ZSTD_PACKED_V1"[..]));
+    assert_eq!(lock_cache(&cache).clock, clock_after_inflight);
+    // Once inflight lease expires at 1250ms -> miss!
+    assert!(super::try_fast_static_hit(&q_zst, t0 + Duration::from_millis(1250)).is_none());
+    // Hard 2s MAX_STALE_AGE overrides even a longer inflight deadline.
+    {
+        let mut c = lock_cache(&cache);
+        let entry = c
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.key == key && k.path.as_ref() == b"/app.js")
+            .unwrap()
+            .1;
+        entry.inflight = Some((77, t0 + Duration::from_secs(5)));
+    }
+    assert!(super::try_fast_static_hit(&q_zst, t0 + Duration::from_millis(1999)).is_some());
+    assert!(
+        super::try_fast_static_hit(&q_zst, t0 + super::MAX_STALE_AGE).is_none(),
+        "hard 2s MAX_STALE_AGE must always miss"
+    );
+
+    // 7. Dropping an armed RevalidateGuard immediately clears inflight AND front cache.
+    {
+        let mut c = lock_cache(&cache);
+        let entry = c
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k.key == key && k.path.as_ref() == b"/app.js")
+            .unwrap()
+            .1;
+        entry.inflight = Some((88, t0 + Duration::from_millis(1500)));
+    }
+    assert!(super::try_fast_static_hit(&q_zst, t0 + Duration::from_millis(1100)).is_some());
+    drop(RevalidateGuard {
+        cache: Arc::clone(&cache),
+        key,
+        path: Box::from(&b"/app.js"[..]),
+        token: 88,
+        active: true,
+    });
+    assert!(
+        super::try_fast_static_hit(&q_zst, t0 + Duration::from_millis(1150)).is_none(),
+        "dropping RevalidateGuard must immediately clear inflight lease in front cache"
+    );
+
+    // 8. update_cache and invalidate_cache immediately synchronize front cache.
+    let v2_path = dir.write("app_v2.js", b"console.log('front-cache-v2');");
+    let t1 = t0 + Duration::from_millis(1200);
+    let v2_loaded = sample_loaded(&v2_path, b"console.log('front-cache-v2');", t1, 50, 51);
+    update_cache(&cache, key, b"/app.js", &v2_loaded, &[], &[], None);
+    let q_id = make_q(b"/app.js", None, false);
+    let v2_hit = super::try_fast_static_hit(&q_id, t1 + Duration::from_millis(50))
+        .expect("updated v2 must serve immediately");
+    assert_eq!(
+        v2_hit.body.as_deref(),
+        Some(&b"console.log('front-cache-v2');"[..])
+    );
+
+    invalidate_cache(&cache, key, b"/app.js", 60, None);
+    assert!(
+        super::try_fast_static_hit(&q_id, t1 + Duration::from_millis(60)).is_none(),
+        "invalidate_cache must evict front cache immediately"
+    );
+
+    // 9. Generation reload immediately clears front cache and rejects stale generation rollback.
+    let gen2_key = FileCacheKey {
+        generation: 2,
+        ..key
+    };
+    let q_gen2 = super::FastStaticQuery {
+        key: gen2_key,
+        ..make_q(b"/big.bin", None, true)
+    };
+    assert!(super::try_fast_static_hit(&q_gen2, t1).is_none());
+    assert_eq!(
+        super::cache::front_cache_epoch(),
+        CacheEpoch::new(key.instance, 2)
+    );
+    assert_eq!(super::cache::front_cache_len(), 0);
+    // Seed gen2 and confirm an older gen1 lookup cannot roll back or clear gen2.
+    let g2_path = dir.write("gen2.js", b"console.log('gen2');");
+    let g2_loaded = sample_loaded(&g2_path, b"console.log('gen2');", t1, 70, 71);
+    update_cache(&cache, gen2_key, b"/gen2.js", &g2_loaded, &[], &[], None);
+    let q_g2 = super::FastStaticQuery {
+        key: gen2_key,
+        path: b"/gen2.js",
+        head_only: false,
+        can_stream: true,
+        accept_encoding: None,
+        encode: None,
+        rules: &[],
+    };
+    assert_eq!(
+        super::try_fast_static_hit(&q_g2, t1)
+            .and_then(|h| h.body)
+            .as_deref(),
+        Some(&b"console.log('gen2');"[..])
+    );
+    assert!(super::try_fast_static_hit(&q_big_head, t1).is_none());
+    assert_eq!(
+        super::cache::front_cache_epoch(),
+        CacheEpoch::new(key.instance, 2)
+    );
+    assert_eq!(
+        super::try_fast_static_hit(&q_g2, t1)
+            .and_then(|h| h.body)
+            .as_deref(),
+        Some(&b"console.log('gen2');"[..])
+    );
+}

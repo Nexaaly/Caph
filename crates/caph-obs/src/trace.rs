@@ -49,9 +49,38 @@ const EMPTY: Event = Event {
     b: 0,
 };
 
+/// Sentinel value in [`Trace::batch_micros`] meaning no batch timestamp is active.
+const NO_BATCH: u64 = u64::MAX;
+
+#[inline]
+fn micros_since(start: Instant, now: Instant) -> u64 {
+    let us = now.saturating_duration_since(start).as_micros();
+    if us >= u128::from(NO_BATCH) {
+        NO_BATCH - 1
+    } else {
+        us as u64
+    }
+}
+
+/// Precomputed microsecond offset from a [`Trace`]'s start time for one batch
+/// of protocol events, avoiding repeated `Instant::now()` calls and
+/// `Duration::as_micros()` conversions in tight frame loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceStamp(u64);
+
+impl TraceStamp {
+    /// Microseconds elapsed since the owning [`Trace`]'s start timestamp.
+    #[inline]
+    pub const fn micros(self) -> u64 {
+        self.0
+    }
+}
+
 /// A connection's flight recorder.
 pub struct Trace {
     start: Instant,
+    /// Optional batch scoped microsecond offset (`NO_BATCH` when inactive).
+    batch_micros: u64,
     events: Box<[Event; CAPACITY]>,
     /// Events recorded in total; the ring holds the last `CAPACITY`.
     total: u64,
@@ -68,36 +97,128 @@ impl Trace {
         Trace::new_at(Instant::now())
     }
 
-    /// Creates a flight recorder anchored at a caller-supplied timestamp,
+    /// Creates a flight recorder anchored at a caller supplied timestamp,
     /// avoiding a clock read on connection creation.
     pub fn new_at(start: Instant) -> Trace {
         Trace {
             start,
+            batch_micros: NO_BATCH,
             events: Box::new([EMPTY; CAPACITY]),
             total: 0,
         }
     }
 
-    /// Records one event at `Instant::now()`. `what` names it and may show
-    /// the two values as `{a}` and `{b}` (decimal) or `{a:x}` and `{b:x}`
-    /// (hex, for error codes), for example `"rx 1-RTT pn={a} len={b}"`.
+    /// The anchor timestamp this flight recorder measures event offsets from.
     #[inline]
-    pub fn record(&mut self, what: &'static str, a: u64, b: u64) {
-        self.record_at(Instant::now(), what, a, b);
+    pub fn start(&self) -> Instant {
+        self.start
     }
 
-    /// Records one event using a caller-supplied timestamp `now`, avoiding a
+    /// Precomputes a [`TraceStamp`] for `now` relative to [`Self::start`].
+    #[inline]
+    pub fn stamp_at(&self, now: Instant) -> TraceStamp {
+        TraceStamp(micros_since(self.start, now))
+    }
+
+    /// Captures a [`TraceStamp`] at `Instant::now()` for reuse across a batch.
+    #[inline]
+    pub fn stamp_now(&self) -> TraceStamp {
+        self.stamp_at(Instant::now())
+    }
+
+    /// Activates a batch scoped timestamp so subsequent [`Self::record`] calls
+    /// reuse the same microsecond offset with zero clock reads until
+    /// [`Self::clear_batch_now`] is called.
+    #[inline]
+    pub fn set_batch_now(&mut self, now: Instant) -> TraceStamp {
+        let stamp = self.stamp_at(now);
+        self.batch_micros = stamp.0;
+        stamp
+    }
+
+    /// Activates a precomputed [`TraceStamp`] for subsequent [`Self::record`] calls.
+    #[inline]
+    pub fn set_batch_stamp(&mut self, stamp: TraceStamp) {
+        self.batch_micros = stamp.0.min(NO_BATCH - 1);
+    }
+
+    /// Ends the active batch timestamp scope so [`Self::record`] reads
+    /// `Instant::now()` again.
+    #[inline]
+    pub fn clear_batch_now(&mut self) {
+        self.batch_micros = NO_BATCH;
+    }
+
+    /// True while a batch scoped timestamp is active on this trace.
+    #[inline]
+    pub fn batch_active(&self) -> bool {
+        self.batch_micros != NO_BATCH
+    }
+
+    /// Runs `f` with `now` active as the batch scoped timestamp, restoring the
+    /// prior batch state on normal return or unwind.
+    #[inline]
+    pub fn with_batch_now<R>(&mut self, now: Instant, f: impl FnOnce(&mut Trace) -> R) -> R {
+        struct Restore<'a> {
+            trace: &'a mut Trace,
+            prev: u64,
+        }
+
+        impl Drop for Restore<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.trace.batch_micros = self.prev;
+            }
+        }
+
+        let prev = self.batch_micros;
+        self.batch_micros = micros_since(self.start, now);
+        let guard = Restore { trace: self, prev };
+        f(guard.trace)
+    }
+
+    #[inline]
+    fn record_micros(&mut self, micros: u64, what: &'static str, a: u64, b: u64) {
+        let slot = (self.total % CAPACITY as u64) as usize;
+        self.events[slot] = Event { micros, what, a, b };
+        self.total += 1;
+    }
+
+    /// Records one event using the active batch timestamp if set, or
+    /// `Instant::now()` otherwise. `what` names the event and may show the two
+    /// values as `{a}` and `{b}` (decimal) or `{a:x}` and `{b:x}` (hex, for
+    /// error codes), for example `"rx 1-RTT pn={a} len={b}"`.
+    #[inline]
+    pub fn record(&mut self, what: &'static str, a: u64, b: u64) {
+        if self.batch_micros != NO_BATCH {
+            self.record_micros(self.batch_micros, what, a, b);
+        } else {
+            self.record_at(Instant::now(), what, a, b);
+        }
+    }
+
+    /// Records one event using a caller supplied timestamp `now`, avoiding a
     /// clock read on hot paths where `now` is already in scope.
     #[inline]
     pub fn record_at(&mut self, now: Instant, what: &'static str, a: u64, b: u64) {
-        let slot = (self.total % CAPACITY as u64) as usize;
-        self.events[slot] = Event {
-            micros: now.saturating_duration_since(self.start).as_micros() as u64,
-            what,
-            a,
-            b,
-        };
-        self.total += 1;
+        self.record_micros(micros_since(self.start, now), what, a, b);
+    }
+
+    /// Records one event using a precomputed [`TraceStamp`], avoiding both a
+    /// clock read and duration division inside tight frame batches.
+    #[inline]
+    pub fn record_stamp(&mut self, stamp: TraceStamp, what: &'static str, a: u64, b: u64) {
+        self.record_micros(stamp.0, what, a, b);
+    }
+
+    /// Records one event at `now` when provided, otherwise falling back to
+    /// [`Self::record`] (which uses any active batch timestamp or `Instant::now()`).
+    #[inline]
+    pub fn record_or_now(&mut self, now: Option<Instant>, what: &'static str, a: u64, b: u64) {
+        match now {
+            Some(ts) => self.record_at(ts, what, a, b),
+            None => self.record(what, a, b),
+        }
     }
 
     pub fn total(&self) -> u64 {
@@ -344,5 +465,81 @@ mod tests {
             rendered.contains("+   12.000ms tx pn=8 len=1200"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn batch_scope_and_stamps_reuse_timestamps_without_clock_reads() {
+        let t0 = Instant::now();
+        let mut trace = Trace::new_at(t0);
+        assert_eq!(trace.start(), t0);
+        assert!(!trace.batch_active());
+
+        let stamp = trace.stamp_at(t0 + Duration::from_micros(2_500));
+        assert_eq!(stamp.micros(), 2_500);
+        trace.record_stamp(stamp, "rx frame={a}", 1, 0);
+
+        let batch_stamp = trace.set_batch_now(t0 + Duration::from_millis(5));
+        assert_eq!(batch_stamp.micros(), 5_000);
+        assert!(trace.batch_active());
+        trace.record("batch-a id={a}", 10, 0);
+        trace.record_or_now(None, "batch-b id={a}", 11, 0);
+        // Explicit `record_at` overrides active batch timestamp.
+        trace.record_at(t0 + Duration::from_millis(7), "explicit id={a}", 12, 0);
+        trace.record_or_now(
+            Some(t0 + Duration::from_millis(8)),
+            "explicit-opt id={a}",
+            13,
+            0,
+        );
+        trace.clear_batch_now();
+        assert!(!trace.batch_active());
+
+        // Nested `with_batch_now` restores outer batch timestamp on exit.
+        trace.with_batch_now(t0 + Duration::from_millis(20), |t| {
+            t.record("outer-1", 0, 0);
+            t.with_batch_now(t0 + Duration::from_millis(30), |inner| {
+                inner.record("inner-1", 0, 0);
+            });
+            t.record("outer-2", 0, 0);
+        });
+        assert!(!trace.batch_active());
+
+        // Panic inside `with_batch_now` still restores the prior batch state.
+        trace.set_batch_stamp(stamp);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            trace.with_batch_now(t0 + Duration::from_millis(99), |t| {
+                t.record("before-panic", 0, 0);
+                panic!("simulated unwind");
+            });
+        }));
+        assert!(unwind.is_err());
+        assert!(trace.batch_active());
+        trace.record("after-panic", 0, 0);
+        trace.clear_batch_now();
+        assert!(!trace.batch_active());
+
+        let rendered = trace.render();
+        assert!(rendered.contains("+    2.500ms rx frame=1"), "{rendered}");
+        assert!(
+            rendered.contains("+    5.000ms batch-a id=10"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("+    5.000ms batch-b id=11"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("+    7.000ms explicit id=12"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("+    8.000ms explicit-opt id=13"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("+   20.000ms outer-1"), "{rendered}");
+        assert!(rendered.contains("+   30.000ms inner-1"), "{rendered}");
+        assert!(rendered.contains("+   20.000ms outer-2"), "{rendered}");
+        assert!(rendered.contains("+   99.000ms before-panic"), "{rendered}");
+        assert!(rendered.contains("+    2.500ms after-panic"), "{rendered}");
     }
 }

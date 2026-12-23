@@ -36,10 +36,11 @@ pub const DEFAULT_TCP_NOTSENT_LOWAT: u32 = 32 * 1024;
 
 // Linux UAPI ABI constants, verified for x86_64 and aarch64:
 // - include/uapi/linux/in.h: IPPROTO_TCP = 6
-// - include/uapi/linux/tcp.h: TCP_USER_TIMEOUT = 18, TCP_NOTSENT_LOWAT = 25
+// - include/uapi/linux/tcp.h: TCP_NODELAY = 1, TCP_USER_TIMEOUT = 18, TCP_NOTSENT_LOWAT = 25
 // - include/uapi/asm-generic/socket.h: SOL_SOCKET = 1, SO_LINGER = 13
 // - include/uapi/asm-generic/errno.h: ENOPROTOOPT = 92
 const IPPROTO_TCP: c_int = 6;
+const TCP_NODELAY: c_int = 1;
 const TCP_USER_TIMEOUT: c_int = 18;
 const TCP_NOTSENT_LOWAT: c_int = 25;
 const SOL_SOCKET: c_int = 1;
@@ -56,6 +57,32 @@ struct Linger {
 
 unsafe extern "C" {
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+}
+
+/// Sets `TCP_NODELAY` on a listening or accepted TCP socket (`tcp(7)`).
+///
+/// Setting `TCP_NODELAY` on a listening socket causes Linux to inherit the flag
+/// onto accepted sockets during `inet_csk_clone_lock`, avoiding a per-accept
+/// `setsockopt(2)` syscall on high-churn workloads.
+pub fn set_tcp_nodelay(fd: RawFd, nodelay: bool) -> io::Result<()> {
+    let val = c_int::from(nodelay);
+    // SAFETY: `val` is a valid initialized `c_int` for the duration of the
+    // call, `len` matches its exact byte size, and `setsockopt` does not
+    // retain the pointer.
+    let rc = unsafe {
+        setsockopt(
+            fd,
+            IPPROTO_TCP,
+            TCP_NODELAY,
+            (&val as *const c_int).cast(),
+            std::mem::size_of::<c_int>() as u32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Sets `TCP_USER_TIMEOUT` on a listening or accepted TCP socket
@@ -343,5 +370,38 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
 
         assert!(set_linger_abort(-1).is_err());
+    }
+
+    #[test]
+    fn tcp_nodelay_round_trips_and_inherits_on_accept() {
+        assert_eq!(IPPROTO_TCP, 6, "Linux IPPROTO_TCP");
+        assert_eq!(TCP_NODELAY, 1, "Linux TCP_NODELAY");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        set_tcp_nodelay(listener.as_raw_fd(), true).unwrap();
+
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(
+            accepted.nodelay().unwrap(),
+            "accepted IPv4 TCP socket must inherit listener TCP_NODELAY"
+        );
+
+        set_tcp_nodelay(accepted.as_raw_fd(), false).unwrap();
+        assert!(!accepted.nodelay().unwrap());
+        set_tcp_nodelay(accepted.as_raw_fd(), true).unwrap();
+        assert!(accepted.nodelay().unwrap());
+
+        if let Ok(v6_listener) = TcpListener::bind("[::1]:0") {
+            set_tcp_nodelay(v6_listener.as_raw_fd(), true).unwrap();
+            let _v6_client = TcpStream::connect(v6_listener.local_addr().unwrap()).unwrap();
+            let (v6_accepted, _) = v6_listener.accept().unwrap();
+            assert!(
+                v6_accepted.nodelay().unwrap(),
+                "accepted IPv6 TCP socket must inherit listener TCP_NODELAY"
+            );
+        }
+
+        assert!(set_tcp_nodelay(-1, true).is_err());
     }
 }

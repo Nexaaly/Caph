@@ -7,23 +7,33 @@
 //! and keeps walking, and the first other match answers.
 
 use std::{
+    any::Any,
     cell::RefCell,
+    future::Future,
     io,
     net::SocketAddr,
+    ops::Range,
     os::fd::AsRawFd,
+    pin::Pin,
     sync::{Arc, atomic::Ordering},
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use caph_config::{Handler, RequestVars, ServerTimeouts};
+#[cfg(test)]
+use caph_http::uri::ParsedTarget;
 use caph_http::{
     buf::RecvBuf,
     h1::{Framing, Limits, Version},
     io::{Either, race, shutdown},
-    uri::{ParsedTarget, TargetForm, parse_target_ref, split_canonical_origin},
+    uri::{TargetForm, split_canonical_origin},
 };
-use caph_obs::tasks::Heartbeat;
-use tokio::{net::TcpListener, sync::watch};
+use caph_obs::tasks::{self, Heartbeat, State};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot, watch},
+};
 
 use crate::{
     admission::Admitted,
@@ -31,7 +41,7 @@ use crate::{
         Client, HeadRead, Quiet, Stream, authority_port, deadline_after, host_without_port,
         same_authority, valid_authority,
     },
-    downstream::{ConnInfo, Downstream, Next},
+    downstream::{ConnInfo, Downstream, Next, Protocol},
     files,
     forward::{self, Outcome, Request},
     local::{self, Local},
@@ -39,13 +49,22 @@ use crate::{
     ratelimit,
     runtime::{Runtime, Shared},
     slow::RateWatch,
-    supervise::TICK,
+    supervise::{BACKOFF, LOOP_BUDGET, TICK},
+    workers::{WorkerCmd, WorkerListenerSpec},
 };
 
 /// Bounds graceful close and error-rejection writes so a stalled peer cannot
 /// pin tasks, admission slots, or shutdown drain until TCP RTO
 /// (RFC 8446 section 6.1).
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum accepted TCP sockets drained in a single root-poller or `accept_on`
+/// poll tick, staying strictly below Tokio's 128-unit coop budget so accept
+/// bursts never starve active connection tasks or sibling listening ports.
+const ACCEPT_BATCH: usize = 64;
+/// Backoff after a non-transient accept error (e.g. `EMFILE` / `ENFILE`).
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(100);
+/// Healthy runtime window after which a worker accept loop resets crash backoff.
+const ACCEPT_CRASH_STABLE: Duration = Duration::from_secs(10 * 60);
 
 /// RAII counter for `Shared::connections`: increments on accept/spawn (closing
 /// the accept-to-TLS-handshake drain window) and decrements on drop, including
@@ -65,6 +84,448 @@ impl Drop for ConnGuard {
     }
 }
 
+/// Tracks whether `TCP_NODELAY` configured on the listening socket is
+/// inherited by accepted sockets (standard Linux behavior), verified once on
+/// the first accepted connection with a safe per-accept fallback if not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InheritedOpt {
+    Unchecked,
+    Inherited,
+    Fallback,
+}
+
+/// Applies inheritable socket options and caches `local_port` once per
+/// listening socket instead of calling `setsockopt` / `getsockname` on every
+/// accepted connection.
+fn configure_listener_opts(listener: &TcpListener, port: u16) -> (u16, InheritedOpt, bool) {
+    let local_port = listener.local_addr().ok().map_or(port, |a| a.port());
+    let fd = listener.as_raw_fd();
+    let nodelay = if caph_sys::set_tcp_nodelay(fd, true).is_ok() {
+        InheritedOpt::Unchecked
+    } else {
+        InheritedOpt::Fallback
+    };
+    let user_timeout_inherited =
+        caph_sys::set_tcp_user_timeout(fd, caph_sys::DEFAULT_TCP_USER_TIMEOUT).is_ok();
+    let _ = caph_sys::set_tcp_notsent_lowat(fd, caph_sys::DEFAULT_TCP_NOTSENT_LOWAT);
+    (local_port, nodelay, user_timeout_inherited)
+}
+
+#[inline]
+fn is_transient_accept_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn warn_accept_error(port: u16, e: &io::Error) {
+    caph_obs::warn!("accept on port {port} failed: {e}");
+}
+
+#[cold]
+#[inline(never)]
+fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(non-string panic payload)".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_and_spawn(
+    shared: &Arc<Shared>,
+    runtime: &mut Arc<Runtime>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    tls: bool,
+    nodelay: &mut InheritedOpt,
+    user_timeout_inherited: bool,
+) {
+    if runtime.generation != shared.generation() {
+        *runtime = shared.current();
+    }
+    let global = &runtime.config.global;
+    let caps = shared.admission.caps(global);
+    let Ok(admitted) = shared
+        .admission
+        .admit(peer.ip(), caps, global.trusts(peer.ip()))
+    else {
+        return; // dropping `stream` closes it, unread
+    };
+    match *nodelay {
+        InheritedOpt::Inherited => {}
+        InheritedOpt::Fallback => {
+            let _ = stream.set_nodelay(true);
+        }
+        InheritedOpt::Unchecked => {
+            if stream.nodelay().ok() == Some(true) {
+                *nodelay = InheritedOpt::Inherited;
+            } else {
+                let _ = stream.set_nodelay(true);
+                *nodelay = InheritedOpt::Fallback;
+            }
+        }
+    }
+    if !user_timeout_inherited {
+        let _ =
+            caph_sys::set_tcp_user_timeout(stream.as_raw_fd(), caph_sys::DEFAULT_TCP_USER_TIMEOUT);
+    }
+    let shared = Arc::clone(shared);
+    let conn = ConnGuard::new(Arc::clone(&shared));
+    // Both guards live across handshake, active serving, and idle parking so
+    // neither admission nor shutdown drain leaks.
+    if tls {
+        tokio::spawn(async move {
+            let _admitted = admitted;
+            handshake_then_serve(shared, stream, peer, port, local_port, conn).await;
+        });
+    } else {
+        // Mirror `idle.rs`: keep the spawned Tokio task shell compact and box
+        // the connection future once inside the task.
+        tokio::spawn(async move {
+            let serve = serve_plain(shared, stream, peer, port, local_port, admitted, conn, None);
+            Box::pin(serve).await
+        });
+    }
+}
+
+/// One listening TCP socket polled directly inside a worker runtime's
+/// `block_on` root future, preserving `caph_obs::tasks` heartbeats and crash
+/// backoff supervision without sitting behind connection tasks in Tokio's FIFO
+/// `core.tasks` queue.
+struct WorkerListener {
+    id: u64,
+    shared: Arc<Shared>,
+    runtime: Arc<Runtime>,
+    listener: Arc<TcpListener>,
+    port: u16,
+    local_port: u16,
+    tls: bool,
+    nodelay: InheritedOpt,
+    user_timeout_inherited: bool,
+    task: Arc<tasks::Task>,
+    beat: Heartbeat,
+    paused_until: Option<tokio::time::Instant>,
+    /// True only while paused for crash backoff (`State::Restarting`); false
+    /// during normal running and `ACCEPT_ERR_BACKOFF` (`State::Running`).
+    crashed: bool,
+    crash_attempt: usize,
+    started_at: Instant,
+    stop_rx: watch::Receiver<bool>,
+    stop_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
+    shutdown_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
+
+impl WorkerListener {
+    fn new(worker_index: usize, spec: WorkerListenerSpec) -> Self {
+        let (local_port, nodelay, user_timeout_inherited) =
+            configure_listener_opts(&spec.listener, spec.port);
+        let runtime = spec.shared.current();
+        let name = format!("accept :{} w{worker_index}", spec.port);
+        let task = tasks::register(name, LOOP_BUDGET);
+        let beat = task.heartbeat();
+        let stop_rx = spec.stop;
+        let mut stop_fut_rx = stop_rx.clone();
+        let mut shutdown_rx = spec.shared.shutdown_signal();
+        let stop_fut = Box::pin(async move { until_set(&mut stop_fut_rx).await });
+        let shutdown_fut = Box::pin(async move { until_set(&mut shutdown_rx).await });
+        WorkerListener {
+            id: spec.id,
+            shared: spec.shared,
+            runtime,
+            listener: spec.listener,
+            port: spec.port,
+            local_port,
+            tls: spec.tls,
+            nodelay,
+            user_timeout_inherited,
+            task,
+            beat,
+            paused_until: None,
+            crashed: false,
+            crash_attempt: 0,
+            started_at: Instant::now(),
+            stop_rx,
+            stop_fut,
+            shutdown_fut,
+        }
+    }
+
+    fn stop_task(&self) {
+        self.task.set_state(State::Stopped);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_crash(&mut self, payload: Box<dyn Any + Send>) {
+        if self.started_at.elapsed() >= ACCEPT_CRASH_STABLE {
+            self.crash_attempt = 0;
+        }
+        let wait = BACKOFF[self.crash_attempt.min(BACKOFF.len() - 1)];
+        self.crash_attempt += 1;
+        let message = panic_payload_message(payload);
+        self.task.crashed(&message);
+        caph_obs::trace::anomaly(
+            caph_obs::trace::Blame::Ours,
+            &format!("task crashed: {}", self.task.name()),
+            &format!("{message}; restarting in {}s", wait.as_secs()),
+            None,
+        );
+        self.paused_until = Some(tokio::time::Instant::now() + wait);
+        self.crashed = true;
+    }
+}
+
+fn handle_worker_listener_tick(
+    entry: &mut WorkerListener,
+    now: tokio::time::Instant,
+    beat_due: bool,
+) {
+    if let Some(until) = entry.paused_until
+        && now >= until
+    {
+        entry.paused_until = None;
+        if entry.crashed {
+            entry.crashed = false;
+            entry.started_at = Instant::now();
+            entry.task.set_state(State::Running);
+        }
+    }
+    if beat_due && !entry.crashed {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            entry.beat.beat();
+        }));
+        if let Err(payload) = res {
+            entry.record_crash(payload);
+        }
+    }
+}
+
+fn register_worker_listener_with(
+    worker_index: usize,
+    port: u16,
+    ready: oneshot::Sender<()>,
+    listeners: &mut Vec<WorkerListener>,
+    build: impl FnOnce() -> WorkerListener,
+) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+        Ok(entry) => {
+            listeners.push(entry);
+            let _ = ready.send(());
+        }
+        Err(payload) => {
+            let message = panic_payload_message(payload);
+            caph_obs::trace::anomaly(
+                caph_obs::trace::Blame::Ours,
+                &format!("task crashed: accept :{port} w{worker_index}"),
+                &message,
+                None,
+            );
+        }
+    }
+}
+
+fn poll_listener_stop_or_shutdown(
+    entry: &mut WorkerListener,
+    cx: &mut std::task::Context<'_>,
+) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        entry.stop_fut.as_mut().poll(cx).is_ready()
+            || entry.shutdown_fut.as_mut().poll(cx).is_ready()
+    })) {
+        Ok(done) => done,
+        Err(payload) => {
+            entry.record_crash(payload);
+            let mut stop_rx = entry.stop_rx.clone();
+            let mut shutdown_rx = entry.shared.shutdown_signal();
+            entry.stop_fut = Box::pin(async move { until_set(&mut stop_rx).await });
+            entry.shutdown_fut = Box::pin(async move { until_set(&mut shutdown_rx).await });
+            false
+        }
+    }
+}
+
+/// Worker `block_on` root future: multiplexes dynamic listener add/remove
+/// commands, graceful shutdown, and bounded-batch TCP accepts directly in the
+/// root future so Tokio's `current_thread` scheduler polls acceptors every
+/// `event_interval` (61 tasks) ahead of `core.tasks`.
+pub(crate) async fn run_worker_accept_root(
+    worker_index: usize,
+    mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
+    stopped: oneshot::Receiver<()>,
+) {
+    let mut stopped = std::pin::pin!(stopped);
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut armed: Option<tokio::time::Instant> = None;
+    let mut next_beat = tokio::time::Instant::now() + TICK;
+    let mut listeners: Vec<WorkerListener> = Vec::new();
+    let mut rr_cursor = 0usize;
+    let mut cmd_open = true;
+
+    std::future::poll_fn(|cx| {
+        if stopped.as_mut().poll(cx).is_ready() {
+            for entry in listeners.drain(..) {
+                entry.stop_task();
+            }
+            return Poll::Ready(());
+        }
+
+        let was_empty = listeners.is_empty();
+        if cmd_open {
+            loop {
+                match cmd_rx.poll_recv(cx) {
+                    Poll::Ready(Some(WorkerCmd::AddListener { spec, ready })) => {
+                        let port = spec.port;
+                        register_worker_listener_with(
+                            worker_index,
+                            port,
+                            ready,
+                            &mut listeners,
+                            || {
+                                let entry = WorkerListener::new(worker_index, spec);
+                                entry.beat.beat();
+                                entry
+                            },
+                        );
+                    }
+                    Poll::Ready(Some(WorkerCmd::RemoveListener { id, done })) => {
+                        if let Some(pos) = listeners.iter().position(|l| l.id == id) {
+                            let removed = listeners.remove(pos);
+                            removed.stop_task();
+                        }
+                        if let Some(done) = done {
+                            let _ = done.send(());
+                        }
+                    }
+                    Poll::Ready(None) => {
+                        cmd_open = false;
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+        }
+        if was_empty && !listeners.is_empty() {
+            next_beat = tokio::time::Instant::now() + TICK;
+        }
+
+        // Remove any listener whose stop or shutdown signal resolved.
+        let mut idx = 0;
+        while idx < listeners.len() {
+            if poll_listener_stop_or_shutdown(&mut listeners[idx], cx) {
+                let removed = listeners.remove(idx);
+                removed.stop_task();
+            } else {
+                idx += 1;
+            }
+        }
+
+        // Handle persistent heartbeat / backoff timer expiry.
+        if armed.is_some() && timer.as_mut().poll(cx).is_ready() {
+            armed = None;
+            let now = tokio::time::Instant::now();
+            let beat_due = now >= next_beat;
+            if beat_due {
+                next_beat = now + TICK;
+            }
+            for entry in &mut listeners {
+                handle_worker_listener_tick(entry, now, beat_due);
+            }
+        }
+
+        let mut more_ready = false;
+        let len = listeners.len();
+        if len > 0 {
+            let start = rr_cursor % len;
+            let mut accepted_total = 0usize;
+            for offset in 0..len {
+                if accepted_total >= ACCEPT_BATCH {
+                    more_ready = true;
+                    break;
+                }
+                let entry = &mut listeners[(start + offset) % len];
+                if entry.paused_until.is_some() {
+                    continue;
+                }
+                let mut accepted_entry = 0usize;
+                let mut err_backoff = false;
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while accepted_total < ACCEPT_BATCH {
+                        match entry.listener.poll_accept(cx) {
+                            Poll::Ready(Ok((stream, peer))) => {
+                                admit_and_spawn(
+                                    &entry.shared,
+                                    &mut entry.runtime,
+                                    stream,
+                                    peer,
+                                    entry.port,
+                                    entry.local_port,
+                                    entry.tls,
+                                    &mut entry.nodelay,
+                                    entry.user_timeout_inherited,
+                                );
+                                accepted_entry += 1;
+                                accepted_total += 1;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                if is_transient_accept_err(&e) {
+                                    continue;
+                                }
+                                warn_accept_error(entry.port, &e);
+                                err_backoff = true;
+                                break;
+                            }
+                            Poll::Pending => break,
+                        }
+                    }
+                    if accepted_entry > 0 {
+                        entry.beat.beat();
+                    }
+                }));
+                if let Err(payload) = res {
+                    entry.record_crash(payload);
+                } else if err_backoff {
+                    entry.crashed = false;
+                    entry.paused_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
+                }
+            }
+            if accepted_total >= ACCEPT_BATCH {
+                more_ready = true;
+            }
+            rr_cursor = (start + 1) % len;
+
+            let due = listeners
+                .iter()
+                .filter_map(|l| l.paused_until)
+                .fold(next_beat, tokio::time::Instant::min);
+            if armed != Some(due) {
+                timer.as_mut().reset(due);
+                armed = Some(due);
+                if timer.as_mut().poll(cx).is_ready() {
+                    armed = None;
+                    more_ready = true;
+                }
+            }
+        } else {
+            armed = None;
+        }
+
+        if more_ready {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    })
+    .await;
+}
+
 /// Serves connections from an already bound listener until `stop` fires.
 /// Public so tests and future socket activation can supply the listener.
 pub async fn accept_loop(
@@ -74,8 +535,6 @@ pub async fn accept_loop(
     tls: bool,
     stop: watch::Receiver<bool>,
 ) {
-    let _ =
-        caph_sys::set_tcp_notsent_lowat(listener.as_raw_fd(), caph_sys::DEFAULT_TCP_NOTSENT_LOWAT);
     accept_on(
         shared,
         Arc::new(listener),
@@ -88,7 +547,8 @@ pub async fn accept_loop(
 }
 
 /// The accept loop itself, on a shared listener so a supervised restart can
-/// reuse the bound socket. Beats on every accept and every [`TICK`].
+/// reuse the bound socket. Beats after each accept batch and every [`TICK`],
+/// reusing one persistent pinned timer instead of allocating per accept.
 pub async fn accept_on(
     shared: Arc<Shared>,
     listener: Arc<TcpListener>,
@@ -97,71 +557,90 @@ pub async fn accept_on(
     mut stop: watch::Receiver<bool>,
     beat: Heartbeat,
 ) {
-    use caph_http::io::{Either, race};
+    let (local_port, mut nodelay, user_timeout_inherited) =
+        configure_listener_opts(&listener, port);
     let mut shutdown_signal = shared.shutdown_signal();
     let mut runtime = shared.current();
-    loop {
-        beat.beat();
-        if *stop.borrow() || *shutdown_signal.borrow() {
-            return;
+    let mut stop_fut = std::pin::pin!(until_set(&mut stop));
+    let mut shutdown_fut = std::pin::pin!(until_set(&mut shutdown_signal));
+    let mut next_beat = tokio::time::Instant::now() + TICK;
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(next_beat));
+    let mut armed: Option<tokio::time::Instant> = Some(next_beat);
+    let mut backoff_until: Option<tokio::time::Instant> = None;
+
+    beat.beat();
+    std::future::poll_fn(|cx| {
+        if stop_fut.as_mut().poll(cx).is_ready() || shutdown_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
         }
-        // Cancel safety: `accept` is cancel-safe, so a tick or a stop loses
-        // no connection.
-        let accepted = race(
-            listener.accept(),
-            race(
-                race(until_set(&mut stop), until_set(&mut shutdown_signal)),
-                tokio::time::sleep(TICK),
-            ),
-        )
-        .await;
-        match accepted {
-            Either::Left(Ok((stream, peer))) => {
-                if runtime.generation != shared.generation() {
-                    runtime = shared.current();
-                }
-                let global = &runtime.config.global;
-                let caps = shared.admission.caps(global);
-                let Ok(admitted) =
-                    shared
-                        .admission
-                        .admit(peer.ip(), caps, global.trusts(peer.ip()))
-                else {
-                    continue; // dropping `stream` closes it, unread
-                };
-                let _ = stream.set_nodelay(true);
-                // RFC 5482: enforce TCP_USER_TIMEOUT on accepted TCP sockets
-                // (also inherited from listeners.rs, repeated here for test
-                // listeners started via accept_loop).
-                let _ = caph_sys::set_tcp_user_timeout(
-                    stream.as_raw_fd(),
-                    caph_sys::DEFAULT_TCP_USER_TIMEOUT,
-                );
-                let local_port = stream.local_addr().ok().map_or(port, |a| a.port());
-                let shared = Arc::clone(&shared);
-                let conn = ConnGuard::new(Arc::clone(&shared));
-                // Both guards live across handshake, active serving, and idle
-                // parking so neither admission nor shutdown drain leaks.
-                if tls {
-                    tokio::spawn(async move {
-                        let _admitted = admitted;
-                        handshake_then_serve(shared, stream, peer, port, local_port, conn).await;
-                    });
-                } else {
-                    tokio::spawn(serve_plain(
-                        shared, stream, peer, port, admitted, conn, None,
-                    ));
+
+        if armed.is_some() && timer.as_mut().poll(cx).is_ready() {
+            armed = None;
+            let now = tokio::time::Instant::now();
+            if let Some(until) = backoff_until
+                && now >= until
+            {
+                backoff_until = None;
+            }
+            if now >= next_beat {
+                next_beat = now + TICK;
+                beat.beat();
+            }
+        }
+
+        let mut more_ready = false;
+        if backoff_until.is_none() {
+            let mut accepted = 0usize;
+            while accepted < ACCEPT_BATCH {
+                match listener.poll_accept(cx) {
+                    Poll::Ready(Ok((stream, peer))) => {
+                        admit_and_spawn(
+                            &shared,
+                            &mut runtime,
+                            stream,
+                            peer,
+                            port,
+                            local_port,
+                            tls,
+                            &mut nodelay,
+                            user_timeout_inherited,
+                        );
+                        accepted += 1;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        if is_transient_accept_err(&e) {
+                            continue;
+                        }
+                        warn_accept_error(port, &e);
+                        backoff_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
+                        break;
+                    }
+                    Poll::Pending => break,
                 }
             }
-            Either::Left(Err(e)) => {
-                // Out of file descriptors: back off instead of spinning.
-                caph_obs::warn!("accept on port {port} failed: {e}");
-                tokio::time::sleep(Duration::from_millis(100)).await;
+            if accepted > 0 {
+                beat.beat();
             }
-            Either::Right(Either::Left(_)) => return,
-            Either::Right(Either::Right(())) => {} // heartbeat tick
+            if accepted >= ACCEPT_BATCH {
+                more_ready = true;
+            }
         }
-    }
+
+        let due = backoff_until.map_or(next_beat, |until| next_beat.min(until));
+        if armed != Some(due) {
+            timer.as_mut().reset(due);
+            armed = Some(due);
+            if timer.as_mut().poll(cx).is_ready() {
+                armed = None;
+                more_ready = true;
+            }
+        }
+        if more_ready {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
 /// What a parked socket brings back to a new active task.
@@ -177,25 +656,22 @@ pub(crate) struct Resumed {
 /// An active plain connection. On a quiet keep-alive boundary, move its
 /// socket and admission guard to the worker's compact idle registry. No task
 /// survives that handoff; a ready socket starts a new active task.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_plain(
     shared: Arc<Shared>,
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     port: u16,
+    local_port: u16,
     admitted: Admitted,
     conn: ConnGuard,
     resumed: Option<Resumed>,
 ) {
     let cold = resumed.as_ref().is_some_and(|r| r.cold);
     let (mut stream, park, aborted_slow) =
-        serve_plain_active(&shared, stream, peer, port, resumed).await;
+        serve_plain_active(&shared, stream, peer, port, local_port, resumed).await;
     if aborted_slow {
-        // Confirmed slow-attack abort: send TCP RST and reclaim kernel socket
-        // buffers immediately instead of waiting SHUTDOWN_TIMEOUT / FIN-WAIT-1.
-        let _ = caph_sys::set_linger_abort(stream.as_raw_fd());
-        drop(stream);
-        drop(conn);
-        drop(admitted);
+        abort_slow_plain(stream, conn, admitted);
         return;
     }
     // Active request bursts keep their promised next request. Once genuinely
@@ -206,13 +682,68 @@ pub(crate) async fn serve_plain(
             cold,
             warm,
         };
-        crate::idle::park(stream, shared, peer, port, admitted, conn, park);
+        crate::idle::park(stream, shared, peer, port, local_port, admitted, conn, park);
         return;
     }
-    // RFC 8446 section 6.1: bound close so a stalled peer cannot hold slots.
-    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown(&mut stream)).await;
+    shutdown_plain_stream(&mut stream).await;
     drop(conn);
     drop(admitted);
+}
+
+#[cold]
+#[inline(never)]
+fn abort_slow_plain(stream: tokio::net::TcpStream, conn: ConnGuard, admitted: Admitted) {
+    // Confirmed slow-attack abort: send TCP RST and reclaim kernel socket
+    // buffers immediately instead of waiting SHUTDOWN_TIMEOUT / FIN-WAIT-1.
+    let _ = caph_sys::set_linger_abort(stream.as_raw_fd());
+    drop(stream);
+    drop(conn);
+    drop(admitted);
+}
+
+#[cold]
+#[inline(never)]
+async fn shutdown_plain_stream(stream: &mut tokio::net::TcpStream) {
+    // RFC 8446 section 6.1: bound close so a stalled peer cannot hold slots.
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, shutdown(stream)).await;
+}
+
+#[cold]
+#[inline(never)]
+async fn handle_head_timeout<S: Stream>(client: &mut Client<S>, limit: Duration) {
+    if !reject_within(client, 408, limit).await {
+        client.mark_aborted_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn handle_invalid_head<S: Stream>(
+    client: &mut Client<S>,
+    e: caph_http::h1::HeadError,
+    limit: Duration,
+) {
+    // Static reasons keep the signatures few and stable.
+    caph_obs::trace::anomaly(
+        caph_obs::trace::Blame::Peer,
+        &format!("h1: rejected request ({e})"),
+        &format!("from {}", client.info.remote),
+        None,
+    );
+    let _ = reject_within(client, e.status, limit).await;
+}
+
+/// Outlined boxed wrapper around [`serve_request`] so the slow proxy/files
+/// future is neither embedded in every active HTTP/1.1 connection task nor
+/// inlined into the hot `serve_plain_active` / `serve_connection_with_shutdown`
+/// machine code.
+#[inline(never)]
+async fn serve_request_boxed<D: Downstream>(
+    shared: &Shared,
+    runtime: &Runtime,
+    client: &mut D,
+) -> io::Result<Outcome> {
+    Box::pin(serve_request(shared, runtime, client)).await
 }
 
 fn plain_burst_window() -> Duration {
@@ -232,10 +763,26 @@ fn plain_burst_window() -> Duration {
     Duration::from_millis(10)
 }
 
-/// The slowest request rhythm that keeps a plain connection active: a client
-/// back within a second is active, and parking it would cost more CPU per
-/// request than the memory it frees for so short a time is worth.
+/// The slowest request rhythm that keeps a plain connection active under normal
+/// load: a client back within a second is active, and parking it would cost
+/// more CPU per request than the memory it frees for so short a time is worth.
 const STEADY_GAP: Duration = Duration::from_secs(1);
+/// Per-worker active non-parked connection count above which inter-request gaps
+/// just past `STEADY_GAP` reflect worker scheduler sweep latency rather than
+/// idle clients, so `quiet_window_for_load` tapers smoothly instead of snapping
+/// to `Duration::ZERO` and thrashing `park_warm` / `idle::Registry::run`.
+const CONGESTED_ACTIVE_CONNS: usize = 256;
+/// Upper gap bound for the smooth congested taper (`STEADY_GAP..CONGESTED_MAX_GAP`,
+/// linearly descending from `3s` at `1s` to `base` at `4s` before parking at
+/// `>= 4s`).
+const CONGESTED_MAX_GAP: Duration = Duration::from_secs(4);
+
+/// How long a plain connection stays active after a response before parking
+/// under low load (delegates to [`quiet_window_for_load`]).
+#[cfg(test)]
+fn quiet_window(gap: Option<Duration>) -> Duration {
+    quiet_window_for_load(gap, 0)
+}
 
 /// How long a plain connection stays active after a response before parking.
 /// A client that just paused `gap` between requests is likely to pause about
@@ -244,15 +791,68 @@ const STEADY_GAP: Duration = Duration::from_secs(1);
 /// every request. Three, not two: the previous window's deadline stays armed
 /// in the worker's driver until the next wait moves it, and at twice the pause
 /// it would fall right when the next request is due, waking the worker for
-/// nothing just before it. A slower rhythm parks at once: a window would only
-/// cost a timer and a wake-up before the park. New connections and pipelined
-/// heads use the base window, for the burst that often follows them.
-fn quiet_window(gap: Option<Duration>) -> Duration {
+/// nothing just before it.
+///
+/// Under low worker concurrency (`active_conns < CONGESTED_ACTIVE_CONNS`),
+/// rhythms slower than [`STEADY_GAP`] park at once. Under high worker queue
+/// depth (`active_conns >= CONGESTED_ACTIVE_CONNS`), the window tapers smoothly
+/// from `3 * STEADY_GAP` at `1s` down to `base` at `CONGESTED_MAX_GAP` (`4s`)
+/// before returning `Duration::ZERO`, preventing active connections whose
+/// scheduler sweep briefly crosses `1.0s` from cliff-thrashing `park_warm`.
+fn quiet_window_for_load(gap: Option<Duration>, active_conns: usize) -> Duration {
     let base = plain_burst_window();
     match gap {
         None => base,
         Some(gap) if gap <= STEADY_GAP => (gap * 3).max(base),
+        Some(gap) if active_conns >= CONGESTED_ACTIVE_CONNS && gap < CONGESTED_MAX_GAP => {
+            CONGESTED_MAX_GAP.saturating_sub(gap).max(base)
+        }
         Some(_) => Duration::ZERO,
+    }
+}
+
+/// Inline per-connection cache of the last validated fast-path `Host` header
+/// for a given config generation, eliminating repeated authority port parsing,
+/// host lowercasing, `hosts.lookup` hashing, and TLS SNI comparison across
+/// keep-alive requests on the same connection.
+struct LastFastHost {
+    generation: u64,
+    site_index: usize,
+    len: u8,
+    bytes: [u8; 64],
+}
+
+impl LastFastHost {
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            generation: 0,
+            site_index: 0,
+            len: 0,
+            bytes: [0; 64],
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, generation: u64, raw_host: &[u8]) -> Option<usize> {
+        if self.generation == generation
+            && self.len as usize == raw_host.len()
+            && &self.bytes[..self.len as usize] == raw_host
+        {
+            Some(self.site_index)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, generation: u64, raw_host: &[u8], site_index: usize) {
+        if raw_host.len() <= self.bytes.len() {
+            self.generation = generation;
+            self.site_index = site_index;
+            self.len = raw_host.len() as u8;
+            self.bytes[..raw_host.len()].copy_from_slice(raw_host);
+        }
     }
 }
 
@@ -263,9 +863,9 @@ async fn serve_plain_active(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     port: u16,
+    local_port: u16,
     resumed: Option<Resumed>,
 ) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
-    let local_port = stream.local_addr().ok().map_or(port, |a| a.port());
     let (parked_until, buf) = match resumed {
         Some(resumed) => (Some(resumed.parked_until), resumed.buf),
         None => (None, RecvBuf::default()),
@@ -275,11 +875,17 @@ async fn serve_plain_active(
         ConnInfo::new(peer, port, false, None).with_local_port(local_port),
     );
     client.buf = buf;
+    // Plain connections park into `crate::idle` (dropping this future and
+    // `client`) once quiet; while live in `serve_plain_active` they represent
+    // active non-parked plain load (released before WebSocket tunneling or
+    // shutdown-drain idle waits).
+    client.enter_active();
     let limits = Limits::default();
     let mut runtime = shared.current();
     let mut shutdown_rx = shared.shutdown_signal();
     let mut shutting_down = *shutdown_rx.borrow_and_update();
     let mut served = false;
+    let mut last_host = LastFastHost::empty();
     // The idle deadline, and the quiet boundary (none: park at once).
     let mut idle_deadline: Option<(Instant, Option<Instant>)> = None;
     // When the previous response completed: a parked socket was parked with
@@ -293,6 +899,12 @@ async fn serve_plain_active(
     ));
     // The pause before the last request served: its rhythm.
     let mut rhythm: Option<Duration> = None;
+    // Reuse `completed` as a batch-scoped monotonic timestamp across up to
+    // `MAX_BATCH_REUSE` already-buffered pipelined requests in `client.buf`
+    // (zero extra `Option<Instant>` in the generator frame).
+    const MAX_BATCH_REUSE: u8 = 16;
+    let mut batch_count: u8 = 0;
+    let mut static_now_stale = false;
     let park = loop {
         if runtime.generation != shared.generation() {
             runtime = shared.current();
@@ -300,39 +912,56 @@ async fn serve_plain_active(
         let timeouts = runtime.config.global.timeouts;
         // Waiting for the first byte belongs to the compact outer task.
         // After each response, stay active briefly for request bursts.
-        let head = if !client.buf.is_empty() {
+        let (head, from_buf) = if !client.buf.is_empty() {
             // RFC 9112 section 9.3: pipelined bytes may already contain a
             // complete head. No wait means no header timer is needed yet.
             match client.try_buffered_head(&limits) {
-                Some(head) => head,
-                None => client.read_head(&timeouts, &limits).await,
+                Some(head) => (head, true),
+                None => {
+                    batch_count = 0;
+                    static_now_stale = false;
+                    (client.read_head(&timeouts, &limits).await, false)
+                }
             }
         } else if served {
+            batch_count = 0;
+            static_now_stale = false;
             let (_, quiet) =
                 idle_deadline.expect("a served keep-alive response has an idle deadline");
             let quiet = match quiet {
                 Some(until) => Quiet::Until(until, quiet_timer.as_mut()),
                 None => Quiet::Now,
             };
-            client.read_head_park(&timeouts, &limits, quiet).await
+            (
+                client.read_head_park(&timeouts, &limits, quiet).await,
+                false,
+            )
         } else if let Some(at) = parked_until {
+            batch_count = 0;
+            static_now_stale = false;
             // A resumed socket's idle clock started at its last response;
             // waking it (possibly for nothing) must not restart it.
-            client.read_head_until(&timeouts, &limits, at).await
+            (client.read_head_until(&timeouts, &limits, at).await, false)
         } else {
+            batch_count = 0;
+            static_now_stale = false;
             // Brand-new silent connection before its first request: bound the
             // wait by `read_header` (10s default) rather than `idle` (60s) so
             // silent Slowloris sockets release their task and slot promptly.
             let limit = timeouts.read_header.min(timeouts.idle);
-            client
-                .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
-                .await
+            (
+                client
+                    .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                    .await,
+                false,
+            )
         };
         let head = if matches!(head, HeadRead::Park) && shared.is_shutting_down() {
             // This response was active when shutdown began and may have
             // promised keep-alive. Honor its next request (RFC 9112 9.6)
             // until its idle deadline, not a fresh idle timeout. Check
             // shutdown only at a quiet transition, not each request.
+            client.leave_active();
             let (idle_at, _) = idle_deadline.expect("a quiet wait follows a keep-alive response");
             client.read_head_until(&timeouts, &limits, idle_at).await
         } else {
@@ -348,62 +977,107 @@ async fn serve_plain_active(
             }
             HeadRead::Closed => break None,
             HeadRead::Timeout => {
-                if !reject(&mut client, 408).await {
-                    client.mark_aborted_slow();
-                }
+                client.leave_active();
+                Box::pin(handle_head_timeout(&mut client, SHUTDOWN_TIMEOUT)).await;
                 break None;
             }
             HeadRead::Invalid(e) => {
-                caph_obs::trace::anomaly(
-                    caph_obs::trace::Blame::Peer,
-                    &format!("h1: rejected request ({e})"),
-                    &format!("from {}", client.info.remote),
-                    None,
-                );
-                reject(&mut client, e.status).await;
+                client.leave_active();
+                Box::pin(handle_invalid_head(&mut client, e, SHUTDOWN_TIMEOUT)).await;
                 break None;
             }
         }
+        client.enter_active();
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        let started = Instant::now();
-        let gap = completed.map(|at| started.saturating_duration_since(at));
+        let started = match completed {
+            Some(ts) if from_buf && batch_count > 0 && batch_count < MAX_BATCH_REUSE => {
+                batch_count += 1;
+                ts
+            }
+            _ => {
+                batch_count = 1;
+                static_now_stale = false;
+                Instant::now()
+            }
+        };
+        let gap = if from_buf && served {
+            Some(Duration::ZERO)
+        } else {
+            completed.map(|at| started.saturating_duration_since(at))
+        };
+        completed = Some(started);
         rhythm = gap;
         client.configure_write_watch(&timeouts);
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
-        let keep_alive = if let Some((hit, head_only, keep_alive)) =
-            try_h1_fast_static(shutting_down, &runtime, &client, started)
-        {
-            if send_h1_fast_static(
-                &mut client,
-                &hit,
-                &[],
+        let shed_keep_alive = crate::workers::should_shed_keep_alive();
+        let fast = {
+            let mut req_now = (!static_now_stale).then_some(started);
+            let dispatch = try_h1_fast(
+                shutting_down,
+                shed_keep_alive,
+                &runtime,
+                &client,
+                &mut last_host,
+                &mut req_now,
+            );
+            if static_now_stale && let Some(fresh) = req_now {
+                completed = Some(fresh);
+                batch_count = 1;
+                static_now_stale = false;
+            }
+            dispatch
+        };
+        let keep_alive = match fast {
+            Some(H1FastDispatch::Static {
+                hit,
                 head_only,
                 keep_alive,
-                timeouts.body_idle,
-            )
-            .await
-            .is_err()
-            {
-                break None;
+            }) => {
+                let Ok(bytes_out) = send_h1_fast_static(
+                    &mut client,
+                    &hit,
+                    &[],
+                    head_only,
+                    keep_alive,
+                    timeouts.body_idle,
+                )
+                .await
+                else {
+                    break None;
+                };
+                if bytes_out > 0 || client.last_write_yielded() {
+                    batch_count = 0;
+                    static_now_stale = true;
+                }
+                keep_alive
             }
-            keep_alive
-        } else if let Some(fast_mod) = try_h1_fast_module(shutting_down, &runtime, &client) {
-            match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
-                Ok(keep_alive) => keep_alive,
-                Err(_) => break None,
+            Some(H1FastDispatch::Module(fast_mod)) => {
+                match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
+                    Ok((keep_alive, async_body)) => {
+                        static_now_stale = true;
+                        if async_body || client.last_write_yielded() {
+                            batch_count = 0;
+                        }
+                        keep_alive
+                    }
+                    Err(_) => break None,
+                }
             }
-        } else {
-            let outcome = match serve_request(shared, &runtime, &mut client).await {
-                Ok(outcome) => outcome,
-                Err(_) => break None,
-            };
-            log_access(&client, &runtime, &outcome, started);
-            outcome.keep_alive
+            None => {
+                batch_count = 0;
+                static_now_stale = false;
+                let outcome = match serve_request_boxed(shared, &runtime, &mut client).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => break None,
+                };
+                log_access(&client, &runtime, &outcome, started);
+                outcome.keep_alive
+            }
         };
         served = true;
         if !keep_alive || client.was_aborted_slow() {
@@ -413,15 +1087,21 @@ async fn serve_plain_active(
         // next request; its head timeout, not an idle clock, bounds reading.
         // Only an empty buffer starts the keep-alive clock at response
         // completion (never restart it when the socket enters epoll).
-        let now = Instant::now();
-        completed = Some(now);
-        idle_deadline = client.buf.is_empty().then(|| {
-            let window = timeouts.idle.min(quiet_window(gap));
-            (
+        if client.buf.is_empty() {
+            batch_count = 0;
+            static_now_stale = false;
+            let now = Instant::now();
+            completed = Some(now);
+            let window = timeouts
+                .idle
+                .min(quiet_window_for_load(gap, crate::workers::active_conns()));
+            idle_deadline = Some((
                 deadline_after(now, timeouts.idle),
                 (!window.is_zero()).then(|| deadline_after(now, window)),
-            )
-        });
+            ));
+        } else {
+            idle_deadline = None;
+        }
     };
     let aborted_slow = client.was_aborted_slow();
     (client.stream, park, aborted_slow)
@@ -476,25 +1156,35 @@ async fn handshake_then_serve(
         }
         // Counted by kind (a client rejecting our certificate shows up as
         // its alert); each is the client's doing, so logged at info.
-        Either::Left(Err(e)) => caph_obs::trace::anomaly(
-            caph_obs::trace::Blame::Peer,
-            &caph_tls::stream::handshake_failure(&e),
-            &format!("from {peer}: {e}"),
-            None,
-        ),
-        Either::Right(()) => {
-            // Confirmed slow TLS handshake abort: send RST on close to avoid
-            // FIN-WAIT-1 orphan buildup while `stream` is still alive inside
-            // `accept_fut`.
-            let _ = caph_sys::set_linger_abort(fd);
-            caph_obs::trace::anomaly(
-                caph_obs::trace::Blame::Peer,
-                "tls handshake: timed out",
-                &format!("from {peer}"),
-                None,
-            );
-        }
+        Either::Left(Err(e)) => record_tls_handshake_error(peer, &e),
+        Either::Right(()) => record_tls_handshake_timeout(fd, peer),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn record_tls_handshake_error(peer: SocketAddr, e: &io::Error) {
+    caph_obs::trace::anomaly(
+        caph_obs::trace::Blame::Peer,
+        &caph_tls::stream::handshake_failure(e),
+        &format!("from {peer}: {e}"),
+        None,
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn record_tls_handshake_timeout(fd: std::os::fd::RawFd, peer: SocketAddr) {
+    // Confirmed slow TLS handshake abort: send RST on close to avoid
+    // FIN-WAIT-1 orphan buildup while `stream` is still alive inside
+    // `accept_fut`.
+    let _ = caph_sys::set_linger_abort(fd);
+    caph_obs::trace::anomaly(
+        caph_obs::trace::Blame::Peer,
+        "tls handshake: timed out",
+        &format!("from {peer}"),
+        None,
+    );
 }
 
 /// Resolves once the flag is true, or when its sender drops. Unlike
@@ -591,17 +1281,35 @@ async fn serve_connection_with_shutdown<S: Stream>(
     let mut shutting_down = *shutdown_rx.borrow_and_update();
     let limits = Limits::default();
     let mut served = false;
+    let mut last_host = LastFastHost::empty();
+    const MAX_BATCH_REUSE: u8 = 16;
+    let mut batch_now: Option<Instant> = None;
+    let mut batch_count: u8 = 0;
     loop {
+        client.leave_active();
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        let head = if !served && client.buf.is_empty() {
+        let head = if !client.buf.is_empty() {
+            match client.try_buffered_head(&limits) {
+                Some(head) => head,
+                None => {
+                    batch_now = None;
+                    batch_count = 0;
+                    client.read_head(&timeouts, &limits).await
+                }
+            }
+        } else if !served {
+            batch_now = None;
+            batch_count = 0;
             let limit = timeouts.read_header.min(timeouts.idle);
             client
                 .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
                 .await
         } else {
+            batch_now = None;
+            batch_count = 0;
             client.read_head(&timeouts, &limits).await
         };
         match head {
@@ -609,23 +1317,15 @@ async fn serve_connection_with_shutdown<S: Stream>(
             HeadRead::Park => unreachable!("TLS does not park"),
             HeadRead::Closed => break,
             HeadRead::Timeout => {
-                if !reject_within(&mut client, 408, shutdown_limit).await {
-                    client.mark_aborted_slow();
-                }
+                Box::pin(handle_head_timeout(&mut client, shutdown_limit)).await;
                 break;
             }
             HeadRead::Invalid(e) => {
-                // Static reasons keep the signatures few and stable.
-                caph_obs::trace::anomaly(
-                    caph_obs::trace::Blame::Peer,
-                    &format!("h1: rejected request ({e})"),
-                    &format!("from {}", client.info.remote),
-                    None,
-                );
-                let _ = reject_within(&mut client, e.status, shutdown_limit).await;
+                Box::pin(handle_invalid_head(&mut client, e, shutdown_limit)).await;
                 break;
             }
         }
+        client.enter_active();
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
@@ -634,38 +1334,75 @@ async fn serve_connection_with_shutdown<S: Stream>(
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
-        let started = Instant::now();
-        let keep_alive = if let Some((hit, head_only, keep_alive)) =
-            try_h1_fast_static(shutting_down, &runtime, &client, started)
-        {
-            if send_h1_fast_static(
-                &mut client,
-                &hit,
-                &alt_svc_h1,
+        let shed_keep_alive = crate::workers::should_shed_keep_alive();
+        if batch_count >= MAX_BATCH_REUSE {
+            batch_now = None;
+            batch_count = 0;
+        }
+        let prev_batch = batch_now.is_some();
+        let keep_alive = match try_h1_fast(
+            shutting_down,
+            shed_keep_alive,
+            &runtime,
+            &client,
+            &mut last_host,
+            &mut batch_now,
+        ) {
+            Some(H1FastDispatch::Static {
+                hit,
                 head_only,
                 keep_alive,
-                timeouts.body_idle,
-            )
-            .await
-            .is_err()
-            {
-                break;
+            }) => {
+                if batch_now.is_some() {
+                    batch_count = if prev_batch { batch_count + 1 } else { 1 };
+                }
+                let Ok(bytes_out) = send_h1_fast_static(
+                    &mut client,
+                    &hit,
+                    &alt_svc_h1,
+                    head_only,
+                    keep_alive,
+                    timeouts.body_idle,
+                )
+                .await
+                else {
+                    break;
+                };
+                if bytes_out > 0 || client.last_write_yielded() {
+                    batch_now = None;
+                    batch_count = 0;
+                }
+                keep_alive
             }
-            keep_alive
-        } else if let Some(fast_mod) = try_h1_fast_module(shutting_down, &runtime, &client) {
-            match serve_h1_fast_module(&mut client, fast_mod, &alt_svc_h1, &timeouts).await {
-                Ok(keep_alive) => keep_alive,
-                Err(_) => break,
+            Some(H1FastDispatch::Module(fast_mod)) => {
+                batch_now = None;
+                batch_count = 0;
+                match serve_h1_fast_module(&mut client, fast_mod, &alt_svc_h1, &timeouts).await {
+                    Ok((keep_alive, _async_body)) => keep_alive,
+                    Err(_) => break,
+                }
             }
-        } else {
-            let outcome = match serve_request(&shared, &runtime, &mut client).await {
-                Ok(outcome) => outcome,
-                Err(_) => break, // the client connection failed mid-response
-            };
-            log_access(&client, &runtime, &outcome, started);
-            outcome.keep_alive
+            None => {
+                batch_now = None;
+                batch_count = 0;
+                let started = (runtime.config.global.access_log && caph_obs::log::access_enabled())
+                    .then(Instant::now);
+                let outcome = match serve_request_boxed(&shared, &runtime, &mut client).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => break, // the client connection failed mid-response
+                };
+                if let Some(started) = started {
+                    log_access(&client, &runtime, &outcome, started);
+                }
+                outcome.keep_alive
+            }
         };
+        client.leave_active();
         served = true;
+        if client.buf.is_empty() {
+            batch_now = None;
+            batch_count = 0;
+        }
         // A response that promised keep-alive is honored even when shutdown
         // began meanwhile: closing now would race the client's next request
         // (RFC 9112 section 9.6 wants the close announced). That request is
@@ -674,6 +1411,13 @@ async fn serve_connection_with_shutdown<S: Stream>(
             break;
         }
     }
+    client.leave_active();
+    finish_connection_stream(&mut client, shutdown_limit).await;
+}
+
+#[cold]
+#[inline(never)]
+async fn finish_connection_stream<S: Stream>(client: &mut Client<S>, shutdown_limit: Duration) {
     if client.was_aborted_slow() {
         if let Some(fd) = client.stream.raw_fd() {
             let _ = caph_sys::set_linger_abort(fd);
@@ -686,10 +1430,8 @@ async fn serve_connection_with_shutdown<S: Stream>(
 
 /// Answers a request we could not even parse, then the connection closes.
 /// Returns `true` if the response flushed cleanly within the timeout.
-async fn reject<S: Stream>(client: &mut Client<S>, status: u16) -> bool {
-    reject_within(client, status, SHUTDOWN_TIMEOUT).await
-}
-
+#[cold]
+#[inline(never)]
 async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Duration) -> bool {
     let vars = RequestVars {
         path: "/",
@@ -712,24 +1454,43 @@ async fn reject_within<S: Stream>(client: &mut Client<S>, status: u16, limit: Du
 /// canonical target, host header, lowercased host, and IPv6 remote without
 /// reallocating.
 const ROUTING_BUF_INIT_CAP: usize = 256;
-/// Buffers grown beyond this capacity (e.g. multi-KiB targets) are freed on
-/// drop rather than retained in the worker-local pool.
+/// Buffers grown beyond this capacity (e.g. multi-KiB targets) are kept out of
+/// the small per-thread pool.
 const ROUTING_BUF_MAX_CAP: usize = 1024;
+/// Upper capacity bound for the single per-worker reusable large routing slot
+/// (eliminating repeated heap alloc/free churn on multi-KiB percent-encoded
+/// targets without pinning large buffers in the 64-entry small pool).
+const LARGE_ROUTING_MAX_CAP: usize = 32 * 1024;
 /// Maximum idle routing buffers kept per worker thread.
 const ROUTING_POOL_PER_THREAD: usize = 64;
+/// Upper retained capacity per Vec inside the thread-local target parse scratch
+/// (`Limits::default().max_target_bytes` is 8 KiB).
+const TARGET_SCRATCH_MAX_CAP: usize = 16 * 1024;
 
 thread_local! {
     static ROUTING_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    static LARGE_ROUTING_SLOT: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    static TARGET_SCRATCH: RefCell<TargetScratch> = const { RefCell::new(TargetScratch::new()) };
 }
 
-fn take_routing_buf() -> Vec<u8> {
+fn take_routing_buf(hint: usize) -> Vec<u8> {
+    if hint > ROUTING_BUF_MAX_CAP && hint <= LARGE_ROUTING_MAX_CAP {
+        if let Some(mut buf) = LARGE_ROUTING_SLOT.with(|slot| slot.borrow_mut().take()) {
+            if buf.capacity() < hint {
+                buf.reserve(hint);
+            }
+            return buf;
+        }
+        return Vec::with_capacity(hint);
+    }
     ROUTING_POOL
         .with(|pool| pool.borrow_mut().pop())
         .unwrap_or_else(|| Vec::with_capacity(ROUTING_BUF_INIT_CAP))
 }
 
 fn give_back_routing_buf(mut buf: Vec<u8>) {
-    if buf.capacity() == 0 || buf.capacity() > ROUTING_BUF_MAX_CAP {
+    let cap = buf.capacity();
+    if cap == 0 {
         return;
     }
     buf.clear();
@@ -737,13 +1498,419 @@ fn give_back_routing_buf(mut buf: Vec<u8>) {
     if std::env::var_os("CAPH_PROFILE_NO_POOL").is_some() {
         return;
     }
-    // `try_with`: during thread teardown the pool may already be gone.
-    let _ = ROUTING_POOL.try_with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if pool.len() < ROUTING_POOL_PER_THREAD {
-            pool.push(buf);
+    if cap <= ROUTING_BUF_MAX_CAP {
+        // `try_with`: during thread teardown the pool may already be gone.
+        let _ = ROUTING_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < ROUTING_POOL_PER_THREAD {
+                pool.push(buf);
+            }
+        });
+    } else if cap <= LARGE_ROUTING_MAX_CAP {
+        let _ = LARGE_ROUTING_SLOT.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_none_or(|cur| cur.capacity() < cap) {
+                *slot = Some(buf);
+            }
+        });
+    }
+}
+
+/// Reusable thread-local scratch buffers for non-canonical request-target
+/// normalization (`percent-decode-quadratic`, dot segments, path parameters,
+/// and absolute-form URIs), eliminating per-request heap allocations while
+/// enforcing the exact fail-closed RFC 3986 rules of `caph_http::uri`.
+struct TargetScratch {
+    dec_bytes: Vec<u8>,
+    dec_encoded: Vec<bool>,
+    segments: Vec<Range<usize>>,
+    norm_bytes: Vec<u8>,
+    norm_encoded: Vec<bool>,
+    encoded_path: Vec<u8>,
+    route_path: Vec<u8>,
+    authority: Vec<u8>,
+}
+
+impl TargetScratch {
+    const fn new() -> Self {
+        Self {
+            dec_bytes: Vec::new(),
+            dec_encoded: Vec::new(),
+            segments: Vec::new(),
+            norm_bytes: Vec::new(),
+            norm_encoded: Vec::new(),
+            encoded_path: Vec::new(),
+            route_path: Vec::new(),
+            authority: Vec::new(),
         }
-    });
+    }
+
+    fn clear(&mut self) {
+        self.dec_bytes.clear();
+        self.dec_encoded.clear();
+        self.segments.clear();
+        self.norm_bytes.clear();
+        self.norm_encoded.clear();
+        self.encoded_path.clear();
+        self.route_path.clear();
+        self.authority.clear();
+    }
+
+    fn trim_oversized(&mut self) {
+        fn trim_u8(v: &mut Vec<u8>) {
+            if v.capacity() > TARGET_SCRATCH_MAX_CAP {
+                v.clear();
+                v.shrink_to(TARGET_SCRATCH_MAX_CAP);
+            }
+        }
+        trim_u8(&mut self.dec_bytes);
+        if self.dec_encoded.capacity() > TARGET_SCRATCH_MAX_CAP {
+            self.dec_encoded.clear();
+            self.dec_encoded.shrink_to(TARGET_SCRATCH_MAX_CAP);
+        }
+        if self.segments.capacity() > 1024 {
+            self.segments.clear();
+            self.segments.shrink_to(256);
+        }
+        trim_u8(&mut self.norm_bytes);
+        if self.norm_encoded.capacity() > TARGET_SCRATCH_MAX_CAP {
+            self.norm_encoded.clear();
+            self.norm_encoded.shrink_to(TARGET_SCRATCH_MAX_CAP);
+        }
+        trim_u8(&mut self.encoded_path);
+        trim_u8(&mut self.route_path);
+        if self.authority.capacity() > 1024 {
+            self.authority.clear();
+            self.authority.shrink_to(256);
+        }
+    }
+}
+
+/// Borrowed view over a parsed request target, backed either directly by the
+/// request's raw bytes (canonical origin-form) or by [`TARGET_SCRATCH`].
+#[derive(Clone, Copy)]
+struct TargetView<'a> {
+    form: TargetForm,
+    canonical_raw: Option<(&'a str, usize)>,
+    path: &'a [u8],
+    route_path: &'a [u8],
+    encoded_path: &'a str,
+    query: Option<&'a str>,
+    authority: Option<&'a str>,
+}
+
+const CANONICAL_PCHAR: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        table[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b'='
+                    | b':'
+                    | b'@'
+            );
+        b += 1;
+    }
+    table
+};
+
+#[inline]
+fn canonical_origin_ref(raw: &[u8]) -> Option<(&str, usize)> {
+    if raw.first() != Some(&b'/') {
+        return None;
+    }
+    let mut prev_slash = true;
+    let mut path_len = raw.len();
+    for (i, &b) in raw.iter().enumerate().skip(1) {
+        if b == b'?' {
+            path_len = i;
+            break;
+        }
+        if b == b'/' {
+            if prev_slash {
+                return None;
+            }
+            prev_slash = true;
+        } else if b == b'.' && prev_slash {
+            return None;
+        } else if CANONICAL_PCHAR[usize::from(b)] {
+            prev_slash = false;
+        } else {
+            return None;
+        }
+    }
+    if path_len < raw.len() {
+        let query = &raw[path_len + 1..];
+        if !query
+            .iter()
+            .all(|&b| (0x21..=0x7e).contains(&b) && b != b'#')
+        {
+            return None;
+        }
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    Some((text, path_len))
+}
+
+#[inline]
+fn is_uri_pchar(b: u8) -> bool {
+    CANONICAL_PCHAR[usize::from(b)] || b == b';'
+}
+
+#[inline]
+fn is_uri_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn strip_http_scheme(raw: &[u8]) -> Option<&[u8]> {
+    for scheme in [&b"http://"[..], b"https://"] {
+        if raw.len() >= scheme.len() && raw[..scheme.len()].eq_ignore_ascii_case(scheme) {
+            return Some(&raw[scheme.len()..]);
+        }
+    }
+    None
+}
+
+/// Parses a non-canonical request target using reusable thread-local scratch
+/// buffers (`parse_target_slow` equivalent with zero per-request heap churn).
+#[cold]
+#[inline(never)]
+fn parse_target_slow<'a>(
+    raw: &'a [u8],
+    scratch: &'a mut TargetScratch,
+) -> Result<TargetView<'a>, ()> {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    scratch.clear();
+    if raw == b"*" {
+        return Ok(TargetView {
+            form: TargetForm::Asterisk,
+            canonical_raw: None,
+            path: b"*",
+            route_path: b"*",
+            encoded_path: "*",
+            query: None,
+            authority: None,
+        });
+    }
+    let (form, has_authority, rest) = if raw.first() == Some(&b'/') {
+        (TargetForm::Origin, false, raw)
+    } else if let Some(after) = strip_http_scheme(raw) {
+        let end = after
+            .iter()
+            .position(|&b| b == b'/' || b == b'?')
+            .unwrap_or(after.len());
+        let authority = &after[..end];
+        if !valid_authority(authority) {
+            return Err(());
+        }
+        scratch
+            .authority
+            .extend(authority.iter().map(u8::to_ascii_lowercase));
+        (TargetForm::Absolute, true, &after[end..])
+    } else if raw.contains(&b':') && !raw.contains(&b'/') {
+        if !valid_authority(raw) {
+            return Err(());
+        }
+        scratch
+            .authority
+            .extend(raw.iter().map(u8::to_ascii_lowercase));
+        let authority = std::str::from_utf8(&scratch.authority).map_err(|_| ())?;
+        return Ok(TargetView {
+            form: TargetForm::Authority,
+            canonical_raw: None,
+            path: b"",
+            route_path: b"",
+            encoded_path: "",
+            query: None,
+            authority: Some(authority),
+        });
+    } else {
+        return Err(());
+    };
+
+    let (raw_path, raw_query) = match rest.iter().position(|&b| b == b'?') {
+        Some(q) => (&rest[..q], Some(&rest[q + 1..])),
+        None => (rest, None),
+    };
+    let raw_path: &[u8] = if raw_path.is_empty() { b"/" } else { raw_path };
+
+    let query = match raw_query {
+        Some(q) => {
+            if !q.iter().all(|&b| (0x21..=0x7e).contains(&b) && b != b'#') {
+                return Err(());
+            }
+            Some(std::str::from_utf8(q).map_err(|_| ())?)
+        }
+        None => None,
+    };
+
+    // 1. Single-pass percent decode into reusable scratch.
+    let mut i = 0usize;
+    while i < raw_path.len() {
+        let b = raw_path[i];
+        if b == b'%' {
+            let (Some(hi), Some(lo)) = (
+                raw_path.get(i + 1).and_then(|&h| hex_nibble(h)),
+                raw_path.get(i + 2).and_then(|&l| hex_nibble(l)),
+            ) else {
+                return Err(());
+            };
+            let decoded = (hi << 4) | lo;
+            match decoded {
+                b'/' | b'\\' | b'?' | b'#' | 0x00..=0x1f | 0x7f => return Err(()),
+                _ => {
+                    scratch.dec_bytes.push(decoded);
+                    scratch.dec_encoded.push(true);
+                }
+            }
+            i += 3;
+        } else if b == b'/' || is_uri_pchar(b) {
+            scratch.dec_bytes.push(b);
+            scratch.dec_encoded.push(false);
+            i += 1;
+        } else {
+            return Err(());
+        }
+    }
+
+    // 2. Fail-closed dot-segment removal into reusable scratch.
+    let mut trailing_slash = false;
+    let mut start = 1usize;
+    let dec_len = scratch.dec_bytes.len();
+    for end in 1..=dec_len {
+        if end != dec_len && scratch.dec_bytes[end] != b'/' {
+            continue;
+        }
+        let range = start..end;
+        start = end + 1;
+        let segment = &scratch.dec_bytes[range.clone()];
+        trailing_slash = false;
+        match segment {
+            b"" | b"." => trailing_slash = true,
+            b".." => {
+                if scratch.segments.pop().is_none() {
+                    return Err(());
+                }
+                trailing_slash = true;
+            }
+            _ => {
+                let name = segment.split(|&b| b == b';').next().unwrap_or_default();
+                if matches!(name, b"." | b"..") || name.is_empty() {
+                    return Err(());
+                }
+                scratch.segments.push(range);
+            }
+        }
+    }
+    for range in &scratch.segments {
+        scratch.norm_bytes.push(b'/');
+        scratch.norm_encoded.push(false);
+        scratch
+            .norm_bytes
+            .extend_from_slice(&scratch.dec_bytes[range.clone()]);
+        scratch
+            .norm_encoded
+            .extend_from_slice(&scratch.dec_encoded[range.clone()]);
+    }
+    if scratch.norm_bytes.is_empty() || trailing_slash {
+        scratch.norm_bytes.push(b'/');
+        scratch.norm_encoded.push(false);
+    }
+
+    // 3. Re-encode into reusable scratch (unreserved decoded, reserved stays encoded).
+    for (&b, &was_encoded) in scratch.norm_bytes.iter().zip(&scratch.norm_encoded) {
+        let keep_raw = if was_encoded {
+            is_uri_unreserved(b)
+        } else {
+            b == b'/' || is_uri_pchar(b)
+        };
+        if keep_raw {
+            scratch.encoded_path.push(b);
+        } else {
+            scratch.encoded_path.push(b'%');
+            scratch.encoded_path.push(HEX_UPPER[usize::from(b >> 4)]);
+            scratch.encoded_path.push(HEX_UPPER[usize::from(b & 0x0f)]);
+        }
+    }
+
+    // 4. Strip raw `;` segment parameters into reusable scratch for routing.
+    let mut in_parameters = false;
+    for (&b, &was_encoded) in scratch.norm_bytes.iter().zip(&scratch.norm_encoded) {
+        match b {
+            b'/' => {
+                in_parameters = false;
+                scratch.route_path.push(b);
+            }
+            b';' if !was_encoded => in_parameters = true,
+            _ if !in_parameters => scratch.route_path.push(b),
+            _ => {}
+        }
+    }
+
+    let encoded_path = std::str::from_utf8(&scratch.encoded_path).map_err(|_| ())?;
+    let authority = if has_authority {
+        Some(std::str::from_utf8(&scratch.authority).map_err(|_| ())?)
+    } else {
+        None
+    };
+    Ok(TargetView {
+        form,
+        canonical_raw: None,
+        path: &scratch.norm_bytes,
+        route_path: &scratch.route_path,
+        encoded_path,
+        query,
+        authority,
+    })
+}
+
+/// Parses `raw` either via the zero-copy canonical fast path or into
+/// [`TARGET_SCRATCH`], invoking `f` with the borrowed [`TargetView`] before
+/// releasing the thread-local scratch borrow.
+fn with_parsed_target<R>(raw: &[u8], f: impl FnOnce(TargetView<'_>) -> R) -> Result<R, ()> {
+    if let Some((text, path_len)) = canonical_origin_ref(raw) {
+        let path_bytes = &text.as_bytes()[..path_len];
+        let view = TargetView {
+            form: TargetForm::Origin,
+            canonical_raw: Some((text, path_len)),
+            path: path_bytes,
+            route_path: path_bytes,
+            encoded_path: &text[..path_len],
+            query: (path_len < text.len()).then(|| &text[path_len + 1..]),
+            authority: None,
+        };
+        return Ok(f(view));
+    }
+    TARGET_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let res = parse_target_slow(raw, &mut scratch).map(f);
+        scratch.trim_oversized();
+        res
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -784,14 +1951,54 @@ impl Drop for RequestBuf {
 }
 
 impl RequestBuf {
+    #[cfg(test)]
     fn from_request(
         host_header: &[u8],
         host: &str,
         remote: &str,
         target: &ParsedTarget<'_>,
     ) -> RequestBuf {
+        let view = match target {
+            ParsedTarget::Canonical { raw, path_len } => TargetView {
+                form: TargetForm::Origin,
+                canonical_raw: Some((raw, *path_len)),
+                path: &raw.as_bytes()[..*path_len],
+                route_path: &raw.as_bytes()[..*path_len],
+                encoded_path: &raw[..*path_len],
+                query: (*path_len < raw.len()).then(|| &raw[*path_len + 1..]),
+                authority: None,
+            },
+            ParsedTarget::Owned(owned) => TargetView {
+                form: owned.form,
+                canonical_raw: None,
+                path: &owned.path,
+                route_path: &owned.route_path,
+                encoded_path: &owned.encoded_path,
+                query: owned.query.as_deref(),
+                authority: owned.authority.as_deref(),
+            },
+        };
+        Self::from_view(host_header, host, remote, &view)
+    }
+
+    fn from_view(
+        host_header: &[u8],
+        host: &str,
+        remote: &str,
+        target: &TargetView<'_>,
+    ) -> RequestBuf {
+        let mut hint = host_header.len() + host.len() + remote.len() + target.encoded_path.len();
+        if let Some(q) = target.query {
+            hint += 1 + q.len();
+        }
+        if target.path != target.encoded_path.as_bytes() {
+            hint += target.path.len();
+        }
+        if target.route_path != target.path {
+            hint += target.route_path.len();
+        }
         let mut req = RequestBuf {
-            data: take_routing_buf(),
+            data: take_routing_buf(hint),
             base_len: 0,
             host_header: Span::default(),
             host: Span::default(),
@@ -806,7 +2013,7 @@ impl RequestBuf {
         req.host = req.push_bytes(host.as_bytes());
         req.remote = req.push_bytes(remote.as_bytes());
         req.base_len = u32::try_from(req.data.len()).expect("routing buffer exceeded 4 GiB");
-        req.set_target(target, false);
+        req.set_target_view(target, false);
         req
     }
 
@@ -817,15 +2024,40 @@ impl RequestBuf {
         Span { start, end }
     }
 
+    #[cfg(test)]
     fn set_target(&mut self, target: &ParsedTarget<'_>, preserve_query: bool) {
+        let view = match target {
+            ParsedTarget::Canonical { raw, path_len } => TargetView {
+                form: TargetForm::Origin,
+                canonical_raw: Some((raw, *path_len)),
+                path: &raw.as_bytes()[..*path_len],
+                route_path: &raw.as_bytes()[..*path_len],
+                encoded_path: &raw[..*path_len],
+                query: (*path_len < raw.len()).then(|| &raw[*path_len + 1..]),
+                authority: None,
+            },
+            ParsedTarget::Owned(owned) => TargetView {
+                form: owned.form,
+                canonical_raw: None,
+                path: &owned.path,
+                route_path: &owned.route_path,
+                encoded_path: &owned.encoded_path,
+                query: owned.query.as_deref(),
+                authority: owned.authority.as_deref(),
+            },
+        };
+        self.set_target_view(&view, preserve_query);
+    }
+
+    fn set_target_view(&mut self, target: &TargetView<'_>, preserve_query: bool) {
         if preserve_query
-            && target.query().is_none()
+            && target.query.is_none()
             && let Some(old_query) = self.query
         {
             // Relocate the existing query in place so chained rewrites never
             // accumulate dead target bytes or push the buffer past the pool cap.
             let base = self.base_len as usize;
-            let enc_bytes = target.encoded_path().as_bytes();
+            let enc_bytes = target.encoded_path.as_bytes();
             let old_q_start = old_query.start as usize;
             let old_q_end = old_query.end as usize;
             let old_q_len = old_q_end - old_q_start;
@@ -845,15 +2077,15 @@ impl RequestBuf {
             };
             let q_start = u32::try_from(new_q_start).expect("routing buffer exceeded 4 GiB");
             let q_end = u32::try_from(new_q_end).expect("routing buffer exceeded 4 GiB");
-            let path = if target.path() == enc_bytes {
+            let path = if target.path == enc_bytes {
                 enc
             } else {
-                self.push_bytes(target.path())
+                self.push_bytes(target.path)
             };
-            let route_path = if target.route_path() == target.path() {
+            let route_path = if target.route_path == target.path {
                 path
             } else {
-                self.push_bytes(target.route_path())
+                self.push_bytes(target.route_path)
             };
             self.path = path;
             self.route_path = route_path;
@@ -870,56 +2102,53 @@ impl RequestBuf {
         }
 
         self.data.truncate(self.base_len as usize);
-        match target {
-            ParsedTarget::Canonical { raw, path_len } => {
-                let full = self.push_bytes(raw.as_bytes());
-                let path_end =
-                    full.start + u32::try_from(*path_len).expect("routing buffer exceeded 4 GiB");
-                let path = Span {
-                    start: full.start,
-                    end: path_end,
-                };
-                self.path = path;
-                self.route_path = path;
-                self.encoded = path;
-                self.query = (*path_len < raw.len()).then_some(Span {
-                    start: path_end + 1,
-                    end: full.end,
-                });
-                self.forward = full;
-            }
-            ParsedTarget::Owned(owned) => {
-                let enc = self.push_bytes(owned.encoded_path.as_bytes());
-                let (query, forward) = match &owned.query {
-                    Some(q) => {
-                        self.data.push(b'?');
-                        let q_span = self.push_bytes(q.as_bytes());
-                        (
-                            Some(q_span),
-                            Span {
-                                start: enc.start,
-                                end: q_span.end,
-                            },
-                        )
-                    }
-                    None => (None, enc),
-                };
-                let path = if owned.path == owned.encoded_path.as_bytes() {
-                    enc
-                } else {
-                    self.push_bytes(&owned.path)
-                };
-                let route_path = if owned.route_path == owned.path {
-                    path
-                } else {
-                    self.push_bytes(&owned.route_path)
-                };
-                self.path = path;
-                self.route_path = route_path;
-                self.encoded = enc;
-                self.query = query;
-                self.forward = forward;
-            }
+        if let Some((raw, path_len)) = target.canonical_raw {
+            let full = self.push_bytes(raw.as_bytes());
+            let path_end =
+                full.start + u32::try_from(path_len).expect("routing buffer exceeded 4 GiB");
+            let path = Span {
+                start: full.start,
+                end: path_end,
+            };
+            self.path = path;
+            self.route_path = path;
+            self.encoded = path;
+            self.query = (path_len < raw.len()).then_some(Span {
+                start: path_end + 1,
+                end: full.end,
+            });
+            self.forward = full;
+        } else {
+            let enc = self.push_bytes(target.encoded_path.as_bytes());
+            let (query, forward) = match target.query {
+                Some(q) => {
+                    self.data.push(b'?');
+                    let q_span = self.push_bytes(q.as_bytes());
+                    (
+                        Some(q_span),
+                        Span {
+                            start: enc.start,
+                            end: q_span.end,
+                        },
+                    )
+                }
+                None => (None, enc),
+            };
+            let path = if target.path == target.encoded_path.as_bytes() {
+                enc
+            } else {
+                self.push_bytes(target.path)
+            };
+            let route_path = if target.route_path == target.path {
+                path
+            } else {
+                self.push_bytes(target.route_path)
+            };
+            self.path = path;
+            self.route_path = route_path;
+            self.encoded = enc;
+            self.query = query;
+            self.forward = forward;
         }
     }
 
@@ -973,9 +2202,10 @@ enum EarlyResponse {
 }
 
 /// Parses and validates target, host, HTTP-01 challenge, and TLS SNI while
-/// borrowing directly from `client` (zero allocations on canonical paths),
-/// then packs the detached routing slices into one pooled buffer before any
-/// `.await` so `ParsedTarget` never lives inside the `serve_request` future.
+/// borrowing directly from `client` (or reusable thread-local scratch on
+/// non-canonical targets), then packs the detached routing slices into one
+/// pooled buffer before any `.await` so no target scratch ever lives inside
+/// the `serve_request` future.
 fn prepare_request<D: Downstream>(
     shared: &Shared,
     config: &caph_config::Config,
@@ -986,124 +2216,121 @@ fn prepare_request<D: Downstream>(
         // A reverse proxy never tunnels arbitrary destinations.
         return Err(EarlyResponse::Error(405, false));
     }
-    let Ok(target) = parse_target_ref(client.head().target()) else {
-        return Err(EarlyResponse::Error(400, false));
-    };
-    match target.form() {
-        TargetForm::Authority => return Err(EarlyResponse::Error(405, false)),
-        TargetForm::Asterisk if client.head().method() == b"OPTIONS" => {
-            return Err(EarlyResponse::OptionsOk);
+    let Ok(res) = with_parsed_target(client.head().target(), |target| {
+        match target.form {
+            TargetForm::Authority => return Err(EarlyResponse::Error(405, false)),
+            TargetForm::Asterisk if client.head().method() == b"OPTIONS" => {
+                return Err(EarlyResponse::OptionsOk);
+            }
+            TargetForm::Asterisk => return Err(EarlyResponse::Error(400, false)),
+            TargetForm::Origin | TargetForm::Absolute => {}
         }
-        TargetForm::Asterisk => return Err(EarlyResponse::Error(400, false)),
-        TargetForm::Origin | TargetForm::Absolute => {}
-    }
 
-    // RFC 8555 section 8.3: HTTP-01 validation arrives over plain HTTP for
-    // any of our names, so answer it before host routing or HTTPS redirects.
-    if !client.info().tls
-        && !client.is_extended_connect()
-        && matches!(client.head().method(), b"GET" | b"HEAD")
-        && let Some(key_authorization) = shared
-            .acme
-            .challenges
-            .http01_response(target.encoded_path())
-    {
-        return Err(EarlyResponse::Http01(key_authorization));
-    }
+        // RFC 8555 section 8.3: HTTP-01 validation arrives over plain HTTP for
+        // any of our names, so answer it before host routing or HTTPS redirects.
+        if !client.info().tls
+            && !client.is_extended_connect()
+            && matches!(client.head().method(), b"GET" | b"HEAD")
+            && let Some(key_authorization) =
+                shared.acme.challenges.http01_response(target.encoded_path)
+        {
+            return Err(EarlyResponse::Http01(key_authorization));
+        }
 
-    // RFC 9112 section 3.2.2 / RFC 9110 section 7.2: validate authority syntax
-    // strictly (no `..`, multi-dot, or leading-zero ports), and fail closed
-    // when an HTTP/1.1 absolute-form target disagrees with the Host header.
-    // HTTP/1.0 and HTTP/1.1 `Host` headers are already validated by
-    // `RequestHead::parse` via the same `valid_host` check.
-    let raw_host = match target.authority() {
-        Some(authority) => {
-            let auth = authority.as_bytes();
-            if !valid_authority(auth) {
-                return Err(EarlyResponse::Error(400, false));
+        // RFC 9112 section 3.2.2 / RFC 9110 section 7.2: validate authority syntax
+        // strictly (no `..`, multi-dot, or leading-zero ports), and fail closed
+        // when an HTTP/1.1 absolute-form target disagrees with the Host header.
+        // HTTP/1.0 and HTTP/1.1 `Host` headers are already validated by
+        // `RequestHead::parse` via the same `valid_host` check.
+        let raw_host = match target.authority {
+            Some(authority) => {
+                let auth = authority.as_bytes();
+                if !valid_authority(auth) {
+                    return Err(EarlyResponse::Error(400, false));
+                }
+                if let Some(hdr) = client.head().host()
+                    && !same_authority(hdr, auth, client.info().scheme())
+                {
+                    return Err(EarlyResponse::Error(400, false));
+                }
+                auth
             }
-            if let Some(hdr) = client.head().host()
-                && !same_authority(hdr, auth, client.info().scheme())
-            {
-                return Err(EarlyResponse::Error(400, false));
+            None => {
+                let hdr = client.head().host().unwrap_or_default();
+                if !hdr.is_empty()
+                    && !matches!(client.protocol(), Protocol::Http10 | Protocol::Http11)
+                    && !valid_authority(hdr)
+                {
+                    return Err(EarlyResponse::Error(400, false));
+                }
+                hdr
             }
-            auth
+        };
+        // Prevent arbitrary port injection (`Host: example.com:1337`) from
+        // untrusted clients into upstream Host / X-Forwarded-Host / cache keys.
+        let trusted = config.global.trusts(client.info().peer);
+        if !trusted
+            && let Some(explicit_port) = authority_port(raw_host)
+            && explicit_port != client.info().port
+            && explicit_port != client.info().local_port
+        {
+            return Err(EarlyResponse::Error(421, keep_alive));
         }
-        None => {
-            let hdr = client.head().host().unwrap_or_default();
-            if !hdr.is_empty()
-                && !matches!(
-                    client.protocol(),
-                    crate::downstream::Protocol::Http10 | crate::downstream::Protocol::Http11
-                )
-                && !valid_authority(hdr)
-            {
-                return Err(EarlyResponse::Error(400, false));
-            }
-            hdr
-        }
-    };
-    // Prevent arbitrary port injection (`Host: example.com:1337`) from
-    // untrusted clients into upstream Host / X-Forwarded-Host / cache keys.
-    let trusted = config.global.trusts(client.info().peer);
-    if !trusted
-        && let Some(explicit_port) = authority_port(raw_host)
-        && explicit_port != client.info().port
-        && explicit_port != client.info().local_port
-    {
-        return Err(EarlyResponse::Error(421, keep_alive));
-    }
-    let host = host_without_port(raw_host);
-    let Some(site_index) = config
-        .listener(client.info().port)
-        .and_then(|l| l.hosts.lookup(&host))
-    else {
-        // RFC 9110 section 15.5.20: not a host this listener answers for.
-        return Err(EarlyResponse::Error(421, keep_alive));
-    };
-    // RFC 9110 section 7.4: a TLS connection may only carry requests its
-    // negotiated certificate covers. Enforce this for BOTH SNI and no-SNI
-    // fallback connections against the leaf certificate DER captured at
-    // connect time, while remaining compatible with live on-disk cert rotation
-    // underneath open keep-alive connections: accept if the connect-time leaf
-    // equals the live leaf for `host`, OR if the live cert for the connection's
-    // SNI/fallback matches the live leaf for `host` AND the frozen connect-time
-    // leaf covers `host` by X.509 SAN.
-    if client.info().tls {
-        let sni_matches = client
-            .info()
-            .sni
-            .as_deref()
-            .is_some_and(|sni| sni.eq_ignore_ascii_case(&host));
-        if !sni_matches {
-            let served = shared.certs_for_port(client.info().port).served();
-            let live_host_leaf = served
-                .get(&host)
+        let host = host_without_port(raw_host);
+        let Some(site_index) = config
+            .listener(client.info().port)
+            .and_then(|l| l.hosts.lookup(&host))
+        else {
+            // RFC 9110 section 15.5.20: not a host this listener answers for.
+            return Err(EarlyResponse::Error(421, keep_alive));
+        };
+        // RFC 9110 section 7.4: a TLS connection may only carry requests its
+        // negotiated certificate covers. Enforce this for BOTH SNI and no-SNI
+        // fallback connections against the leaf certificate DER captured at
+        // connect time, while remaining compatible with live on-disk cert rotation
+        // underneath open keep-alive connections: accept if the connect-time leaf
+        // equals the live leaf for `host`, OR if the live cert for the connection's
+        // SNI/fallback matches the live leaf for `host` AND the frozen connect-time
+        // leaf covers `host` by X.509 SAN.
+        if client.info().tls {
+            let sni_matches = client
+                .info()
+                .sni
+                .as_deref()
+                .is_some_and(|sni| sni.eq_ignore_ascii_case(&host));
+            if !sni_matches {
+                let served = shared.certs_for_port(client.info().port).served();
+                let live_host_leaf = served
+                    .get(&host)
+                    .and_then(|k| k.cert.first())
+                    .map(|c| c.as_ref());
+                let live_conn_leaf = match client.info().sni.as_deref() {
+                    Some(sni) => served.get(sni),
+                    None => served.default_cert(),
+                }
                 .and_then(|k| k.cert.first())
                 .map(|c| c.as_ref());
-            let live_conn_leaf = match client.info().sni.as_deref() {
-                Some(sni) => served.get(sni),
-                None => served.default_cert(),
-            }
-            .and_then(|k| k.cert.first())
-            .map(|c| c.as_ref());
-            let allowed = match (client.info().leaf_cert_der.as_deref(), live_host_leaf) {
-                (Some(connect_leaf), Some(host_leaf)) => {
-                    connect_leaf == host_leaf
-                        || (live_conn_leaf == Some(host_leaf)
-                            && caph_tls::x509::parse(connect_leaf)
-                                .is_ok_and(|info| info.covers(&host)))
+                let allowed = match (client.info().leaf_cert_der.as_deref(), live_host_leaf) {
+                    (Some(connect_leaf), Some(host_leaf)) => {
+                        connect_leaf == host_leaf
+                            || (live_conn_leaf == Some(host_leaf)
+                                && caph_tls::x509::parse(connect_leaf)
+                                    .is_ok_and(|info| info.covers(&host)))
+                    }
+                    (None, Some(host_leaf)) => live_conn_leaf == Some(host_leaf),
+                    (_, None) => false,
+                };
+                if !allowed {
+                    return Err(EarlyResponse::Error(421, false));
                 }
-                (None, Some(host_leaf)) => live_conn_leaf == Some(host_leaf),
-                (_, None) => false,
-            };
-            if !allowed {
-                return Err(EarlyResponse::Error(421, false));
             }
         }
-    }
-    let req = RequestBuf::from_request(raw_host, &host, &client.info().remote, &target);
-    Ok((site_index, req, trusted))
+        let req = RequestBuf::from_view(raw_host, &host, &client.info().remote, &target);
+        Ok((site_index, req, trusted))
+    }) else {
+        return Err(EarlyResponse::Error(400, false));
+    };
+    res
 }
 
 /// Fast-path check for a canonical queryless ASCII origin-form path, reusing
@@ -1213,66 +2440,201 @@ pub(crate) fn try_fast_static(
     )
 }
 
-/// Checks HTTP/1.1-specific fast-path gates and delegates to [`try_fast_static`].
-fn try_h1_fast_static<S: Stream>(
-    shutting_down: bool,
-    runtime: &Runtime,
-    client: &Client<S>,
-    now: Instant,
-) -> Option<(files::FastStaticHit, bool, bool)> {
-    if shutting_down {
+/// Validates host/port/SNI and looks up `site_index` for fast-path routing
+/// (cold cache-miss path for [`LastFastHost`]).
+#[cold]
+#[inline(never)]
+fn resolve_fast_site_slow(
+    config: &caph_config::Config,
+    info: &ConnInfo,
+    raw_host: &[u8],
+) -> Option<usize> {
+    if raw_host.is_empty() {
         return None;
     }
-    let head = &client.head;
-    if head.version() != caph_http::h1::Version::Http11
-        || !matches!(
-            head.framing(),
-            caph_http::h1::Framing::None | caph_http::h1::Framing::Length(0)
-        )
-        || head.expect_continue()
+    let trusted = config.global.trusts(info.peer);
+    if !trusted
+        && let Some(explicit_port) = authority_port(raw_host)
+        && explicit_port != info.port
+        && explicit_port != info.local_port
     {
         return None;
     }
-    let head_only = match head.method() {
-        b"GET" => false,
-        b"HEAD" => true,
-        _ => return None,
-    };
-    let raw_host = head.host()?;
-
-    let mut accept_encoding: Option<&[u8]> = None;
-    for (name, value) in head.headers() {
-        match name.len() {
-            5 if name.eq_ignore_ascii_case(b"range") => return None,
-            8 if name.eq_ignore_ascii_case(b"if-match")
-                || name.eq_ignore_ascii_case(b"if-range") =>
-            {
-                return None;
-            }
-            13 if name.eq_ignore_ascii_case(b"if-none-match") => return None,
-            15 if name.eq_ignore_ascii_case(b"accept-encoding") => {
-                if accept_encoding.replace(value).is_some() {
-                    return None;
-                }
-            }
-            17 if name.eq_ignore_ascii_case(b"if-modified-since") => return None,
-            19 if name.eq_ignore_ascii_case(b"if-unmodified-since") => return None,
-            _ => {}
+    let host = host_without_port(raw_host);
+    let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
+    if info.tls {
+        let Some(sni) = info.sni.as_deref() else {
+            // Bail to slow path on no-SNI fallback connections so
+            // `prepare_request` enforces RFC 9110 section 7.4 against the
+            // negotiated leaf certificate.
+            return None;
+        };
+        if !sni.eq_ignore_ascii_case(&host) {
+            // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+            // so the cert store lock stays off the hot path.
+            return None;
         }
     }
+    Some(site_index)
+}
 
-    let hit = try_fast_static(
-        runtime,
-        &client.info,
-        head.target(),
-        raw_host,
-        head_only,
-        true,
-        accept_encoding,
-        now,
-    )?;
-    let keep_alive = head.keep_alive();
-    Some((hit, head_only, keep_alive))
+enum H1FastDispatch<'r> {
+    Static {
+        hit: files::FastStaticHit,
+        head_only: bool,
+        keep_alive: bool,
+    },
+    Module(H1FastModuleMatch<'r>),
+}
+
+/// Unified HTTP/1.1 zero-allocation fast-path dispatcher for both static file
+/// cache hits (`Handler::Files`) and in-process modules (`Handler::Module`).
+///
+/// Performs target splitting, host/port/SNI validation (amortized via
+/// `last_host`), site-level checks, and route walking ONCE per request instead
+/// of probing static and module separately. For static routes, multi-range
+/// `Range` headers containing `,` (which `caph-files` already resolves to
+/// `Outcome::Full` in O(1)) stay on the zero-alloc static fast path while
+/// single-range requests bail to `serve_request` for exact `206 Partial Content`.
+fn try_h1_fast<'r, S: Stream>(
+    shutting_down: bool,
+    shed_keep_alive: bool,
+    runtime: &'r Runtime,
+    client: &Client<S>,
+    last_host: &mut LastFastHost,
+    now: &mut Option<Instant>,
+) -> Option<H1FastDispatch<'r>> {
+    if shutting_down || runtime.config.global.access_log {
+        return None;
+    }
+    let head = &client.head;
+    if head.version() != Version::Http11 || head.expect_continue() || head.method() == b"CONNECT" {
+        return None;
+    }
+    let raw_target = head.target();
+    let (path, _query) = split_canonical_origin(raw_target)?;
+    let raw_host = head.host()?;
+
+    let site_index = match last_host.lookup(runtime.generation, raw_host) {
+        Some(index) => index,
+        None => {
+            let index = resolve_fast_site_slow(&runtime.config, &client.info, raw_host)?;
+            last_host.record(runtime.generation, raw_host, index);
+            index
+        }
+    };
+
+    let site = &runtime.config.sites[site_index];
+    if !site.rate_limits.is_empty()
+        || !crate::headers::is_static_response_rules(&site.response_headers)
+    {
+        return None;
+    }
+
+    let has_query = path.len() < raw_target.len();
+    for (route_index, route) in site.routes.iter().enumerate() {
+        if !route.paths.matches(path) {
+            continue;
+        }
+        match &route.handler {
+            Handler::Files(_) => {
+                if has_query || !matches!(head.framing(), Framing::None | Framing::Length(0)) {
+                    return None;
+                }
+                let head_only = match head.method() {
+                    b"GET" => false,
+                    b"HEAD" => true,
+                    _ => return None,
+                };
+                let mut accept_encoding: Option<&[u8]> = None;
+                let mut seen_range = false;
+                for (name, value) in head.headers() {
+                    match name.len() {
+                        5 if name.eq_ignore_ascii_case(b"range") => {
+                            // `caph-files::conditional::single_range` ignores
+                            // multi-range requests (any `,`) as `Outcome::Full`.
+                            // Keep single-range and duplicate `Range` headers
+                            // on `serve_request` for exact `206 Partial Content`.
+                            if seen_range || !value.contains(&b',') {
+                                return None;
+                            }
+                            seen_range = true;
+                        }
+                        8 if name.eq_ignore_ascii_case(b"if-match")
+                            || name.eq_ignore_ascii_case(b"if-range") =>
+                        {
+                            return None;
+                        }
+                        13 if name.eq_ignore_ascii_case(b"if-none-match") => return None,
+                        15 if name.eq_ignore_ascii_case(b"accept-encoding") => {
+                            if accept_encoding.replace(value).is_some() {
+                                return None;
+                            }
+                        }
+                        17 if name.eq_ignore_ascii_case(b"if-modified-since") => return None,
+                        19 if name.eq_ignore_ascii_case(b"if-unmodified-since") => return None,
+                        _ => {}
+                    }
+                }
+                let cache_key = files::FileCacheKey {
+                    instance: runtime.instance,
+                    generation: runtime.generation,
+                    site: site_index,
+                    route: route_index,
+                };
+                let ts = *now.get_or_insert_with(Instant::now);
+                let hit = files::try_fast_static_hit(
+                    &files::FastStaticQuery {
+                        key: cache_key,
+                        path,
+                        head_only,
+                        can_stream: true,
+                        accept_encoding,
+                        encode: site.encode.as_ref(),
+                        rules: &site.response_headers,
+                    },
+                    ts,
+                )?;
+                let keep_alive = head.keep_alive() && !shed_keep_alive;
+                return Some(H1FastDispatch::Static {
+                    hit,
+                    head_only,
+                    keep_alive,
+                });
+            }
+            Handler::Module(_) => {
+                if site.encode.is_some() {
+                    return None;
+                }
+                let module = runtime.module(site_index, route_index)?;
+                let bodyful = match head.framing() {
+                    Framing::None | Framing::Length(0) => false,
+                    Framing::Length(_) | Framing::Chunked => {
+                        if !module.accepts_body() {
+                            return None;
+                        }
+                        true
+                    }
+                    Framing::UntilClose => return None,
+                };
+                let keep_alive = head.keep_alive() && !shed_keep_alive;
+                return Some(H1FastDispatch::Module(H1FastModuleMatch {
+                    module,
+                    site_headers: &site.response_headers,
+                    path_len: path.len(),
+                    has_query,
+                    bodyful,
+                    head_only: head.method() == b"HEAD",
+                    keep_alive,
+                }));
+            }
+            Handler::Rewrite { .. }
+            | Handler::Proxy(_)
+            | Handler::Respond { .. }
+            | Handler::Redirect { .. } => return None,
+        }
+    }
+    None
 }
 
 /// Emits a preformatted HTTP/1.1 static fast-path response via vectored I/O.
@@ -1393,43 +2755,32 @@ struct H1FastModuleMatch<'r> {
     keep_alive: bool,
 }
 
-/// Checks HTTP/1.1-specific module fast-path gates and delegates route lookup
-/// to [`try_fast_module`].
-fn try_h1_fast_module<'r, S: Stream>(
-    shutting_down: bool,
-    runtime: &'r Runtime,
-    client: &Client<S>,
-) -> Option<H1FastModuleMatch<'r>> {
-    if shutting_down {
-        return None;
-    }
-    let head = &client.head;
-    if head.version() != Version::Http11 || head.expect_continue() || head.method() == b"CONNECT" {
-        return None;
-    }
-    let raw_target = head.target();
-    let (path, _query) = split_canonical_origin(raw_target)?;
-    let raw_host = head.host()?;
-    let matched = try_fast_module(runtime, &client.info, path, raw_host)?;
-    let bodyful = match head.framing() {
-        Framing::None | Framing::Length(0) => false,
-        Framing::Length(_) | Framing::Chunked => {
-            if !matched.module.accepts_body() {
-                return None;
-            }
-            true
-        }
-        Framing::UntilClose => return None,
+#[cold]
+#[inline(never)]
+async fn send_fast_module_error<S: Stream>(
+    client: &mut Client<S>,
+    status: u16,
+    site_headers: &[caph_config::HeaderOp],
+    keep_alive: bool,
+    body_idle: Duration,
+) -> io::Result<()> {
+    let vars = RequestVars {
+        path: "/",
+        query: None,
+        host: "",
+        scheme: client.info.scheme(),
+        remote_host: "",
     };
-    Some(H1FastModuleMatch {
-        module: matched.module,
-        site_headers: matched.site_headers,
-        path_len: path.len(),
-        has_query: path.len() < raw_target.len(),
-        bodyful,
-        head_only: head.method() == b"HEAD",
-        keep_alive: head.keep_alive(),
-    })
+    local::send_with_timeout(
+        client,
+        &Local::error(status, None),
+        site_headers,
+        &vars,
+        keep_alive,
+        body_idle,
+    )
+    .await?;
+    Ok(())
 }
 
 enum BodyReadError {
@@ -1455,7 +2806,10 @@ async fn read_module_body<D: Downstream>(
     if client.head().expect_continue() && client.continue_100().await.is_err() {
         return Err(BodyReadError::Malformed);
     }
-    let mut rate = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
+    // Lazily initialize `RateWatch` only when the body actually waits for
+    // network reads (`RateWatch::new` begins at full `max_credit`, so already
+    // buffered bytes prior to the first stall need no credit adjustment).
+    let mut rate: Option<RateWatch> = None;
     let idle = timeouts.body_idle;
     out.clear();
     loop {
@@ -1464,17 +2818,22 @@ async fn read_module_body<D: Downstream>(
                 if out.len().saturating_add(chunk.len()) > max_bytes {
                     return Err(BodyReadError::TooLarge);
                 }
-                rate.credit_bytes(chunk.len());
+                if let Some(watch) = rate.as_mut() {
+                    watch.credit_bytes(chunk.len());
+                }
                 out.extend_from_slice(chunk);
             }
             Ok(Next::End) => return Ok(()),
             Ok(Next::Wait) => {
-                let wait = rate.next_wait(idle);
-                let started = rate.is_enabled().then(Instant::now);
+                let watch = rate.get_or_insert_with(|| {
+                    RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle)
+                });
+                let wait = watch.next_wait(idle);
+                let started = watch.is_enabled().then(Instant::now);
                 match client.fill(wait).await {
                     Ok(()) => {
                         if let Some(started) = started
-                            && !rate.charge(started.elapsed())
+                            && !watch.charge(started.elapsed())
                         {
                             client.mark_aborted_slow();
                             return Err(BodyReadError::SlowOrTimeout);
@@ -1482,7 +2841,7 @@ async fn read_module_body<D: Downstream>(
                     }
                     Err(e) => {
                         if e.timed_out {
-                            if rate.is_enabled() {
+                            if watch.is_enabled() {
                                 client.mark_aborted_slow();
                             }
                             return Err(BodyReadError::SlowOrTimeout);
@@ -1548,46 +2907,48 @@ fn format_h1_module_head(
 
 /// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
 /// worker-local scratch buffers and writes head + body vectored with per-chunk
-/// slow-read timeouts.
+/// slow-read timeouts. Returns `(keep_alive, async_body_read)`.
 async fn serve_h1_fast_module<S: Stream>(
     client: &mut Client<S>,
     matched: H1FastModuleMatch<'_>,
     alt_svc_h1: &[u8],
     timeouts: &ServerTimeouts,
-) -> io::Result<bool> {
+) -> io::Result<(bool, bool)> {
     let mut scratch_guard = PooledModuleScratch::take();
     let scratch = &mut *scratch_guard;
+    let mut async_body_read = false;
     if matched.bodyful {
-        if let Err(err) = read_module_body(
-            client,
-            matched.module.max_body_bytes(),
-            timeouts,
-            &mut scratch.req_body,
-        )
-        .await
+        let max_bytes = matched.module.max_body_bytes();
+        let body_res = match client.try_take_buffered_length_body(max_bytes, &mut scratch.req_body)
         {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                async_body_read = true;
+                Box::pin(read_module_body(
+                    client,
+                    max_bytes,
+                    timeouts,
+                    &mut scratch.req_body,
+                ))
+                .await
+            }
+            Err(()) => Err(BodyReadError::TooLarge),
+        };
+        if let Err(err) = body_res {
             let status = match err {
                 BodyReadError::TooLarge => 413,
                 BodyReadError::SlowOrTimeout => 408,
                 BodyReadError::Malformed => 400,
             };
-            let vars = RequestVars {
-                path: "/",
-                query: None,
-                host: "",
-                scheme: client.info.scheme(),
-                remote_host: "",
-            };
-            let _ = local::send_with_timeout(
+            let _ = Box::pin(send_fast_module_error(
                 client,
-                &Local::error(status, None),
+                status,
                 matched.site_headers,
-                &vars,
                 false,
                 timeouts.body_idle,
-            )
+            ))
             .await;
-            return Ok(false);
+            return Ok((false, async_body_read));
         }
     } else {
         scratch.req_body.clear();
@@ -1621,23 +2982,15 @@ async fn serve_h1_fast_module<S: Stream>(
     .is_err()
     {
         scratch_guard.discard();
-        let vars = RequestVars {
-            path: "/",
-            query: None,
-            host: "",
-            scheme: client.info.scheme(),
-            remote_host: "",
-        };
-        local::send_with_timeout(
+        Box::pin(send_fast_module_error(
             client,
-            &Local::error(500, None),
+            500,
             matched.site_headers,
-            &vars,
             matched.keep_alive,
             timeouts.body_idle,
-        )
+        ))
         .await?;
-        return Ok(matched.keep_alive);
+        return Ok((matched.keep_alive, async_body_read));
     }
     // Release request body bytes right after `Module::handle` so uploads are
     // not held across a potentially slow response write.
@@ -1674,7 +3027,7 @@ async fn serve_h1_fast_module<S: Stream>(
             files::h1_static_chunk_size(body.len()),
         )
         .await?;
-    Ok(matched.keep_alive)
+    Ok((matched.keep_alive, async_body_read))
 }
 
 /// General `Handler::Module` execution path for `serve_request` (covers
@@ -1819,7 +3172,9 @@ pub async fn serve_request<D: Downstream>(
 ) -> io::Result<Outcome> {
     let config = &runtime.config;
     let body_idle = config.global.timeouts.body_idle;
-    let keep_alive = client.head().keep_alive() && !shared.is_shutting_down();
+    let shed_keep_alive = matches!(client.protocol(), Protocol::Http10 | Protocol::Http11)
+        && crate::workers::should_shed_keep_alive();
+    let keep_alive = client.head().keep_alive() && !shared.is_shutting_down() && !shed_keep_alive;
     let scheme = client.info().scheme();
     let empty_vars = || RequestVars {
         path: "/",
@@ -1907,12 +3262,11 @@ pub async fn serve_request<D: Downstream>(
                         let vars = req.vars(scheme);
                         to.render_string(&vars)
                     };
-                    match parse_target_ref(rendered.as_bytes()) {
-                        Ok(new_target) => {
-                            req.set_target(&new_target, true);
-                            false
-                        }
-                        Err(_) => {
+                    match with_parsed_target(rendered.as_bytes(), |new_target| {
+                        req.set_target_view(&new_target, true);
+                    }) {
+                        Ok(()) => false,
+                        Err(()) => {
                             caph_obs::warn!(
                                 "rewrite at {}:{} produced an invalid path `{rendered}`",
                                 route.pos.file,
@@ -1997,7 +3351,7 @@ pub async fn serve_request<D: Downstream>(
                     encode: site.encode.as_ref(),
                     cache: runtime.cache(site_index),
                 };
-                return forward::proxy(client, spec, proxy, &request).await;
+                return Box::pin(forward::proxy(client, spec, proxy, &request)).await;
             }
             handler @ (Handler::Respond { .. }
             | Handler::Files(_)
@@ -2074,7 +3428,7 @@ pub async fn serve_request<D: Downstream>(
                         route: route_index,
                     }),
                 };
-                return files::serve(client, &request).await;
+                return Box::pin(files::serve(client, &request)).await;
             }
             Handler::Redirect { to, status } => {
                 let vars = req.vars(scheme);
@@ -2230,6 +3584,8 @@ fn check_rate_limit<D: Downstream>(
 /// Never records a `Blame::Ours` anomaly: hitting a rate limit is expected
 /// peer behavior. Boxed at the call site so this cold path does not grow
 /// `serve_request`.
+#[cold]
+#[inline(never)]
 async fn reject_rate_limited<D: Downstream>(
     client: &mut D,
     site_headers: &[caph_config::HeaderOp],
@@ -2270,19 +3626,17 @@ async fn respond_local<D: Downstream>(
     })
 }
 
-/// Writes one access-log line for a finished request.
-pub fn log_access<D: Downstream>(
+fn with_access_record<D: Downstream, R>(
     client: &D,
     runtime: &Runtime,
     outcome: &Outcome,
     started: Instant,
-) {
-    if !runtime.config.global.access_log || !caph_obs::log::access_enabled() {
-        return;
-    }
-    let abs_authority = parse_target_ref(client.head().target())
-        .ok()
-        .and_then(|t| t.authority().map(str::to_owned));
+    f: impl FnOnce(&caph_obs::log::Access<'_>) -> R,
+) -> R {
+    let abs_authority =
+        with_parsed_target(client.head().target(), |t| t.authority.map(str::to_owned))
+            .ok()
+            .flatten();
     let host = abs_authority
         .as_deref()
         .map(str::as_bytes)
@@ -2302,7 +3656,7 @@ pub fn log_access<D: Downstream>(
     };
     let target = String::from_utf8_lossy(client.head().target());
     let path = caph_obs::log::redact_query(&target);
-    caph_obs::log::access(&caph_obs::log::Access {
+    let record = caph_obs::log::Access {
         remote: &client.info().remote,
         method: client.head().method(),
         host: &host,
@@ -2315,7 +3669,23 @@ pub fn log_access<D: Downstream>(
         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         site,
         upstream: outcome.upstream.as_deref(),
-    });
+    };
+    f(&record)
+}
+
+/// Writes one access-log line for a finished request.
+#[cold]
+#[inline(never)]
+pub fn log_access<D: Downstream>(
+    client: &D,
+    runtime: &Runtime,
+    outcome: &Outcome,
+    started: Instant,
+) {
+    if !runtime.config.global.access_log || !caph_obs::log::access_enabled() {
+        return;
+    }
+    with_access_record(client, runtime, outcome, started, caph_obs::log::access);
 }
 
 #[cfg(test)]
@@ -2935,7 +4305,45 @@ mod tests {
             assert_eq!(head4.status(), 200);
             assert_eq!(body4, body1);
 
-            // 5. Connection: close on warm hit still uses fast path and closes cleanly.
+            // 5. Multi-range Range header stays on the zero-alloc H1 static fast
+            //    path (`date:` lowercase) and returns `200 OK` full body, while
+            //    single-range bails cleanly to slow path (`Date:`) for `206`.
+            write_all(
+                &mut client,
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nRange: bytes=0-0,0-1,0-2\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (raw_multi, head_multi, body_multi) = read_resp(false, &mut client, &mut buf).await;
+            assert!(
+                raw_multi.windows(6).any(|w| w == b"date: "),
+                "multi-range must stay on zero-alloc H1 static fast path: {}",
+                String::from_utf8_lossy(&raw_multi)
+            );
+            assert_eq!(head_multi.status(), 200);
+            assert_eq!(body_multi, body1);
+
+            write_all(
+                &mut client,
+                b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nRange: bytes=0-3\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (raw_single, head_single, body_single) =
+                read_resp(false, &mut client, &mut buf).await;
+            assert!(
+                raw_single.windows(6).any(|w| w == b"Date: "),
+                "single-range must bail to slow path for 206: {}",
+                String::from_utf8_lossy(&raw_single)
+            );
+            assert_eq!(head_single.status(), 206);
+            assert_eq!(
+                head_single.header(b"content-range"),
+                Some(&b"bytes 0-3/20"[..])
+            );
+            assert_eq!(body_single, b"cons");
+
+            // 6. Connection: close on warm hit still uses fast path and closes cleanly.
             write_all(
                 &mut client,
                 b"GET /app.js HTTP/1.1\r\nHost: app.test\r\nAccept-Encoding: br\r\nConnection: close\r\n\r\n",
@@ -2950,6 +4358,1346 @@ mod tests {
 
             server_task.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn congested_quiet_window_smooths_steady_gap_cliff_and_parks_truly_idle() {
+        use super::{CONGESTED_ACTIVE_CONNS, CONGESTED_MAX_GAP, quiet_window_for_load};
+        let base = plain_burst_window();
+        let ms = Duration::from_millis;
+
+        // Below congestion threshold: exact low-load behavior.
+        assert_eq!(
+            quiet_window_for_load(Some(STEADY_GAP + ms(1)), CONGESTED_ACTIVE_CONNS - 1),
+            Duration::ZERO
+        );
+
+        // At/above congestion threshold: continuous across STEADY_GAP (1.0s).
+        let at_1s = quiet_window_for_load(Some(STEADY_GAP), CONGESTED_ACTIVE_CONNS);
+        let past_1s = quiet_window_for_load(Some(STEADY_GAP + ms(1)), CONGESTED_ACTIVE_CONNS);
+        assert_eq!(at_1s, Duration::from_secs(3));
+        assert_eq!(past_1s, Duration::from_millis(2999));
+
+        // Monotonic taper across 1s..4s, floored at `base`, then ZERO at >= 4s.
+        let at_1500 = quiet_window_for_load(Some(ms(1500)), CONGESTED_ACTIVE_CONNS);
+        let at_2500 = quiet_window_for_load(Some(ms(2500)), CONGESTED_ACTIVE_CONNS);
+        let at_3995 = quiet_window_for_load(Some(ms(3995)), CONGESTED_ACTIVE_CONNS);
+        assert_eq!(at_1500, ms(2500));
+        assert_eq!(at_2500, ms(1500));
+        assert_eq!(at_3995, base);
+        assert_eq!(
+            quiet_window_for_load(Some(CONGESTED_MAX_GAP), CONGESTED_ACTIVE_CONNS),
+            Duration::ZERO
+        );
+        assert_eq!(
+            quiet_window_for_load(Some(CONGESTED_MAX_GAP + ms(500)), CONGESTED_ACTIVE_CONNS),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn parse_target_slow_scratch_matches_caph_http_uri_exhaustively_and_reuses_memory() {
+        use super::{LARGE_ROUTING_SLOT, TARGET_SCRATCH, with_parsed_target};
+
+        let percent_bomb = format!("/{}", "%41".repeat(2000));
+        let cases: Vec<&[u8]> = vec![
+            b"/",
+            b"/?",
+            b"/a/b",
+            b"/a/b/",
+            b"/a/b?k=v",
+            b"/api/v1/items?a=b&c=%2F&d=[1]?e",
+            b"/a/b..",
+            b"/a/b/../c/./d",
+            b"/a//b///c",
+            b"/a/b/..",
+            b"/a/.",
+            b"/caf%C3%A9/%41%20b",
+            b"/100%2525",
+            b"/a%3Bb%3Dc%2Bd%40e",
+            b"/a;b=c",
+            b"/%7Euser/%2D%5F",
+            b"/admin;jsessionid=1/secret;v=2",
+            b"/admin;jsessionid=1/%FF?k=v",
+            b"/public%3Bfoo",
+            b"/public%3B/secret",
+            b"/a%3Bb;p=1",
+            b"/api/%2e%2e/admin",
+            b"/api/.%2E/x",
+            b"/search?next=a%3Fb%23c",
+            b"http://Example.COM:8080/x/../y?z",
+            b"https://example.com",
+            b"*",
+            b"example.com:443",
+            percent_bomb.as_bytes(),
+            // Error cases (must all fail closed identically).
+            b"",
+            b"/..",
+            b"/a/../../etc/passwd",
+            b"/%2e%2e/%2e%2e/etc/passwd",
+            b"/a%2Fb",
+            b"/a%5Cb",
+            b"/a%00b",
+            b"/a%0Ab",
+            b"/a\\b",
+            b"/a\"b",
+            b"/a%zzb",
+            b"/a%4",
+            b"/account%3F.css",
+            b"/account%23.css",
+            b"/public/..;/admin",
+            b"/a/.;x/b",
+            b"/public/%2e%2e;/admin",
+            b"/public/..%3B/admin",
+            b"/admin/;x/secret",
+            b"/a?b#frag",
+            b"http://user@example.com/",
+            b"http:///path",
+            b"http://example.com:80.evil.com/",
+            b"http://[example.com].evil.com/",
+            b"http://example.com#frag",
+            b"http://example.com:99999/",
+            b"http://[]/",
+            b"example.com:evil",
+            b"relative/path",
+        ];
+
+        for raw in cases {
+            let reference = parse_target_ref(raw);
+            let scratch_res = with_parsed_target(raw, |view| {
+                (
+                    view.form,
+                    view.path.to_vec(),
+                    view.route_path.to_vec(),
+                    view.encoded_path.to_owned(),
+                    view.query.map(str::to_owned),
+                    view.authority.map(str::to_owned),
+                )
+            });
+            match (reference, scratch_res) {
+                (Ok(ref_t), Ok((form, path, route_path, encoded_path, query, authority))) => {
+                    assert_eq!(form, ref_t.form(), "form mismatch for {raw:?}");
+                    assert_eq!(path, ref_t.path(), "path mismatch for {raw:?}");
+                    assert_eq!(
+                        route_path,
+                        ref_t.route_path(),
+                        "route_path mismatch for {raw:?}"
+                    );
+                    assert_eq!(
+                        encoded_path,
+                        ref_t.encoded_path(),
+                        "encoded_path mismatch for {raw:?}"
+                    );
+                    assert_eq!(
+                        query.as_deref(),
+                        ref_t.query(),
+                        "query mismatch for {raw:?}"
+                    );
+                    assert_eq!(
+                        authority.as_deref(),
+                        ref_t.authority(),
+                        "authority mismatch for {raw:?}"
+                    );
+                }
+                (Err(_), Err(())) => {}
+                (ref_r, scr_r) => {
+                    panic!(
+                        "Ok/Err mismatch for {:?}: reference={:?}, scratch={:?}",
+                        String::from_utf8_lossy(raw),
+                        ref_r,
+                        scr_r
+                    );
+                }
+            }
+        }
+
+        // Verify scratch & large routing slot reuse across repeated percent-bomb parses.
+        let req1 = with_parsed_target(percent_bomb.as_bytes(), |v| {
+            RequestBuf::from_view(b"127.0.0.1", "127.0.0.1", "127.0.0.1", &v)
+        })
+        .unwrap();
+        let req_ptr = req1.data.as_ptr();
+        let (dec_ptr, norm_ptr, enc_ptr) = TARGET_SCRATCH.with(|s| {
+            let s = s.borrow();
+            (
+                s.dec_bytes.as_ptr(),
+                s.norm_bytes.as_ptr(),
+                s.encoded_path.as_ptr(),
+            )
+        });
+        drop(req1);
+        assert!(LARGE_ROUTING_SLOT.with(|s| s.borrow().is_some()));
+
+        for _ in 0..8 {
+            let req = with_parsed_target(percent_bomb.as_bytes(), |v| {
+                RequestBuf::from_view(b"127.0.0.1", "127.0.0.1", "127.0.0.1", &v)
+            })
+            .unwrap();
+            assert_eq!(
+                req.data.as_ptr(),
+                req_ptr,
+                "large routing buffer must be reused without reallocation"
+            );
+            assert_eq!(req.encoded().len(), 2001);
+            let (d2, n2, e2) = TARGET_SCRATCH.with(|s| {
+                let s = s.borrow();
+                (
+                    s.dec_bytes.as_ptr(),
+                    s.norm_bytes.as_ptr(),
+                    s.encoded_path.as_ptr(),
+                )
+            });
+            assert_eq!((d2, n2, e2), (dec_ptr, norm_ptr, enc_ptr));
+        }
+    }
+
+    #[test]
+    fn last_fast_host_caches_per_generation_and_invalidates_on_change() {
+        use super::LastFastHost;
+        let mut cache = LastFastHost::empty();
+        assert_eq!(cache.lookup(1, b"app.test"), None);
+        cache.record(1, b"app.test", 3);
+        assert_eq!(cache.lookup(1, b"app.test"), Some(3));
+        assert_eq!(cache.lookup(1, b"other.test"), None);
+        assert_eq!(cache.lookup(2, b"app.test"), None);
+        // Oversized hosts (> 64 B) are ignored without clobbering existing entry.
+        let long = vec![b'a'; 80];
+        cache.record(2, &long, 9);
+        assert_eq!(cache.lookup(2, &long), None);
+    }
+
+    #[test]
+    fn serve_plain_and_serve_request_futures_stay_compact() {
+        type ServePlainFn<F> = fn(
+            Arc<Shared>,
+            tokio::net::TcpStream,
+            std::net::SocketAddr,
+            u16,
+            u16,
+            crate::admission::Admitted,
+            ConnGuard,
+            Option<super::Resumed>,
+        ) -> F;
+        fn plain_size<F: std::future::Future>(_: ServePlainFn<F>) -> usize {
+            std::mem::size_of::<F>()
+        }
+        fn req_size<'a, D: crate::downstream::Downstream, F: std::future::Future>(
+            _: fn(&'a Shared, &'a crate::runtime::Runtime, &'a mut D) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let plain_bytes = plain_size(super::serve_plain);
+        let req_bytes = req_size::<crate::conn::Client<tokio::net::TcpStream>, _>(
+            super::serve_request::<crate::conn::Client<tokio::net::TcpStream>>,
+        );
+        eprintln!("future sizes: serve_plain={plain_bytes} B, serve_request={req_bytes} B");
+        assert!(
+            plain_bytes <= 3072,
+            "serve_plain future bloated: {plain_bytes} B (expected <= 3072 B)"
+        );
+        assert!(
+            req_bytes <= 2048,
+            "serve_request future bloated: {req_bytes} B (expected <= 2048 B)"
+        );
+    }
+
+    #[test]
+    fn buffered_post_module_matches_split_and_chunked_byte_for_byte_with_pipelining() {
+        use std::io::Write as _;
+
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::watch,
+        };
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        struct EchoPostModule;
+        impl Module for EchoPostModule {
+            fn accepts_body(&self) -> bool {
+                true
+            }
+            fn max_body_bytes(&self) -> usize {
+                4096
+            }
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.push_header(b"X-Echo-Len", req.body.len().to_string().as_bytes());
+                let _ = write!(
+                    resp.body_mut(),
+                    "{}:{}:",
+                    String::from_utf8_lossy(req.method),
+                    String::from_utf8_lossy(req.path)
+                );
+                resp.body_mut().extend_from_slice(req.body);
+            }
+        }
+
+        async fn read_one_h1(
+            stream: &mut TcpStream,
+            buf: &mut Vec<u8>,
+        ) -> (u16, Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>) {
+            let mut head = ResponseHead::new();
+            let consumed = loop {
+                if let Some(n) = head.parse(buf, &Limits::default()).unwrap() {
+                    break n;
+                }
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("head timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF while reading response head");
+            };
+            buf.drain(..consumed);
+            let status = head.status();
+            let cl = head
+                .header(b"content-length")
+                .and_then(|v| std::str::from_utf8(v).ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            while buf.len() < cl {
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("body timeout")
+                    .unwrap();
+                assert!(n > 0, "unexpected EOF while reading body");
+            }
+            let body: Vec<u8> = buf.drain(..cl).collect();
+            let headers: Vec<(Vec<u8>, Vec<u8>)> = head
+                .headers()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(b"date"))
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_vec()))
+                .collect();
+            (status, headers, body)
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reg = ModuleRegistry::new();
+            reg.register("echo_post", Arc::new(EchoPostModule));
+            let config = caph_config::load_str(
+                "Caphfile",
+                "{\n  access_log off\n}\nhttp://localhost:8080 {\n  header X-Site ok\n  module /echo echo_post\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(config, reg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(accept_loop(shared, listener, 8080, false, stopped));
+
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+            let payload = b"baseline11-payload-0123456789-abcdefghijkl";
+
+            // 1. Synchronous already-buffered Content-Length POST (head + body in one write).
+            let req_sync = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                payload.len(),
+                std::str::from_utf8(payload).unwrap()
+            );
+            write_all(&mut conn, req_sync.as_bytes()).await.unwrap();
+            let (st_sync, hdr_sync, body_sync) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!(st_sync, 200);
+            assert_eq!(
+                body_sync,
+                format!("POST:/echo:{}", std::str::from_utf8(payload).unwrap()).as_bytes()
+            );
+
+            // 2. Split TCP POST on the SAME keep-alive socket (head first, then body in 2 pieces).
+            let head_only = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            write_all(&mut conn, head_only.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            write_all(&mut conn, &payload[..17]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            write_all(&mut conn, &payload[17..]).await.unwrap();
+            let (st_split, hdr_split, body_split) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((st_split, hdr_split, body_split), (st_sync, hdr_sync.clone(), body_sync.clone()));
+
+            // 3. Chunked POST on the SAME keep-alive socket.
+            let chunked = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                17,
+                std::str::from_utf8(&payload[..17]).unwrap(),
+                payload.len() - 17,
+                std::str::from_utf8(&payload[17..]).unwrap(),
+            );
+            write_all(&mut conn, chunked.as_bytes()).await.unwrap();
+            let (st_chunk, hdr_chunk, body_chunk) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((st_chunk, hdr_chunk, body_chunk), (st_sync, hdr_sync, body_sync));
+
+            // 4. Pipelined burst in ONE single write: POST + POST + GET on the same TCP socket.
+            let pipeline = concat!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nfirst-body!",
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\n\r\nsecond-body?",
+                "GET /echo HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            write_all(&mut conn, pipeline.as_bytes()).await.unwrap();
+            let (s1, _, b1) = read_one_h1(&mut conn, &mut buf).await;
+            let (s2, _, b2) = read_one_h1(&mut conn, &mut buf).await;
+            let (s3, _, b3) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((s1, b1.as_slice()), (200, b"POST:/echo:first-body!".as_slice()));
+            assert_eq!((s2, b2.as_slice()), (200, b"POST:/echo:second-body?".as_slice()));
+            assert_eq!((s3, b3.as_slice()), (200, b"GET:/echo:".as_slice()));
+
+            // 5. Expect: 100-continue still takes the async 100-continue path cleanly.
+            write_all(
+                &mut conn,
+                b"POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (st_100, _, _) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!(st_100, 100);
+            write_all(&mut conn, b"later").await.unwrap();
+            let (st_after, _, body_after) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!((st_after, body_after.as_slice()), (200, b"POST:/echo:later".as_slice()));
+
+            // 6. Content-Length > max_body_bytes returns 413 and closes the connection.
+            let huge = format!(
+                "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5000\r\n\r\n{}",
+                "z".repeat(5000)
+            );
+            write_all(&mut conn, huge.as_bytes()).await.unwrap();
+            let (st_413, _, _) = read_one_h1(&mut conn, &mut buf).await;
+            assert_eq!(st_413, 413);
+            assert_eq!(read_buf(&mut conn, &mut buf).await.unwrap(), 0);
+
+            let _ = stop.send(true);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn websocket_tunnel_preserves_access_log_fields_and_releases_active_load() {
+        use std::time::Instant;
+
+        use caph_http::{
+            h1::{Limits, RequestHead, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+        };
+
+        use super::{serve_request, with_access_record};
+        use crate::{
+            conn::Client,
+            downstream::{ConnInfo, Downstream},
+            websocket,
+            workers::{Workers, active_conns},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Mock WebSocket upstream: completes 101 handshake, echoes "ping" -> "pong",
+            // then stays open until `close_rx` fires so we can inspect active load mid-tunnel.
+            let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up_listener.local_addr().unwrap();
+            let (close_tx, close_rx) = oneshot::channel::<()>();
+            let up_task = tokio::spawn(async move {
+                let (mut up, _) = up_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut req = RequestHead::new();
+                let consumed = loop {
+                    if let Some(n) = req.parse(&buf, &Limits::default()).unwrap() {
+                        break n;
+                    }
+                    let n = read_buf(&mut up, &mut buf).await.unwrap();
+                    assert!(n > 0);
+                };
+                buf.drain(..consumed);
+                let key = req.header(b"sec-websocket-key").expect("ws key").to_vec();
+                let accept = websocket::accept_for(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                write_all(&mut up, resp.as_bytes()).await.unwrap();
+                while buf.len() < 4 {
+                    let n = read_buf(&mut up, &mut buf).await.unwrap();
+                    assert!(n > 0);
+                }
+                assert_eq!(&buf[..4], b"ping");
+                write_all(&mut up, b"pong").await.unwrap();
+                let _ = close_rx.await;
+            });
+
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                &format!(
+                    "{{\n  access_log on\n}}\nhttp://ws.test:8080 {{\n  proxy {up_addr}\n}}\n"
+                ),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(cfg).unwrap();
+            let workers = Workers::start(1).unwrap();
+            let handle = workers.handles().next().unwrap().clone();
+
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let mut client_tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            let (server_tcp, peer) = proxy_listener.accept().await.unwrap();
+            let std_server_tcp = server_tcp.into_std().unwrap();
+            std_server_tcp.set_nonblocking(true).unwrap();
+
+            let (done_tx, done_rx) = oneshot::channel();
+            let worker_shared = Arc::clone(&shared);
+            handle.spawn(async move {
+                let server_tcp = TcpStream::from_std(std_server_tcp).unwrap();
+                let mut client = Client::new(server_tcp, ConnInfo::new(peer, 8080, false, None));
+
+                // Grow RequestHead with an earlier oversized request so compact() must shrink it.
+                let pad = "a".repeat(16 * 1024);
+                let big = format!("GET /warm HTTP/1.1\r\nHost: ws.test\r\nX-Pad: {pad}\r\n\r\n");
+                client
+                    .head
+                    .parse(big.as_bytes(), &Limits::default())
+                    .unwrap();
+                let big_cap = client.head.capacities().0;
+                assert!(big_cap >= 16 * 1024);
+
+                let timeouts = worker_shared.current().config.global.timeouts;
+                assert!(matches!(
+                    client.read_head(&timeouts, &Limits::default()).await,
+                    crate::conn::HeadRead::Ready
+                ));
+                client.enter_active();
+                let runtime = worker_shared.current();
+                let started = Instant::now();
+                let outcome = serve_request(&worker_shared, &runtime, &mut client)
+                    .await
+                    .unwrap();
+                let after_cap = client.head().capacities().0;
+                let fields = with_access_record(&client, &runtime, &outcome, started, |rec| {
+                    (
+                        rec.method.to_vec(),
+                        rec.host.to_owned(),
+                        rec.site.to_owned(),
+                        rec.path.to_owned(),
+                        rec.user_agent.map(str::to_owned),
+                        rec.referer.map(str::to_owned),
+                        rec.status,
+                        rec.bytes_out,
+                    )
+                });
+                let _ = done_tx.send((big_cap, after_cap, fields));
+            });
+
+            // Send WebSocket upgrade request with User-Agent, Referer, and query secret.
+            let ws_req = concat!(
+                "GET /ws/room?token=secret HTTP/1.1\r\n",
+                "Host: ws.test\r\n",
+                "User-Agent: CaphWS/2.0\r\n",
+                "Referer: https://client.example/chat?private=1\r\n",
+                "Connection: Upgrade\r\n",
+                "Upgrade: websocket\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "\r\n"
+            );
+            write_all(&mut client_tcp, ws_req.as_bytes()).await.unwrap();
+
+            let mut reply = Vec::new();
+            let split = loop {
+                if let Some(pos) = reply.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = read_buf(&mut client_tcp, &mut reply).await.unwrap();
+                assert!(n > 0);
+            };
+            let mut resp_head = ResponseHead::new();
+            resp_head.parse(&reply[..split], &Limits::default()).unwrap();
+            assert_eq!(resp_head.status(), 101);
+            reply.drain(..split);
+
+            write_all(&mut client_tcp, b"ping").await.unwrap();
+            while reply.len() < 4 {
+                let n = read_buf(&mut client_tcp, &mut reply).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(&reply[..4], b"pong");
+
+            // While the WebSocket tunnel is live and open, worker active load MUST be 0.
+            let (probe_tx, probe_rx) = oneshot::channel();
+            handle.spawn(async move {
+                let _ = probe_tx.send(active_conns());
+            });
+            assert_eq!(
+                probe_rx.await.unwrap(),
+                0,
+                "open WebSocket tunnel must not count as active worker load"
+            );
+
+            // Close the tunnel and assert post-close access log fields remain intact.
+            let _ = close_tx.send(());
+            drop(client_tcp);
+            up_task.await.unwrap();
+
+            let (big_cap, after_cap, fields) = done_rx.await.unwrap();
+            assert!(
+                after_cap < 4096 && after_cap < big_cap,
+                "Client::tunnel must compact RequestHead capacity ({big_cap} -> {after_cap})"
+            );
+            assert_eq!(fields.0, b"GET");
+            assert_eq!(fields.1, "ws.test");
+            assert_eq!(fields.2, "http://ws.test:8080");
+            assert_eq!(fields.3, "/ws/room?token=\u{2026}");
+            assert_eq!(fields.4.as_deref(), Some("CaphWS/2.0"));
+            assert_eq!(fields.5.as_deref(), Some("https://client.example"));
+            assert_eq!(fields.6, 101);
+            assert!(fields.7 >= 4);
+        });
+    }
+
+    #[test]
+    fn idle_tls_connections_do_not_increment_active_load_while_inflight_requests_do() {
+        use caph_codec::base64::pem;
+        use caph_http::io::{read_buf, write_all};
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, ServerName},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+        };
+
+        use crate::{
+            listeners::Listeners,
+            workers::{Workers, active_conns},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Upstream that pauses on /slow until released so we can observe active_conns == 1.
+            let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up_listener.local_addr().unwrap();
+            let (seen_tx, seen_rx) = oneshot::channel::<()>();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let up_task = tokio::spawn(async move {
+                let (mut up, _) = up_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = read_buf(&mut up, &mut buf).await.unwrap();
+                    assert!(n > 0);
+                }
+                let _ = seen_tx.send(());
+                let _ = release_rx.await;
+                write_all(
+                    &mut up,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                )
+                .await
+                .unwrap();
+            });
+
+            // Self-signed cert for real TLS HTTP/1.1 connections through `handshake_then_serve`.
+            let dir = std::env::temp_dir().join(format!(
+                "caph-server-m3-tls-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let issued =
+                caph_tls::selfsigned::generate(&["localhost"], Duration::from_secs(3600), &[])
+                    .unwrap();
+            std::fs::write(dir.join("cert.pem"), pem("CERTIFICATE", &issued.cert_der)).unwrap();
+            std::fs::write(dir.join("key.pem"), pem("PRIVATE KEY", &issued.key_pkcs8)).unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+            let tls_client_cfg =
+                caph_tls::config::client_config(roots, &[b"http/1.1"]).unwrap();
+
+            let tls_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let http_redirect_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                &format!(
+                    "{{\n  access_log off\n  http_port {http_redirect_port}\n  max_connections_per_ip off\n}}\n\
+                     https://localhost:{tls_port} {{\n  \
+                       tls {}/cert.pem {}/key.pem\n  \
+                       proxy /slow {up_addr}\n  \
+                       respond /ok \"ok\"\n\
+                     }}\n",
+                    dir.display(),
+                    dir.display()
+                ),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(cfg).unwrap();
+            let workers = Arc::new(Workers::start(1).unwrap());
+            let handle = workers.handles().next().unwrap().clone();
+            let mut listeners = Listeners::with_workers(Arc::clone(&workers));
+            listeners.reconcile(&shared).await.unwrap();
+
+            let probe_active = |handle: &tokio::runtime::Handle| {
+                let handle = handle.clone();
+                async move {
+                    let (tx, rx) = oneshot::channel();
+                    handle.spawn(async move {
+                        let _ = tx.send(active_conns());
+                    });
+                    rx.await.unwrap()
+                }
+            };
+
+            // Open 4 real TLS HTTP/1.1 connections on the single worker.
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let tcp = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+                let tls = caph_tls::connect(
+                    tcp,
+                    Arc::clone(&tls_client_cfg),
+                    ServerName::try_from("localhost").unwrap(),
+                )
+                .await
+                .unwrap();
+                clients.push(tls);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 4);
+
+            // 1. Pre-request idle TLS connections must NOT count as active load.
+            assert_eq!(
+                probe_active(&handle).await,
+                0,
+                "pre-request idle TLS connections must report 0 active load"
+            );
+
+            // 2. Serve one keep-alive request on every TLS connection and let them sit idle.
+            for c in &mut clients {
+                write_all(c, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut reply = Vec::new();
+                while !reply.ends_with(b"\r\n\r\nok") {
+                    let n = read_buf(c, &mut reply).await.unwrap();
+                    assert!(n > 0);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                probe_active(&handle).await,
+                0,
+                "idle keep-alive TLS connections waiting in read_head must report 0 active load"
+            );
+
+            // 3. An in-flight active TLS request MUST increment active_conns to 1.
+            write_all(
+                &mut clients[0],
+                b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            seen_rx.await.unwrap();
+            assert_eq!(
+                probe_active(&handle).await,
+                1,
+                "in-flight TLS request must increment active load count to 1"
+            );
+
+            // 4. Once the response completes, active_conns drops right back to 0.
+            let _ = release_tx.send(());
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"\r\n\r\nslow") {
+                let n = read_buf(&mut clients[0], &mut reply).await.unwrap();
+                assert!(n > 0);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                probe_active(&handle).await,
+                0,
+                "completed keep-alive TLS request must release active load count back to 0"
+            );
+
+            drop(clients);
+            listeners.stop_all();
+            up_task.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn cold_resumed_plain_connection_preserves_elapsed_gap_and_stays_cold() {
+        use std::time::Instant;
+
+        use caph_http::{
+            buf::RecvBuf,
+            io::{read_buf, write_all},
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        use super::{Resumed, serve_plain_active};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let idle = shared.current().config.global.timeouts.idle;
+            assert!(idle >= Duration::from_secs(30));
+
+            let run_resumed = |elapsed_idle: Duration, preloaded: &'static [u8]| {
+                let shared = Arc::clone(&shared);
+                async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    let (server, peer) = listener.accept().await.unwrap();
+
+                    let mut buf = RecvBuf::default();
+                    let mut src = preloaded;
+                    buf.read_from(&mut src).await.unwrap();
+                    assert!(src.is_empty());
+
+                    // Mirror cold resume: `parked_until = completed + idle`, so
+                    // `completed = now - elapsed_idle` => `parked_until = now + (idle - elapsed_idle)`.
+                    let parked_until = Instant::now() + (idle - elapsed_idle);
+                    let resumed = Resumed {
+                        parked_until,
+                        cold: true,
+                        buf,
+                    };
+
+                    let expected_responses = preloaded
+                        .windows(4)
+                        .filter(|w| *w == b"\r\n\r\n")
+                        .count();
+                    let reader = tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        let mut seen = 0usize;
+                        while seen < expected_responses {
+                            let n = read_buf(&mut client, &mut data).await.unwrap();
+                            assert!(n > 0);
+                            seen = data.windows(6).filter(|w| *w == b"\r\n\r\nok").count();
+                        }
+                        // Keep the client socket open and quiet so `serve_plain_active` parks.
+                        client
+                    });
+
+                    let (_stream, park, aborted_slow) =
+                        serve_plain_active(&shared, server, peer, 8080, 8080, Some(resumed)).await;
+                    let _keep_open = reader.await.unwrap();
+                    assert!(!aborted_slow);
+                    park
+                }
+            };
+
+            // 1. Slow poller (10s >= WARM_FOR 5s) cold-resumed with pre-read bytes
+            //    must preserve its 10s gap and park COLD (`warm == false`).
+            let park_slow = run_resumed(
+                Duration::from_secs(10),
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(
+                matches!(park_slow, Some((_, false))),
+                "10s cold-resumed poller must stay cold, got {park_slow:?}"
+            );
+
+            // 2. Faster poller (2s < WARM_FOR 5s) cold-resumed with pre-read bytes
+            //    preserves its 2s gap and parks WARM (`warm == true`).
+            let park_warm = run_resumed(
+                Duration::from_secs(2),
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(
+                matches!(park_warm, Some((_, true))),
+                "2s cold-resumed poller must promote to warm, got {park_warm:?}"
+            );
+
+            // 3. Cold-resumed socket carrying TWO pipelined requests sets `gap = 0`
+            //    on the second (`served == true && from_buf`) request and parks WARM.
+            let park_pipelined = run_resumed(
+                Duration::from_secs(10),
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(
+                matches!(park_pipelined, Some((_, true))),
+                "pipelined burst after cold resume must park warm, got {park_pipelined:?}"
+            );
+
+            // Ensure write_all import stays used if needed by keeping compiler quiet.
+            let _ = write_all::<TcpStream>;
+        });
+    }
+
+    #[test]
+    fn pipelined_static_fast_path_refreshes_now_past_max_stale_age() {
+        use std::time::Instant;
+
+        use tokio::time::Sleep;
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        /// Stream that feeds a single preloaded pipelined request buffer and
+        /// delays the very first write across an async yield (`Poll::Pending`)
+        /// past `MAX_STALE_AGE` (2s) before completing cleanly.
+        struct DelayedFirstWriteStream {
+            incoming: Vec<u8>,
+            written: Vec<u8>,
+            delay: Option<Pin<Box<Sleep>>>,
+            delay_dur: Duration,
+            delayed_once: bool,
+        }
+        impl ReadReady for DelayedFirstWriteStream {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncRead for DelayedFirstWriteStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.incoming.is_empty() {
+                    let n = self.incoming.len().min(buf.remaining());
+                    buf.put_slice(&self.incoming[..n]);
+                    self.incoming.drain(..n);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for DelayedFirstWriteStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.delayed_once {
+                    let dur = self.delay_dur;
+                    let sleep = self
+                        .delay
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(dur)));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.delay = None;
+                    self.delayed_once = true;
+                }
+                self.written.extend_from_slice(bytes);
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Stream for DelayedFirstWriteStream {}
+
+        struct SleepModule(Duration);
+        impl Module for SleepModule {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                std::thread::sleep(self.0);
+                resp.set_status(200);
+                resp.body_mut().extend_from_slice(b"slept");
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-server-l6-stale-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("app.txt"), b"v1").unwrap();
+            std::fs::write(dir.join("app2.txt"), b"v1").unwrap();
+
+            let mut reg = ModuleRegistry::new();
+            reg.register("sleep_mod", Arc::new(SleepModule(Duration::from_millis(2150))));
+
+            let cfg = format!(
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  module /sleep sleep_mod\n  files {}\n}}\n",
+                dir.display()
+            );
+            let shared = Shared::new_with_modules(
+                caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+            let peer = "127.0.0.1:4321".parse().unwrap();
+
+            // 1. Warm cache for `app.txt` (`v1`) on this thread.
+            let warm_stream = DelayedFirstWriteStream {
+                incoming: b"GET /app.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                written: Vec::new(),
+                delay: None,
+                delay_dur: Duration::ZERO,
+                delayed_once: true,
+            };
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                warm_stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+
+            // Overwrite `app.txt` on disk (`v2-updated`).
+            std::fs::write(dir.join("app.txt"), b"v2-updated").unwrap();
+
+            // 2. Pipeline `HEAD /app.txt` (0 body bytes, stalls 2.15s via async yield)
+            //    + `GET /app.txt` in one buffer. The second request MUST refresh
+            //    `Instant::now()`, see `> MAX_STALE_AGE` (2s), and serve `v2-updated`.
+            let pipeline = concat!(
+                "HEAD /app.txt HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /app.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+            );
+            let shared_written = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            struct CaptureStream {
+                inner: DelayedFirstWriteStream,
+                out: Arc<std::sync::Mutex<Vec<u8>>>,
+            }
+            impl ReadReady for CaptureStream {
+                fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    self.inner.poll_read_ready(cx)
+                }
+            }
+            impl AsyncRead for CaptureStream {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+            impl AsyncWrite for CaptureStream {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    bytes: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    let res = Pin::new(&mut self.inner).poll_write(cx, bytes);
+                    if let Poll::Ready(Ok(n)) = res {
+                        self.out.lock().unwrap().extend_from_slice(&bytes[..n]);
+                    }
+                    res
+                }
+                fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+            impl Stream for CaptureStream {}
+
+            let stream = CaptureStream {
+                inner: DelayedFirstWriteStream {
+                    incoming: pipeline.as_bytes().to_vec(),
+                    written: Vec::new(),
+                    delay: None,
+                    delay_dur: Duration::from_millis(2150),
+                    delayed_once: false,
+                },
+                out: Arc::clone(&shared_written),
+            };
+            let t0 = Instant::now();
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            assert!(t0.elapsed() >= Duration::from_secs(2));
+            let wire = shared_written.lock().unwrap().clone();
+            let text = String::from_utf8_lossy(&wire);
+            assert!(
+                text.contains("date: "),
+                "first HEAD response should hit fast path: {text}"
+            );
+            assert!(
+                text.ends_with("v2-updated"),
+                "second pipelined GET must refresh Instant past MAX_STALE_AGE and serve fresh disk body, got: {text}"
+            );
+
+            // 3. Also test `serve_plain_active`: warm `app2.txt`, overwrite on disk,
+            //    pipeline synchronous 2.15s `Module` + `GET /app2.txt` in one TCP write.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut c_warm = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s_warm, p_warm) = listener.accept().await.unwrap();
+            let warm_task = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    super::serve_plain_active(&shared, s_warm, p_warm, 8080, 8080, None).await;
+                }
+            });
+            caph_http::io::write_all(
+                &mut c_warm,
+                b"GET /app2.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut warm_resp = Vec::new();
+            while caph_http::io::read_buf(&mut c_warm, &mut warm_resp).await.unwrap() > 0 {}
+            warm_task.await.unwrap();
+            assert!(warm_resp.ends_with(b"v1"));
+
+            std::fs::write(dir.join("app2.txt"), b"v2-updated").unwrap();
+
+            let mut c_pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s_pipe, p_pipe) = listener.accept().await.unwrap();
+            let pipe_task = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    super::serve_plain_active(&shared, s_pipe, p_pipe, 8080, 8080, None).await;
+                }
+            });
+            let plain_pipe = concat!(
+                "GET /sleep HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /app2.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+            );
+            caph_http::io::write_all(&mut c_pipe, plain_pipe.as_bytes())
+                .await
+                .unwrap();
+            let mut pipe_resp = Vec::new();
+            while caph_http::io::read_buf(&mut c_pipe, &mut pipe_resp).await.unwrap() > 0 {}
+            pipe_task.await.unwrap();
+            let pipe_text = String::from_utf8_lossy(&pipe_resp);
+            assert!(pipe_text.contains("slept"), "{pipe_text}");
+            assert!(
+                pipe_text.ends_with("v2-updated"),
+                "plain pipelined static hit after slow module must refresh Instant and serve fresh disk body, got: {pipe_text}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn worker_listener_registration_and_signal_polls_catch_panics() {
+        use std::task::Waker;
+
+        use tokio::{
+            net::TcpListener,
+            sync::{oneshot, watch},
+        };
+
+        use super::{
+            WorkerListener, poll_listener_stop_or_shutdown, register_worker_listener_with,
+        };
+        use crate::workers::WorkerListenerSpec;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+
+            // 1. A panic inside `WorkerListener::new` is caught, does not push
+            //    a broken listener, and drops `ready` without sending so
+            //    `Listeners::start` closes the dead worker's socket.
+            let mut listeners = Vec::new();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            register_worker_listener_with(0, 8080, ready_tx, &mut listeners, || {
+                panic!("simulated WorkerListener::new panic");
+            });
+            assert!(listeners.is_empty());
+            assert!(
+                ready_rx.await.is_err(),
+                "panicking registration must drop ready sender without acking"
+            );
+
+            // 2. A panic while polling `stop_fut` / `shutdown_fut` is caught,
+            //    records crash backoff, replaces the broken future cleanly, and
+            //    still honors a subsequent `stop` signal.
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let mut entry = WorkerListener::new(
+                0,
+                WorkerListenerSpec {
+                    id: 1,
+                    shared: Arc::clone(&shared),
+                    listener,
+                    port: 8080,
+                    tls: false,
+                    stop: stop_rx,
+                },
+            );
+            entry.stop_fut = Box::pin(std::future::poll_fn(|_| {
+                panic!("simulated stop_fut poll panic")
+            }));
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                !poll_listener_stop_or_shutdown(&mut entry, &mut cx),
+                "panicking signal poll must be caught without unwinding"
+            );
+            assert!(
+                entry.paused_until.is_some(),
+                "caught signal poll panic must arm crash backoff"
+            );
+            assert_eq!(entry.crash_attempt, 1);
+
+            // Polling again uses the freshly reconstructed futures (no panic).
+            assert!(!poll_listener_stop_or_shutdown(&mut entry, &mut cx));
+
+            // Signaling `stop` resolves the replacement future cleanly.
+            stop_tx.send_replace(true);
+            assert!(
+                poll_listener_stop_or_shutdown(&mut entry, &mut cx),
+                "rebuilt stop_fut must observe stop signal"
+            );
+            entry.stop_task();
+        });
+    }
+
+    #[test]
+    fn worker_listener_accept_err_backoff_keeps_beating_and_preserves_started_at() {
+        use caph_obs::tasks::{State, snapshot};
+        use tokio::{net::TcpListener, sync::watch};
+
+        use super::{ACCEPT_ERR_BACKOFF, WorkerListener, handle_worker_listener_tick};
+        use crate::workers::WorkerListenerSpec;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let mut entry = WorkerListener::new(
+                91,
+                WorkerListenerSpec {
+                    id: 91,
+                    shared: Arc::clone(&shared),
+                    listener,
+                    port: 9091,
+                    tls: false,
+                    stop: stop_rx,
+                },
+            );
+            let initial_started = entry.started_at;
+            let task_name = entry.task.name().to_owned();
+
+            // Wait briefly so we can verify heartbeat refreshes `since_beat`.
+            std::thread::sleep(Duration::from_millis(25));
+            let before_beat = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            assert!(before_beat >= Duration::from_millis(20));
+
+            // Simulate active ACCEPT_ERR_BACKOFF (State::Running, crashed == false):
+            // a due heartbeat tick must still beat even while paused_until is in the future.
+            let now = tokio::time::Instant::now();
+            entry.crashed = false;
+            entry.paused_until = Some(now + ACCEPT_ERR_BACKOFF);
+            handle_worker_listener_tick(&mut entry, now, true);
+            assert!(entry.paused_until.is_some());
+            assert_eq!(entry.task.state(), State::Running);
+            let after_beat = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            assert!(
+                after_beat < before_beat,
+                "accept error backoff must still beat: before={before_beat:?}, after={after_beat:?}"
+            );
+
+            // Expiring ACCEPT_ERR_BACKOFF clears paused_until without resetting started_at.
+            handle_worker_listener_tick(&mut entry, now + ACCEPT_ERR_BACKOFF, false);
+            assert!(entry.paused_until.is_none());
+            assert_eq!(
+                entry.started_at, initial_started,
+                "transient accept error recovery must not reset started_at"
+            );
+
+            // Contrast with crash backoff: State::Restarting skips beats while
+            // crashed and resets started_at upon recovery.
+            entry.record_crash(Box::new("simulated crash"));
+            assert!(entry.crashed);
+            assert_eq!(entry.task.state(), State::Restarting);
+            let crash_until = entry.paused_until.expect("crash backoff");
+            std::thread::sleep(Duration::from_millis(25));
+            let before_crashed_tick = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            handle_worker_listener_tick(&mut entry, tokio::time::Instant::now(), true);
+            assert_eq!(entry.task.state(), State::Restarting);
+            let after_crashed_tick = snapshot()
+                .into_iter()
+                .find(|t| t.name == task_name)
+                .expect("registered task")
+                .since_beat;
+            assert!(
+                after_crashed_tick >= before_crashed_tick,
+                "crashed listener must not beat during Restarting backoff"
+            );
+
+            // Expiring crash backoff returns to Running and refreshes started_at.
+            handle_worker_listener_tick(&mut entry, crash_until, false);
+            assert!(!entry.crashed);
+            assert!(entry.paused_until.is_none());
+            assert_eq!(entry.task.state(), State::Running);
+            assert!(entry.started_at > initial_started);
+            entry.stop_task();
         });
     }
 }

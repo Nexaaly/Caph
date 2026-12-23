@@ -21,7 +21,7 @@ pub use decoder::{Decoder, FieldList};
 pub use encoder::Encoder;
 pub use stateless::{
     encode_stateless_field, encode_stateless_response_block, encode_stateless_status,
-    http_date_hpack_field,
+    http_date_hpack_field, imf_fixdate_at, unix_seconds_now,
 };
 pub use tables::STATIC;
 

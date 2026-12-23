@@ -315,6 +315,20 @@ impl TestClient {
         initial_max_data: u64,
         initial_max_stream_data_bidi_local: u64,
     ) -> TestClient {
+        TestClient::with_version(
+            config,
+            Version::V1,
+            initial_max_data,
+            initial_max_stream_data_bidi_local,
+        )
+    }
+
+    pub(super) fn with_version(
+        config: Arc<rustls::ClientConfig>,
+        version: Version,
+        initial_max_data: u64,
+        initial_max_stream_data_bidi_local: u64,
+    ) -> TestClient {
         let scid = cid::generate();
         let dcid = ConnectionId::new(&cid::random::<12>()).unwrap();
         let mut params = Vec::new();
@@ -329,7 +343,7 @@ impl TestClient {
         }
         .encode(&mut params);
         let name = ServerName::try_from("h3.test").unwrap();
-        let tls = tls_quic::ClientConnection::new(config, Version::V1, name, params).unwrap();
+        let tls = tls_quic::ClientConnection::new(config, version, name, params).unwrap();
         let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .and_then(|s| s.quic_suite())

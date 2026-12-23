@@ -223,90 +223,196 @@ pub enum Item {
     Unknown,
 }
 
+/// Zero copy view of one piece of a stream's frame sequence.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ItemRef<'a> {
+    /// A complete non-DATA frame of a known type.
+    Frame {
+        ty: u64,
+        payload: &'a [u8],
+        at_boundary: bool,
+    },
+    /// Some bytes of a DATA frame's payload.
+    Data {
+        payload: &'a [u8],
+        /// Declared length of a newly started DATA frame (`Some(0)` for empty
+        /// DATA, `Some(len)` on the first slice of a non-empty DATA frame,
+        /// `None` on continuation slices of the same frame).
+        frame_len: Option<u64>,
+        at_boundary: bool,
+    },
+    /// A frame of an unknown or reserved type began; its payload is skipped.
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
+    /// Read cursor into `buf`; unread bytes live in `buf[pos..]`.
+    pos: usize,
     /// Payload bytes left in the DATA frame being read.
     data_left: u64,
+    /// Declared length of a newly started DATA frame awaiting its first byte.
+    pending_data_len: Option<u64>,
     /// Payload bytes left in an ignored frame.
     skip_left: u64,
 }
 
 impl FrameReader {
     pub fn push(&mut self, data: &[u8]) {
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        } else if self.pos > 0 && !data.is_empty() {
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(self.buf.len() - self.pos);
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
     /// Nothing buffered and no frame half read: a clean place for the
     /// stream to end (section 7.1: a truncated last frame is H3_FRAME_ERROR).
     pub fn at_boundary(&self) -> bool {
-        self.buf.is_empty() && self.data_left == 0 && self.skip_left == 0
+        self.pos == self.buf.len() && self.data_left == 0 && self.skip_left == 0
+    }
+
+    /// Zero copy version of [`FrameReader::next`], advancing `pos` in O(1)
+    /// without shifting `buf` or allocating per frame.
+    pub(crate) fn next_ref(
+        &mut self,
+        max_payload: u64,
+        too_long: H3Error,
+    ) -> Result<Option<ItemRef<'_>>, H3Error> {
+        if self.data_left > 0 {
+            let unread = self.buf.len() - self.pos;
+            if unread == 0 {
+                self.buf.clear();
+                self.pos = 0;
+                return Ok(None);
+            }
+            let n = usize::try_from(self.data_left)
+                .unwrap_or(usize::MAX)
+                .min(unread);
+            let start = self.pos;
+            self.pos += n;
+            self.data_left -= n as u64;
+            let frame_len = self.pending_data_len.take();
+            let at_boundary = self.pos == self.buf.len() && self.data_left == 0;
+            return Ok(Some(ItemRef::Data {
+                payload: &self.buf[start..start + n],
+                frame_len,
+                at_boundary,
+            }));
+        }
+        if self.skip_left > 0 {
+            let unread = self.buf.len() - self.pos;
+            let n = usize::try_from(self.skip_left)
+                .unwrap_or(usize::MAX)
+                .min(unread);
+            self.pos += n;
+            self.skip_left -= n as u64;
+            if self.skip_left > 0 {
+                self.buf.clear();
+                self.pos = 0;
+                return Ok(None);
+            }
+        }
+        let Some((ty, a)) = read_varint(&self.buf[self.pos..]) else {
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            return Ok(None);
+        };
+        let Some((len, b)) = read_varint(&self.buf[self.pos + a..]) else {
+            return Ok(None);
+        };
+        let header = a + b;
+        if kind::RESERVED_FROM_HTTP2.contains(&ty) {
+            return Err(H3Error::new(code::FRAME_UNEXPECTED, "HTTP/2 frame type"));
+        }
+        match ty {
+            kind::DATA => {
+                self.pos += header;
+                if len == 0 {
+                    // Report zero-length DATA frames so callers enforce
+                    // frame-ordering rules (RFC 9114 sections 4.1, 6.2.1, 7.2.1).
+                    let at_boundary = self.pos == self.buf.len();
+                    return Ok(Some(ItemRef::Data {
+                        payload: &[],
+                        frame_len: Some(0),
+                        at_boundary,
+                    }));
+                }
+                let unread = self.buf.len() - self.pos;
+                if unread == 0 {
+                    self.data_left = len;
+                    self.pending_data_len = Some(len);
+                    self.buf.clear();
+                    self.pos = 0;
+                    return Ok(None);
+                }
+                let n = usize::try_from(len).unwrap_or(usize::MAX).min(unread);
+                let start = self.pos;
+                self.pos += n;
+                self.data_left = len - n as u64;
+                let at_boundary = self.pos == self.buf.len() && self.data_left == 0;
+                Ok(Some(ItemRef::Data {
+                    payload: &self.buf[start..start + n],
+                    frame_len: Some(len),
+                    at_boundary,
+                }))
+            }
+            kind::HEADERS
+            | kind::CANCEL_PUSH
+            | kind::SETTINGS
+            | kind::PUSH_PROMISE
+            | kind::GOAWAY
+            | kind::MAX_PUSH_ID => {
+                if len > max_payload {
+                    return Err(too_long);
+                }
+                let payload_len = len as usize;
+                let Some(end) = self
+                    .pos
+                    .checked_add(header)
+                    .and_then(|v| v.checked_add(payload_len))
+                else {
+                    return Ok(None);
+                };
+                if self.buf.len() < end {
+                    return Ok(None);
+                }
+                let start = self.pos + header;
+                self.pos = end;
+                let at_boundary = self.pos == self.buf.len();
+                Ok(Some(ItemRef::Frame {
+                    ty,
+                    payload: &self.buf[start..end],
+                    at_boundary,
+                }))
+            }
+            _ => {
+                // Section 9: unknown types, reserved ones included.
+                self.pos += header;
+                self.skip_left = len;
+                Ok(Some(ItemRef::Unknown))
+            }
+        }
     }
 
     /// The next piece, or `None` until more bytes arrive. Known frames
     /// longer than `max_payload` are refused with `too_long`.
     pub fn next(&mut self, max_payload: u64, too_long: H3Error) -> Result<Option<Item>, H3Error> {
-        loop {
-            if self.data_left > 0 {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                let n = (self.data_left as usize).min(self.buf.len());
-                self.data_left -= n as u64;
-                return Ok(Some(Item::Data(self.buf.drain(..n).collect())));
-            }
-            if self.skip_left > 0 {
-                let n = (self.skip_left as usize).min(self.buf.len());
-                self.buf.drain(..n);
-                self.skip_left -= n as u64;
-                if self.skip_left > 0 {
-                    return Ok(None);
-                }
-            }
-            let Some((ty, a)) = read_varint(&self.buf) else {
-                return Ok(None);
-            };
-            let Some((len, b)) = read_varint(&self.buf[a..]) else {
-                return Ok(None);
-            };
-            let header = a + b;
-            if kind::RESERVED_FROM_HTTP2.contains(&ty) {
-                return Err(H3Error::new(code::FRAME_UNEXPECTED, "HTTP/2 frame type"));
-            }
-            match ty {
-                kind::DATA => {
-                    self.buf.drain(..header);
-                    if len == 0 {
-                        // Report zero-length DATA frames so callers enforce
-                        // frame-ordering rules (RFC 9114 sections 4.1, 6.2.1, 7.2.1).
-                        return Ok(Some(Item::Data(Vec::new())));
-                    }
-                    self.data_left = len;
-                }
-                kind::HEADERS
-                | kind::CANCEL_PUSH
-                | kind::SETTINGS
-                | kind::PUSH_PROMISE
-                | kind::GOAWAY
-                | kind::MAX_PUSH_ID => {
-                    if len > max_payload {
-                        return Err(too_long);
-                    }
-                    let end = header + len as usize;
-                    if self.buf.len() < end {
-                        return Ok(None);
-                    }
-                    let payload = self.buf[header..end].to_vec();
-                    self.buf.drain(..end);
-                    return Ok(Some(Item::Frame { ty, payload }));
-                }
-                _ => {
-                    // Section 9: unknown types, reserved ones included.
-                    self.buf.drain(..header);
-                    self.skip_left = len;
-                    return Ok(Some(Item::Unknown));
-                }
-            }
+        match self.next_ref(max_payload, too_long)? {
+            None => Ok(None),
+            Some(ItemRef::Frame { ty, payload, .. }) => Ok(Some(Item::Frame {
+                ty,
+                payload: payload.to_vec(),
+            })),
+            Some(ItemRef::Data { payload, .. }) => Ok(Some(Item::Data(payload.to_vec()))),
+            Some(ItemRef::Unknown) => Ok(Some(Item::Unknown)),
         }
     }
 }
@@ -669,5 +775,39 @@ mod tests {
             list.iter()
                 .any(|(n, v)| n == b"x-test" && v == b"headers-first")
         );
+    }
+
+    #[test]
+    fn frame_reader_cursor_parses_many_one_byte_data_frames_in_linear_time() {
+        const FRAMES: usize = 20_000;
+        let mut wire = Vec::with_capacity(FRAMES * 3);
+        for i in 0..FRAMES {
+            wire.extend_from_slice(&[kind::DATA as u8, 1, (i & 0xff) as u8]);
+        }
+        let mut reader = FrameReader::default();
+        reader.push(&wire);
+        let mut count = 0usize;
+        let mut out = Vec::with_capacity(FRAMES);
+        while let Some(item) = reader.next_ref(1024, LIMIT).unwrap() {
+            match item {
+                ItemRef::Data {
+                    payload,
+                    frame_len,
+                    at_boundary,
+                } => {
+                    assert_eq!(frame_len, Some(1));
+                    assert_eq!(payload.len(), 1);
+                    out.push(payload[0]);
+                    count += 1;
+                    assert_eq!(at_boundary, count == FRAMES);
+                }
+                other => panic!("unexpected item: {other:?}"),
+            }
+        }
+        assert_eq!(count, FRAMES);
+        assert_eq!(out.len(), FRAMES);
+        assert!(reader.at_boundary());
+        assert!(reader.buf.is_empty());
+        assert_eq!(reader.pos, 0);
     }
 }

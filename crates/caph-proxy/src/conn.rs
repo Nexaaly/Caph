@@ -12,7 +12,7 @@ use std::{
 use caph_config::ServerTimeouts;
 use caph_http::{
     buf::{RecvBuf, Scratch},
-    h1::{Decoder, Framing, HeadError, Limits, RequestHead, Version, write},
+    h1::{Decoder, Framing, HeadError, Limits, RequestHead, Step, Version, write},
     io::{ReadReady, copy_bidirectional_until_idle, read_ready, write_all},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -27,6 +27,7 @@ use crate::{
         RateWatch, flush_watched_with_sleep, is_slow_write_error,
         write_all_vectored_watched_with_sleep, write_all_watched_with_sleep,
     },
+    workers::ActiveConnGuard,
 };
 
 /// Anything a connection can run over: plain TCP or TLS.
@@ -81,6 +82,16 @@ const OUT_INIT_CAP: usize = 1024;
 /// Upper bound retained in `Client::out` across idle boundaries when a large
 /// response head temporarily grows it.
 const OUT_MAX_CAP: usize = 4096;
+/// Maximum request head size whose `RequestHead` backing buffer is retained
+/// across keep-alive requests. Larger heads (e.g. 6 to 64 KiB adversarial
+/// headers) shrink `self.head` back down to `4096` bytes via
+/// [`RequestHead::shrink_to`] before the next request so tens of thousands of
+/// keep-alive tasks neither pin 16 to 64 KiB buffers nor reallocate from zero.
+const HEAD_MAX_RETAIN_BYTES: usize = 4096;
+/// Header slot cap matching [`RequestHead::shrink_to`] for non-zero caps.
+const HEAD_MAX_RETAIN_HEADERS: usize = 64;
+/// Connection token slot cap matching [`RequestHead::shrink_to`] for non-zero caps.
+const HEAD_MAX_RETAIN_TOKENS: usize = 16;
 
 /// Adds `timeout` to `now` without panicking on extreme durations.
 pub(crate) fn deadline_after(now: Instant, timeout: Duration) -> Instant {
@@ -111,8 +122,9 @@ pub struct Client<S> {
     write_watch: RateWatch,
     /// Cap passed to `RateWatch::next_wait` on write backpressure.
     write_idle: Duration,
-    /// Lazily allocated stall timer reused across backpressure cycles on this
-    /// connection so keep-alive responses do not reallocate per `EAGAIN`.
+    /// Lazily allocated timer reused across write backpressure stalls and idle
+    /// head waits on this connection so keep alive loops do not reallocate a
+    /// `Sleep` box on every suspend.
     stall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Set ONLY on confirmed slow-attack aborts so connection teardown applies
     /// `SO_LINGER(1, 0)` RST and skips graceful `SHUTDOWN_TIMEOUT`.
@@ -121,6 +133,16 @@ pub struct Client<S> {
     /// mid-response so subsequent reads or writes fail closed and never
     /// desynchronize keep-alive framing.
     closed: bool,
+    /// True when the last parsed head exceeded `HEAD_MAX_RETAIN_BYTES`, so
+    /// the next idle boundary releases its oversized `RequestHead` buffer.
+    oversized_head: bool,
+    /// Per-worker active load guard held only during active request processing
+    /// (or active plain burst windows) and released before idle TLS waits,
+    /// connection shutdown, and long-lived WebSocket tunnels.
+    active_conn: Option<ActiveConnGuard>,
+    /// True when the most recent `send_static_head_and_body` call crossed at
+    /// least one `Poll::Pending` async yield while writing.
+    last_write_yielded: bool,
 }
 
 pub enum HeadRead {
@@ -182,9 +204,14 @@ async fn poll_once<F: std::future::Future>(future: F) -> Option<F::Output> {
 }
 
 /// Awaits `future`, arming a `tokio::time::Sleep` only if the first poll
-/// returns `Poll::Pending`. Fast `Poll::Ready` writes incur zero clock reads
-/// and zero timer allocations while stalled writes stay bounded by `limit`.
-async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io::Result<F::Output> {
+/// returns `Poll::Pending` (recording `*yielded = true`). Fast `Poll::Ready`
+/// writes incur zero clock reads and zero timer allocations while stalled
+/// writes stay bounded by `limit`.
+async fn lazy_timeout<F: std::future::Future>(
+    limit: Duration,
+    yielded: &mut bool,
+    future: F,
+) -> io::Result<F::Output> {
     use std::{
         future::{Future, poll_fn},
         task::Poll,
@@ -196,6 +223,7 @@ async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io:
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
             return Poll::Ready(Ok(value));
         }
+        *yielded = true;
         if limit.is_zero() {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
         }
@@ -206,6 +234,63 @@ async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io:
         });
         if timer.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Awaits `future` bounded by `limit`, reusing `sleep` on `Poll::Pending` and
+/// reporting the remaining timeout budget on `Poll::Ready`.
+///
+/// Fast `Poll::Ready` completions incur zero clock reads, zero timer
+/// allocations, and zero timer wheel registrations. Keeps stack state to one
+/// `bool` so `serve_plain` futures stay compact and warmed keep alive
+/// connections avoid allocating a `Sleep` box on every idle gap.
+async fn lazy_timeout_remaining_with_sleep<F: std::future::Future>(
+    limit: Duration,
+    sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    future: F,
+) -> Result<(F::Output, Duration), ()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    const MAX_SPAN: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    let mut future = std::pin::pin!(future);
+    let mut armed = false;
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            let left = if armed {
+                sleep.as_ref().map_or(Duration::ZERO, |t| {
+                    t.deadline()
+                        .saturating_duration_since(tokio::time::Instant::now())
+                })
+            } else {
+                limit
+            };
+            return Poll::Ready(Ok((value, left)));
+        }
+        if limit.is_zero() {
+            return Poll::Ready(Err(()));
+        }
+        if !armed {
+            let now = tokio::time::Instant::now();
+            let deadline = now.checked_add(limit).unwrap_or_else(|| now + MAX_SPAN);
+            match sleep.as_mut() {
+                Some(timer) => timer.as_mut().reset(deadline),
+                None => *sleep = Some(Box::pin(tokio::time::sleep_until(deadline))),
+            }
+            armed = true;
+        }
+        if sleep
+            .as_mut()
+            .expect("timer armed")
+            .as_mut()
+            .poll(cx)
+            .is_ready()
+        {
+            return Poll::Ready(Err(()));
         }
         Poll::Pending
     })
@@ -243,7 +328,33 @@ impl<S: Stream> Client<S> {
             stall_sleep: None,
             aborted_slow: false,
             closed: false,
+            oversized_head: false,
+            active_conn: None,
+            last_write_yielded: false,
         }
+    }
+
+    /// True when the last [`Self::send_static_head_and_body`] crossed at least
+    /// one `Poll::Pending` async yield while writing.
+    #[inline]
+    pub(crate) fn last_write_yielded(&self) -> bool {
+        self.last_write_yielded
+    }
+
+    /// Marks this connection as actively carrying HTTP/1.1 load on the current
+    /// worker thread. Idempotent while already active.
+    #[inline]
+    pub(crate) fn enter_active(&mut self) {
+        if self.active_conn.is_none() {
+            self.active_conn = Some(ActiveConnGuard::enter());
+        }
+    }
+
+    /// Releases per-worker active load accounting before idle waits, stream
+    /// shutdown, or WebSocket tunneling. Idempotent when already inactive.
+    #[inline]
+    pub(crate) fn leave_active(&mut self) {
+        self.active_conn = None;
     }
 
     /// Arms a fresh per-response sustained write rate watch from `timeouts`.
@@ -297,6 +408,103 @@ impl<S: Stream> Client<S> {
         }
     }
 
+    #[inline]
+    fn trim_head(&mut self) {
+        if self.oversized_head {
+            self.shrink_oversized_head();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_oversized_head(&mut self) {
+        self.head.shrink_to(HEAD_MAX_RETAIN_BYTES);
+        self.oversized_head = false;
+    }
+
+    /// Finalizes a freshly parsed request head, releasing `self.buf`
+    /// immediately when empty and either bodyless or grown past `POOLED` so
+    /// slow writes or queued tasks never pin 16 to 32 KiB receive buffers.
+    #[inline]
+    fn finish_parsed_head(&mut self, consumed: usize) {
+        self.buf.consume(consumed);
+        let framing = self.head.framing();
+        if self.buf.is_empty()
+            && (matches!(framing, Framing::None | Framing::Length(0))
+                || self.buf.capacity() > caph_http::buf::POOLED)
+        {
+            self.buf.release();
+        }
+        let (buf_cap, hdr_cap, tok_cap) = self.head.capacities();
+        self.oversized_head = consumed > HEAD_MAX_RETAIN_BYTES
+            || buf_cap > HEAD_MAX_RETAIN_BYTES
+            || hdr_cap > HEAD_MAX_RETAIN_HEADERS
+            || tok_cap > HEAD_MAX_RETAIN_TOKENS;
+        self.body = Decoder::new(framing);
+        self.body_chunk = None;
+        self.body_eof = false;
+        self.continue_sent = false;
+        self.head_pending = false;
+    }
+
+    /// Synchronously consumes a complete, already-buffered `Content-Length`
+    /// request body directly from `self.buf` through `self.body` (`h1::Decoder`),
+    /// avoiding `Scratch` bounce copies, `RateWatch` setup, and async polls on
+    /// the common single-packet `POST` case while advancing `self.buf` and
+    /// `self.body` identically for keep-alive / pipelined follow-up requests.
+    ///
+    /// Returns:
+    /// - `Ok(true)`: the full body has been written into `out` and `self.body`
+    ///   has reached `State::Done`.
+    /// - `Ok(false)`: the body is chunked, awaits `100-continue`, or is only
+    ///   partially buffered and must use the async `read_module_body` path.
+    /// - `Err(())`: `Content-Length` exceeds `max_bytes` (`413 Payload Too Large`).
+    #[inline]
+    pub(crate) fn try_take_buffered_length_body(
+        &mut self,
+        max_bytes: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, ()> {
+        let Framing::Length(n) = self.head.framing() else {
+            return Ok(false);
+        };
+        if n > max_bytes as u64 {
+            return Err(());
+        }
+        if self.head.expect_continue() || self.body_eof || self.body_chunk.is_some() {
+            return Ok(false);
+        }
+        let n_usize = n as usize;
+        if self.buf.len() < n_usize {
+            return Ok(false);
+        }
+        out.clear();
+        if n_usize == 0 {
+            debug_assert!(self.body.is_done());
+            return Ok(true);
+        }
+        let (consumed, step) = self
+            .body
+            .decode(self.buf.as_slice())
+            .expect("Framing::Length decoder cannot fail");
+        match step {
+            Step::Data(slice) => {
+                debug_assert_eq!(consumed, n_usize);
+                debug_assert_eq!(slice.len(), n_usize);
+                debug_assert!(self.body.is_done());
+                out.extend_from_slice(slice);
+                self.buf.consume(consumed);
+                if self.buf.is_empty() {
+                    self.buf.release();
+                }
+                Ok(true)
+            }
+            Step::End | Step::NeedMore => {
+                unreachable!("fresh Framing::Length(n > 0) with buf.len() >= n yields Data(n)")
+            }
+        }
+    }
+
     /// Writes a preformatted HTTP/1.x static response head and optional body
     /// directly via vectored I/O without touching `self.out` capacity or heap
     /// allocating.
@@ -333,6 +541,7 @@ impl<S: Stream> Client<S> {
         self.head_pending = false;
         self.framing_out = H1Framing::None;
         self.out.clear();
+        self.last_write_yielded = false;
 
         let payload = if head_only { &[][..] } else { body };
         let step = if chunk_size == 0 {
@@ -373,8 +582,7 @@ impl<S: Stream> Client<S> {
                 Ok(())
             }
         } else {
-            self.write_overflow_head_and_first(head_slices, first_body, idle)
-                .await
+            Box::pin(self.write_overflow_head_and_first(head_slices, first_body, idle)).await
         };
         if let Err(e) = first_res {
             self.mark_write_error(&e);
@@ -400,7 +608,8 @@ impl<S: Stream> Client<S> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;
         let sleep = &mut self.stall_sleep;
-        lazy_timeout(idle, async {
+        let yielded = &mut self.last_write_yielded;
+        lazy_timeout(idle, yielded, async {
             write_all_vectored_watched_with_sleep(stream, parts, watch, idle, sleep).await?;
             if S::NEEDS_FLUSH {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
@@ -414,7 +623,8 @@ impl<S: Stream> Client<S> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;
         let sleep = &mut self.stall_sleep;
-        lazy_timeout(idle, async {
+        let yielded = &mut self.last_write_yielded;
+        lazy_timeout(idle, yielded, async {
             write_all_watched_with_sleep(stream, chunk, watch, idle, sleep).await?;
             if S::NEEDS_FLUSH {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
@@ -434,7 +644,8 @@ impl<S: Stream> Client<S> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;
         let sleep = &mut self.stall_sleep;
-        lazy_timeout(idle, async {
+        let yielded = &mut self.last_write_yielded;
+        lazy_timeout(idle, yielded, async {
             write_all_vectored_watched_with_sleep(stream, head_slices, watch, idle, sleep).await?;
             if !first_body.is_empty() {
                 write_all_watched_with_sleep(stream, first_body, watch, idle, sleep).await?;
@@ -454,14 +665,10 @@ impl<S: Stream> Client<S> {
         if self.closed {
             return Some(HeadRead::Closed);
         }
+        self.trim_head();
         match self.head.parse(self.buf.as_slice(), limits) {
             Ok(Some(consumed)) => {
-                self.buf.consume(consumed);
-                self.body = Decoder::new(self.head.framing());
-                self.body_chunk = None;
-                self.body_eof = false;
-                self.continue_sent = false;
-                self.head_pending = false;
+                self.finish_parsed_head(consumed);
                 Some(HeadRead::Ready)
             }
             Ok(None) => None,
@@ -510,33 +717,42 @@ impl<S: Stream> Client<S> {
         if self.closed {
             return HeadRead::Closed;
         }
-        let mut deadline: Option<Instant> =
-            (!self.buf.is_empty()).then(|| deadline_after(Instant::now(), timeouts.read_header));
+        // Shrink any prior > 4 KiB RequestHead down to 4 KiB before parsing
+        // the next request (covering both idle waits and back-to-back
+        // pipelined keep-alive requests without reallocating from zero).
+        self.trim_head();
+        let mut started_reading = !self.buf.is_empty();
+        let mut deadline: Option<Instant> = None;
         loop {
-            match self.head.parse(self.buf.as_slice(), limits) {
-                Ok(Some(consumed)) => {
-                    self.buf.consume(consumed);
-                    self.body = Decoder::new(self.head.framing());
-                    self.body_chunk = None;
-                    self.body_eof = false;
-                    self.continue_sent = false;
-                    self.head_pending = false;
-                    return HeadRead::Ready;
+            if !self.buf.is_empty() {
+                match self.head.parse(self.buf.as_slice(), limits) {
+                    Ok(Some(consumed)) => {
+                        self.finish_parsed_head(consumed);
+                        return HeadRead::Ready;
+                    }
+                    Ok(None) => {}
+                    Err(e) => return HeadRead::Invalid(e),
                 }
-                Ok(None) => {}
-                Err(e) => return HeadRead::Invalid(e),
             }
-            let wait = match (deadline, idle_until) {
-                (Some(at), _) | (None, Some(at)) => at.saturating_duration_since(Instant::now()),
-                (None, None) => timeouts.idle,
+            let wait = if started_reading {
+                match deadline {
+                    Some(at) => at.saturating_duration_since(Instant::now()),
+                    None => {
+                        deadline = Some(deadline_after(Instant::now(), timeouts.read_header));
+                        timeouts.read_header
+                    }
+                }
+            } else {
+                match idle_until {
+                    Some(at) => at.saturating_duration_since(Instant::now()),
+                    None => timeouts.idle,
+                }
             };
-            if deadline.is_none()
-                && self.buf.is_empty()
-                && let Some(quiet) = park_after.as_mut()
-            {
+            if !started_reading && let Some(quiet) = park_after.as_mut() {
                 self.buf.release();
                 self.body_chunk = None;
                 self.trim_out();
+                self.trim_head();
                 // One boundary and one timer cover readiness and the first
                 // read; neither restarts it. Readiness can be spurious, so a
                 // read still pending at the boundary consumed nothing: park.
@@ -565,29 +781,41 @@ impl<S: Stream> Client<S> {
                 match read {
                     Ok(Ok(0)) | Ok(Err(_)) => return HeadRead::Closed,
                     Ok(Ok(_)) => {
-                        deadline = Some(deadline_after(Instant::now(), timeouts.read_header));
+                        started_reading = true;
                     }
                     Err(()) => return HeadRead::Park,
                 }
                 continue;
             }
-            if deadline.is_none() && self.buf.is_empty() {
+            if !started_reading {
                 // Idle between requests: hold no buffer while waiting (it
                 // goes back to the pool) and take one once bytes arrive. The
-                // idle limit covers the wait and the read together.
-                let idle_since = Instant::now();
+                // idle limit covers the wait and the read together, while
+                // already-ready sockets skip clock reads and timer setup.
                 self.buf.release();
                 self.body_chunk = None;
                 self.trim_out();
-                match tokio::time::timeout(wait, read_ready(&mut self.stream)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) => return HeadRead::Closed,
-                }
-                let left = wait.saturating_sub(idle_since.elapsed());
-                match tokio::time::timeout(left, self.buf.read_from(&mut self.stream)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return HeadRead::Closed,
-                    Ok(Ok(_)) => {
-                        deadline = Some(deadline_after(Instant::now(), timeouts.read_header));
+                self.trim_head();
+                let left = match lazy_timeout_remaining_with_sleep(
+                    wait,
+                    &mut self.stall_sleep,
+                    read_ready(&mut self.stream),
+                )
+                .await
+                {
+                    Ok((Ok(()), left)) => left,
+                    Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
+                };
+                match lazy_timeout_remaining_with_sleep(
+                    left,
+                    &mut self.stall_sleep,
+                    self.buf.read_from(&mut self.stream),
+                )
+                .await
+                {
+                    Ok((Ok(0), _)) | Ok((Err(_), _)) | Err(()) => return HeadRead::Closed,
+                    Ok((Ok(_), _)) => {
+                        started_reading = true;
                     }
                 }
                 continue;
@@ -1023,6 +1251,10 @@ impl<S: Stream> Downstream for Client<S> {
         early_from_upstream: Vec<u8>,
         idle: Duration,
     ) -> std::io::Result<Option<u64>> {
+        // Long-lived WebSocket tunnels are not active HTTP request load; drop
+        // any worker active-load guard before flushing or tunneling so idle
+        // WebSockets never trigger false keep-alive shedding or congestion shifts.
+        self.leave_active();
         let timed = |res: Result<std::io::Result<()>, tokio::time::error::Elapsed>| {
             res.unwrap_or_else(|_| {
                 Err(std::io::Error::new(
@@ -1048,11 +1280,14 @@ impl<S: Stream> Downstream for Client<S> {
         drop(early_from_upstream);
         let early_client = self.buf.take_all();
         // Release per-request buffers before entering a long-lived tunnel so
-        // idle WebSocket connections do not pin unused header storage.
+        // idle WebSocket connections do not pin unused header storage, while
+        // preserving parsed head spans for post-close access logging.
         self.buf.release();
         self.body_chunk = None;
         self.out = Vec::new();
         self.stall_sleep = None;
+        self.head.compact();
+        self.oversized_head = false;
         if !early_client.is_empty() {
             timed(
                 tokio::time::timeout(idle, async {
@@ -1491,7 +1726,11 @@ mod tests {
                 client.try_buffered_head(&Limits::default()),
                 Some(HeadRead::Ready)
             ));
-            assert!(client.buf.capacity() > 0);
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "empty bodyless head releases recv buffer immediately"
+            );
             client
                 .start(
                     &ResponseStart {
@@ -1521,6 +1760,42 @@ mod tests {
             assert_eq!(copied, Some(11));
             assert_eq!(client.buf.capacity(), 0, "recv buffer released for tunnel");
             assert_eq!(client.out.capacity(), 0, "out buffer released for tunnel");
+
+            // Early client bytes trailing an upgrade head keep `buf` allocated
+            // until `tunnel` forwards them and releases the buffer.
+            let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut upstream = crate::upconn::UpstreamStream::Plain(up_tcp);
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            let mut req = &b"GET /ws HTTP/1.1\r\nHost: localhost\r\n\r\nCLIENT_EARLY"[..];
+            client.buf.read_from(&mut req).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            assert!(
+                client.buf.capacity() > 0,
+                "unread early bytes keep recv buf"
+            );
+            let peer_read = tokio::spawn(async move {
+                let mut got = Vec::new();
+                while caph_http::io::read_buf(&mut peer, &mut got).await.unwrap() > 0 {
+                    if got.len() >= b"CLIENT_EARLY".len() {
+                        break;
+                    }
+                }
+                got
+            });
+            client
+                .tunnel(&mut upstream, Vec::new(), Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(peer_read.await.unwrap(), b"CLIENT_EARLY");
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "tunnel must release recv buf after forwarding early client bytes"
+            );
 
             // Stalled client write during pre-relay tunnel setup must time out.
             let up_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -2599,6 +2874,301 @@ mod tests {
                 c300_fast.stream.written.len(),
                 head_300k.len() + body_300k.len()
             );
+        });
+    }
+
+    #[test]
+    fn oversized_recv_buf_and_head_are_released_after_large_head_requests() {
+        struct SliceReadStream {
+            chunks: std::collections::VecDeque<Vec<u8>>,
+        }
+        impl ReadReady for SliceReadStream {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncRead for SliceReadStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if let Some(mut chunk) = self.chunks.pop_front() {
+                    let n = chunk.len().min(buf.remaining());
+                    buf.put_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.chunks.push_front(chunk.split_off(n));
+                    }
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for SliceReadStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Stream for SliceReadStream {}
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let limits = Limits::default();
+            let timeouts = ServerTimeouts::default();
+
+            // 1. Oversized (> 16 KiB) bodyless GET grows RecvBuf past POOLED
+            //    (to 32 KiB) during read, then releases RecvBuf immediately
+            //    after head.parse and resets oversized RequestHead on next idle.
+            let big_val = "a".repeat(18 * 1024);
+            let req = format!("GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: {big_val}\r\n\r\n");
+            let mut client = Client::new(
+                SliceReadStream {
+                    chunks: std::collections::VecDeque::from([
+                        req.as_bytes()[..9000].to_vec(),
+                        req.as_bytes()[9000..].to_vec(),
+                    ]),
+                },
+                test_info(),
+            );
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(
+                client.buf.capacity(),
+                0,
+                "empty oversized RecvBuf must be released immediately after head.parse"
+            );
+            assert!(client.oversized_head, "large head flagged for idle reset");
+            assert_eq!(
+                client.head.header(b"x-big").map(<[u8]>::len),
+                Some(18 * 1024)
+            );
+
+            // Transitioning into the next idle wait (EOF) resets oversized head.
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Closed
+            ));
+            assert!(
+                !client.oversized_head,
+                "oversized RequestHead must reset at idle boundary"
+            );
+
+            // 2. Oversized head with Content-Length > 0 whose body has not
+            //    arrived yet (buf is empty and capacity > POOLED) also releases
+            //    the 32 KiB RecvBuf right after head.parse instead of pinning it.
+            let post = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nX-Big: {big_val}\r\n\r\n"
+            );
+            let mut post_client = Client::new(
+                SliceReadStream {
+                    chunks: std::collections::VecDeque::from([
+                        post.as_bytes()[..9000].to_vec(),
+                        post.as_bytes()[9000..].to_vec(),
+                    ]),
+                },
+                test_info(),
+            );
+            assert!(matches!(
+                post_client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(
+                post_client.buf.capacity(),
+                0,
+                "oversized (> POOLED) empty RecvBuf must release even before body arrives"
+            );
+        });
+    }
+
+    #[test]
+    fn request_head_shrinks_to_4096_after_12k_header_on_keep_alive_and_pipelined_socket() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let limits = Limits::default();
+            let timeouts = ServerTimeouts::default();
+            let pad_12k = "x".repeat(12 * 1024);
+            let req_12k =
+                format!("GET /big HTTP/1.1\r\nHost: localhost\r\nX-Pad: {pad_12k}\r\n\r\n");
+            let req_small = b"GET /small HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+            // 1. Sequential keep-alive over a real TCP socket: 12 KiB head
+            //    followed by a small head shrinks RequestHead to <= 4096 B
+            //    while keeping the buffer warm (capacity > 0, no cold discard).
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server_tcp, remote) = listener.accept().await.unwrap();
+            let mut client = Client::new(server_tcp, ConnInfo::new(remote, 8080, false, None));
+
+            caph_http::io::write_all(&mut peer, req_12k.as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(client.head.target(), b"/big");
+            assert_eq!(
+                client.head.header(b"x-pad").map(<[u8]>::len),
+                Some(12 * 1024)
+            );
+            assert!(client.oversized_head);
+            let (big_buf_cap, _, _) = client.head.capacities();
+            assert!(
+                big_buf_cap >= 12 * 1024,
+                "12 KiB head must grow buf capacity: {big_buf_cap}"
+            );
+
+            caph_http::io::write_all(&mut peer, req_small)
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(client.head.target(), b"/small");
+            assert!(!client.oversized_head);
+            let (shrunk_buf, shrunk_hdrs, shrunk_toks) = client.head.capacities();
+            assert!(
+                shrunk_buf > 0 && shrunk_buf <= super::HEAD_MAX_RETAIN_BYTES,
+                "expected warm shrunk buf capacity in 1..=4096, got {shrunk_buf}"
+            );
+            assert!(shrunk_hdrs <= super::HEAD_MAX_RETAIN_HEADERS);
+            assert!(shrunk_toks <= super::HEAD_MAX_RETAIN_TOKENS);
+
+            // 2. Pipelined keep-alive: 12 KiB head + small head in one write
+            //    must STILL shrink RequestHead on try_buffered_head (never
+            //    pinning 16 KiB across pipelined bursts).
+            let mut pipelined = Vec::with_capacity(req_12k.len() + req_small.len());
+            pipelined.extend_from_slice(req_12k.as_bytes());
+            pipelined.extend_from_slice(req_small);
+            caph_http::io::write_all(&mut peer, &pipelined)
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.read_head(&timeouts, &limits).await,
+                HeadRead::Ready
+            ));
+            assert_eq!(client.head.target(), b"/big");
+            assert!(client.oversized_head);
+            assert!(client.head.capacities().0 >= 12 * 1024);
+
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.head.target(), b"/small");
+            assert!(!client.oversized_head);
+            let (pipe_buf, pipe_hdrs, pipe_toks) = client.head.capacities();
+            assert!(
+                pipe_buf > 0 && pipe_buf <= super::HEAD_MAX_RETAIN_BYTES,
+                "pipelined follow-up must shrink buf to <= 4096, got {pipe_buf}"
+            );
+            assert!(pipe_hdrs <= super::HEAD_MAX_RETAIN_HEADERS);
+            assert!(pipe_toks <= super::HEAD_MAX_RETAIN_TOKENS);
+        });
+    }
+
+    #[test]
+    fn try_take_buffered_length_body_handles_exact_pipelined_limits_and_bailouts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let limits = Limits::default();
+            let mut client = Client::new(DeferredFlush::new(), test_info());
+            let mut out = Vec::new();
+
+            // 1. Exact buffered Content-Length body with pipelined GET behind it.
+            let mut wire = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello worldGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"[..];
+            client.buf.read_from(&mut wire).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(true));
+            assert_eq!(out, b"hello world");
+            assert!(client.body.is_done());
+            assert_eq!(
+                client.buf.as_slice(),
+                b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.head.target(), b"/next");
+            assert!(client.buf.is_empty());
+
+            // 2. Exact buffered body with nothing behind it releases RecvBuf.
+            let mut single = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n1234"[..];
+            client.buf.read_from(&mut single).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.try_take_buffered_length_body(4, &mut out), Ok(true));
+            assert_eq!(out, b"1234");
+            assert_eq!(client.buf.capacity(), 0);
+
+            // 3. Content-Length > max_bytes returns Err(()) without consuming body.
+            let mut too_big = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n0123456789"[..];
+            client.buf.read_from(&mut too_big).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.try_take_buffered_length_body(9, &mut out), Err(()));
+            assert_eq!(client.buf.as_slice(), b"0123456789");
+            client.buf.consume(10);
+
+            // 4. Split/partial body returns Ok(false) leaving buf untouched.
+            let mut partial = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\n01234"[..];
+            client.buf.read_from(&mut partial).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(false));
+            assert_eq!(client.buf.as_slice(), b"01234");
+            assert!(!client.body.is_done());
+            client.buf.consume(5);
+
+            // 5. Expect: 100-continue and Transfer-Encoding: chunked bail out to async path.
+            let mut expect = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nab"[..];
+            client.buf.read_from(&mut expect).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(false));
+            client.buf.consume(2);
+
+            let mut chunked = &b"POST /m HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"[..];
+            client.buf.read_from(&mut chunked).await.unwrap();
+            assert!(matches!(
+                client.try_buffered_head(&limits),
+                Some(HeadRead::Ready)
+            ));
+            assert_eq!(client.try_take_buffered_length_body(64, &mut out), Ok(false));
         });
     }
 }

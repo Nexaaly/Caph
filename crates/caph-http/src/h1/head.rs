@@ -192,6 +192,12 @@ impl Fields {
             || self.connection_tokens.capacity() > 0
     }
 
+    fn compact(&mut self) {
+        self.buf.shrink_to_fit();
+        self.headers.shrink_to_fit();
+        self.connection_tokens.shrink_to_fit();
+    }
+
     fn shrink_to(
         &mut self,
         max_buf_bytes: usize,
@@ -253,6 +259,68 @@ impl RequestHead {
         Self::default()
     }
 
+    /// Clears parsed state and incremental scan progress while keeping
+    /// allocated buffers for reuse on another request.
+    pub fn reset(&mut self) {
+        self.fields.clear();
+        self.scanned = 0;
+        self.method = Span::default();
+        self.target = Span::default();
+        self.version = None;
+        self.host = None;
+        self.expect_continue = false;
+        self.framing = None;
+    }
+
+    /// True when any internal storage vector holds a heap allocation.
+    pub fn has_capacity(&self) -> bool {
+        self.fields.has_capacity()
+    }
+
+    /// Clears parsed state and shrinks retained buffer capacity down to at most
+    /// `max_cap` bytes so large header requests do not pin memory across idle
+    /// keep alive connections.
+    ///
+    /// Passing `0` releases all internal heap allocations. Non zero values cap
+    /// retained header slots at `64` and connection token slots at `16`.
+    pub fn shrink_to(&mut self, max_cap: usize) {
+        let (max_headers, max_tokens) = if max_cap == 0 { (0, 0) } else { (64, 16) };
+        self.shrink_parts_to(max_cap, max_headers, max_tokens);
+    }
+
+    /// Clears parsed state and caps retained capacities of
+    /// `(buf, headers, connection_tokens)` individually, mirroring
+    /// [`ResponseHead::shrink_to`].
+    pub fn shrink_parts_to(
+        &mut self,
+        max_buf_bytes: usize,
+        max_headers: usize,
+        max_connection_tokens: usize,
+    ) {
+        self.reset();
+        self.fields
+            .shrink_to(max_buf_bytes, max_headers, max_connection_tokens);
+    }
+
+    /// Releases unused excess capacity in `buf`, `headers`, and
+    /// `connection_tokens` without clearing parsed spans or header fields.
+    ///
+    /// Useful before entering long lived tunnels (such as WebSockets) where no
+    /// further HTTP request heads will be parsed on this connection, while
+    /// post close access logging still reads method, target, host, and headers.
+    pub fn compact(&mut self) {
+        self.fields.compact();
+    }
+
+    /// Retained capacities of `(buf, headers, connection_tokens)`.
+    pub fn capacities(&self) -> (usize, usize, usize) {
+        (
+            self.fields.buf.capacity(),
+            self.fields.headers.capacity(),
+            self.fields.connection_tokens.capacity(),
+        )
+    }
+
     /// Parses a complete request head from the start of `input`.
     ///
     /// Returns `Ok(None)` when more bytes are needed, or the number of bytes the
@@ -280,18 +348,12 @@ impl RequestHead {
 
         let line_end = find_crlf(buf, 0).ok_or(HeadError::bad("missing request line"))?;
         let line = &buf[..line_end];
-        let method_end = line
-            .iter()
-            .position(|&b| b == b' ')
-            .ok_or(HeadError::bad("malformed request line"))?;
-        if method_end == 0 || !line[..method_end].iter().all(|&b| is_tchar(b)) {
+        let method_end = find_byte(line, b' ').ok_or(HeadError::bad("malformed request line"))?;
+        if method_end == 0 || !all_tchar(&line[..method_end]) {
             return Err(HeadError::bad("invalid method"));
         }
         let rest = &line[method_end + 1..];
-        let target_len = rest
-            .iter()
-            .position(|&b| b == b' ')
-            .ok_or(HeadError::bad("malformed request line"))?;
+        let target_len = find_byte(rest, b' ').ok_or(HeadError::bad("malformed request line"))?;
         if target_len == 0 {
             return Err(HeadError::bad("empty request target"));
         }
@@ -299,7 +361,7 @@ impl RequestHead {
             return Err(HeadError::new(414, "request target too long"));
         }
         let target = &rest[..target_len];
-        if !target.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
+        if !all_target_vchar(target) {
             return Err(HeadError::bad("invalid byte in request target"));
         }
         let version = match &rest[target_len + 1..] {
@@ -561,7 +623,7 @@ impl ResponseHead {
             Some(b' ') => 13,
             Some(_) => return Err(HeadError::bad("invalid status line")),
         };
-        if !line[reason_start..].iter().all(|&b| is_field_vchar(b)) {
+        if !all_field_vchar(&line[reason_start..]) {
             return Err(HeadError::bad("invalid reason phrase"));
         }
         self.reason = Span::new(reason_start, line_end);
@@ -672,27 +734,122 @@ impl ResponseHead {
     }
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_M7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_ADD60: u64 = 0x6060_6060_6060_6060;
+const SWAR_ADD5F: u64 = 0x5f5f_5f5f_5f5f_5f5f;
+
+/// Sets bit `8*k + 7` for the lowest zero byte lane `k` (zero iff no lane is
+/// zero). Higher lanes may reflect borrows after the first match, so only
+/// `mask == 0` and `mask.trailing_zeros() >> 3` are observed.
+#[inline(always)]
+const fn has_zero_mask(x: u64) -> u64 {
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline(always)]
+const fn has_byte_mask(word: u64, byte: u8) -> u64 {
+    has_zero_mask(word ^ (SWAR_LO * byte as u64))
+}
+
+/// Exact per lane zero byte mask with zero cross lane carries: bit `8*k + 7` is
+/// set iff lane `k` equals `0`, independently for all 8 lanes.
+#[inline(always)]
+const fn exact_zero_mask(x: u64) -> u64 {
+    !(((x & SWAR_M7F) + SWAR_M7F) | x) & SWAR_HI
+}
+
+#[inline(always)]
+const fn exact_byte_mask(word: u64, byte: u8) -> u64 {
+    exact_zero_mask(word ^ (SWAR_LO * byte as u64))
+}
+
+/// SWAR word at a time single byte search.
+#[inline]
+fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
+    let splat = SWAR_LO * u64::from(needle);
+    let (chunks, tail) = buf.as_chunks::<8>();
+    let mut base = 0usize;
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        let mask = has_zero_mask(word ^ splat);
+        if mask != 0 {
+            return Some(base + (mask.trailing_zeros() >> 3) as usize);
+        }
+        base += 8;
+    }
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == needle {
+            return Some(base + idx);
+        }
+    }
+    None
+}
+
 /// Finds the end of the head (the index just past the blank line), validating
 /// line endings as it goes so malformed input fails early instead of waiting
 /// for the size limit.
 fn find_head_end(input: &[u8], resume: usize, limits: &Limits) -> Result<Option<usize>, HeadError> {
     let scan = input.len().min(limits.max_head_bytes);
     // Back up three bytes so a CRLFCRLF split across reads is still seen.
-    for i in resume.saturating_sub(3)..scan {
-        match input[i] {
-            b'\n' => {
-                if i == 0 || input[i - 1] != b'\r' {
-                    return Err(HeadError::bad("bare LF"));
-                }
-                if i >= 3 && &input[i - 3..=i] == b"\r\n\r\n" {
-                    return Ok(Some(i + 1));
-                }
+    let mut i = resume.saturating_sub(3);
+    'outer: while i < scan {
+        let (chunks, _) = input[i..scan].as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            let mask =
+                has_zero_mask(word) | has_byte_mask(word, b'\r') | has_byte_mask(word, b'\n');
+            if mask == 0 {
+                i += 8;
+                continue;
             }
-            b'\r' if i + 1 < input.len() && input[i + 1] != b'\n' => {
-                return Err(HeadError::bad("bare CR"));
+            i += (mask.trailing_zeros() >> 3) as usize;
+            match input[i] {
+                b'\n' => {
+                    if i == 0 || input[i - 1] != b'\r' {
+                        return Err(HeadError::bad("bare LF"));
+                    }
+                    if i >= 3 && &input[i - 3..=i] == b"\r\n\r\n" {
+                        return Ok(Some(i + 1));
+                    }
+                    i += 1;
+                }
+                b'\r' => {
+                    if i + 1 < input.len() && input[i + 1] != b'\n' {
+                        return Err(HeadError::bad("bare CR"));
+                    }
+                    if i + 1 < scan && input[i + 1] == b'\n' {
+                        if i >= 2 && &input[i - 2..=i + 1] == b"\r\n\r\n" {
+                            return Ok(Some(i + 2));
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                0 => return Err(HeadError::bad("NUL in head")),
+                _ => unreachable!(),
             }
-            0 => return Err(HeadError::bad("NUL in head")),
-            _ => {}
+            continue 'outer;
+        }
+        while i < scan {
+            match input[i] {
+                b'\n' => {
+                    if i == 0 || input[i - 1] != b'\r' {
+                        return Err(HeadError::bad("bare LF"));
+                    }
+                    if i >= 3 && &input[i - 3..=i] == b"\r\n\r\n" {
+                        return Ok(Some(i + 1));
+                    }
+                }
+                b'\r' if i + 1 < input.len() && input[i + 1] != b'\n' => {
+                    return Err(HeadError::bad("bare CR"));
+                }
+                0 => return Err(HeadError::bad("NUL in head")),
+                _ => {}
+            }
+            i += 1;
         }
     }
     if input.len() >= limits.max_head_bytes {
@@ -702,10 +859,35 @@ fn find_head_end(input: &[u8], resume: usize, limits: &Limits) -> Result<Option<
 }
 
 fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
-    buf[from..]
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .map(|p| from + p)
+    if buf.len().saturating_sub(from) < 2 {
+        return None;
+    }
+    let end = buf.len() - 1;
+    let mut i = from;
+    'outer: while i < end {
+        let (chunks, _) = buf[i..end].as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            let mask = has_byte_mask(word, b'\r');
+            if mask == 0 {
+                i += 8;
+                continue;
+            }
+            let pos = i + (mask.trailing_zeros() >> 3) as usize;
+            if buf[pos + 1] == b'\n' {
+                return Some(pos);
+            }
+            i = pos + 1;
+            continue 'outer;
+        }
+        while i < end {
+            if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 /// Parses header lines starting at `pos` until the terminating blank line,
@@ -726,12 +908,9 @@ fn parse_fields(
             // RFC 9112 section 5.2: obs-fold; a proxy must reject or unfold it.
             return Err(HeadError::bad("obsolete line folding"));
         }
-        let colon = line
-            .iter()
-            .position(|&b| b == b':')
-            .ok_or(HeadError::bad("header without colon"))?;
+        let colon = find_byte(line, b':').ok_or(HeadError::bad("header without colon"))?;
         let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+        if name.is_empty() || !all_tchar(name) {
             // RFC 9112 section 5.1: whitespace between name and colon MUST be rejected.
             return Err(HeadError::bad("invalid header name"));
         }
@@ -744,7 +923,7 @@ fn parse_fields(
         while let Some((&(b' ' | b'\t'), rest)) = value.split_last() {
             value = rest;
         }
-        if !value.iter().all(|&b| is_field_vchar(b)) {
+        if !all_field_vchar(value) {
             return Err(HeadError::bad("invalid byte in header value"));
         }
         if fields.headers.len() == limits.max_headers {
@@ -793,7 +972,7 @@ fn record_framing(fields: &mut Fields, name: Span, value: Span) -> Result<(), He
             }
             if coding.eq_ignore_ascii_case(b"chunked") {
                 fields.chunked_final = true;
-            } else if !coding.iter().all(|&b| is_tchar(b)) {
+            } else if !all_tchar(coding) {
                 return Err(HeadError::bad("invalid transfer coding"));
             } else {
                 // A coding we cannot decode (gzip, deflate, ...): see the 501
@@ -807,7 +986,7 @@ fn record_framing(fields: &mut Fields, name: Span, value: Span) -> Result<(), He
             if token.is_empty() {
                 continue;
             }
-            if !token.iter().all(|&b| is_tchar(b)) {
+            if !all_tchar(token) {
                 return Err(HeadError::bad("invalid Connection token"));
             }
             if token.eq_ignore_ascii_case(b"close") {
@@ -861,15 +1040,102 @@ pub(crate) fn trim_ows(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
+const TCHAR_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+        {
+            table[i] = 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 /// RFC 9110 section 5.6.2 `tchar`.
+#[inline]
 pub fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    TCHAR_TABLE[b as usize] != 0
+}
+
+/// Validates that every byte in `bytes` is an RFC 9110 `tchar`.
+#[inline]
+pub fn all_tchar(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        if (TCHAR_TABLE[a as usize]
+            & TCHAR_TABLE[b as usize]
+            & TCHAR_TABLE[c as usize]
+            & TCHAR_TABLE[d as usize])
+            == 0
+        {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| TCHAR_TABLE[b as usize] != 0)
 }
 
 /// Bytes allowed inside a field value: VCHAR, obs-text, SP and HTAB. Excludes
 /// every control character, so CR, LF and NUL can never be smuggled through.
+#[inline]
 pub fn is_field_vchar(b: u8) -> bool {
     b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80
+}
+
+/// SWAR word at a time validation of [`is_field_vchar`] across `bytes`.
+///
+/// Formally equivalent to `bytes.iter().all(|&b| is_field_vchar(b))`: rejects
+/// `0x00..=0x08`, `0x0a..=0x1f`, and `0x7f` while accepting `0x09` (HTAB),
+/// `0x20..=0x7e`, and `0x80..=0xff`.
+#[inline]
+pub fn all_field_vchar(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        let lo = word & SWAR_M7F;
+        // Flags every lane with `b < 0x20 || b == 0x7f` with zero cross lane carries.
+        let suspect = (!(lo + SWAR_ADD60) | (lo + SWAR_LO)) & !word & SWAR_HI;
+        if suspect != 0 && (suspect & !exact_byte_mask(word, b'\t')) != 0 {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| is_field_vchar(b))
+}
+
+/// SWAR word at a time validation that every byte is a visible ASCII character
+/// in `0x21..=0x7e` (valid HTTP/1.1 request target bytes).
+#[inline]
+pub fn all_target_vchar(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        let lo = word & SWAR_M7F;
+        // Flags every lane with `b <= 0x20 || b >= 0x7f` with zero cross lane carries.
+        let bad = (word | (lo + SWAR_LO) | !(lo + SWAR_ADD5F)) & SWAR_HI;
+        if bad != 0 {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| (0x21..=0x7e).contains(&b))
 }
 
 /// Splits an absolute-form HTTP/HTTPS target into `(scheme, rest_after_scheme_sep)`.
@@ -1626,5 +1892,438 @@ mod tests {
         assert_eq!(head.parse(ok, &limits).unwrap(), Some(ok.len()));
         assert_eq!(head.header(b"x-valid"), None);
         assert_eq!(head.framing(b"GET").unwrap(), Framing::Length(0));
+    }
+
+    #[test]
+    fn request_head_shrink_to_caps_oversized_buffers_and_resets_state() {
+        let limits = Limits::default();
+        let mut raw = String::from("GET /large HTTP/1.1\r\nHost: example.com\r\n");
+        let tokens: Vec<String> = (0..24).map(|i| format!("X-Tok-{i}")).collect();
+        raw.push_str(&format!("Connection: {}\r\n", tokens.join(", ")));
+        let big_val = "v".repeat(200);
+        for i in 0..80 {
+            raw.push_str(&format!("X-H-{i}: {big_val}\r\n"));
+        }
+        raw.push_str("\r\n");
+        assert!(raw.len() > 16 * 1024);
+
+        let mut head = RequestHead::new();
+        assert!(!head.has_capacity());
+        assert_eq!(
+            head.parse(raw.as_bytes(), &limits).unwrap(),
+            Some(raw.len())
+        );
+        assert!(head.has_capacity());
+        let (buf_cap, headers_cap, tokens_cap) = head.capacities();
+        assert!(buf_cap > 4 * 1024);
+        assert!(headers_cap > 64);
+        assert!(tokens_cap > 16);
+
+        head.shrink_to(4 * 1024);
+        let (buf_cap, headers_cap, tokens_cap) = head.capacities();
+        assert!(buf_cap <= 4 * 1024 && buf_cap > 0);
+        assert!(headers_cap <= 64 && headers_cap > 0);
+        assert!(tokens_cap <= 16 && tokens_cap > 0);
+        assert_eq!(head.scanned, 0);
+        assert_eq!(head.method(), b"");
+        assert_eq!(head.target(), b"");
+        assert_eq!(head.host(), None);
+        assert_eq!(head.framing(), Framing::None);
+        assert!(head.headers().next().is_none());
+
+        // Subsequent small requests reuse the shrunk buffer with zero reallocation.
+        let small = b"GET /ok HTTP/1.1\r\nHost: a.test\r\nX-Ok: 1\r\n\r\n";
+        let buf_ptr = head.fields.buf.as_ptr();
+        let headers_ptr = head.fields.headers.as_ptr();
+        assert_eq!(head.parse(small, &limits).unwrap(), Some(small.len()));
+        assert_eq!(head.fields.buf.as_ptr(), buf_ptr);
+        assert_eq!(head.fields.headers.as_ptr(), headers_ptr);
+        assert_eq!(head.target(), b"/ok");
+        assert_eq!(head.header(b"x-ok"), Some(&b"1"[..]));
+
+        // Shrinking when already below max_cap keeps allocations intact without reallocating.
+        head.shrink_to(4 * 1024);
+        assert_eq!(head.fields.buf.as_ptr(), buf_ptr);
+        assert_eq!(head.fields.headers.as_ptr(), headers_ptr);
+
+        // Passing 0 releases every heap allocation.
+        head.shrink_to(0);
+        assert!(!head.has_capacity());
+        assert_eq!(head.capacities(), (0, 0, 0));
+        assert_eq!(head.parse(small, &limits).unwrap(), Some(small.len()));
+        assert_eq!(head.target(), b"/ok");
+    }
+
+    #[test]
+    fn request_head_compact_preserves_parsed_fields_and_trims_excess_capacity() {
+        let limits = Limits::default();
+        let mut head = RequestHead::new();
+
+        // Compacting an empty head is a safe no-op.
+        head.compact();
+        assert_eq!(head.capacities(), (0, 0, 0));
+
+        // Grow buf, headers, and connection_tokens with a large request first.
+        let mut big = String::from("GET /large HTTP/1.1\r\nHost: example.com\r\n");
+        let tokens: Vec<String> = (0..24).map(|i| format!("X-Tok-{i}")).collect();
+        big.push_str(&format!("Connection: {}\r\n", tokens.join(", ")));
+        let big_val = "v".repeat(200);
+        for i in 0..80 {
+            big.push_str(&format!("X-H-{i}: {big_val}\r\n"));
+        }
+        big.push_str("\r\n");
+        assert_eq!(
+            head.parse(big.as_bytes(), &limits).unwrap(),
+            Some(big.len())
+        );
+        let (big_buf_cap, big_hdr_cap, big_tok_cap) = head.capacities();
+        assert!(big_buf_cap > 16 * 1024);
+        assert!(big_hdr_cap > 64);
+        assert!(big_tok_cap > 16);
+
+        // Parse a small WebSocket upgrade request into the same reused RequestHead.
+        let ws = concat!(
+            "GET /ws/chat?token=secret HTTP/1.1\r\n",
+            "Host: ws.example.com:8443\r\n",
+            "User-Agent: CaphAgent/1.0\r\n",
+            "Referer: https://app.example.com/room/7\r\n",
+            "Connection: Upgrade, X-Custom-Hop\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "\r\n"
+        );
+        assert_eq!(head.parse(ws.as_bytes(), &limits).unwrap(), Some(ws.len()));
+        assert_eq!(
+            head.capacities(),
+            (big_buf_cap, big_hdr_cap, big_tok_cap),
+            "reused buffers retain excess capacity prior to compact"
+        );
+
+        // Compact trims excess capacity without clearing any parsed spans.
+        head.compact();
+        let (buf_cap, hdr_cap, tok_cap) = head.capacities();
+        assert!(
+            buf_cap >= ws.len() && buf_cap < big_buf_cap,
+            "expected compacted buf capacity below {big_buf_cap}, got {buf_cap}"
+        );
+        assert!(
+            hdr_cap < big_hdr_cap && hdr_cap >= 7,
+            "expected compacted headers capacity below {big_hdr_cap}, got {hdr_cap}"
+        );
+        assert!(
+            tok_cap < big_tok_cap && tok_cap >= 1,
+            "expected compacted connection_tokens capacity below {big_tok_cap}, got {tok_cap}"
+        );
+
+        assert_eq!(head.method(), b"GET");
+        assert_eq!(head.target(), b"/ws/chat?token=secret");
+        assert_eq!(head.version(), Version::Http11);
+        assert_eq!(head.host(), Some(&b"ws.example.com:8443"[..]));
+        assert_eq!(head.header(b"user-agent"), Some(&b"CaphAgent/1.0"[..]));
+        assert_eq!(
+            head.header(b"referer"),
+            Some(&b"https://app.example.com/room/7"[..])
+        );
+        assert_eq!(head.upgrade(), Some(&b"websocket"[..]));
+        assert!(head.is_hop_by_hop(b"upgrade"));
+        assert!(head.is_hop_by_hop(b"x-custom-hop"));
+    }
+
+    // Scalar reference implementations for exhaustive SWAR differential tests.
+
+    fn scalar_find_head_end(
+        input: &[u8],
+        resume: usize,
+        limits: &Limits,
+    ) -> Result<Option<usize>, HeadError> {
+        let scan = input.len().min(limits.max_head_bytes);
+        for i in resume.saturating_sub(3)..scan {
+            match input[i] {
+                b'\n' => {
+                    if i == 0 || input[i - 1] != b'\r' {
+                        return Err(HeadError::bad("bare LF"));
+                    }
+                    if i >= 3 && &input[i - 3..=i] == b"\r\n\r\n" {
+                        return Ok(Some(i + 1));
+                    }
+                }
+                b'\r' if i + 1 < input.len() && input[i + 1] != b'\n' => {
+                    return Err(HeadError::bad("bare CR"));
+                }
+                0 => return Err(HeadError::bad("NUL in head")),
+                _ => {}
+            }
+        }
+        if input.len() >= limits.max_head_bytes {
+            return Err(HeadError::new(431, "header section too large"));
+        }
+        Ok(None)
+    }
+
+    fn scalar_find_crlf(buf: &[u8], from: usize) -> Option<usize> {
+        if from > buf.len() {
+            return None;
+        }
+        buf[from..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|p| from + p)
+    }
+
+    fn scalar_is_tchar(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    }
+
+    fn scalar_is_field_vchar(b: u8) -> bool {
+        b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80
+    }
+
+    #[test]
+    fn swar_char_predicates_match_scalar_across_all_bytes_alignments_and_pairs() {
+        // Every single byte 0..=255.
+        for b in 0u8..=255 {
+            assert_eq!(is_tchar(b), scalar_is_tchar(b), "is_tchar({b:#x})");
+            assert_eq!(
+                is_field_vchar(b),
+                scalar_is_field_vchar(b),
+                "is_field_vchar({b:#x})"
+            );
+        }
+
+        // Every byte placed at every offset 0..=23 inside buffers of lengths 1..=24,
+        // covering every alignment 0..=15 and multi word boundaries.
+        for len in 1..=24 {
+            for pos in 0..len {
+                for b in 0u8..=255 {
+                    let mut buf = vec![b'a'; len];
+                    buf[pos] = b;
+                    assert_eq!(
+                        all_field_vchar(&buf),
+                        buf.iter().all(|&x| scalar_is_field_vchar(x)),
+                        "all_field_vchar len={len} pos={pos} b={b:#x}"
+                    );
+                    assert_eq!(
+                        all_target_vchar(&buf),
+                        buf.iter().all(|&x| (0x21..=0x7e).contains(&x)),
+                        "all_target_vchar len={len} pos={pos} b={b:#x}"
+                    );
+                    assert_eq!(
+                        all_tchar(&buf),
+                        buf.iter().all(|&x| scalar_is_tchar(x)),
+                        "all_tchar len={len} pos={pos} b={b:#x}"
+                    );
+                    assert_eq!(
+                        find_byte(&buf, b),
+                        buf.iter().position(|&x| x == b),
+                        "find_byte len={len} pos={pos} b={b:#x}"
+                    );
+                }
+            }
+        }
+
+        // Adjacent byte pairs across every byte combination (all 65536 pairs) in
+        // an 8 byte word to catch any possible cross lane carry interaction.
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                let word = [b'X', a, b, b'\t', 0x80, 0x7e, b' ', 0xff];
+                assert_eq!(
+                    all_field_vchar(&word),
+                    word.iter().all(|&x| scalar_is_field_vchar(x)),
+                    "field_vchar pair ({a:#x}, {b:#x})"
+                );
+                let target_word = [b'/', a, b, b'z', b'!', b'~', b'0', b'-'];
+                assert_eq!(
+                    all_target_vchar(&target_word),
+                    target_word.iter().all(|&x| (0x21..=0x7e).contains(&x)),
+                    "target_vchar pair ({a:#x}, {b:#x})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn swar_find_crlf_matches_scalar_across_alignments_and_edge_cases() {
+        // Test every alignment 0..=15 for CRLF placement, bare CRs, bare LFs, NULs,
+        // and carry prone follow bytes (0x0e right after 0x0d).
+        for prefix in 0..=16 {
+            for suffix in 0..=16 {
+                let mut buf = vec![b'A'; prefix];
+                buf.extend_from_slice(b"\r\n");
+                buf.extend(std::iter::repeat_n(b'B', suffix));
+                for from in 0..=buf.len() {
+                    assert_eq!(
+                        find_crlf(&buf, from),
+                        scalar_find_crlf(&buf, from),
+                        "plain crlf prefix={prefix} suffix={suffix} from={from}"
+                    );
+                }
+
+                // Bare CR followed by every tricky byte before the real CRLF.
+                for &after_cr in &[0x00u8, 0x01, 0x09, 0x0c, 0x0d, 0x0e, b' ', 0x7f, 0xff] {
+                    let mut tricky = vec![b'x'; prefix];
+                    tricky.push(b'\r');
+                    tricky.push(after_cr);
+                    tricky.extend(std::iter::repeat_n(b'y', suffix));
+                    tricky.extend_from_slice(b"\r\n");
+                    for from in 0..=tricky.len() {
+                        assert_eq!(
+                            find_crlf(&tricky, from),
+                            scalar_find_crlf(&tricky, from),
+                            "bare cr after={after_cr:#x} prefix={prefix} suffix={suffix} from={from}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Truncated and no CRLF buffers of lengths 0..=24.
+        for len in 0..=24 {
+            let mut buf = vec![b'k'; len];
+            assert_eq!(find_crlf(&buf, 0), scalar_find_crlf(&buf, 0));
+            if len > 0 {
+                buf[len - 1] = b'\r';
+                assert_eq!(find_crlf(&buf, 0), scalar_find_crlf(&buf, 0));
+                buf[len - 1] = b'\n';
+                assert_eq!(find_crlf(&buf, 0), scalar_find_crlf(&buf, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn swar_find_head_end_matches_scalar_across_bytes_alignments_splits_and_limits() {
+        let default_limits = Limits::default();
+
+        // 1. Valid heads across alignments 0..=15 and every split resume 0..=len.
+        for pad in 0..=15 {
+            let mut input = b"GET /".to_vec();
+            input.extend(std::iter::repeat_n(b'p', pad));
+            input.extend_from_slice(b" HTTP/1.1\r\nHost: a\r\nX-Obs: \x80\xff\t \r\n\r\nBODY");
+            for trunc in 0..=input.len() {
+                let slice = &input[..trunc];
+                for resume in 0..=slice.len() {
+                    assert_eq!(
+                        find_head_end(slice, resume, &default_limits),
+                        scalar_find_head_end(slice, resume, &default_limits),
+                        "valid pad={pad} trunc={trunc} resume={resume}"
+                    );
+                }
+            }
+        }
+
+        // 2. Every single byte 0..=255 injected at every alignment 0..=15 before CRLFCRLF,
+        // checking exact error status/reason parity with scalar reference.
+        for pos in 0..=15 {
+            for b in 0u8..=255 {
+                let mut input = vec![b'A'; 16];
+                input[pos] = b;
+                input.extend_from_slice(b"\r\n\r\n");
+                for resume in [0, pos, pos.saturating_add(1), input.len()] {
+                    let r = resume.min(input.len());
+                    assert_eq!(
+                        find_head_end(&input, r, &default_limits),
+                        scalar_find_head_end(&input, r, &default_limits),
+                        "inject pos={pos} b={b:#x} resume={r}"
+                    );
+                }
+            }
+        }
+
+        // 3. Smuggling & carry prone sequences (bare LF, bare CR, NUL, \r\r\n, \r\x0e,
+        // \n\x0b, \x00\x01, obs text, leading CRLFCRLF) at every alignment and split.
+        let patterns: &[&[u8]] = &[
+            b"\r\n\r\n",
+            b"\r\n\r\nEXTRA",
+            b"\n",
+            b"\r",
+            b"\rX",
+            b"\r\x0e\r\n\r\n",
+            b"\n\x0b\r\n\r\n",
+            b"\x00\x01\r\n\r\n",
+            b"\r\r\n\r\n",
+            b"\r\n\n\r\n",
+            b"\r\n\x00\r\n\r\n",
+            b"\r\n\r\x00\r\n\r\n",
+            b"\r\n\r",
+            b"\x80\xfe\xff\r\n\r\n",
+        ];
+        for &pat in patterns {
+            for prefix in 0..=15 {
+                let mut input = vec![b'h'; prefix];
+                input.extend_from_slice(pat);
+                for trunc in 0..=input.len() {
+                    let slice = &input[..trunc];
+                    for resume in 0..=slice.len() {
+                        assert_eq!(
+                            find_head_end(slice, resume, &default_limits),
+                            scalar_find_head_end(slice, resume, &default_limits),
+                            "pattern={pat:?} prefix={prefix} trunc={trunc} resume={resume}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Exact `max_head_bytes` boundary parity (including CR at `scan - 1`
+        // followed by LF vs non LF at `scan`).
+        for max_head in 1..=24 {
+            let lim = Limits {
+                max_head_bytes: max_head,
+                ..default_limits
+            };
+            for &tail in &[b"\r\n\r\n" as &[u8], b"\rX\r\n", b"\r\n\rX", b"\r\x00\r\n"] {
+                for prefix in 0..=16 {
+                    let mut input = vec![b'Z'; prefix];
+                    input.extend_from_slice(tail);
+                    for resume in 0..=input.len() {
+                        assert_eq!(
+                            find_head_end(&input, resume, &lim),
+                            scalar_find_head_end(&input, resume, &lim),
+                            "limit={max_head} prefix={prefix} tail={tail:?} resume={resume}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swar_full_request_parse_handles_obs_text_tabs_and_every_split_point() {
+        let raw = b"POST /api/v1/items?k=1&v=2 HTTP/1.1\r\nHost: example.com:8443\r\nX-Tab: a\tb\tc\r\nX-Obs: \x80\xfe\xff\r\nContent-Length: 5\r\n\r\nhello";
+        let head_len = raw.len() - 5;
+        let limits = Limits::default();
+
+        // Single split at every possible byte boundary 0..=head_len.
+        for split in 0..=head_len {
+            let mut head = RequestHead::new();
+            if split < head_len {
+                assert_eq!(head.parse(&raw[..split], &limits).unwrap(), None);
+            }
+            assert_eq!(head.parse(raw, &limits).unwrap(), Some(head_len));
+            assert_eq!(head.method(), b"POST");
+            assert_eq!(head.target(), b"/api/v1/items?k=1&v=2");
+            assert_eq!(head.host(), Some(&b"example.com:8443"[..]));
+            assert_eq!(head.header(b"x-tab"), Some(&b"a\tb\tc"[..]));
+            assert_eq!(head.header(b"x-obs"), Some(&b"\x80\xfe\xff"[..]));
+            assert_eq!(head.framing(), Framing::Length(5));
+        }
+
+        // Control bytes 0x00..=0x1f except HTAB (0x09) and DEL (0x7f) must all fail.
+        for b in 0u8..=255 {
+            let mut req = b"GET / HTTP/1.1\r\nHost: a\r\nX-Val: 0123456789".to_vec();
+            req.push(b);
+            req.extend_from_slice(b"abcdefgh\r\n\r\n");
+            let mut head = RequestHead::new();
+            let res = head.parse(&req, &limits);
+            if scalar_is_field_vchar(b) {
+                assert!(res.is_ok(), "expected byte {b:#x} to be accepted");
+            } else {
+                assert_eq!(
+                    res.unwrap_err().status,
+                    400,
+                    "expected byte {b:#x} to be rejected with 400"
+                );
+            }
+        }
     }
 }

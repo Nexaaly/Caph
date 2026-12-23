@@ -29,7 +29,7 @@ use std::{
 use super::{
     H3Error, code,
     fast::{self, FastH3Request},
-    frame::{self, FrameReader, Item, kind},
+    frame::{self, FrameReader, Item, ItemRef, kind},
     setting, stream_type,
 };
 use crate::{
@@ -115,8 +115,7 @@ enum Phase {
     Done,
 }
 
-struct RequestStream {
-    frames: FrameReader,
+struct RequestState {
     phase: Phase,
     /// When the first byte arrived while awaiting initial `HEADERS`, never
     /// reset by subsequent partial bytes; cleared once `Phase::Headers` ends.
@@ -126,6 +125,14 @@ struct RequestStream {
     announced: bool,
     /// The client cancelled it (counted once against the budget).
     cancelled: bool,
+    /// Whether this stream already received one non empty tiny DATA frame
+    /// without spending from the junk budget.
+    seen_tiny_data: bool,
+}
+
+struct RequestStream {
+    frames: FrameReader,
+    state: RequestState,
 }
 
 enum Uni {
@@ -144,11 +151,16 @@ enum Uni {
 /// HTTP/2 reset budget).
 pub const CANCEL_BURST: f64 = 200.0;
 pub const CANCEL_RATE: f64 = 50.0;
-/// Non-productive frames (empty DATA, unknown/reserved types) a client may
-/// burst, then sustain per second (matching HTTP/2's junk budget; RFC 9114
-/// section 10.8).
+/// Non productive frames (empty DATA, repeated tiny non final DATA on one
+/// stream, unknown or reserved types) a client may burst, then sustain per
+/// second (matching HTTP/2's junk budget; RFC 9114 section 10.8).
 pub const JUNK_BURST: f64 = 1000.0;
 pub const JUNK_RATE: f64 = 200.0;
+/// Non final DATA frames strictly smaller than this threshold spend from the
+/// junk budget starting at the second tiny DATA frame on a stream, blocking
+/// 1 byte DATA frame floods while leaving single frame small POSTs, segmented
+/// small bodies, and bodies followed by trailers uncharged.
+const TINY_DATA_FRAME: u64 = 64;
 
 pub struct Connection {
     config: Config,
@@ -265,7 +277,7 @@ impl Connection {
     pub fn active_requests(&self) -> usize {
         self.requests
             .values()
-            .filter(|r| r.phase != Phase::Done || r.announced)
+            .filter(|r| r.state.phase != Phase::Done || r.state.announced)
             .count()
     }
 
@@ -279,7 +291,7 @@ impl Connection {
     /// transport closes the stream.
     pub fn request_done(&mut self, stream: u64) {
         if let Some(request) = self.requests.get_mut(&stream) {
-            request.announced = false;
+            request.state.announced = false;
         }
     }
 
@@ -301,11 +313,11 @@ impl Connection {
         }
         self.open_request(stream);
         let request = self.requests.get_mut(&stream).expect("opened");
-        if request.cancelled {
+        if request.state.cancelled {
             return Ok(());
         }
-        request.phase = Phase::Done;
-        request.header_started = None;
+        request.state.phase = Phase::Done;
+        request.state.header_started = None;
         self.cancel(stream, code, now)
     }
 
@@ -314,8 +326,8 @@ impl Connection {
     /// RST_STREAM): cancelled streams are churn either way.
     fn cancel(&mut self, stream: u64, code: u64, now: Instant) -> Result<(), H3Error> {
         let request = self.requests.get_mut(&stream).expect("known");
-        request.cancelled = true;
-        if request.announced {
+        request.state.cancelled = true;
+        if request.state.announced {
             self.events.push_back(Event::Reset { stream, code });
         }
         if self.cancels.take(now) {
@@ -390,8 +402,8 @@ impl Connection {
     pub fn next_header_deadline(&self, timeout: Duration) -> Option<Instant> {
         self.requests
             .values()
-            .filter(|r| r.phase == Phase::Headers)
-            .filter_map(|r| r.header_started?.checked_add(timeout))
+            .filter(|r| r.state.phase == Phase::Headers)
+            .filter_map(|r| r.state.header_started?.checked_add(timeout))
             .min()
     }
 
@@ -404,8 +416,9 @@ impl Connection {
             .requests
             .iter()
             .filter(|(_, r)| {
-                r.phase == Phase::Headers
-                    && r.header_started
+                r.state.phase == Phase::Headers
+                    && r.state
+                        .header_started
                         .is_some_and(|started| now.saturating_duration_since(started) >= timeout)
             })
             .map(|(&id, _)| id)
@@ -416,9 +429,9 @@ impl Connection {
         expired.sort_unstable();
         for &stream in &expired {
             let request = self.requests.get_mut(&stream).expect("collected above");
-            request.phase = Phase::Done;
-            request.header_started = None;
-            request.cancelled = true;
+            request.state.phase = Phase::Done;
+            request.state.header_started = None;
+            request.state.cancelled = true;
             self.actions.push_back(Action::Abort {
                 stream,
                 code: code::REQUEST_INCOMPLETE,
@@ -441,13 +454,13 @@ impl Connection {
             let request = self.requests.get_mut(&stream).expect("opened");
             // After a known request ended, or was already cancelled, a reset
             // of its side changes nothing.
-            if request.cancelled || (was_known && request.phase == Phase::Done) {
+            if request.state.cancelled || (was_known && request.state.phase == Phase::Done) {
                 return Ok(());
             }
-            let already_aborted = request.phase == Phase::Done;
-            let announced = request.announced;
-            request.phase = Phase::Done;
-            request.header_started = None;
+            let already_aborted = request.state.phase == Phase::Done;
+            let announced = request.state.announced;
+            request.state.phase = Phase::Done;
+            request.state.header_started = None;
             if !announced && !already_aborted {
                 // RFC 9114 section 4.1.1: no handler owns this stream, so
                 // reset our sending half now to let QUIC reclaim MAX_STREAMS.
@@ -484,11 +497,14 @@ impl Connection {
                 stream,
                 RequestStream {
                     frames: FrameReader::default(),
-                    phase,
-                    header_started: None,
-                    trailers: Vec::new(),
-                    announced: false,
-                    cancelled: false,
+                    state: RequestState {
+                        phase,
+                        header_started: None,
+                        trailers: Vec::new(),
+                        announced: false,
+                        cancelled: false,
+                        seen_tiny_data: false,
+                    },
                 },
             );
         }
@@ -514,16 +530,16 @@ impl Connection {
             scratch,
             ..
         } = self;
-        let request = requests.get_mut(&stream).expect("inserted");
-        if request.phase == Phase::Done {
+        let RequestStream { frames, state } = requests.get_mut(&stream).expect("inserted");
+        if state.phase == Phase::Done {
             return Ok(());
         }
         let max_headers = 2 * config.max_field_section_size as u64;
-        if request.phase == Phase::Headers {
+        if state.phase == Phase::Headers {
             // Fast zero-copy path for the common case: a single complete
             // `HEADERS` frame arriving with `fin` on an empty `FrameReader`.
             if fin
-                && request.frames.at_boundary()
+                && frames.at_boundary()
                 && let Some(payload) = try_parse_single_headers_frame(data, max_headers)
             {
                 return handle_initial_headers(
@@ -531,7 +547,7 @@ impl Connection {
                     payload,
                     true,
                     config.max_field_section_size,
-                    request,
+                    state,
                     events,
                     actions,
                     fields,
@@ -541,28 +557,30 @@ impl Connection {
                 );
             }
             // Start the read_header clock once on first arrival; never reset on drips.
-            request.header_started.get_or_insert(now);
+            state.header_started.get_or_insert(now);
         }
-        request.frames.push(data);
+        frames.push(data);
         let too_long = H3Error::new(code::EXCESSIVE_LOAD, "HEADERS frame too large");
-        while let Some(item) = request.frames.next(max_headers, too_long)? {
+        let mut pending_data = Vec::new();
+        while let Some(item) = frames.next_ref(max_headers, too_long)? {
             let failure = match item {
-                Item::Unknown => {
+                ItemRef::Unknown => {
                     spend_junk(junk, now)?;
                     None
                 }
-                Item::Frame {
+                ItemRef::Frame {
                     ty: kind::HEADERS,
                     payload,
-                } => match request.phase {
+                    at_boundary,
+                } => match state.phase {
                     Phase::Headers => {
-                        let end_stream = fin && request.frames.at_boundary();
+                        let end_stream = fin && at_boundary;
                         handle_initial_headers(
                             stream,
-                            &payload,
+                            payload,
                             end_stream,
                             config.max_field_section_size,
-                            request,
+                            state,
                             events,
                             actions,
                             fields,
@@ -582,7 +600,7 @@ impl Connection {
                             Some(code::MESSAGE_ERROR)
                         } else {
                             match qpack::decode_with_scratch(
-                                &payload,
+                                payload,
                                 config.max_field_section_size,
                                 fields,
                                 qpack_scratch,
@@ -591,9 +609,9 @@ impl Connection {
                                     return Err(H3Error::new(code, reason));
                                 }
                                 Err(QpackError::TooLarge) => Some(code::MESSAGE_ERROR),
-                                Ok(()) => match fields::trailers(fields, &mut request.trailers) {
+                                Ok(()) => match fields::trailers(fields, &mut state.trailers) {
                                     Ok(()) => {
-                                        request.phase = Phase::Trailers;
+                                        state.phase = Phase::Trailers;
                                         None
                                     }
                                     Err(_) => Some(code::MESSAGE_ERROR),
@@ -609,7 +627,7 @@ impl Connection {
                         ));
                     }
                 },
-                Item::Frame {
+                ItemRef::Frame {
                     ty: kind::PUSH_PROMISE,
                     ..
                 } => {
@@ -618,25 +636,38 @@ impl Connection {
                         "PUSH_PROMISE from a client",
                     ));
                 }
-                Item::Frame { .. } => {
+                ItemRef::Frame { .. } => {
                     return Err(H3Error::new(
                         code::FRAME_UNEXPECTED,
                         "control frame on a request stream",
                     ));
                 }
-                Item::Data(data) => match request.phase {
+                ItemRef::Data {
+                    payload,
+                    frame_len,
+                    at_boundary,
+                } => match state.phase {
                     Phase::Body {
                         content_length,
                         ref mut received,
                     } => {
-                        *received += data.len() as u64;
+                        *received += payload.len() as u64;
                         if content_length.is_some_and(|n| *received > n) {
                             Some(code::MESSAGE_ERROR)
                         } else {
-                            if data.is_empty() {
-                                spend_junk(junk, now)?;
-                            } else {
-                                events.push_back(Event::Data { stream, data });
+                            if let Some(len) = frame_len {
+                                if len == 0 {
+                                    spend_junk(junk, now)?;
+                                } else if len < TINY_DATA_FRAME && !(fin && at_boundary) {
+                                    if state.seen_tiny_data {
+                                        spend_junk(junk, now)?;
+                                    } else {
+                                        state.seen_tiny_data = true;
+                                    }
+                                }
+                            }
+                            if !payload.is_empty() {
+                                pending_data.extend_from_slice(payload);
                             }
                             None
                         }
@@ -650,34 +681,40 @@ impl Connection {
                 },
             };
             if let Some(code) = failure {
-                fail(request, stream, code, events, actions);
+                fail(state, stream, code, events, actions);
                 return Ok(());
             }
-            if request.phase == Phase::Done {
+            if state.phase == Phase::Done {
                 return Ok(());
             }
+        }
+        if !pending_data.is_empty() {
+            events.push_back(Event::Data {
+                stream,
+                data: pending_data,
+            });
         }
         if !fin {
             return Ok(());
         }
-        if !request.frames.at_boundary() {
+        if !frames.at_boundary() {
             return Err(H3Error::new(
                 code::FRAME_ERROR,
                 "stream ended inside a frame",
             ));
         }
-        match request.phase {
-            Phase::Headers => fail(request, stream, code::REQUEST_INCOMPLETE, events, actions),
+        match state.phase {
+            Phase::Headers => fail(state, stream, code::REQUEST_INCOMPLETE, events, actions),
             Phase::Body {
                 content_length: Some(n),
                 received,
-            } if n != received => fail(request, stream, code::MESSAGE_ERROR, events, actions),
+            } if n != received => fail(state, stream, code::MESSAGE_ERROR, events, actions),
             Phase::Body { .. } | Phase::Trailers => {
                 events.push_back(Event::End {
                     stream,
-                    trailers: std::mem::take(&mut request.trailers),
+                    trailers: std::mem::take(&mut state.trailers),
                 });
-                request.phase = Phase::Done;
+                state.phase = Phase::Done;
             }
             Phase::Done => {}
         }
@@ -901,7 +938,7 @@ fn handle_initial_headers<H: fast::FastHook>(
     payload: &[u8],
     end_stream: bool,
     max_field_section_size: usize,
-    request: &mut RequestStream,
+    request: &mut RequestState,
     events: &mut VecDeque<Event>,
     actions: &mut VecDeque<Action>,
     fields: &mut FieldList,
@@ -967,7 +1004,7 @@ fn handle_initial_headers<H: fast::FastHook>(
 }
 
 fn fail(
-    request: &mut RequestStream,
+    request: &mut RequestState,
     stream: u64,
     code: u64,
     events: &mut VecDeque<Event>,

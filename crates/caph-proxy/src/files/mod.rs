@@ -51,15 +51,15 @@ use caph_http::io::{Either, race};
 use self::{
     cache::{
         CacheLookup, CacheQuery, ExistingHint, FileCache, PrebuiltHeads, RevalidateGuard,
-        current_cache, invalidate_cache, lookup_cache, lookup_fast_at, update_cache,
-        with_current_cache,
+        current_cache, invalidate_cache, lookup_cache, lookup_fast_front, negotiate_sidecars_memo,
+        update_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
     },
     send::{redirect, send_cache_hit, send_loaded, send_local},
 };
-use crate::{downstream::Downstream, encode, forward::Outcome, headers, local::Local};
+use crate::{downstream::Downstream, forward::Outcome, headers, local::Local};
 
 /// Maximum HTTP/1.x cached or buffered static body length sent in a single
 /// vectored/coalesced write with zero extra syscalls (covers `.br` sidecars and
@@ -120,10 +120,6 @@ const MAX_WORKER_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 /// threads driving HTTP/3 or test threads).
 const MAIN_THREAD_CACHE_BUDGET: usize = 2 * 1024 * 1024;
 
-/// Default preference order for ready packed sidecars when a site has no
-/// `compress` directive (or for sidecar codings not explicitly listed).
-const SIDECAR_DEFAULT: [Coding; 3] = [Coding::Zstd, Coding::Br, Coding::Gzip];
-
 /// Global monotonic filesystem observation counter used to order cache
 /// publishes and invalidations across overlapping blocking reads.
 static NEXT_OBS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -158,6 +154,7 @@ pub struct FastStaticQuery<'a> {
 }
 
 /// Ready-to-emit cached `200 OK` static file variant from [`try_fast_static_hit`].
+#[derive(Clone)]
 pub struct FastStaticHit {
     pub(super) heads: PrebuiltHeads,
     /// Cached body bytes for non-empty `GET` responses (`None` for `HEAD` or
@@ -197,10 +194,11 @@ impl FastStaticHit {
 }
 
 /// Attempts a zero-disk, zero-spawn static file hit from the current worker's
-/// `FILE_CACHE`, enforcing the exact same generation, staleness
-/// ([`REVALIDATE_INTERVAL`], [`REVALIDATE_INFLIGHT_WINDOW`], [`MAX_STALE_AGE`]),
-/// sidecar negotiation, dynamic compression, and body residency invariants as
-/// [`serve`].
+/// lock-free `StaticFrontCache` and `AcceptEncodingMemo`, falling back to the
+/// authoritative `FILE_CACHE` on miss or lease expiry while enforcing the exact
+/// same generation, staleness ([`REVALIDATE_INTERVAL`],
+/// [`REVALIDATE_INFLIGHT_WINDOW`], [`MAX_STALE_AGE`]), sidecar negotiation,
+/// dynamic compression, and body residency invariants as [`serve`].
 ///
 /// Returns `None` on any miss, stale entry needing revalidation, unchecked
 /// sidecar, dynamic compression candidate, uncached body (`> MAX_CACHED_FILE`),
@@ -212,9 +210,7 @@ pub fn try_fast_static_hit(
     if !headers::is_static_response_rules(q.rules) {
         return None;
     }
-    let (sidecar_buf, sidecar_n) = negotiate_sidecars(q.encode, q.accept_encoding);
-    let sidecar_cands = &sidecar_buf[..sidecar_n];
-    with_current_cache(|cache_arc| lookup_fast_at(cache_arc, q, sidecar_cands, now))
+    lookup_fast_front(q, now)
 }
 
 pub struct FileRequest<'a> {
@@ -254,36 +250,14 @@ pub(super) fn sidecar_slot(coding: Coding) -> Option<usize> {
     }
 }
 
-/// Server-side tie-break order for precompressed sidecars: codings listed in
-/// `compress` first (for sidecar-capable formats), then `[zstd, br, gzip]`.
-fn sidecar_preference(encode: Option<&Encode>) -> ([Coding; 3], usize) {
-    let mut out = [Coding::Zstd; 3];
-    let mut count = 0usize;
-    if let Some(enc) = encode {
-        for &c in &enc.codings {
-            if c.sidecar_ext().is_some() && !out[..count].contains(&c) {
-                out[count] = c;
-                count += 1;
-            }
-        }
-    }
-    for c in SIDECAR_DEFAULT {
-        if !out[..count].contains(&c) {
-            out[count] = c;
-            count += 1;
-        }
-    }
-    (out, count)
-}
-
 /// Ordered list of precompressed sidecar codings the client accepts (`q > 0`),
-/// descending by client q-value with site preference breaking ties.
+/// descending by client q-value with site preference breaking ties, backed by
+/// the worker-local [`AcceptEncodingMemo`](caph_files::front::AcceptEncodingMemo).
 fn negotiate_sidecars(
     encode: Option<&Encode>,
     accept_encoding: Option<&[u8]>,
 ) -> ([Coding; Coding::ALL.len()], usize) {
-    let (pref, pref_n) = sidecar_preference(encode);
-    encode::negotiate_order(&pref[..pref_n], accept_encoding)
+    negotiate_sidecars_memo(encode, accept_encoding)
 }
 
 pub async fn serve<D: Downstream>(d: &mut D, request: &FileRequest<'_>) -> io::Result<Outcome> {

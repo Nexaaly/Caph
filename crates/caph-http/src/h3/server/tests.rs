@@ -1013,3 +1013,127 @@ fn encode_response_and_trailers_drop_te_http2_settings_and_trim_ows() {
         vec![(b"grpc-status".to_vec(), b"0".to_vec())]
     );
 }
+
+#[test]
+fn one_byte_data_frame_burst_coalesces_within_recv_and_flood_trips_excessive_load() {
+    let t0 = Instant::now();
+
+    // 1. Multiple adjacent 1-byte DATA frames within the junk burst coalesce
+    // into a single Event::Data per recv call with exact payload preservation.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let _ = events(&mut conn);
+    let mut burst = Vec::with_capacity(500 * 3);
+    for i in 0..500usize {
+        burst.extend_from_slice(&[kind::DATA as u8, 1, (i % 251) as u8]);
+    }
+    conn.recv_at(0, &burst, true, t0).unwrap();
+    let got = events(&mut conn);
+    assert_eq!(got.len(), 2, "expected coalesced Event::Data + Event::End");
+    match &got[0] {
+        Event::Data { stream: 0, data } => {
+            assert_eq!(data.len(), 500);
+            for (i, &b) in data.iter().enumerate() {
+                assert_eq!(b, (i % 251) as u8);
+            }
+        }
+        other => panic!("expected coalesced Event::Data, got {other:?}"),
+    }
+    assert!(matches!(&got[1], Event::End { stream: 0, .. }));
+
+    // 2. Thousands of 1-byte DATA frames in a single 64 KiB slice finish fast
+    // without quadratic draining and trip H3_EXCESSIVE_LOAD once JUNK_BURST is spent.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let mut flood = Vec::with_capacity(21_000 * 3);
+    for _ in 0..21_000 {
+        flood.extend_from_slice(&[kind::DATA as u8, 1, b'a']);
+    }
+    let err = conn.recv_at(0, &flood, false, t0).unwrap_err();
+    assert_eq!(err.code, code::EXCESSIVE_LOAD);
+
+    // 3. Normal 64+ byte DATA frames do NOT consume junk budget even in large bursts.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let _ = events(&mut conn);
+    let payload = vec![b'x'; 64];
+    let frame = data(&payload);
+    let mut bulk = Vec::with_capacity(2_000 * frame.len());
+    for _ in 0..2_000 {
+        bulk.extend_from_slice(&frame);
+    }
+    conn.recv_at(0, &bulk, true, t0).unwrap();
+    let got = events(&mut conn);
+    assert_eq!(got.len(), 2);
+    match &got[0] {
+        Event::Data { stream: 0, data } => assert_eq!(data.len(), 2_000 * 64),
+        other => panic!("expected coalesced Event::Data, got {other:?}"),
+    }
+}
+
+#[test]
+fn sequential_small_posts_with_separate_fin_or_trailers_never_trip_excessive_load() {
+    let t0 = Instant::now();
+
+    // 1. 2,000 sequential small (10 B) POST streams whose DATA arrives before a
+    // separate bare FIN must never spend junk tokens or hit H3_EXCESSIVE_LOAD.
+    let mut conn = connection();
+    let req_head = post(Some("10"));
+    let body = data(b"0123456789");
+    for i in 0..2_000u64 {
+        let stream = i * 4;
+        conn.recv_at(stream, &req_head, false, t0).unwrap();
+        conn.recv_at(stream, &body, false, t0).unwrap();
+        conn.recv_at(stream, &[], true, t0).unwrap();
+        let got = events(&mut conn);
+        assert_eq!(got.len(), 3, "stream {stream}: Request + Data + End");
+        assert!(matches!(
+            &got[1],
+            Event::Data { stream: s, data } if *s == stream && data == b"0123456789"
+        ));
+        assert!(matches!(
+            &got[2],
+            Event::End { stream: s, trailers } if *s == stream && trailers.is_empty()
+        ));
+        conn.request_done(stream);
+        conn.forget(stream);
+    }
+
+    // 2. 2,000 sequential small (10 B) POST streams split across two packets and
+    // followed by trailing HEADERS also stay completely uncharged.
+    let mut conn = connection();
+    let req_head = post(None);
+    let trailers = headers(&[("x-digest", "ok")]);
+    for i in 0..2_000u64 {
+        let stream = i * 4;
+        conn.recv_at(stream, &req_head, false, t0).unwrap();
+        conn.recv_at(stream, &body[..5], false, t0).unwrap();
+        conn.recv_at(stream, &body[5..], false, t0).unwrap();
+        conn.recv_at(stream, &trailers, true, t0).unwrap();
+        let got = events(&mut conn);
+        assert_eq!(got.len(), 4, "stream {stream}: Request + 2 Data + End");
+        assert!(matches!(
+            &got[3],
+            Event::End { stream: s, trailers } if *s == stream && trailers == b"x-digest: ok\r\n"
+        ));
+        conn.request_done(stream);
+        conn.forget(stream);
+    }
+
+    // 3. A 1 byte DATA frame flood on one stream still immediately trips
+    // H3_EXCESSIVE_LOAD right after the initial free frame plus JUNK_BURST.
+    let mut conn = connection();
+    conn.recv_at(0, &post(None), false, t0).unwrap();
+    let one_byte = data(b"a");
+    let mut err_at = None;
+    for i in 0..=(JUNK_BURST as usize + 4) {
+        if let Err(e) = conn.recv_at(0, &one_byte, false, t0) {
+            err_at = Some((i, e.code));
+            break;
+        }
+    }
+    assert_eq!(
+        err_at,
+        Some((JUNK_BURST as usize + 1, code::EXCESSIVE_LOAD))
+    );
+}

@@ -13,12 +13,26 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use super::{STATIC, static_index};
 use crate::hpack::{encode_int, encode_str, huffman};
+
+/// Result of a zero-allocation, zero-hashing lookup in the RFC 9204 Appendix A
+/// static table (`0..=98`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaticMatch {
+    /// Exact `(name, value)` match at this static table index (`0..=98`).
+    Exact(u8),
+    /// Field name matched (first static table index for this name), value did not.
+    Name(u8),
+    /// Field name does not appear in the RFC 9204 static table.
+    None,
+}
 
 /// RFC 9204 section 4.5.1 field section prefix for a zero-capacity dynamic
 /// table: Required Insert Count = 0, Sign = 0, Delta Base = 0.
 pub const STATELESS_PREFIX: [u8; 2] = [0x00, 0x00];
+
+/// RFC 9204 Appendix A static table index for `content-length` (`STATIC[4]`).
+const CONTENT_LENGTH_STATIC_INDEX: u8 = 4;
 
 /// RFC 9204 Appendix A static table index for `date` (`STATIC[6]`).
 const DATE_STATIC_INDEX: u8 = 6;
@@ -26,21 +40,435 @@ const DATE_STATIC_INDEX: u8 = 6;
 /// First RFC 9204 Appendix A static table index for `:status` (`STATIC[24]`).
 const STATUS_STATIC_INDEX: u64 = 24;
 
-/// Credential headers marked Never-Indexed (`N = 1`, RFC 9204 section 7.1.3).
-const SENSITIVE: &[&[u8]] = &[
-    b"set-cookie",
-    b"authorization",
-    b"proxy-authorization",
-    b"cookie",
-];
+/// First RFC 9204 Appendix A static table index for `content-type` (`STATIC[44]`).
+const CONTENT_TYPE_STATIC_INDEX: u64 = 44;
 
 const DAY_NAMES: [&[u8; 3]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
 const MONTH_NAMES: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];
 
+#[inline]
 fn is_sensitive(lower_name: &[u8]) -> bool {
-    SENSITIVE.contains(&lower_name)
+    match lower_name.len() {
+        6 => lower_name == b"cookie",
+        10 => lower_name == b"set-cookie",
+        13 => lower_name == b"authorization",
+        19 => lower_name == b"proxy-authorization",
+        _ => false,
+    }
+}
+
+#[inline]
+fn lookup_content_type_value(value: &[u8]) -> Option<u8> {
+    match value.len() {
+        8 => (value == b"text/css").then_some(51),
+        9 => match value {
+            b"image/png" => Some(50),
+            b"image/gif" => Some(48),
+            _ => None,
+        },
+        10 => match value {
+            b"text/plain" => Some(53),
+            b"image/jpeg" => Some(49),
+            _ => None,
+        },
+        16 => (value == b"application/json").then_some(46),
+        22 => (value == b"application/javascript").then_some(45),
+        23 => (value == b"application/dns-message").then_some(44),
+        24 => match value {
+            b"text/html; charset=utf-8" => Some(52),
+            b"text/plain;charset=utf-8" => Some(54),
+            _ => None,
+        },
+        33 => (value == b"application/x-www-form-urlencoded").then_some(47),
+        _ => None,
+    }
+}
+
+/// Direct zero-allocation, zero-hashing lookup of a lowercase header name in
+/// the RFC 9204 Appendix A static table (`0..=98`), returning its first static
+/// index if present.
+#[inline]
+pub fn lookup_static_name(lower_name: &[u8]) -> Option<u8> {
+    match lower_name.len() {
+        3 => (lower_name == b"age").then_some(2),
+        4 => match lower_name {
+            b"date" => Some(6),
+            b"etag" => Some(7),
+            b"link" => Some(11),
+            b"vary" => Some(59),
+            _ => None,
+        },
+        5 => match lower_name {
+            b":path" => Some(1),
+            b"range" => Some(55),
+            _ => None,
+        },
+        6 => match lower_name {
+            b"cookie" => Some(5),
+            b"accept" => Some(29),
+            b"origin" => Some(90),
+            b"server" => Some(92),
+            _ => None,
+        },
+        7 => match lower_name {
+            b":status" => Some(24),
+            b":method" => Some(15),
+            b":scheme" => Some(22),
+            b"alt-svc" => Some(83),
+            b"referer" => Some(13),
+            b"purpose" => Some(91),
+            _ => None,
+        },
+        8 => match lower_name {
+            b"location" => Some(12),
+            b"if-range" => Some(89),
+            _ => None,
+        },
+        9 => match lower_name {
+            b"expect-ct" => Some(87),
+            b"forwarded" => Some(88),
+            _ => None,
+        },
+        10 => match lower_name {
+            b":authority" => Some(0),
+            b"set-cookie" => Some(14),
+            b"early-data" => Some(86),
+            b"user-agent" => Some(95),
+            _ => None,
+        },
+        12 => (lower_name == b"content-type").then_some(44),
+        13 => match lower_name {
+            b"cache-control" => Some(36),
+            b"last-modified" => Some(10),
+            b"accept-ranges" => Some(32),
+            b"if-none-match" => Some(9),
+            b"authorization" => Some(84),
+            _ => None,
+        },
+        14 => (lower_name == b"content-length").then_some(4),
+        15 => match lower_name {
+            b"accept-encoding" => Some(31),
+            b"accept-language" => Some(72),
+            b"x-forwarded-for" => Some(96),
+            b"x-frame-options" => Some(97),
+            _ => None,
+        },
+        16 => match lower_name {
+            b"content-encoding" => Some(42),
+            b"x-xss-protection" => Some(62),
+            _ => None,
+        },
+        17 => (lower_name == b"if-modified-since").then_some(8),
+        19 => match lower_name {
+            b"content-disposition" => Some(3),
+            b"timing-allow-origin" => Some(93),
+            _ => None,
+        },
+        22 => (lower_name == b"x-content-type-options").then_some(61),
+        23 => (lower_name == b"content-security-policy").then_some(85),
+        25 => match lower_name {
+            b"strict-transport-security" => Some(56),
+            b"upgrade-insecure-requests" => Some(94),
+            _ => None,
+        },
+        27 => (lower_name == b"access-control-allow-origin").then_some(35),
+        28 => match lower_name {
+            b"access-control-allow-headers" => Some(33),
+            b"access-control-allow-methods" => Some(76),
+            _ => None,
+        },
+        29 => match lower_name {
+            b"access-control-expose-headers" => Some(79),
+            b"access-control-request-method" => Some(81),
+            _ => None,
+        },
+        30 => (lower_name == b"access-control-request-headers").then_some(80),
+        32 => (lower_name == b"access-control-allow-credentials").then_some(73),
+        _ => None,
+    }
+}
+
+/// Direct zero-allocation, zero-hashing lookup of a `(lower_name, value)` pair
+/// in the RFC 9204 Appendix A static table (`0..=98`).
+#[inline]
+pub fn lookup_static(lower_name: &[u8], value: &[u8]) -> StaticMatch {
+    #[inline]
+    fn exact_or_name(first: u8, expected: &[u8], value: &[u8]) -> StaticMatch {
+        if value == expected {
+            StaticMatch::Exact(first)
+        } else {
+            StaticMatch::Name(first)
+        }
+    }
+
+    match lower_name.len() {
+        3 => {
+            if lower_name == b"age" {
+                exact_or_name(2, b"0", value)
+            } else {
+                StaticMatch::None
+            }
+        }
+        4 => match lower_name {
+            b"date" => exact_or_name(6, b"", value),
+            b"etag" => exact_or_name(7, b"", value),
+            b"link" => exact_or_name(11, b"", value),
+            b"vary" => match value {
+                b"accept-encoding" => StaticMatch::Exact(59),
+                b"origin" => StaticMatch::Exact(60),
+                _ => StaticMatch::Name(59),
+            },
+            _ => StaticMatch::None,
+        },
+        5 => match lower_name {
+            b":path" => exact_or_name(1, b"/", value),
+            b"range" => exact_or_name(55, b"bytes=0-", value),
+            _ => StaticMatch::None,
+        },
+        6 => match lower_name {
+            b"cookie" => exact_or_name(5, b"", value),
+            b"accept" => match value {
+                b"*/*" => StaticMatch::Exact(29),
+                b"application/dns-message" => StaticMatch::Exact(30),
+                _ => StaticMatch::Name(29),
+            },
+            b"origin" => exact_or_name(90, b"", value),
+            b"server" => exact_or_name(92, b"", value),
+            _ => StaticMatch::None,
+        },
+        7 => match lower_name {
+            b":status" => match value {
+                b"200" => StaticMatch::Exact(25),
+                b"103" => StaticMatch::Exact(24),
+                b"304" => StaticMatch::Exact(26),
+                b"404" => StaticMatch::Exact(27),
+                b"503" => StaticMatch::Exact(28),
+                b"100" => StaticMatch::Exact(63),
+                b"204" => StaticMatch::Exact(64),
+                b"206" => StaticMatch::Exact(65),
+                b"302" => StaticMatch::Exact(66),
+                b"400" => StaticMatch::Exact(67),
+                b"403" => StaticMatch::Exact(68),
+                b"421" => StaticMatch::Exact(69),
+                b"425" => StaticMatch::Exact(70),
+                b"500" => StaticMatch::Exact(71),
+                _ => StaticMatch::Name(24),
+            },
+            b":method" => match value {
+                b"GET" => StaticMatch::Exact(17),
+                b"POST" => StaticMatch::Exact(20),
+                b"HEAD" => StaticMatch::Exact(18),
+                b"CONNECT" => StaticMatch::Exact(15),
+                b"DELETE" => StaticMatch::Exact(16),
+                b"OPTIONS" => StaticMatch::Exact(19),
+                b"PUT" => StaticMatch::Exact(21),
+                _ => StaticMatch::Name(15),
+            },
+            b":scheme" => match value {
+                b"https" => StaticMatch::Exact(23),
+                b"http" => StaticMatch::Exact(22),
+                _ => StaticMatch::Name(22),
+            },
+            b"alt-svc" => exact_or_name(83, b"clear", value),
+            b"referer" => exact_or_name(13, b"", value),
+            b"purpose" => exact_or_name(91, b"prefetch", value),
+            _ => StaticMatch::None,
+        },
+        8 => match lower_name {
+            b"location" => exact_or_name(12, b"", value),
+            b"if-range" => exact_or_name(89, b"", value),
+            _ => StaticMatch::None,
+        },
+        9 => match lower_name {
+            b"expect-ct" => exact_or_name(87, b"", value),
+            b"forwarded" => exact_or_name(88, b"", value),
+            _ => StaticMatch::None,
+        },
+        10 => match lower_name {
+            b":authority" => exact_or_name(0, b"", value),
+            b"set-cookie" => exact_or_name(14, b"", value),
+            b"early-data" => exact_or_name(86, b"1", value),
+            b"user-agent" => exact_or_name(95, b"", value),
+            _ => StaticMatch::None,
+        },
+        12 => {
+            if lower_name == b"content-type" {
+                match lookup_content_type_value(value) {
+                    Some(idx) => StaticMatch::Exact(idx),
+                    None => StaticMatch::Name(44),
+                }
+            } else {
+                StaticMatch::None
+            }
+        }
+        13 => match lower_name {
+            b"cache-control" => match value {
+                b"max-age=0" => StaticMatch::Exact(36),
+                b"max-age=2592000" => StaticMatch::Exact(37),
+                b"max-age=604800" => StaticMatch::Exact(38),
+                b"no-cache" => StaticMatch::Exact(39),
+                b"no-store" => StaticMatch::Exact(40),
+                b"public, max-age=31536000" => StaticMatch::Exact(41),
+                _ => StaticMatch::Name(36),
+            },
+            b"last-modified" => exact_or_name(10, b"", value),
+            b"accept-ranges" => exact_or_name(32, b"bytes", value),
+            b"if-none-match" => exact_or_name(9, b"", value),
+            b"authorization" => exact_or_name(84, b"", value),
+            _ => StaticMatch::None,
+        },
+        14 => {
+            if lower_name == b"content-length" {
+                exact_or_name(4, b"0", value)
+            } else {
+                StaticMatch::None
+            }
+        }
+        15 => match lower_name {
+            b"accept-encoding" => exact_or_name(31, b"gzip, deflate, br", value),
+            b"accept-language" => exact_or_name(72, b"", value),
+            b"x-forwarded-for" => exact_or_name(96, b"", value),
+            b"x-frame-options" => match value {
+                b"deny" => StaticMatch::Exact(97),
+                b"sameorigin" => StaticMatch::Exact(98),
+                _ => StaticMatch::Name(97),
+            },
+            _ => StaticMatch::None,
+        },
+        16 => match lower_name {
+            b"content-encoding" => match value {
+                b"br" => StaticMatch::Exact(42),
+                b"gzip" => StaticMatch::Exact(43),
+                _ => StaticMatch::Name(42),
+            },
+            b"x-xss-protection" => exact_or_name(62, b"1; mode=block", value),
+            _ => StaticMatch::None,
+        },
+        17 => {
+            if lower_name == b"if-modified-since" {
+                exact_or_name(8, b"", value)
+            } else {
+                StaticMatch::None
+            }
+        }
+        19 => match lower_name {
+            b"content-disposition" => exact_or_name(3, b"", value),
+            b"timing-allow-origin" => exact_or_name(93, b"*", value),
+            _ => StaticMatch::None,
+        },
+        22 => {
+            if lower_name == b"x-content-type-options" {
+                exact_or_name(61, b"nosniff", value)
+            } else {
+                StaticMatch::None
+            }
+        }
+        23 => {
+            if lower_name == b"content-security-policy" {
+                exact_or_name(
+                    85,
+                    b"script-src 'none'; object-src 'none'; base-uri 'none'",
+                    value,
+                )
+            } else {
+                StaticMatch::None
+            }
+        }
+        25 => match lower_name {
+            b"strict-transport-security" => match value {
+                b"max-age=31536000" => StaticMatch::Exact(56),
+                b"max-age=31536000; includesubdomains" => StaticMatch::Exact(57),
+                b"max-age=31536000; includesubdomains; preload" => StaticMatch::Exact(58),
+                _ => StaticMatch::Name(56),
+            },
+            b"upgrade-insecure-requests" => exact_or_name(94, b"1", value),
+            _ => StaticMatch::None,
+        },
+        27 => {
+            if lower_name == b"access-control-allow-origin" {
+                exact_or_name(35, b"*", value)
+            } else {
+                StaticMatch::None
+            }
+        }
+        28 => match lower_name {
+            b"access-control-allow-headers" => match value {
+                b"cache-control" => StaticMatch::Exact(33),
+                b"content-type" => StaticMatch::Exact(34),
+                b"*" => StaticMatch::Exact(75),
+                _ => StaticMatch::Name(33),
+            },
+            b"access-control-allow-methods" => match value {
+                b"get" => StaticMatch::Exact(76),
+                b"get, post, options" => StaticMatch::Exact(77),
+                b"options" => StaticMatch::Exact(78),
+                _ => StaticMatch::Name(76),
+            },
+            _ => StaticMatch::None,
+        },
+        29 => match lower_name {
+            b"access-control-expose-headers" => exact_or_name(79, b"content-length", value),
+            b"access-control-request-method" => match value {
+                b"get" => StaticMatch::Exact(81),
+                b"post" => StaticMatch::Exact(82),
+                _ => StaticMatch::Name(81),
+            },
+            _ => StaticMatch::None,
+        },
+        30 => {
+            if lower_name == b"access-control-request-headers" {
+                exact_or_name(80, b"content-type", value)
+            } else {
+                StaticMatch::None
+            }
+        }
+        32 => {
+            if lower_name == b"access-control-allow-credentials" {
+                match value {
+                    b"FALSE" => StaticMatch::Exact(73),
+                    b"TRUE" => StaticMatch::Exact(74),
+                    _ => StaticMatch::Name(73),
+                }
+            } else {
+                StaticMatch::None
+            }
+        }
+        _ => StaticMatch::None,
+    }
+}
+
+/// Encodes a `content-type` header directly using RFC 9204 static-table indices
+/// (`44..=54`) without name lowercasing or hashing.
+#[inline]
+pub fn encode_stateless_content_type(value: &[u8], out: &mut Vec<u8>) {
+    if let Some(index) = lookup_content_type_value(value) {
+        // Indices 44..=54 all fit inside the 6-bit prefix (< 63), so each is 1 byte.
+        debug_assert!(index < 63);
+        out.push(0xc0 | index);
+        return;
+    }
+    // Literal Field Line With Static Name Reference, N=0, T=1, index 44 (`content-type`).
+    encode_int(out, 0x50, 4, CONTENT_TYPE_STATIC_INDEX);
+    encode_str(out, 0, 7, value);
+}
+
+/// Encodes a `content-length` header directly using RFC 9204 static index 4
+/// (`content-length: 0` as 1 byte `0xc4`, otherwise `0x54` + formatted decimal).
+/// Returns the decimal byte length for RFC 9114 section 4.2.2 field-section accounting.
+#[inline]
+pub fn encode_stateless_content_length(len: usize, out: &mut Vec<u8>) -> usize {
+    const { assert!(CONTENT_LENGTH_STATIC_INDEX < 15) };
+    if len == 0 {
+        out.push(0xc0 | CONTENT_LENGTH_STATIC_INDEX);
+        return 1;
+    }
+    out.push(0x50 | CONTENT_LENGTH_STATIC_INDEX);
+    let mut len_buf = [0u8; 20];
+    let len_bytes = format_decimal(len, &mut len_buf);
+    encode_str(out, 0, 7, len_bytes);
+    len_bytes.len()
 }
 
 /// Encodes `:status` using only QPACK static-table opcodes (RFC 9204 sections
@@ -115,25 +543,37 @@ pub fn encode_stateless_field(name: &[u8], value: &[u8], sensitive: bool, out: &
     };
 
     let never_index = sensitive || is_sensitive(lower);
-    if let Some((first, values)) = static_index().get(lower) {
-        if !never_index && let Some(&(_, index)) = values.iter().find(|(v, _)| *v == value) {
-            debug_assert!(index < STATIC.len());
-            // RFC 9204 section 4.5.2: Indexed Field Line, T=1 (static), 6-bit prefix.
-            encode_int(out, 0xc0, 6, index as u64);
-            return;
+    if never_index {
+        if let Some(first) = lookup_static_name(lower) {
+            // RFC 9204 section 4.5.4: Literal Field Line With Name Reference,
+            // T=1 (static), N=1 (0x70), 4-bit prefix.
+            encode_int(out, 0x70, 4, u64::from(first));
+            encode_str(out, 0, 7, value);
+        } else {
+            // RFC 9204 section 4.5.6: Literal Field Line With Literal Name,
+            // N=1 (0x30), H at bit 3, 3-bit prefix.
+            encode_str(out, 0x30, 3, lower);
+            encode_str(out, 0, 7, value);
         }
-        debug_assert!(*first < STATIC.len());
-        // RFC 9204 section 4.5.4: Literal Field Line With Name Reference,
-        // T=1 (static), N=1 when sensitive (0x70) else N=0 (0x50), 4-bit prefix.
-        let flags = if never_index { 0x70 } else { 0x50 };
-        encode_int(out, flags, 4, *first as u64);
-        encode_str(out, 0, 7, value);
-    } else {
-        // RFC 9204 section 4.5.6: Literal Field Line With Literal Name,
-        // N=1 when sensitive (0x30) else N=0 (0x20), H at bit 3, 3-bit prefix.
-        let flags = if never_index { 0x30 } else { 0x20 };
-        encode_str(out, flags, 3, lower);
-        encode_str(out, 0, 7, value);
+        return;
+    }
+    match lookup_static(lower, value) {
+        StaticMatch::Exact(index) => {
+            // RFC 9204 section 4.5.2: Indexed Field Line, T=1 (static), 6-bit prefix.
+            encode_int(out, 0xc0, 6, u64::from(index));
+        }
+        StaticMatch::Name(first) => {
+            // RFC 9204 section 4.5.4: Literal Field Line With Name Reference,
+            // T=1 (static), N=0 (0x50), 4-bit prefix.
+            encode_int(out, 0x50, 4, u64::from(first));
+            encode_str(out, 0, 7, value);
+        }
+        StaticMatch::None => {
+            // RFC 9204 section 4.5.6: Literal Field Line With Literal Name,
+            // N=0 (0x20), H at bit 3, 3-bit prefix.
+            encode_str(out, 0x20, 3, lower);
+            encode_str(out, 0, 7, value);
+        }
     }
 }
 
@@ -210,17 +650,15 @@ pub fn encode_stateless_response_section<'f>(
 
     if let Some(ct) = content_type {
         let ct = crate::h1::head::trim_ows(ct);
-        encode_stateless_field(b"content-type", ct, false, out);
+        encode_stateless_content_type(ct, out);
         section_size = section_size.saturating_add(12 + ct.len() + FIELD_OVERHEAD);
     }
     if status >= 200
         && status != 204
         && let Some(len) = content_length
     {
-        let mut len_buf = [0u8; 20];
-        let len_bytes = format_decimal(len, &mut len_buf);
-        encode_stateless_field(b"content-length", len_bytes, false, out);
-        section_size = section_size.saturating_add(14 + len_bytes.len() + FIELD_OVERHEAD);
+        let len_digits = encode_stateless_content_length(len, out);
+        section_size = section_size.saturating_add(14 + len_digits + FIELD_OVERHEAD);
     }
     for (name, value) in extra {
         if connection_specific(name) {
@@ -327,7 +765,7 @@ fn imf_fixdate_bytes(seconds: i64) -> [u8; 29] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{decode, encode};
+    use super::super::{STATIC, decode, encode};
     use super::*;
     use crate::hpack::{FieldList, decode_int, decode_str};
 
@@ -764,5 +1202,76 @@ mod tests {
         assert_eq!(pairs204.len(), 2);
         assert_eq!(pairs204[0], (&b":status"[..], &b"204"[..]));
         assert_eq!(pairs204[1].0, b"date");
+    }
+
+    #[test]
+    fn direct_static_lookup_matches_entire_rfc_9204_table_exhaustively() {
+        use std::collections::HashMap;
+
+        let mut first_by_name: HashMap<&'static [u8], u8> = HashMap::new();
+        for (idx, &(name, value)) in STATIC.iter().enumerate() {
+            let first = *first_by_name.entry(name.as_bytes()).or_insert(idx as u8);
+            assert_eq!(
+                lookup_static(name.as_bytes(), value.as_bytes()),
+                StaticMatch::Exact(idx as u8),
+                "STATIC[{idx}] ({name}: {value}) must match Exact({idx})"
+            );
+            assert_eq!(
+                lookup_static_name(name.as_bytes()),
+                Some(first),
+                "lookup_static_name({name}) must return first index {first}"
+            );
+        }
+
+        // Non-matching value for every distinct static name must return Name(first).
+        for (&name, &first) in &first_by_name {
+            assert_eq!(
+                lookup_static(name, b"__non_static_value__"),
+                StaticMatch::Name(first),
+                "name-only mismatch for {:?}",
+                std::str::from_utf8(name)
+            );
+            // Mutated names must return None.
+            let mut longer = name.to_vec();
+            longer.push(b'x');
+            assert_eq!(lookup_static(&longer, b""), StaticMatch::None);
+            assert_eq!(lookup_static_name(&longer), None);
+            let upper: Vec<u8> = name.iter().map(u8::to_ascii_uppercase).collect();
+            if upper != name {
+                assert_eq!(lookup_static(&upper, b""), StaticMatch::None);
+                assert_eq!(lookup_static_name(&upper), None);
+            }
+        }
+
+        // Spot-check single-byte direct encodings for hot H3 response headers.
+        let mut out = Vec::new();
+        encode_stateless_content_type(b"text/plain", &mut out);
+        assert_eq!(out, [0xc0 | 53]);
+        out.clear();
+        encode_stateless_content_type(b"application/json", &mut out);
+        assert_eq!(out, [0xc0 | 46]);
+        out.clear();
+        encode_stateless_content_type(b"text/html; charset=utf-8", &mut out);
+        assert_eq!(out, [0xc0 | 52]);
+        out.clear();
+        encode_stateless_content_type(b"application/octet-stream", &mut out);
+        assert_eq!(out[0] & 0xf0, 0x50);
+        let (idx, _) = decode_int(&out, 4).unwrap();
+        assert_eq!(idx, CONTENT_TYPE_STATIC_INDEX);
+
+        out.clear();
+        assert_eq!(encode_stateless_content_length(0, &mut out), 1);
+        assert_eq!(out, [0xc0 | 4]);
+        out.clear();
+        assert_eq!(encode_stateless_content_length(12, &mut out), 2);
+        assert_eq!(out[0], 0x50 | 4);
+        let mut block = STATELESS_PREFIX.to_vec();
+        block.extend_from_slice(&out);
+        let mut list = FieldList::default();
+        decode(&block, 1024, &mut list).unwrap();
+        assert_eq!(
+            list.iter().collect::<Vec<_>>(),
+            [(&b"content-length"[..], &b"12"[..])]
+        );
     }
 }

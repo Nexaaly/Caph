@@ -4,12 +4,13 @@
 //! Every packet we send is recorded here with the frames it carried
 //! ([`SentFrame`]), so when it is acknowledged or declared lost the
 //! connection knows what to forget or send again. Packet numbers only grow
-//! (section 4.2), so a `BTreeMap` per space keeps them ordered for both ACK
-//! ranges and loss scans.
+//! (section 4.2), so a sparse deque of 64-packet bitmask pages keeps them
+//! ordered in L1-friendly contiguous storage for O(1) inserts, bitmask ACK
+//! retirement, and monotonic loss-frontier scans without per-ACK allocations.
 
 use std::{
-    collections::BTreeMap,
-    ops::Deref,
+    collections::VecDeque,
+    ops::{Deref, RangeInclusive},
     time::{Duration, Instant},
 };
 
@@ -296,9 +297,369 @@ impl Rtt {
     }
 }
 
+const PAGE_BITS: u32 = 6;
+const PAGE_SIZE: usize = 1 << PAGE_BITS; // 64 packets per bitmask page
+const PAGE_MASK: u64 = (PAGE_SIZE as u64) - 1;
+/// Inline stack capacity for newly acknowledged packet CC samples before
+/// spilling to `Recovery::cc_acked_scratch`.
+const INLINE_CC_ACKED: usize = 64;
+
+struct PacketPage {
+    /// Aligned base packet number (`base & 63 == 0`).
+    base: u64,
+    /// Bit `i` is set iff `slots[i]` holds an unacknowledged `SentPacket`.
+    occupied: u64,
+    /// Bit `i` is set iff `slots[i]` is occupied AND `ack_eliciting && !pmtu_probe`.
+    ack_eliciting: u64,
+    slots: [Option<SentPacket>; PAGE_SIZE],
+}
+
+impl PacketPage {
+    fn new(base: u64) -> Box<PacketPage> {
+        Box::new(PacketPage {
+            base,
+            occupied: 0,
+            ack_eliciting: 0,
+            slots: [const { None }; PAGE_SIZE],
+        })
+    }
+}
+
+/// Sparse deque of 64-packet bitmask pages storing unacknowledged [`SentPacket`]s
+/// in ascending packet-number order.
+///
+/// Invariants:
+/// - `pages` is strictly sorted by aligned `base` (`base & 63 == 0`).
+/// - Every page in `pages` has `occupied != 0`.
+/// - `spare` (if `Some`) has `occupied == 0` and every slot already `None`, so
+///   recycling it for the next 64-packet page costs zero heap allocation and
+///   zero slot zeroing.
+#[derive(Default)]
+struct PacketLedger {
+    pages: VecDeque<Box<PacketPage>>,
+    spare: Option<Box<PacketPage>>,
+}
+
+impl PacketLedger {
+    #[inline]
+    fn alloc_page(&mut self, base: u64) -> Box<PacketPage> {
+        if let Some(mut page) = self.spare.take() {
+            debug_assert_eq!(page.occupied, 0);
+            page.base = base;
+            page.occupied = 0;
+            page.ack_eliciting = 0;
+            page
+        } else {
+            PacketPage::new(base)
+        }
+    }
+
+    #[inline]
+    fn recycle_page(&mut self, page: Box<PacketPage>) {
+        debug_assert_eq!(page.occupied, 0);
+        if self.spare.is_none() {
+            self.spare = Some(page);
+        }
+    }
+
+    #[inline]
+    fn remove_page_at(&mut self, idx: usize) {
+        let page = if idx == 0 {
+            self.pages.pop_front().expect("valid front page")
+        } else if idx + 1 == self.pages.len() {
+            self.pages.pop_back().expect("valid back page")
+        } else {
+            self.pages.remove(idx).expect("valid middle page")
+        };
+        self.recycle_page(page);
+    }
+
+    #[inline]
+    fn find_page(&self, base: u64) -> Result<usize, usize> {
+        if let Some(back) = self.pages.back() {
+            if back.base == base {
+                return Ok(self.pages.len() - 1);
+            }
+            if base > back.base {
+                return Err(self.pages.len());
+            }
+        }
+        self.pages.binary_search_by_key(&base, |p| p.base)
+    }
+
+    fn insert(&mut self, packet: SentPacket) {
+        let pn = packet.pn;
+        let base = pn & !PAGE_MASK;
+        let bit_idx = (pn & PAGE_MASK) as usize;
+        let bit = 1u64 << bit_idx;
+        let eliciting = packet.ack_eliciting && !packet.pmtu_probe;
+
+        // O(1) monotonic hot path: same trailing page or next page at back.
+        if let Some(back) = self.pages.back_mut() {
+            if back.base == base {
+                back.occupied |= bit;
+                if eliciting {
+                    back.ack_eliciting |= bit;
+                } else {
+                    back.ack_eliciting &= !bit;
+                }
+                back.slots[bit_idx] = Some(packet);
+                return;
+            }
+            if base > back.base {
+                let mut page = self.alloc_page(base);
+                page.occupied = bit;
+                if eliciting {
+                    page.ack_eliciting = bit;
+                }
+                page.slots[bit_idx] = Some(packet);
+                self.pages.push_back(page);
+                return;
+            }
+        }
+
+        // Empty ledger or out-of-order insertion (synthetic tests).
+        match self.pages.binary_search_by_key(&base, |p| p.base) {
+            Ok(idx) => {
+                let page = &mut self.pages[idx];
+                page.occupied |= bit;
+                if eliciting {
+                    page.ack_eliciting |= bit;
+                } else {
+                    page.ack_eliciting &= !bit;
+                }
+                page.slots[bit_idx] = Some(packet);
+            }
+            Err(idx) => {
+                let mut page = self.alloc_page(base);
+                page.occupied = bit;
+                if eliciting {
+                    page.ack_eliciting = bit;
+                }
+                page.slots[bit_idx] = Some(packet);
+                self.pages.insert(idx, page);
+            }
+        }
+    }
+
+    fn remove(&mut self, pn: u64) -> Option<SentPacket> {
+        let base = pn & !PAGE_MASK;
+        let idx = self.find_page(base).ok()?;
+        let bit_idx = (pn & PAGE_MASK) as usize;
+        let bit = 1u64 << bit_idx;
+        let page = &mut self.pages[idx];
+        if page.occupied & bit == 0 {
+            return None;
+        }
+        page.occupied &= !bit;
+        page.ack_eliciting &= !bit;
+        let pkt = page.slots[bit_idx].take();
+        if page.occupied == 0 {
+            self.remove_page_at(idx);
+        }
+        pkt
+    }
+
+    #[inline]
+    fn min_pn(&self) -> Option<u64> {
+        let front = self.pages.front()?;
+        debug_assert_ne!(front.occupied, 0);
+        Some(front.base + u64::from(front.occupied.trailing_zeros()))
+    }
+
+    /// Retires every occupied packet inside `range` in strictly ascending `pn`
+    /// order, invoking `on_retired` with zero heap allocation.
+    fn retire_range_ascending(
+        &mut self,
+        range: RangeInclusive<u64>,
+        mut on_retired: impl FnMut(SentPacket),
+    ) {
+        let (start, end) = (*range.start(), *range.end());
+        if start > end {
+            return;
+        }
+        let Some(front_base) = self.pages.front().map(|p| p.base) else {
+            return;
+        };
+        if end < front_base {
+            return;
+        }
+        let back_end = self.pages.back().expect("non-empty").base + PAGE_MASK;
+        if start > back_end {
+            return;
+        }
+        let start_base = start & !PAGE_MASK;
+        let mut p_idx = if start_base <= front_base {
+            0
+        } else {
+            match self.pages.binary_search_by_key(&start_base, |p| p.base) {
+                Ok(i) | Err(i) => i,
+            }
+        };
+        while p_idx < self.pages.len() {
+            let base = self.pages[p_idx].base;
+            if base > end {
+                break;
+            }
+            let lo = start.saturating_sub(base);
+            let hi = (end - base).min(PAGE_MASK);
+            let width = (hi - lo + 1) as u32;
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << width) - 1) << lo
+            };
+            let page = &mut self.pages[p_idx];
+            let mut hits = page.occupied & mask;
+            if hits != 0 {
+                page.occupied &= !hits;
+                page.ack_eliciting &= !hits;
+                while hits != 0 {
+                    let b = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
+                    let pkt = page.slots[b].take().expect("occupied bit set");
+                    on_retired(pkt);
+                }
+            }
+            if self.pages[p_idx].occupied == 0 {
+                self.remove_page_at(p_idx);
+            } else {
+                p_idx += 1;
+            }
+        }
+    }
+
+    /// Monotonic loss-frontier scan over `..=largest_acked`, retiring every
+    /// packet lost by packet threshold (`pn + PACKET_THRESHOLD <= largest_acked`)
+    /// or time threshold (`time_sent <= lost_before`) in strictly ascending
+    /// `pn` order, updating `loss_time` for surviving packets in `..=largest_acked`.
+    fn drain_lost_upto(
+        &mut self,
+        largest_acked: u64,
+        lost_before: Option<Instant>,
+        loss_delay: Duration,
+        loss_time: &mut Option<Instant>,
+        mut on_lost: impl FnMut(SentPacket),
+    ) {
+        if self.min_pn().is_none_or(|min| min > largest_acked) {
+            return;
+        }
+        let pkt_thresh = largest_acked.checked_sub(PACKET_THRESHOLD);
+        let mut p_idx = 0usize;
+        while p_idx < self.pages.len() {
+            let base = self.pages[p_idx].base;
+            if base > largest_acked {
+                break;
+            }
+            if pkt_thresh.is_some_and(|t| base + PAGE_MASK <= t) {
+                // Entire page lies at or below the packet-threshold frontier.
+                let page = &mut self.pages[p_idx];
+                let mut hits = page.occupied;
+                page.occupied = 0;
+                page.ack_eliciting = 0;
+                while hits != 0 {
+                    let b = hits.trailing_zeros() as usize;
+                    hits &= hits - 1;
+                    let pkt = page.slots[b].take().expect("occupied bit set");
+                    on_lost(pkt);
+                }
+                self.remove_page_at(p_idx);
+                continue;
+            }
+            let max_bit = (largest_acked - base).min(PAGE_MASK) as u32;
+            let upto_mask = if max_bit == 63 {
+                u64::MAX
+            } else {
+                (1u64 << (max_bit + 1)) - 1
+            };
+            let page = &mut self.pages[p_idx];
+            let mut cand = page.occupied & upto_mask;
+            let mut removed = 0u64;
+            while cand != 0 {
+                let b = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let pn = base + b as u64;
+                let pkt = page.slots[b].as_ref().expect("occupied bit set");
+                let by_pkt = pkt_thresh.is_some_and(|t| pn <= t);
+                let by_time = lost_before.is_some_and(|t| pkt.time_sent <= t);
+                if by_pkt || by_time {
+                    removed |= 1u64 << b;
+                    let pkt = page.slots[b].take().expect("occupied bit set");
+                    on_lost(pkt);
+                } else {
+                    let when = pkt.time_sent + loss_delay;
+                    *loss_time = Some(loss_time.map_or(when, |t| t.min(when)));
+                }
+            }
+            page.occupied &= !removed;
+            page.ack_eliciting &= !removed;
+            if self.pages[p_idx].occupied == 0 {
+                self.remove_page_at(p_idx);
+            } else {
+                p_idx += 1;
+            }
+        }
+    }
+
+    fn iter(&self) -> PacketLedgerIter<'_> {
+        PacketLedgerIter {
+            pages: &self.pages,
+            page_idx: 0,
+            mask: self.pages.front().map_or(0, |p| p.occupied),
+            ack_eliciting_only: false,
+        }
+    }
+
+    fn iter_ack_eliciting(&self) -> PacketLedgerIter<'_> {
+        PacketLedgerIter {
+            pages: &self.pages,
+            page_idx: 0,
+            mask: self.pages.front().map_or(0, |p| p.ack_eliciting),
+            ack_eliciting_only: true,
+        }
+    }
+}
+
+struct PacketLedgerIter<'a> {
+    pages: &'a VecDeque<Box<PacketPage>>,
+    page_idx: usize,
+    mask: u64,
+    ack_eliciting_only: bool,
+}
+
+impl<'a> Iterator for PacketLedgerIter<'a> {
+    type Item = &'a SentPacket;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a SentPacket> {
+        loop {
+            if self.mask != 0 {
+                let b = self.mask.trailing_zeros() as usize;
+                self.mask &= self.mask - 1;
+                return self.pages[self.page_idx].slots[b].as_ref();
+            }
+            self.page_idx += 1;
+            let page = self.pages.get(self.page_idx)?;
+            self.mask = if self.ack_eliciting_only {
+                page.ack_eliciting
+            } else {
+                page.occupied
+            };
+        }
+    }
+}
+
+/// Bounded ring capacity for recent non in flight ACK only packets
+/// `(sent_pn, ack_largest, time_sent)` used for RFC 9000 section 13.2.4 ACK
+/// truncation and RFC 9002 section 5.1 RTT sampling on mixed ACKs.
+pub(crate) const ACK_ONLY_RING_CAP: usize = 128;
+
 #[derive(Default)]
 struct SpaceState {
-    sent: BTreeMap<u64, SentPacket>,
+    sent: PacketLedger,
+    /// Bounded ring of recent non in flight ACK only
+    /// `(sent_pn, ack_largest, time_sent)`.
+    ack_only: VecDeque<(u64, u64, Instant)>,
     largest_sent: Option<u64>,
     largest_acked: Option<u64>,
     last_ack_eliciting: Option<Instant>,
@@ -307,11 +668,39 @@ struct SpaceState {
 }
 
 impl SpaceState {
+    #[inline]
+    fn record_ack_only(&mut self, pn: u64, ack_largest: u64, time_sent: Instant) {
+        if self.ack_only.len() == ACK_ONLY_RING_CAP {
+            self.ack_only.pop_front();
+        }
+        self.ack_only.push_back((pn, ack_largest, time_sent));
+    }
+
+    #[inline]
     fn forget(&mut self, packet: &SentPacket) {
         if packet.ack_eliciting && packet.in_flight && !packet.pmtu_probe {
             self.ack_eliciting_in_flight -= 1;
         }
     }
+}
+
+/// Event delivered in RFC 9002 order by [`Recovery::on_ack_with`]: all newly
+/// acknowledged packets in ascending packet-number order, followed by all
+/// newly detected lost packets in ascending packet-number order.
+#[derive(Debug)]
+pub enum PacketEvent {
+    Acked(SentPacket),
+    Lost(SentPacket),
+}
+
+/// Summary counts returned by zero-allocation [`Recovery::on_ack_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AckSummary {
+    pub acked: usize,
+    pub lost: usize,
+    /// Largest peer packet number carried in any newly acknowledged ACK frame
+    /// (in flight or ACK only), for RFC 9000 section 13.2.4 range truncation.
+    pub acked_ack_largest: Option<u64>,
 }
 
 /// What an ACK frame did.
@@ -329,6 +718,14 @@ pub enum Timeout {
     Probe(Space),
 }
 
+/// Zero-allocation result of [`Recovery::on_timeout_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeoutEvent {
+    Lost(Space, usize),
+    /// Send one or two ack-eliciting probe packets in this space.
+    Probe(Space),
+}
+
 pub struct Recovery {
     pub rtt: Rtt,
     spaces: [SpaceState; 3],
@@ -337,6 +734,10 @@ pub struct Recovery {
     pub max_ack_delay: Duration,
     pub cc: NewReno,
     pub pacer: Pacer,
+    /// Overflow scratch for >64 newly acknowledged in-flight packets in a
+    /// single ACK frame so RFC 9002 Appendix B.5 runs after B.8 with zero
+    /// steady-state heap allocation.
+    cc_acked_scratch: Vec<(u64, Instant)>,
 }
 
 impl Recovery {
@@ -348,6 +749,7 @@ impl Recovery {
             max_ack_delay: Duration::from_millis(25),
             cc: NewReno::new(max_datagram_size),
             pacer: Pacer::new(max_datagram_size),
+            cc_acked_scratch: Vec::new(),
         }
     }
 
@@ -364,7 +766,7 @@ impl Recovery {
     pub fn has_large_in_flight(&self, space: Space, min_size: u64) -> bool {
         self.spaces[space.index()]
             .sent
-            .values()
+            .iter()
             .any(|p| p.in_flight && !p.pmtu_probe && p.size > min_size)
     }
 
@@ -373,7 +775,7 @@ impl Recovery {
     /// congestion control reaction (RFC 9000 section 14.4).
     pub fn forget_packet(&mut self, space: Space, pn: u64) {
         let state = &mut self.spaces[space.index()];
-        if let Some(pkt) = state.sent.remove(&pn) {
+        if let Some(pkt) = state.sent.remove(pn) {
             state.forget(&pkt);
             if pkt.in_flight {
                 self.cc.on_lost(pkt.size);
@@ -381,10 +783,48 @@ impl Recovery {
         }
     }
 
+    /// Records a sent packet number without adding it to recovery tracking
+    /// (used for off path `PATH_RESPONSE` packets, RFC 9000 section 8.2.2, so a
+    /// peer ACK referencing that packet number is not rejected as unsent).
+    pub fn record_sent_pn(&mut self, space: Space, pn: u64) {
+        let state = &mut self.spaces[space.index()];
+        state.largest_sent = Some(state.largest_sent.map_or(pn, |l| l.max(pn)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ledger_pages(&self, space: Space) -> usize {
+        self.spaces[space.index()].sent.pages.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ledger_packets(&self, space: Space) -> usize {
+        self.spaces[space.index()].sent.iter().count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ack_only_len(&self, space: Space) -> usize {
+        self.spaces[space.index()].ack_only.len()
+    }
+
     /// A.5.
     pub fn on_packet_sent(&mut self, space: Space, packet: SentPacket) {
         let state = &mut self.spaces[space.index()];
-        state.largest_sent = Some(packet.pn);
+        state.largest_sent = Some(state.largest_sent.map_or(packet.pn, |l| l.max(packet.pn)));
+        if !packet.in_flight && !packet.ack_eliciting {
+            // Non in flight ACK only packets never consume congestion window or
+            // pacer credit, never arm PTO, and never need retransmission on
+            // loss. Track a bounded ring of `(pn, ack_largest, time_sent)` for
+            // RFC 9000 section 13.2.4 truncation and RFC 9002 section 5.1 RTT
+            // sampling on mixed ACKs while keeping `PacketLedger` bounded when
+            // peers never ACK back.
+            if let Some(largest) = packet.frames.iter().find_map(|f| match *f {
+                SentFrame::Ack { largest } => Some(largest),
+                _ => None,
+            }) {
+                state.record_ack_only(packet.pn, largest, packet.time_sent);
+            }
+            return;
+        }
         if packet.in_flight {
             if packet.ack_eliciting && !packet.pmtu_probe {
                 state.last_ack_eliciting = Some(packet.time_sent);
@@ -393,18 +833,23 @@ impl Recovery {
             self.cc.on_sent(packet.size);
             self.pacer.on_sent(packet.size);
         }
-        state.sent.insert(packet.pn, packet);
+        state.sent.insert(packet);
     }
 
-    /// A.7. `ack_delay_exponent` is the peer's transport parameter.
-    pub fn on_ack(
+    /// Zero-allocation RFC 9002 Appendix A.7 ACK processing: invokes
+    /// `on_event` with [`PacketEvent::Acked`] for every newly acknowledged
+    /// packet in ascending packet-number order, then runs monotonic loss
+    /// detection (invoking `on_event` with [`PacketEvent::Lost`] in ascending
+    /// packet-number order) and applies congestion control B.8 before B.5.
+    pub fn on_ack_with(
         &mut self,
         space: Space,
         ack: &Ack<'_>,
         ack_delay_exponent: u64,
         handshake_confirmed: bool,
         now: Instant,
-    ) -> Result<AckOutcome, TransportError> {
+        mut on_event: impl FnMut(PacketEvent),
+    ) -> Result<AckSummary, TransportError> {
         let state = &mut self.spaces[space.index()];
         // RFC 9000 section 13.1: acknowledging a packet never sent.
         if state.largest_sent.is_none_or(|sent| ack.largest > sent) {
@@ -415,22 +860,104 @@ impl Recovery {
                 .largest_acked
                 .map_or(ack.largest, |l| l.max(ack.largest)),
         );
-        let mut outcome = AckOutcome::default();
+
+        // Collect ACK ranges on stack (highest-first -> walk reversed for
+        // strictly ascending packet-number retirement with zero heap alloc).
+        let mut stack_ranges = [(0u64, 0u64); 33];
+        let mut stack_len = 0usize;
+        let mut spill_ranges: Vec<(u64, u64)> = Vec::new();
         for range in ack.ranges() {
-            let pns: Vec<u64> = state.sent.range(range).map(|(&pn, _)| pn).collect();
-            for pn in pns {
-                let packet = state.sent.remove(&pn).expect("listed");
-                state.forget(&packet);
-                outcome.acked.push(packet);
+            let pair = (*range.start(), *range.end());
+            if stack_len < stack_ranges.len() {
+                stack_ranges[stack_len] = pair;
+                stack_len += 1;
+            } else {
+                if spill_ranges.is_empty() {
+                    spill_ranges.extend_from_slice(&stack_ranges);
+                }
+                spill_ranges.push(pair);
             }
         }
-        if outcome.acked.is_empty() {
-            return Ok(outcome);
+
+        let mut acked_count = 0usize;
+        let mut ack_only_acked = 0usize;
+        let mut acked_ack_largest: Option<u64> = None;
+        let mut any_ack_eliciting = false;
+        let mut largest_newly_acked_sent: Option<Instant> = None;
+        let mut cc_inline = [(0u64, now); INLINE_CC_ACKED];
+        let mut cc_inline_len = 0usize;
+        let cc_scratch = &mut self.cc_acked_scratch;
+        cc_scratch.clear();
+
+        let mut retire_one = |packet: SentPacket| {
+            if packet.ack_eliciting && packet.in_flight && !packet.pmtu_probe {
+                state.ack_eliciting_in_flight -= 1;
+            }
+            acked_count += 1;
+            any_ack_eliciting |= packet.ack_eliciting;
+            if packet.pn == ack.largest {
+                largest_newly_acked_sent = Some(packet.time_sent);
+            }
+            for &frame in &packet.frames {
+                if let SentFrame::Ack { largest } = frame {
+                    acked_ack_largest =
+                        Some(acked_ack_largest.map_or(largest, |prev| prev.max(largest)));
+                }
+            }
+            if packet.in_flight {
+                if cc_inline_len < INLINE_CC_ACKED {
+                    cc_inline[cc_inline_len] = (packet.size, packet.time_sent);
+                    cc_inline_len += 1;
+                } else {
+                    cc_scratch.push((packet.size, packet.time_sent));
+                }
+            }
+            on_event(PacketEvent::Acked(packet));
+        };
+
+        if spill_ranges.is_empty() {
+            for &(start, end) in stack_ranges[..stack_len].iter().rev() {
+                state
+                    .sent
+                    .retire_range_ascending(start..=end, &mut retire_one);
+            }
+        } else {
+            for &(start, end) in spill_ranges.iter().rev() {
+                state
+                    .sent
+                    .retire_range_ascending(start..=end, &mut retire_one);
+            }
         }
-        outcome.acked.sort_unstable_by_key(|p| p.pn);
-        let newest = outcome.acked.last().expect("not empty");
-        if newest.pn == ack.largest && outcome.acked.iter().any(|p| p.ack_eliciting) {
-            let latest = now.saturating_duration_since(newest.time_sent);
+
+        if !state.ack_only.is_empty() {
+            let ranges = if spill_ranges.is_empty() {
+                &stack_ranges[..stack_len]
+            } else {
+                &spill_ranges[..]
+            };
+            state.ack_only.retain(|&(pn, ack_largest, time_sent)| {
+                if ranges.iter().any(|&(start, end)| pn >= start && pn <= end) {
+                    ack_only_acked += 1;
+                    if pn == ack.largest {
+                        largest_newly_acked_sent = Some(time_sent);
+                    }
+                    acked_ack_largest =
+                        Some(acked_ack_largest.map_or(ack_largest, |prev| prev.max(ack_largest)));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        if acked_count == 0 && ack_only_acked == 0 {
+            return Ok(AckSummary::default());
+        }
+
+        if let Some(newest_sent) = largest_newly_acked_sent
+            && any_ack_eliciting
+        {
+            let latest = now.saturating_duration_since(newest_sent);
             // RFC 9002 section 5.3: ignore ack_delay in Initial and Handshake
             // spaces; the peer's max_ack_delay binds once the handshake is confirmed.
             let mut delay = if space != Space::Data {
@@ -447,91 +974,137 @@ impl Recovery {
             }
             self.rtt.update(latest, delay, now);
         }
-        outcome.lost = self.detect_lost(space, now);
-        self.on_lost(&outcome.lost, now);
-        for packet in &outcome.acked {
-            if packet.in_flight {
-                self.cc.on_acked(packet.size, packet.time_sent);
-            }
+
+        // RFC 9002 Appendix A.7 / B.8: detect and react to lost packets BEFORE
+        // growing congestion window for newly acknowledged packets (B.5).
+        let lost_count =
+            self.detect_and_handle_lost(space, now, |pkt| on_event(PacketEvent::Lost(pkt)));
+        for &(size, sent) in &cc_inline[..cc_inline_len] {
+            self.cc.on_acked(size, sent);
+        }
+        for &(size, sent) in &self.cc_acked_scratch {
+            self.cc.on_acked(size, sent);
         }
         // A server always considers its peer's address validated.
         self.pto_count = 0;
+        Ok(AckSummary {
+            acked: acked_count + ack_only_acked,
+            lost: lost_count,
+            acked_ack_largest,
+        })
+    }
+
+    /// A.7. `ack_delay_exponent` is the peer's transport parameter.
+    pub fn on_ack(
+        &mut self,
+        space: Space,
+        ack: &Ack<'_>,
+        ack_delay_exponent: u64,
+        handshake_confirmed: bool,
+        now: Instant,
+    ) -> Result<AckOutcome, TransportError> {
+        let mut outcome = AckOutcome::default();
+        self.on_ack_with(
+            space,
+            ack,
+            ack_delay_exponent,
+            handshake_confirmed,
+            now,
+            |ev| match ev {
+                PacketEvent::Acked(pkt) => outcome.acked.push(pkt),
+                PacketEvent::Lost(pkt) => outcome.lost.push(pkt),
+            },
+        )?;
         Ok(outcome)
     }
 
-    /// A.10.
-    fn detect_lost(&mut self, space: Space, now: Instant) -> Vec<SentPacket> {
-        let loss_delay = self.rtt.latest.max(self.rtt.smoothed) * 9 / 8;
-        let loss_delay = loss_delay.max(GRANULARITY);
+    /// A.10 + B.8 (including persistent congestion, section 7.6.2), zero-alloc.
+    fn detect_and_handle_lost(
+        &mut self,
+        space: Space,
+        now: Instant,
+        mut on_lost: impl FnMut(SentPacket),
+    ) -> usize {
+        let loss_delay = (self.rtt.latest.max(self.rtt.smoothed) * 9 / 8).max(GRANULARITY);
+        let lost_before = now.checked_sub(loss_delay);
+        let pc_params = self.rtt.first_sample.map(|first_sample| {
+            (
+                first_sample,
+                (self.rtt.pto_base() + self.max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD,
+            )
+        });
+
         let state = &mut self.spaces[space.index()];
         state.loss_time = None;
         let Some(largest_acked) = state.largest_acked else {
-            return Vec::new();
+            return 0;
         };
-        let lost_before = now.checked_sub(loss_delay);
-        let mut lost_pns = Vec::new();
-        for (&pn, packet) in state.sent.range(..=largest_acked) {
-            let too_old = lost_before.is_some_and(|t| packet.time_sent <= t);
-            if too_old || largest_acked >= pn + PACKET_THRESHOLD {
-                lost_pns.push(pn);
-            } else {
-                let when = packet.time_sent + loss_delay;
-                state.loss_time = Some(state.loss_time.map_or(when, |t| t.min(when)));
-            }
-        }
-        let mut lost = Vec::with_capacity(lost_pns.len());
-        for pn in lost_pns {
-            let packet = state.sent.remove(&pn).expect("listed");
-            state.forget(&packet);
-            lost.push(packet);
-        }
-        lost
-    }
 
-    /// B.8, including persistent congestion (section 7.6.2).
-    fn on_lost(&mut self, lost: &[SentPacket], now: Instant) {
-        let mut last_loss = None;
-        for packet in lost.iter().filter(|p| p.in_flight) {
-            self.cc.on_lost(packet.size);
-            // RFC 9000 section 14.4: PMTU probe loss releases bytes in flight
-            // without triggering a congestion event.
-            if !packet.pmtu_probe {
-                last_loss = last_loss.max(Some(packet.time_sent));
-            }
+        let cc = &mut self.cc;
+        let mut lost_count = 0usize;
+        let mut last_loss: Option<Instant> = None;
+        let mut pc_triggered = false;
+        let mut run: Option<(u64, Option<Instant>, Option<Instant>)> = None;
+
+        let ack_eliciting_in_flight = &mut state.ack_eliciting_in_flight;
+        let loss_time = &mut state.loss_time;
+
+        state.sent.drain_lost_upto(
+            largest_acked,
+            lost_before,
+            loss_delay,
+            loss_time,
+            |packet| {
+                if packet.ack_eliciting && packet.in_flight && !packet.pmtu_probe {
+                    *ack_eliciting_in_flight -= 1;
+                }
+                if packet.in_flight {
+                    cc.on_lost(packet.size);
+                    // RFC 9000 section 14.4: PMTU probe loss releases bytes in
+                    // flight without triggering a congestion event.
+                    if !packet.pmtu_probe {
+                        last_loss = last_loss.max(Some(packet.time_sent));
+                    }
+                }
+                if !pc_triggered
+                    && let Some((first_sample, duration)) = pc_params
+                    && !packet.pmtu_probe
+                    && packet.time_sent > first_sample
+                {
+                    let (start, end) = match run {
+                        Some((last_pn, start, end)) if packet.pn == last_pn + 1 => (start, end),
+                        _ => (None, None),
+                    };
+                    let (start, end) = if packet.ack_eliciting {
+                        (start.or(Some(packet.time_sent)), Some(packet.time_sent))
+                    } else {
+                        (start, end)
+                    };
+                    if let (Some(start), Some(end)) = (start, end)
+                        && end.saturating_duration_since(start) > duration
+                    {
+                        pc_triggered = true;
+                    }
+                    run = Some((packet.pn, start, end));
+                }
+                lost_count += 1;
+                on_lost(packet);
+            },
+        );
+
+        if !state.ack_only.is_empty()
+            && let Some(pkt_thresh) = largest_acked.checked_sub(PACKET_THRESHOLD)
+        {
+            state.ack_only.retain(|&(pn, _, _)| pn > pkt_thresh);
         }
+
         if let Some(sent) = last_loss {
             self.cc.on_congestion_event(sent, now);
         }
-        let Some(first_sample) = self.rtt.first_sample else {
-            return;
-        };
-        let duration = (self.rtt.pto_base() + self.max_ack_delay) * PERSISTENT_CONGESTION_THRESHOLD;
-        // Runs of consecutive packet numbers are packets none of which was
-        // acknowledged; an ACK, an expired PMTU probe retired via
-        // `forget_packet`, or a lost PMTU probe filtered out below breaks a
-        // run, which is conservative.
-        let mut run: Option<(u64, Option<Instant>, Option<Instant>)> = None;
-        for packet in lost
-            .iter()
-            .filter(|p| !p.pmtu_probe && p.time_sent > first_sample)
-        {
-            let (start, end) = match run {
-                Some((last_pn, start, end)) if packet.pn == last_pn + 1 => (start, end),
-                _ => (None, None),
-            };
-            let (start, end) = if packet.ack_eliciting {
-                (start.or(Some(packet.time_sent)), Some(packet.time_sent))
-            } else {
-                (start, end)
-            };
-            if let (Some(start), Some(end)) = (start, end)
-                && end.saturating_duration_since(start) > duration
-            {
-                self.cc.on_persistent_congestion();
-                return;
-            }
-            run = Some((packet.pn, start, end));
+        if pc_triggered {
+            self.cc.on_persistent_congestion();
         }
+        lost_count
     }
 
     /// A.8 GetLossTimeAndSpace.
@@ -591,33 +1164,55 @@ impl Recovery {
         self.pto_time(handshake_confirmed).map(|(at, _)| at)
     }
 
-    /// A.9: the timer fired.
-    pub fn on_timeout(&mut self, handshake_confirmed: bool, now: Instant) -> Option<Timeout> {
+    /// Zero-allocation A.9 timeout handler: invokes `on_lost` for each
+    /// time-threshold lost packet or signals a PTO probe.
+    pub fn on_timeout_with(
+        &mut self,
+        handshake_confirmed: bool,
+        now: Instant,
+        mut on_lost: impl FnMut(Space, SentPacket),
+    ) -> Option<TimeoutEvent> {
         if let Some((_, space)) = self.loss_time() {
-            let lost = self.detect_lost(space, now);
-            self.on_lost(&lost, now);
-            return Some(Timeout::Lost(space, lost));
+            let count = self.detect_and_handle_lost(space, now, |pkt| on_lost(space, pkt));
+            return Some(TimeoutEvent::Lost(space, count));
         }
         let (_, space) = self.pto_time(handshake_confirmed)?;
         self.pto_count += 1;
-        Some(Timeout::Probe(space))
+        Some(TimeoutEvent::Probe(space))
+    }
+
+    /// A.9: the timer fired.
+    pub fn on_timeout(&mut self, handshake_confirmed: bool, now: Instant) -> Option<Timeout> {
+        let mut lost = Vec::new();
+        match self.on_timeout_with(handshake_confirmed, now, |_, pkt| lost.push(pkt)) {
+            Some(TimeoutEvent::Lost(space, _)) => Some(Timeout::Lost(space, lost)),
+            Some(TimeoutEvent::Probe(space)) => Some(Timeout::Probe(space)),
+            None => None,
+        }
+    }
+
+    /// Zero-allocation iteration over frames of the oldest unacknowledged
+    /// ack-eliciting non-probe packets in `space` for PTO probes (section 6.2.4).
+    pub fn for_each_probe_frame(&self, space: Space, packets: usize, mut f: impl FnMut(SentFrame)) {
+        for packet in self.spaces[space.index()]
+            .sent
+            .iter_ack_eliciting()
+            .take(packets)
+        {
+            for &frame in &packet.frames {
+                if !matches!(frame, SentFrame::Ack { .. }) {
+                    f(frame);
+                }
+            }
+        }
     }
 
     /// Frames of the oldest unacknowledged ack-eliciting packets in `space`,
     /// to repeat in PTO probes (section 6.2.4) without declaring them lost.
     pub fn probe_frames(&self, space: Space, packets: usize) -> Vec<SentFrame> {
-        self.spaces[space.index()]
-            .sent
-            .values()
-            .filter(|p| p.ack_eliciting && !p.pmtu_probe)
-            .take(packets)
-            .flat_map(|p| {
-                p.frames
-                    .iter()
-                    .filter(|f| !matches!(f, SentFrame::Ack { .. }))
-                    .cloned()
-            })
-            .collect()
+        let mut frames = Vec::new();
+        self.for_each_probe_frame(space, packets, |frame| frames.push(frame));
+        frames
     }
 
     /// RFC 9000 section 9.4: a new path starts over with congestion
@@ -640,7 +1235,7 @@ impl Recovery {
     /// A.11: Initial or Handshake keys were discarded.
     pub fn discard_space(&mut self, space: Space) {
         let state = std::mem::take(&mut self.spaces[space.index()]);
-        for packet in state.sent.values().filter(|p| p.in_flight) {
+        for packet in state.sent.iter().filter(|p| p.in_flight) {
             self.cc.on_discarded(packet.size);
         }
         // Keep the numbering so a late ACK is still recognized as valid.
@@ -857,5 +1452,188 @@ mod tests {
         assert_eq!(&frames[..4], &sample);
         assert_eq!(frames[4], SentFrame::HandshakeDone);
         assert_eq!(frames, SentFrames::from(frames.to_vec()));
+    }
+
+    #[test]
+    fn segmented_ledger_handles_multi_page_acks_sparse_ranges_loss_and_page_recycling() {
+        let t0 = Instant::now();
+        let mut r = Recovery::new(1200);
+        // Send 200 packets spanning 4 64-packet pages (0..64, 64..128, 128..192, 192..200).
+        for pn in 0..200u64 {
+            r.on_packet_sent(
+                Space::Data,
+                packet(pn, t0 + Duration::from_micros(pn * 100)),
+            );
+        }
+        assert_eq!(r.spaces[Space::Data.index()].sent.pages.len(), 4);
+        assert_eq!(r.cc.in_flight(), 200 * 1200);
+
+        // Multi-range ACK spanning page boundaries (skips 62..66, 126..130, 195..198).
+        let now = t0 + Duration::from_millis(50);
+        let ack_bytes = ack_frame(&[0..62, 66..126, 130..195, 198..200], 0);
+        let frame::Frame::Ack(ack) = frame::parse(&mut Reader::new(&ack_bytes)).unwrap() else {
+            panic!()
+        };
+        let mut acked_pns = Vec::new();
+        let mut lost_pns = Vec::new();
+        let summary = r
+            .on_ack_with(Space::Data, &ack, 3, true, now, |ev| match ev {
+                PacketEvent::Acked(p) => acked_pns.push(p.pn),
+                PacketEvent::Lost(p) => lost_pns.push(p.pn),
+            })
+            .unwrap();
+
+        // Must be retired in strictly ascending order!
+        assert!(acked_pns.windows(2).all(|w| w[0] < w[1]));
+        assert!(lost_pns.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(summary.acked, acked_pns.len());
+        assert_eq!(summary.lost, lost_pns.len());
+        assert_eq!(acked_pns.len(), 62 + 60 + 65 + 2);
+        // 62..66, 126..130, 195, 196 are >= 3 below largest_acked (199) -> packet-threshold lost.
+        // 197 is only 2 below 199 (still within time threshold: sent at 19.7ms, now=50ms,
+        // latest RTT = 50 - 19.9 = 30.1ms, loss_delay = 33.86ms -> 50 - 33.86 = 16.14ms < 19.7ms).
+        assert_eq!(lost_pns, [62, 63, 64, 65, 126, 127, 128, 129, 195, 196]);
+        assert_eq!(r.cc.in_flight(), 1200, "only pn 197 remains in flight");
+        // Pages 0, 1, 2 were completely emptied and one was stashed in `spare`.
+        assert_eq!(r.spaces[Space::Data.index()].sent.pages.len(), 1);
+        assert!(r.spaces[Space::Data.index()].sent.spare.is_some());
+
+        // Time-threshold loss fires via on_timeout_with for pn 197.
+        let at = r.timer(true, false).expect("loss timer for pn 197");
+        let mut timeout_lost = Vec::new();
+        let ev = r.on_timeout_with(true, at, |sp, p| {
+            assert_eq!(sp, Space::Data);
+            timeout_lost.push(p.pn);
+        });
+        assert_eq!(ev, Some(TimeoutEvent::Lost(Space::Data, 1)));
+        assert_eq!(timeout_lost, [197]);
+        assert_eq!(r.cc.in_flight(), 0);
+        assert!(r.spaces[Space::Data.index()].sent.pages.is_empty());
+        assert!(r.spaces[Space::Data.index()].sent.spare.is_some());
+
+        // Sending pn 200 reuses `spare` cleanly.
+        r.on_packet_sent(Space::Data, packet(200, at));
+        assert_eq!(r.spaces[Space::Data.index()].sent.pages.len(), 1);
+        assert!(r.spaces[Space::Data.index()].sent.spare.is_none());
+    }
+
+    #[test]
+    fn ack_only_packets_never_grow_ledger_and_record_sent_pn_allows_acks() {
+        let t0 = Instant::now();
+        let mut r = Recovery::new(1200);
+        for pn in 0..2_000u64 {
+            r.on_packet_sent(
+                Space::Data,
+                SentPacket {
+                    pn,
+                    time_sent: t0 + Duration::from_micros(pn * 100),
+                    size: 40,
+                    ack_eliciting: false,
+                    in_flight: false,
+                    pmtu_probe: false,
+                    frames: SentFrames::from_frame(SentFrame::Ack { largest: pn * 2 }),
+                },
+            );
+        }
+        assert_eq!(r.ledger_pages(Space::Data), 0);
+        assert_eq!(r.ledger_packets(Space::Data), 0);
+        assert_eq!(r.ack_only_len(Space::Data), ACK_ONLY_RING_CAP);
+        assert_eq!(r.cc.in_flight(), 0);
+
+        // ACKing a recent ACK-only packet succeeds, reports its acked_ack_largest,
+        // and does not corrupt RTT or cwnd.
+        let ack_bytes = ack_frame(&[1_999..2_000], 0);
+        let frame::Frame::Ack(ack) = frame::parse(&mut Reader::new(&ack_bytes)).unwrap() else {
+            panic!()
+        };
+        let cwnd_before = r.cc.window();
+        let summary = r
+            .on_ack_with(
+                Space::Data,
+                &ack,
+                3,
+                true,
+                t0 + Duration::from_secs(1),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(summary.acked, 1);
+        assert_eq!(summary.lost, 0);
+        assert_eq!(summary.acked_ack_largest, Some(1_999 * 2));
+        assert_eq!(r.cc.window(), cwnd_before);
+        assert_eq!(r.rtt.smoothed, INITIAL_RTT);
+
+        // ACKing an unsent pn above largest_sent is still rejected, while
+        // record_sent_pn advances largest_sent for off-path PATH_RESPONSE.
+        assert!(on_ack(&mut r, Space::Data, &ack_frame(&[2_000..2_001], 0), t0).is_err());
+        r.record_sent_pn(Space::Data, 2_000);
+        assert_eq!(r.ledger_pages(Space::Data), 0);
+        assert!(on_ack(&mut r, Space::Data, &ack_frame(&[2_000..2_001], 0), t0).is_ok());
+    }
+
+    #[test]
+    fn mixed_ack_with_ack_only_largest_updates_rtt_per_rfc9002_5_1() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut r = Recovery::new(1200);
+
+        // Send an ack eliciting packet (pn 10) followed by a newer non in flight
+        // ACK only packet (pn 11).
+        r.on_packet_sent(Space::Data, packet(10, t0 + ms(10)));
+        r.on_packet_sent(
+            Space::Data,
+            SentPacket {
+                pn: 11,
+                time_sent: t0 + ms(25),
+                size: 40,
+                ack_eliciting: false,
+                in_flight: false,
+                pmtu_probe: false,
+                frames: SentFrames::from_frame(SentFrame::Ack { largest: 77 }),
+            },
+        );
+        assert_eq!(r.ack_only_len(Space::Data), 1);
+
+        // Peer ACK newly acknowledges both pn 10 (ack eliciting) and pn 11
+        // (ACK only, ack.largest) at t0 + 65ms -> latest RTT = 65 - 25 = 40ms.
+        let ack_bytes = ack_frame(&[10..12], 0);
+        let frame::Frame::Ack(ack) = frame::parse(&mut Reader::new(&ack_bytes)).unwrap() else {
+            panic!()
+        };
+        let summary = r
+            .on_ack_with(Space::Data, &ack, 3, true, t0 + ms(65), |_| {})
+            .unwrap();
+        assert_eq!(summary.acked, 2);
+        assert_eq!(summary.acked_ack_largest, Some(77));
+        assert_eq!(r.rtt.latest, ms(40));
+        assert_eq!(r.rtt.smoothed, ms(40));
+        assert_eq!(r.rtt.min, ms(40));
+        assert_eq!(r.ack_only_len(Space::Data), 0);
+
+        // A duplicate ACK for the same range must not alter RTT.
+        let dup = r
+            .on_ack_with(Space::Data, &ack, 3, true, t0 + ms(200), |_| {})
+            .unwrap();
+        assert_eq!(dup.acked, 0);
+        assert_eq!(r.rtt.latest, ms(40));
+        assert_eq!(r.rtt.smoothed, ms(40));
+
+        // Verify the ring retains up to 128 recent ACK only packets cleanly.
+        let mut cap_test = Recovery::new(1200);
+        for pn in 0..128u64 {
+            cap_test.on_packet_sent(
+                Space::Data,
+                SentPacket {
+                    pn,
+                    time_sent: t0 + ms(pn),
+                    size: 40,
+                    ack_eliciting: false,
+                    in_flight: false,
+                    pmtu_probe: false,
+                    frames: SentFrames::from_frame(SentFrame::Ack { largest: pn }),
+                },
+            );
+        }
+        assert_eq!(cap_test.ack_only_len(Space::Data), 128);
     }
 }

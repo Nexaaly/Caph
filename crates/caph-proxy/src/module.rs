@@ -336,6 +336,17 @@ impl ModuleScratch {
         }
     }
 
+    /// Resets response and wire buffers between consecutive inline requests
+    /// sharing a hoisted [`PooledModuleScratch`] within one reactor tick.
+    #[inline]
+    pub(crate) fn reset_inline(&mut self) {
+        self.resp.reset();
+        self.wire.clear();
+        if self.wire.capacity() > MAX_RETAINED_CAPACITY {
+            self.wire.shrink_to(MAX_RETAINED_CAPACITY);
+        }
+    }
+
     fn retained_bytes(&self) -> usize {
         self.resp
             .body
@@ -460,7 +471,7 @@ pub(crate) fn sanitize_status(status: u16) -> u16 {
 #[inline]
 pub(crate) fn valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [u8]> {
     ct.map(crate::headers::trim_ows)
-        .filter(|v| !v.is_empty() && v.iter().all(|&b| caph_http::h1::head::is_field_vchar(b)))
+        .filter(|v| !v.is_empty() && caph_http::h1::head::all_field_vchar(v))
 }
 
 /// Returns `true` when `(name, value)` is a valid RFC 9110 response header
@@ -470,10 +481,8 @@ pub(crate) fn valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [
 #[inline]
 pub(crate) fn is_valid_module_header(name: &[u8], value: &[u8]) -> bool {
     if name.is_empty()
-        || !name.iter().all(|&b| caph_http::h1::head::is_tchar(b))
-        || !value
-            .iter()
-            .all(|&b| caph_http::h1::head::is_field_vchar(b))
+        || !caph_http::h1::head::all_tchar(name)
+        || !caph_http::h1::head::all_field_vchar(value)
     {
         return false;
     }
@@ -544,9 +553,25 @@ pub(crate) fn encode_h2_module_headers(
     );
 }
 
+#[inline]
+fn decimal_digits(mut value: usize) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 /// Encodes ONLY the HTTP/3 `HEADERS` frame for a module response into `out`
 /// with zero heap allocation (when `out` has capacity) and without touching
 /// `resp.body`, returning the RFC 9114 section 4.2.2 decoded field-section size.
+///
+/// Uses direct zero-hashing RFC 9204 QPACK static-table encoders so common
+/// `:status`, `content-type` (`text/plain` -> `0xf5`, `application/json` ->
+/// `0xee`), and `content-length: 0` (`0xc4`) emit 1-byte static indices, while
+/// non-zero `content-length` and `date` format from stack/thread-local buffers
+/// with zero heap allocation.
 pub(crate) fn encode_h3_module_headers(
     out: &mut Vec<u8>,
     status: u16,
@@ -554,26 +579,85 @@ pub(crate) fn encode_h3_module_headers(
     body_len: usize,
     site_headers: &[HeaderOp],
 ) -> usize {
+    // RFC 9114 section 4.2.2 per-field overhead in bytes.
+    const FIELD_OVERHEAD: usize = 32;
+    // 2 bytes covers the common < 64-byte stateless QPACK response block with
+    // zero shift; larger blocks shift once in place with zero allocation.
+    const PLACEHOLDER: usize = 2;
+
+    let base = out.len();
+    out.extend_from_slice(&[0; PLACEHOLDER]);
+    let payload_start = base + PLACEHOLDER;
+
+    out.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+    caph_http::qpack::encode_stateless_status(status, out);
+    let status_len = if (100..=999).contains(&status) {
+        3
+    } else {
+        decimal_digits(usize::from(status))
+    };
+    let mut decoded_size = 7usize + status_len + FIELD_OVERHEAD; // ":status"
+
     let (pass_ct, present) = prepare_static_module_headers(resp, site_headers);
-    let mod_extra = resp
-        .extra_headers
-        .iter()
-        .filter(|(name, value)| {
-            is_valid_module_header(name, value)
+    if let Some(ct) = pass_ct {
+        caph_http::qpack::encode_stateless_content_type(ct, out);
+        decoded_size = decoded_size.saturating_add(12 + ct.len() + FIELD_OVERHEAD);
+    }
+
+    // RFC 9110 section 8.6: 1xx, 204, and 304 omit Content-Length and body.
+    // RFC 9110 section 15.3.6: 205 suppresses any body and reports length 0.
+    let no_content = status < 200 || matches!(status, 204 | 304);
+    if !no_content {
+        let effective_len = if status == 205 { 0 } else { body_len };
+        let len_digits = caph_http::qpack::encode_stateless_content_length(effective_len, out);
+        decoded_size = decoded_size.saturating_add(14 + len_digits + FIELD_OVERHEAD);
+    }
+
+    if !resp.extra_headers.is_empty() {
+        for (name, value) in &resp.extra_headers {
+            if is_valid_module_header(name, value)
                 && (site_headers.is_empty() || !crate::headers::site_overrides(site_headers, name))
-        })
-        .map(|(name, value)| (name.as_slice(), value.as_slice()));
-    let site_extra = crate::headers::iter_static_site_rules(site_headers, present);
-    caph_http::h3::write_stateless_headers(
-        out,
-        status,
-        pass_ct,
-        body_len,
-        mod_extra.chain(site_extra),
-    )
+            {
+                let value = crate::headers::trim_ows(value);
+                caph_http::qpack::encode_stateless_field(name, value, false, out);
+                decoded_size =
+                    decoded_size.saturating_add(name.len() + value.len() + FIELD_OVERHEAD);
+            }
+        }
+    }
+    if !site_headers.is_empty() {
+        for (name, value) in crate::headers::iter_static_site_rules(site_headers, present) {
+            if crate::headers::is_h2_connection_specific(name) {
+                continue;
+            }
+            let value = crate::headers::trim_ows(value);
+            caph_http::qpack::encode_stateless_field(name, value, false, out);
+            decoded_size = decoded_size.saturating_add(name.len() + value.len() + FIELD_OVERHEAD);
+        }
+    }
+
+    let (date_buf, date_len) = caph_http::qpack::http_date_qpack_field();
+    out.extend_from_slice(&date_buf[..date_len]);
+    // "date" (4) + 29-byte IMF-fixdate + 32 = 65.
+    decoded_size = decoded_size.saturating_add(4 + 29 + FIELD_OVERHEAD);
+
+    let section_len = out.len() - payload_start;
+    let (hdr_buf, hdr_len) = caph_http::h3::encode_headers_frame_prefix(section_len);
+    if hdr_len == PLACEHOLDER {
+        out[base..base + PLACEHOLDER].copy_from_slice(&hdr_buf[..PLACEHOLDER]);
+    } else {
+        let extra_bytes = hdr_len - PLACEHOLDER;
+        let end = out.len();
+        out.resize(end + extra_bytes, 0);
+        out.copy_within(payload_start..end, base + hdr_len);
+        out[base..base + hdr_len].copy_from_slice(&hdr_buf[..hdr_len]);
+    }
+    decoded_size
 }
 
 /// Extracts a readable message from a caught panic payload for anomaly reports.
+#[cold]
+#[inline(never)]
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     if let Some(s) = payload.downcast_ref::<&str>() {
         s
@@ -581,6 +665,27 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
         s.as_str()
     } else {
         "non-string panic payload"
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_module_panic(
+    payload: Box<dyn std::any::Any + Send>,
+    context: fmt::Arguments<'_>,
+    trace: Option<&caph_obs::trace::Trace>,
+) {
+    let msg = panic_payload_message(&*payload);
+    caph_obs::trace::anomaly(
+        caph_obs::trace::Blame::Ours,
+        "module: handler panicked",
+        &format!("{context}: {msg}"),
+        trace,
+    );
+    if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(payload);
+    })) {
+        std::mem::forget(nested);
     }
 }
 
@@ -604,18 +709,7 @@ pub(crate) fn invoke_module(
     })) {
         Ok(()) => Ok(()),
         Err(payload) => {
-            let msg = panic_payload_message(&*payload);
-            caph_obs::trace::anomaly(
-                caph_obs::trace::Blame::Ours,
-                "module: handler panicked",
-                &format!("{context}: {msg}"),
-                trace,
-            );
-            if let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                drop(payload);
-            })) {
-                std::mem::forget(nested);
-            }
+            record_module_panic(payload, context, trace);
             Err(())
         }
     }
@@ -884,5 +978,149 @@ mod tests {
                 .iter()
                 .any(|a| a.signature == "module: handler panicked")
         );
+    }
+
+    #[test]
+    fn encode_h3_module_headers_uses_static_qpack_indices_without_alloc() {
+        use caph_http::{
+            h3::frame::{FrameReader, Item, kind},
+            qpack,
+        };
+        use caph_quic::streams::{INLINE_SEND_CAP, SendStream};
+
+        let mut out = Vec::with_capacity(256);
+        let cap = out.capacity();
+
+        // 1. text/plain + content-length: 0 -> 1-byte static indices (25, 53, 4).
+        let mut resp = ModuleResponse::new();
+        resp.set_content_type(b"text/plain");
+        let size_empty = encode_h3_module_headers(&mut out, 200, &resp, 0, &[]);
+        assert_eq!(out.capacity(), cap, "zero heap reallocation");
+        assert!(out.len() <= 35, "compact H3 HEADERS len={}", out.len());
+        let mut reader = FrameReader::default();
+        reader.push(&out);
+        let limit = caph_http::h3::H3Error::new(caph_http::h3::code::EXCESSIVE_LOAD, "");
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload,
+        } = reader.next(1024, limit).unwrap().unwrap()
+        else {
+            panic!("expected HEADERS frame");
+        };
+        assert!(reader.at_boundary());
+        assert_eq!(
+            &payload[..6],
+            &[0x00, 0x00, 0xc0 | 25, 0xc0 | 53, 0xc0 | 4, 0x50 | 6],
+            "expected STATELESS_PREFIX + static :status 200 + text/plain + cl:0 + date name ref"
+        );
+        assert!(
+            !payload.windows(10).any(|w| w == b"text/plain"),
+            "text/plain must encode as 1-byte static index 53, not literal"
+        );
+        let mut fields = FieldList::default();
+        qpack::decode(&payload, size_empty, &mut fields).expect("exact decoded size matches");
+        assert_eq!(
+            qpack::decode(&payload, size_empty - 1, &mut FieldList::default()),
+            Err(qpack::QpackError::TooLarge)
+        );
+        let pairs: Vec<(&[u8], &[u8])> = fields.iter().collect();
+        assert_eq!(
+            pairs[..3],
+            [
+                (&b":status"[..], &b"200"[..]),
+                (b"content-type", b"text/plain"),
+                (b"content-length", b"0"),
+            ]
+        );
+        assert_eq!(pairs[3].0, b"date");
+
+        // 2. baseline-h3 text/plain + small body fits cleanly inside SendBuf::Inline (<= 128 B).
+        out.clear();
+        let body = b"55";
+        let _ = encode_h3_module_headers(&mut out, 200, &resp, body.len(), &[]);
+        let (data_hdr, data_hdr_len) = caph_http::h3::encode_data_frame_prefix(body.len());
+        out.extend_from_slice(&data_hdr[..data_hdr_len]);
+        out.extend_from_slice(body);
+        assert_eq!(out.capacity(), cap);
+        assert!(
+            out.len() <= INLINE_SEND_CAP,
+            "baseline-h3 wire len {} must fit INLINE_SEND_CAP ({INLINE_SEND_CAP})",
+            out.len()
+        );
+        let mut send = SendStream::new(1 << 16);
+        send.write(&out);
+        send.finish();
+        assert!(
+            send.is_inline(),
+            "baseline-h3 response must stay SendBuf::Inline"
+        );
+
+        // 3. application/json -> 1-byte static index 46 (0xee).
+        out.clear();
+        resp.set_content_type(b"application/json");
+        let json_body = br#"{"sum":55}"#;
+        let size_json = encode_h3_module_headers(&mut out, 200, &resp, json_body.len(), &[]);
+        assert_eq!(out.capacity(), cap);
+        let mut json_reader = FrameReader::default();
+        json_reader.push(&out);
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload: json_payload,
+        } = json_reader.next(1024, limit).unwrap().unwrap()
+        else {
+            panic!("expected HEADERS frame");
+        };
+        assert_eq!(
+            &json_payload[..4],
+            &[0x00, 0x00, 0xc0 | 25, 0xc0 | 46],
+            "application/json must use 1-byte static index 46"
+        );
+        assert!(
+            !json_payload.windows(16).any(|w| w == b"application/json"),
+            "application/json must not encode as literal"
+        );
+        qpack::decode(&json_payload, size_json, &mut fields).unwrap();
+
+        // 4. 204/304 omit content-length; 205 emits static content-length: 0; >= 64 B shifts cleanly.
+        for status in [204u16, 304u16] {
+            out.clear();
+            let mut r = ModuleResponse::new();
+            r.set_status(status);
+            let _ = encode_h3_module_headers(&mut out, status, &r, 99, &[]);
+            let mut fr = FrameReader::default();
+            fr.push(&out);
+            let Item::Frame {
+                ty: kind::HEADERS,
+                payload,
+            } = fr.next(1024, limit).unwrap().unwrap()
+            else {
+                panic!("expected HEADERS");
+            };
+            qpack::decode(&payload, 4096, &mut fields).unwrap();
+            assert!(!fields.iter().any(|(n, _)| n == b"content-length"));
+        }
+
+        out.clear();
+        let mut r205 = ModuleResponse::new();
+        r205.set_status(205);
+        r205.push_header(b"X-Large", vec![b'a'; 80]);
+        let size_205 = encode_h3_module_headers(&mut out, 205, &r205, 99, &[]);
+        let mut fr205 = FrameReader::default();
+        fr205.push(&out);
+        let Item::Frame {
+            ty: kind::HEADERS,
+            payload: p205,
+        } = fr205.next(4096, limit).unwrap().unwrap()
+        else {
+            panic!("expected HEADERS");
+        };
+        assert!(p205.len() >= 64, "exercises >= 64 B frame prefix shift");
+        qpack::decode(&p205, size_205, &mut fields).unwrap();
+        assert!(
+            fields
+                .iter()
+                .any(|(n, v)| n == b"content-length" && v == b"0")
+        );
+        assert!(fields.iter().any(|(n, v)| n == b"x-large" && v.len() == 80));
     }
 }

@@ -54,6 +54,7 @@ use super::{
 };
 use crate::{
     admission::Caps,
+    module::PooledModuleScratch,
     mux::Command,
     runtime::{Runtime, Shared as Server},
     server::ConnGuard,
@@ -108,7 +109,6 @@ pub(super) struct Reactor<S: BatchSend> {
     pub(super) rx_slots: Vec<UdpRxSlot>,
     pub(super) tx_queue: TxQueue,
     pub(super) tx_blocked: bool,
-    pub(super) read_buf: Vec<u8>,
     pub(super) ready_streams: Vec<u64>,
     pub(super) timers: BinaryHeap<Reverse<(Instant, u64, u64)>>,
     pub(super) sleep: Pin<Box<Sleep>>,
@@ -217,7 +217,6 @@ impl<S: BatchSend> Reactor<S> {
             rx_slots,
             tx_queue: TxQueue::with_gso_override(gso_override),
             tx_blocked: false,
-            read_buf: Vec::new(),
             ready_streams: Vec::new(),
             timers: BinaryHeap::new(),
             sleep: Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
@@ -304,12 +303,13 @@ impl<S: BatchSend> Reactor<S> {
             // `allow_forward = false` so forwarding loops are impossible).
             if let Some(mut rx) = self.forwarded_rx.take() {
                 let mut forwarded_count = 0usize;
+                let mut fwd_now: Option<Instant> = None;
                 while forwarded_count < MAX_UDP_BATCH {
                     match rx.poll_recv(cx) {
                         Poll::Ready(Some(mut fwd)) => {
                             self.sync_runtime();
-                            let fwd_now = Instant::now();
-                            self.handle_datagram(&mut fwd.data, fwd.remote, false, fwd_now);
+                            let ts = *fwd_now.get_or_insert_with(Instant::now);
+                            self.handle_datagram(&mut fwd.data, fwd.remote, false, ts);
                             forwarded_count += 1;
                             progress = true;
                         }
@@ -618,6 +618,7 @@ impl<S: BatchSend> Reactor<S> {
     fn drive_dirty(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
         let mut any = false;
         let mut batch = std::mem::take(&mut self.dirty);
+        let mut module_scratch: Option<PooledModuleScratch> = None;
         for handle in batch.drain(..) {
             let mut closed = false;
             let mut next_deadline = None;
@@ -633,8 +634,8 @@ impl<S: BatchSend> Reactor<S> {
                     &self.runtime,
                     self.process_shutting_down,
                     &self.commands_tx,
-                    &mut self.read_buf,
                     &mut self.ready_streams,
+                    &mut module_scratch,
                     &mut self.router,
                     &mut self.tx_queue,
                 );

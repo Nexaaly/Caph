@@ -6,9 +6,9 @@ use std::{net::SocketAddr, time::Instant};
 use rustls::quic::KeyChange;
 
 use super::{
-    CidEvent, Close, Connection, Issued, MAX_ACK_DELAY, MAX_CRYPTO_BUFFER, MAX_ISSUED_CIDS,
-    MAX_PEER_IDLE, MAX_RETIRE_PENDING, MIN_DATAGRAM_SIZE, PMTU_TARGET_V4, PMTU_TARGET_V6,
-    PmtuState, State,
+    CidEvent, Close, Connection, InitialClientHello, Issued, MAX_ACK_DELAY, MAX_CRYPTO_BUFFER,
+    MAX_ISSUED_CIDS, MAX_PEER_IDLE, MAX_RETIRE_PENDING, MIN_DATAGRAM_SIZE, PMTU_TARGET_V4,
+    PMTU_TARGET_V6, PmtuState, State, on_frame_acked_parts, on_frame_lost_parts,
 };
 use crate::{
     cid::{self, LOCAL_CID_LEN},
@@ -17,9 +17,91 @@ use crate::{
     frame::{self, Frame, kind},
     packet::{self, ConnectionId, Kind, Parsed},
     params::TransportParams,
-    recovery::{SentFrame, Space},
+    recovery::{PacketEvent, Space},
     varint::Reader,
 };
+
+/// TLS handshake message type for `ClientHello` (RFC 8446 section 4).
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+/// Matching `rustls` `MAX_HANDSHAKE_SIZE` (`0xffff`, 65535 bytes).
+const TLS_MAX_CLIENT_HELLO_BODY: usize = 0xffff;
+/// RFC 9001 section 8.2 QUIC v1 `quic_transport_parameters` TLS extension type.
+const TLS_EXT_QUIC_TRANSPORT_PARAMS_V1: u16 = 0x0039;
+
+/// Zero-allocation RFC 8446 section 4.1.2 `ClientHello` extension scanner
+/// checking whether the QUIC v1 `quic_transport_parameters` extension (`0x0039`)
+/// is present.
+///
+/// Walks the entire `extensions` list to the exact end of `body` with no early
+/// exit so malformed or truncated tail extensions return `false`.
+pub(super) fn client_hello_has_v1_transport_params(body: &[u8]) -> bool {
+    // legacy_version (2) + random (32) + session_id_len (1).
+    if body.len() < 35 {
+        return false;
+    }
+    let sid_len = usize::from(body[34]);
+    if sid_len > 32 {
+        return false;
+    }
+    let mut pos = 35 + sid_len;
+
+    // cipher_suites<2..2^16-2> (must be >= 2 and even).
+    let Some(cs_hdr) = body.get(pos..pos + 2) else {
+        return false;
+    };
+    let cs_len = usize::from(u16::from_be_bytes([cs_hdr[0], cs_hdr[1]]));
+    if cs_len < 2 || cs_len % 2 != 0 {
+        return false;
+    }
+    pos = match pos.checked_add(2 + cs_len) {
+        Some(next) if next <= body.len() => next,
+        _ => return false,
+    };
+
+    // legacy_compression_methods<1..2^8-1> (must be >= 1).
+    let Some(&cm_len_u8) = body.get(pos) else {
+        return false;
+    };
+    let cm_len = usize::from(cm_len_u8);
+    if cm_len < 1 {
+        return false;
+    }
+    pos = match pos.checked_add(1 + cm_len) {
+        Some(next) if next <= body.len() => next,
+        _ => return false,
+    };
+
+    // extensions<8..2^16-1>, exact end must equal `body.len()`.
+    let Some(ext_hdr) = body.get(pos..pos + 2) else {
+        return false;
+    };
+    let ext_total = usize::from(u16::from_be_bytes([ext_hdr[0], ext_hdr[1]]));
+    pos += 2;
+    let Some(ext_end) = pos.checked_add(ext_total) else {
+        return false;
+    };
+    if ext_end != body.len() {
+        return false;
+    }
+
+    let mut found_v1 = false;
+    while pos < ext_end {
+        let Some(hdr) = body.get(pos..pos + 4) else {
+            return false;
+        };
+        let ext_type = u16::from_be_bytes([hdr[0], hdr[1]]);
+        let ext_len = usize::from(u16::from_be_bytes([hdr[2], hdr[3]]));
+        pos += 4;
+        pos = match pos.checked_add(ext_len) {
+            Some(next) if next <= ext_end => next,
+            _ => return false,
+        };
+        if ext_type == TLS_EXT_QUIC_TRANSPORT_PARAMS_V1 {
+            found_v1 = true;
+        }
+    }
+    found_v1
+}
 
 impl Connection {
     /// Handles one UDP datagram from `remote`.
@@ -264,45 +346,91 @@ impl Connection {
                     .peer_params
                     .as_ref()
                     .map_or(3, |p| p.ack_delay_exponent);
-                let outcome = self
-                    .recovery
-                    .on_ack(space, &ack, exponent, self.handshake_complete, now)
-                    .map_err(|e| e.with_frame(kind::ACK))?;
-                for packet in &outcome.acked {
-                    if space == Space::Data {
-                        if packet.size > MIN_DATAGRAM_SIZE as u64 {
-                            self.pmtu_blackhole_ptos = 0;
-                        }
-                        self.on_pmtu_probe_acked(packet.pn, now);
-                    }
-                    for frame in &packet.frames {
-                        self.on_frame_acked(space, frame);
-                    }
-                }
-                if space == Space::Data
-                    && self.state == State::Established
-                    && !outcome.acked.is_empty()
+                let probe_pn = match self.pmtu {
+                    PmtuState::Probing { in_flight_pn, .. } => in_flight_pn,
+                    _ => None,
+                };
+                let mut pmtu_acked_pn = None;
+                let mut pmtu_lost_pn = None;
+                let summary = {
+                    let recovery = &mut self.recovery;
+                    let spaces = &mut self.spaces;
+                    let streams = &mut self.streams;
+                    let trace = &mut self.trace;
+                    let stats = &mut self.stats;
+                    let pmtu_blackhole_ptos = &mut self.pmtu_blackhole_ptos;
+                    let handshake_done_pending = &mut self.handshake_done_pending;
+                    let amplification = &self.amplification;
+                    let path_challenge_pending = &mut self.path_challenge_pending;
+                    let path_challenge = &mut self.path_challenge;
+                    let prev_path_challenge = &mut self.prev_path_challenge;
+                    let issued = &mut self.issued;
+                    let retire_pending = &mut self.retire_pending;
+
+                    recovery
+                        .on_ack_with(space, &ack, exponent, self.handshake_complete, now, |ev| {
+                            match ev {
+                                PacketEvent::Acked(packet) => {
+                                    if space == Space::Data {
+                                        if packet.size > MIN_DATAGRAM_SIZE as u64 {
+                                            *pmtu_blackhole_ptos = 0;
+                                        }
+                                        if probe_pn == Some(packet.pn) {
+                                            pmtu_acked_pn = Some(packet.pn);
+                                        }
+                                    }
+                                    for frame in &packet.frames {
+                                        on_frame_acked_parts(space, frame, spaces, streams);
+                                    }
+                                }
+                                PacketEvent::Lost(packet) => {
+                                    stats.packets_lost += 1;
+                                    trace.record_at(
+                                        now,
+                                        "lost pn={a} space={b}",
+                                        packet.pn,
+                                        space.index() as u64,
+                                    );
+                                    if space == Space::Data && probe_pn == Some(packet.pn) {
+                                        pmtu_lost_pn = Some(packet.pn);
+                                    }
+                                    for frame in &packet.frames {
+                                        on_frame_lost_parts(
+                                            space,
+                                            frame,
+                                            spaces,
+                                            streams,
+                                            handshake_done_pending,
+                                            amplification,
+                                            path_challenge_pending,
+                                            path_challenge,
+                                            prev_path_challenge,
+                                            issued,
+                                            retire_pending,
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .map_err(|e| e.with_frame(kind::ACK))?
+                };
+                if let Some(largest) = summary.acked_ack_largest
+                    && !self.spaces[space.index()].discarded
                 {
+                    self.spaces[space.index()].on_ack_acked(largest);
+                }
+                if let Some(pn) = pmtu_acked_pn {
+                    self.on_pmtu_probe_acked(pn, now);
+                }
+                if space == Space::Data && self.state == State::Established && summary.acked > 0 {
                     let ready_to_probe = matches!(self.pmtu, PmtuState::Waiting)
                         || matches!(self.pmtu, PmtuState::Cooldown { reprobe_at } if now >= reprobe_at);
                     if ready_to_probe {
                         self.start_pmtu_probing();
                     }
                 }
-                self.stats.packets_lost += outcome.lost.len() as u64;
-                for packet in &outcome.lost {
-                    self.trace.record_at(
-                        now,
-                        "lost pn={a} space={b}",
-                        packet.pn,
-                        space.index() as u64,
-                    );
-                    if space == Space::Data {
-                        self.on_pmtu_probe_lost(packet.pn);
-                    }
-                    for frame in &packet.frames {
-                        self.on_frame_lost(space, frame);
-                    }
+                if let Some(pn) = pmtu_lost_pn {
+                    self.on_pmtu_probe_lost(pn);
                 }
             }
             Frame::Crypto { offset, data } => self.on_crypto(space, offset, data, now)?,
@@ -485,53 +613,6 @@ impl Connection {
         }
     }
 
-    pub(super) fn on_frame_acked(&mut self, space: Space, frame: &SentFrame) {
-        match *frame {
-            SentFrame::Crypto { offset, len } => {
-                if !self.spaces[space.index()].discarded {
-                    self.spaces[space.index()]
-                        .crypto_send
-                        .on_acked(offset, len, false);
-                }
-            }
-            SentFrame::Ack { .. }
-            | SentFrame::HandshakeDone
-            | SentFrame::PathChallenge
-            | SentFrame::NewConnectionId { .. }
-            | SentFrame::RetireConnectionId { .. }
-            | SentFrame::Ping => {}
-            _ => self.streams.on_frame_acked(frame),
-        }
-    }
-
-    pub(super) fn on_frame_lost(&mut self, space: Space, frame: &SentFrame) {
-        match *frame {
-            SentFrame::Crypto { offset, len } => {
-                if !self.spaces[space.index()].discarded {
-                    self.spaces[space.index()]
-                        .crypto_send
-                        .on_lost(offset, len, false);
-                }
-            }
-            SentFrame::HandshakeDone => self.handshake_done_pending = true,
-            SentFrame::PathChallenge => self.refresh_path_challenge(),
-            SentFrame::NewConnectionId { sequence } => {
-                if let Some(issued) = self.issued.iter_mut().find(|i| i.sequence == sequence) {
-                    issued.announce = true;
-                }
-            }
-            SentFrame::RetireConnectionId { sequence } => {
-                // Already accepted when received: always re-queue on packet loss
-                // so a retirement obligation is never silently dropped.
-                if !self.retire_pending.contains(&sequence) {
-                    self.retire_pending.push(sequence);
-                }
-            }
-            SentFrame::Ack { .. } | SentFrame::Ping => {}
-            _ => self.streams.on_frame_lost(frame),
-        }
-    }
-
     fn on_crypto(
         &mut self,
         space: Space,
@@ -570,6 +651,33 @@ impl Connection {
         if n == 0 {
             return Ok(());
         }
+        // RFC 9001 section 8.2: reassemble the ClientHello in Initial CRYPTO
+        // and verify it carries the QUIC v1 `0x0039` transport parameters
+        // extension (working around rustls accepting draft `0xffa5` under V1).
+        if space == Space::Initial && self.initial_client_hello != InitialClientHello::Passthrough {
+            let peek = s.crypto_recv.peek();
+            if peek.len() < 4 {
+                return Ok(());
+            }
+            let msg_type = peek[0];
+            let body_len = ((usize::from(peek[1])) << 16)
+                | ((usize::from(peek[2])) << 8)
+                | usize::from(peek[3]);
+            if msg_type == TLS_HANDSHAKE_CLIENT_HELLO && body_len <= TLS_MAX_CLIENT_HELLO_BODY {
+                let total_len = 4 + body_len;
+                if peek.len() < total_len {
+                    return Ok(());
+                }
+                self.initial_client_hello =
+                    if client_hello_has_v1_transport_params(&peek[4..total_len]) {
+                        InitialClientHello::Valid
+                    } else {
+                        InitialClientHello::MissingV1Params
+                    };
+            } else {
+                self.initial_client_hello = InitialClientHello::Passthrough;
+            }
+        }
         let result = self
             .tls
             .read_hs(self.spaces[space.index()].crypto_recv.peek());
@@ -583,7 +691,33 @@ impl Connection {
                 "TLS handshake failed",
             ));
         }
-        self.drive_tls(now)
+        // RFC 9001 section 8.2: reject draft only `0xffa5` ClientHello
+        // immediately after rustls checks TLS framing/version/ALPN (no alert)
+        // and BEFORE `drive_tls` can emit a HelloRetryRequest or ServerHello.
+        if space == Space::Initial
+            && self.initial_client_hello == InitialClientHello::MissingV1Params
+            && self.tls.alert().is_none()
+        {
+            return Err(TransportError::new(
+                code::CRYPTO_ERROR
+                    + u64::from(u8::from(rustls::AlertDescription::MissingExtension)),
+                "missing quic_transport_parameters extension",
+            ));
+        }
+        self.drive_tls(now)?;
+        // HelloRetryRequest keeps `read_space == Space::Initial` with zero
+        // trailing bytes; reset back to `Awaiting` so ClientHello #2 is
+        // inspected on its own handshake boundary.
+        if space == Space::Initial
+            && self.read_space == Space::Initial
+            && matches!(
+                self.initial_client_hello,
+                InitialClientHello::Valid | InitialClientHello::MissingV1Params
+            )
+        {
+            self.initial_client_hello = InitialClientHello::Awaiting;
+        }
+        Ok(())
     }
 
     /// Collects TLS output into the right CRYPTO stream, installs new keys,
@@ -592,6 +726,17 @@ impl Connection {
         if self.peer_params.is_none()
             && let Some(raw) = self.tls.quic_transport_parameters()
         {
+            // RFC 9001 section 8.2: reject draft-only `0xffa5` transport
+            // parameters AFTER rustls alert checks (preserving ALPN `0x0178`
+            // and framing/version alert precedence) and BEFORE parsing params
+            // or queuing ServerHello / Handshake keys.
+            if self.initial_client_hello != InitialClientHello::Valid {
+                return Err(TransportError::new(
+                    code::CRYPTO_ERROR
+                        + u64::from(u8::from(rustls::AlertDescription::MissingExtension)),
+                    "missing quic_transport_parameters extension",
+                ));
+            }
             let params = TransportParams::parse_client(raw)?;
             if params.initial_source_connection_id != Some(self.client_scid) {
                 return Err(TransportError::new(

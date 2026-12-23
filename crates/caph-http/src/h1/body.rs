@@ -6,7 +6,7 @@
 //! [`super::write`]. Limits bound chunk extensions and trailers; malformed
 //! framing is an error, never guessed at (RFC 9112 section 7.1).
 
-use super::head::{Framing, is_field_vchar, is_tchar};
+use super::head::{Framing, all_field_vchar, all_tchar, is_field_vchar};
 
 /// Longest chunk extension accepted on one chunk-size line, including leading
 /// BWS and `;` (RFC 9112 section 7.1.1: servers ignore unknown extensions, so
@@ -390,11 +390,11 @@ impl Decoder {
             .position(|&b| b == b':')
             .ok_or(BodyError::Malformed("trailer without colon"))?;
         let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+        if name.is_empty() || !all_tchar(name) {
             return Err(BodyError::Malformed("invalid trailer name"));
         }
         let value = super::head::trim_ows(&line[colon + 1..]);
-        if !value.iter().all(|&b| is_field_vchar(b)) {
+        if !all_field_vchar(value) {
             return Err(BodyError::Malformed("invalid trailer value"));
         }
         if !TRAILER_FORBIDDEN

@@ -374,16 +374,30 @@ pub(crate) fn write_ack_to(out: &mut impl WriteBuf, received: &RangeSet, delay: 
 /// within `max_bytes`, returning `Some(largest)` if at least the newest range
 /// fit or `None` without writing any bytes if even a single-range ACK exceeds
 /// `max_bytes`.
+#[allow(dead_code)]
 pub(crate) fn write_ack_capped_to(
     out: &mut impl WriteBuf,
     received: &RangeSet,
     delay: u64,
     max_bytes: usize,
 ) -> Option<u64> {
+    write_ack_capped_from_to(out, received, delay, max_bytes, 0)
+}
+
+/// Like [`write_ack_capped_to`], stopping before ranges strictly below
+/// `ack_floor` (RFC 9000 section 13.2.4).
+pub(crate) fn write_ack_capped_from_to(
+    out: &mut impl WriteBuf,
+    received: &RangeSet,
+    delay: u64,
+    max_bytes: usize,
+    ack_floor: u64,
+) -> Option<u64> {
     let mut ranges = received.iter_rev();
-    let first = ranges.next()?;
-    let largest = first.end - 1;
-    let first_range = largest - first.start;
+    let raw_first = ranges.next()?;
+    let largest = raw_first.end - 1;
+    let first_start = raw_first.start.max(ack_floor.min(largest));
+    let first_range = largest - first_start;
     let fixed_without_count =
         1 + varint::size(largest) + varint::size(delay) + varint::size(first_range);
     if fixed_without_count + 1 > max_bytes {
@@ -394,11 +408,15 @@ pub(crate) fn write_ack_capped_to(
     // size of `ack_range_count`.
     let mut extra_count = 0usize;
     let mut extra_bytes = 0usize;
-    let mut smallest = first.start;
+    let mut smallest = first_start;
     for range in ranges {
+        if range.end <= ack_floor {
+            break;
+        }
+        let range_start = range.start.max(ack_floor);
         let range_largest = range.end - 1;
         let gap = smallest - range_largest - 2;
-        let range_len = range_largest - range.start;
+        let range_len = range_largest - range_start;
         let next_count = extra_count + 1;
         let next_extra_bytes = extra_bytes + varint::size(gap) + varint::size(range_len);
         let total = fixed_without_count + varint::size(next_count as u64) + next_extra_bytes;
@@ -407,7 +425,7 @@ pub(crate) fn write_ack_capped_to(
         }
         extra_count = next_count;
         extra_bytes = next_extra_bytes;
-        smallest = range.start;
+        smallest = range_start;
     }
 
     let before = out.len();
@@ -416,12 +434,13 @@ pub(crate) fn write_ack_capped_to(
     varint::write_to(out, delay);
     varint::write_to(out, extra_count as u64);
     varint::write_to(out, first_range);
-    let mut smallest = first.start;
+    let mut smallest = first_start;
     for range in received.iter_rev().skip(1).take(extra_count) {
+        let range_start = range.start.max(ack_floor);
         let range_largest = range.end - 1;
         varint::write_to(out, smallest - range_largest - 2);
-        varint::write_to(out, range_largest - range.start);
-        smallest = range.start;
+        varint::write_to(out, range_largest - range_start);
+        smallest = range_start;
     }
     debug_assert!(out.len() - before <= max_bytes);
     Some(largest)

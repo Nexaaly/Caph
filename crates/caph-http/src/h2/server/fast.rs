@@ -126,21 +126,21 @@ impl<'a> FastH2Responder<'a> {
         self.handled
     }
 
-    /// Returns `true` when the connection has output headroom and no other
-    /// streams queued for flushing (`ready.is_empty()`), so an inline handler
-    /// can execute without jumping ahead of backpressured streams.
+    /// Returns `true` when the connection has output headroom and fairness
+    /// bypass credit (`ready.is_empty()` or within byte-credit and queued head
+    /// age limits), so an inline handler can run without being poisoned by a
+    /// single backpressured stream and without starving queued streams.
     #[inline]
     pub fn can_try_inline(&self) -> bool {
         !self.handled
-            && self.conn.ready.is_empty()
+            && self.conn.can_bypass_ready_probe()
             && self.conn.pending_output_len() < OUTPUT_HIGH_WATER
             && !(self.conn.output_paused && self.conn.pending_output_len() > OUTPUT_HIGH_WATER / 2)
     }
 
     /// Response `DATA` payload bytes written directly to the connection output
-    /// buffer by [`FastH2Responder::send_preencoded`] without entering the
-    /// queued `Connection::flush` path (used by the driver to credit slow-read
-    /// progress metering without allocating an `Event::Drained`).
+    /// buffer by this responder without entering the queued `Connection::flush`
+    /// path (also aggregated per connection via [`Connection::take_direct_drained`]).
     #[inline]
     pub fn direct_data_bytes(&self) -> usize {
         self.direct_bytes
@@ -154,13 +154,13 @@ impl<'a> FastH2Responder<'a> {
     /// - For `HEAD` requests (or `None` / empty `body` on `GET`), sets
     ///   `END_STREAM` on `HEADERS` and emits no `DATA` frames.
     /// - For non-empty `GET` bodies that fit inside the peer's stream window,
-    ///   connection send window, and output budget with no other streams
-    ///   queued, writes `HEADERS` + `DATA(END_STREAM)` straight to the output
-    ///   buffer without allocating a `Stream` map entry.
+    ///   connection send window, fairness bypass credit, and output budget,
+    ///   writes `HEADERS` inline and queues `DATA(END_STREAM)` zero-copy as
+    ///   segmented shared slices without allocating a `Stream` map entry.
     /// - Otherwise inserts a stream with `app_done = true` and queues `body`
-    ///   zero-copy so [`Connection::flush`] drains it under flow control and
-    ///   automatically removes the stream on completion or reset (no
-    ///   `MAX_CONCURRENT_STREAMS` leak).
+    ///   zero-copy so [`Connection::flush`] / [`Connection::flush_batched`]
+    ///   drains it under flow control and automatically removes the stream on
+    ///   completion or reset (no `MAX_CONCURRENT_STREAMS` leak).
     pub fn send_preencoded(&mut self, blocks: &[&[u8]], body: Option<Arc<[u8]>>) -> bool {
         if self.handled {
             return false;
@@ -177,25 +177,33 @@ impl<'a> FastH2Responder<'a> {
             return false;
         }
 
-        self.handled = true;
-
         let body = match self.method {
             FastH2Method::Head => None,
             FastH2Method::Get => body.filter(|b| !b.is_empty()),
         };
 
         let Some(bytes) = body else {
+            if !self.conn.can_bypass_ready(headers_wire) {
+                return false;
+            }
+            self.handled = true;
+            let before = self.conn.pending_output_len();
             self.conn
                 .write_preencoded_headers(self.stream_id, blocks, true);
+            let written = self.conn.pending_output_len().saturating_sub(before);
+            self.conn.record_bypass(written);
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
             return true;
         };
 
-        let body_len = bytes.len() as i64;
-        let data_wire = self.conn.data_wire_len(bytes.len());
+        self.handled = true;
+
+        let body_len_usize = bytes.len();
+        let body_len = body_len_usize as i64;
+        let data_wire = self.conn.data_wire_len(body_len_usize);
         let total_wire = headers_wire.saturating_add(data_wire);
 
-        if self.conn.ready.is_empty()
+        if self.conn.can_bypass_ready(body_len_usize)
             && body_len <= self.conn.peer_window
             && body_len <= self.conn.send_window
             && self.conn.pending_output_len().saturating_add(total_wire) <= OUTPUT_HIGH_WATER
@@ -203,37 +211,20 @@ impl<'a> FastH2Responder<'a> {
             self.conn
                 .write_preencoded_headers(self.stream_id, blocks, false);
             self.conn
-                .write_data_frames_end_stream(self.stream_id, &bytes);
+                .write_data_frames_end_stream_shared(self.stream_id, bytes);
             self.conn.send_window -= body_len;
-            self.direct_bytes = bytes.len();
+            self.conn.record_bypass(body_len_usize);
+            self.direct_bytes = body_len_usize;
+            self.conn.record_direct_drained(body_len_usize);
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
             return true;
         }
 
-        // Flow-controlled, output-budgeted, or other streams already queued:
+        // Flow-controlled, output-budgeted, or bypass credit exhausted:
         // hand the stream to `Connection::flush` with `app_done = true` so no
         // handler task is needed and `after_close` reclaims the slot as soon as
         // `END_STREAM` finishes or the peer resets.
-        self.conn.streams.insert(
-            self.stream_id,
-            Stream {
-                recv_open: false,
-                send_open: true,
-                closed_by: None,
-                app_done: true,
-                responded: false,
-                send_window: self.conn.peer_window,
-                recv_window: i64::from(self.conn.config.stream_window),
-                recv_credit: 0,
-                unreleased: 0,
-                content_length: None,
-                received: 0,
-                pending: VecDeque::new(),
-                offset: 0,
-                end: None,
-                scheduled: false,
-            },
-        );
+        self.insert_app_done_stream();
         let ok = self
             .conn
             .send_preencoded_response(self.stream_id, blocks, false)
@@ -251,11 +242,10 @@ impl<'a> FastH2Responder<'a> {
     ///   of the `HEADERS` field block (RFC 7541 sections 4.2 and 6.3).
     /// - For `HEAD` requests (or empty `body` on `GET`), sets `END_STREAM` on
     ///   `HEADERS` and emits no `DATA` frames.
-    /// - For non-empty `GET` bodies, succeeds when no other streams are queued
-    ///   (`ready.is_empty()`), `body.len()` fits in both the peer's stream
-    ///   initial window and connection send window, and total wire bytes fit
-    ///   within `OUTPUT_HIGH_WATER` (splitting across multiple `DATA` frames
-    ///   when `body.len() > peer_max_frame`).
+    /// - For non-empty `GET` bodies, succeeds when fairness bypass credit,
+    ///   peer stream window, connection send window, and `OUTPUT_HIGH_WATER`
+    ///   allow (splitting across multiple `DATA` frames when
+    ///   `body.len() > peer_max_frame`).
     /// - Returns `false` without mutating connection output or stream state
     ///   when ineligible so the caller can fall back seamlessly to
     ///   [`FastH2Responder::send_preencoded`] or the normal slow path.
@@ -280,9 +270,15 @@ impl<'a> FastH2Responder<'a> {
         }
 
         if payload.is_empty() {
+            if !self.conn.can_bypass_ready(headers_wire) {
+                return false;
+            }
             self.handled = true;
+            let before = self.conn.pending_output_len();
             self.conn
                 .write_preencoded_headers(self.stream_id, blocks, true);
+            let written = self.conn.pending_output_len().saturating_sub(before);
+            self.conn.record_bypass(written);
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
             return true;
         }
@@ -290,7 +286,7 @@ impl<'a> FastH2Responder<'a> {
         let Ok(body_len) = i64::try_from(payload.len()) else {
             return false;
         };
-        if !self.conn.ready.is_empty()
+        if !self.conn.can_bypass_ready(payload.len())
             || body_len > self.conn.peer_window
             || body_len > self.conn.send_window
         {
@@ -303,7 +299,9 @@ impl<'a> FastH2Responder<'a> {
         self.conn
             .write_data_frames_end_stream(self.stream_id, payload);
         self.conn.send_window -= body_len;
+        self.conn.record_bypass(payload.len());
         self.direct_bytes = payload.len();
+        self.conn.record_direct_drained(payload.len());
         self.conn.remember_closed(self.stream_id, ClosedBy::Other);
         true
     }
@@ -312,14 +310,6 @@ impl<'a> FastH2Responder<'a> {
     /// to `Event::Request`) when [`Self::send_preencoded_inline`] could not
     /// write the body directly due to peer/connection flow-control windows or
     /// `OUTPUT_HIGH_WATER`.
-    ///
-    /// - Marks the stream handled so `Module::handle` never runs a second time.
-    /// - Sets `output_paused` if writing `HEADERS` pushes pending output past
-    ///   `OUTPUT_HIGH_WATER`, pausing further frame intake until output drains.
-    /// - For `HEAD` or empty `body`, writes `HEADERS(END_STREAM)` and closes
-    ///   the stream immediately.
-    /// - Otherwise inserts a stream with `app_done = true`, writes `HEADERS`,
-    ///   and queues `body` zero-copy for [`Connection::flush`].
     pub fn queue_preencoded(&mut self, blocks: &[&[u8]], body: Option<Arc<[u8]>>) {
         if self.handled {
             return;
@@ -343,6 +333,290 @@ impl<'a> FastH2Responder<'a> {
             return;
         };
 
+        self.insert_app_done_stream();
+        let ok = self
+            .conn
+            .send_preencoded_response(self.stream_id, blocks, false)
+            && self.conn.queue_data_shared(self.stream_id, bytes, 0)
+            && self.conn.queue_end(self.stream_id, std::iter::empty());
+        debug_assert!(ok);
+    }
+
+    /// Answers the stream inline by encoding `:status` + `fields` through the
+    /// connection's live dynamic HPACK encoder in exact wire order, with a
+    /// borrowed optional `body` slice and zero `Arc` allocations.
+    ///
+    /// - Respects peer `SETTINGS_HEADER_TABLE_SIZE` (including `0`) and flushes
+    ///   pending dynamic table size updates at byte 0 of `HEADERS`.
+    /// - Strips connection-specific headers, trims OWS, lowercases names, and
+    ///   keeps sensitive headers strictly `never_indexed`.
+    /// - Returns `false` with ZERO encoder, dynamic table, output, or stream
+    ///   mutation when flow control, fairness bypass credit, or
+    ///   `OUTPUT_HIGH_WATER` prevents inline transmission.
+    pub fn send_dynamic_headers(
+        &mut self,
+        status: u16,
+        fields: &[(&[u8], &[u8])],
+        body: Option<&[u8]>,
+    ) -> bool {
+        self.send_dynamic_headers_with_date(status, fields.iter().copied(), None, body)
+    }
+
+    /// Zero-allocation iterator form of [`FastH2Responder::send_dynamic_headers`]
+    /// with an optional 1-second Unix `date_epoch` encoded through the
+    /// encoder's O(1) epoch-versioned `date` slot.
+    pub fn send_dynamic_headers_with_date<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
+        date_epoch: Option<i64>,
+        body: Option<&[u8]>,
+    ) -> bool {
+        if self.handled {
+            return false;
+        }
+
+        let payload: &[u8] = match self.method {
+            FastH2Method::Head => &[],
+            FastH2Method::Get => body.unwrap_or(&[]),
+        };
+        let body_len = if payload.is_empty() {
+            0i64
+        } else {
+            let Ok(len) = i64::try_from(payload.len()) else {
+                return false;
+            };
+            if !self.conn.can_bypass_ready(payload.len())
+                || len > self.conn.peer_window
+                || len > self.conn.send_window
+            {
+                return false;
+            }
+            len
+        };
+
+        let pending = self.conn.pending_output_len();
+        let data_wire = self.conn.data_wire_len(payload.len());
+        let mut headers_wire = self.conn.dynamic_headers_wire_upper_bound(
+            status,
+            fields.clone(),
+            date_epoch.is_some(),
+        );
+        if pending
+            .saturating_add(headers_wire)
+            .saturating_add(data_wire)
+            > OUTPUT_HIGH_WATER
+        {
+            headers_wire =
+                self.conn
+                    .dynamic_headers_wire_tight_bound(status, fields.clone(), date_epoch);
+            if pending
+                .saturating_add(headers_wire)
+                .saturating_add(data_wire)
+                > OUTPUT_HIGH_WATER
+            {
+                if pending > OUTPUT_HIGH_WATER / 2 {
+                    self.conn.output_paused = true;
+                }
+                return false;
+            }
+        }
+
+        if payload.is_empty() {
+            if !self.conn.can_bypass_ready(headers_wire) {
+                return false;
+            }
+            self.handled = true;
+            let before = self.conn.pending_output_len();
+            self.conn
+                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, true);
+            let written = self.conn.pending_output_len().saturating_sub(before);
+            self.conn.record_bypass(written);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        }
+
+        self.handled = true;
+
+        self.conn
+            .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+        self.conn
+            .write_data_frames_end_stream(self.stream_id, payload);
+        self.conn.send_window -= body_len;
+        self.conn.record_bypass(payload.len());
+        self.direct_bytes = payload.len();
+        self.conn.record_direct_drained(payload.len());
+        self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+        true
+    }
+
+    /// Dynamic-HPACK counterpart to [`FastH2Responder::send_preencoded`] for
+    /// shared `Arc<[u8]>` bodies (e.g. cached static files).
+    ///
+    /// Writes inline zero-copy via segmented shared output when eligible, or
+    /// queues zero-copy with `app_done = true` under flow control / credit
+    /// limits. Declines cleanly with ZERO encoder/output mutation only when
+    /// even `HEADERS` would exceed `OUTPUT_HIGH_WATER`.
+    pub fn send_dynamic_shared(
+        &mut self,
+        status: u16,
+        fields: &[(&[u8], &[u8])],
+        body: Option<Arc<[u8]>>,
+    ) -> bool {
+        self.send_dynamic_shared_with_date(status, fields.iter().copied(), None, body)
+    }
+
+    /// Zero-allocation iterator form of [`FastH2Responder::send_dynamic_shared`]
+    /// with an optional 1-second Unix `date_epoch`.
+    pub fn send_dynamic_shared_with_date<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
+        date_epoch: Option<i64>,
+        body: Option<Arc<[u8]>>,
+    ) -> bool {
+        if self.handled {
+            return false;
+        }
+
+        let pending = self.conn.pending_output_len();
+        let mut headers_bound = self.conn.dynamic_headers_wire_upper_bound(
+            status,
+            fields.clone(),
+            date_epoch.is_some(),
+        );
+        if pending.saturating_add(headers_bound) > OUTPUT_HIGH_WATER {
+            headers_bound =
+                self.conn
+                    .dynamic_headers_wire_tight_bound(status, fields.clone(), date_epoch);
+            if pending.saturating_add(headers_bound) > OUTPUT_HIGH_WATER {
+                if pending > 0 {
+                    self.conn.output_paused = true;
+                }
+                return false;
+            }
+        }
+
+        let body = match self.method {
+            FastH2Method::Head => None,
+            FastH2Method::Get => body.filter(|b| !b.is_empty()),
+        };
+
+        let Some(bytes) = body else {
+            if !self.conn.can_bypass_ready(headers_bound) {
+                return false;
+            }
+            self.handled = true;
+            let before = self.conn.pending_output_len();
+            self.conn
+                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, true);
+            let written = self.conn.pending_output_len().saturating_sub(before);
+            self.conn.record_bypass(written);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        };
+
+        self.handled = true;
+
+        let body_len_usize = bytes.len();
+        let body_len = body_len_usize as i64;
+        let data_wire = self.conn.data_wire_len(body_len_usize);
+        let fits_output = if pending
+            .saturating_add(headers_bound)
+            .saturating_add(data_wire)
+            <= OUTPUT_HIGH_WATER
+        {
+            true
+        } else {
+            let tight =
+                self.conn
+                    .dynamic_headers_wire_tight_bound(status, fields.clone(), date_epoch);
+            pending.saturating_add(tight).saturating_add(data_wire) <= OUTPUT_HIGH_WATER
+        };
+
+        if fits_output
+            && self.conn.can_bypass_ready(body_len_usize)
+            && body_len <= self.conn.peer_window
+            && body_len <= self.conn.send_window
+        {
+            self.conn
+                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+            self.conn
+                .write_data_frames_end_stream_shared(self.stream_id, bytes);
+            self.conn.send_window -= body_len;
+            self.conn.record_bypass(body_len_usize);
+            self.direct_bytes = body_len_usize;
+            self.conn.record_direct_drained(body_len_usize);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        }
+
+        self.insert_app_done_stream();
+        self.conn
+            .streams
+            .get_mut(&self.stream_id)
+            .expect("inserted")
+            .responded = true;
+        self.conn
+            .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+        let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
+            && self.conn.queue_end(self.stream_id, std::iter::empty());
+        debug_assert!(ok);
+        ok
+    }
+
+    /// Dynamic-HPACK counterpart to [`FastH2Responder::queue_preencoded`]:
+    /// unconditionally commits an already-produced response when
+    /// [`FastH2Responder::send_dynamic_headers`] /
+    /// [`FastH2Responder::send_dynamic_headers_with_date`] declined after the
+    /// handler already executed.
+    pub fn queue_dynamic_with_date<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
+        date_epoch: Option<i64>,
+        body: Option<Arc<[u8]>>,
+    ) {
+        if self.handled {
+            return;
+        }
+        self.handled = true;
+
+        let headers_bound = self.conn.dynamic_headers_wire_upper_bound(
+            status,
+            fields.clone(),
+            date_epoch.is_some(),
+        );
+        if self.conn.pending_output_len().saturating_add(headers_bound) > OUTPUT_HIGH_WATER {
+            self.conn.output_paused = true;
+        }
+
+        let body = match self.method {
+            FastH2Method::Head => None,
+            FastH2Method::Get => body.filter(|b| !b.is_empty()),
+        };
+
+        let Some(bytes) = body else {
+            self.conn
+                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, true);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return;
+        };
+
+        self.insert_app_done_stream();
+        self.conn
+            .streams
+            .get_mut(&self.stream_id)
+            .expect("inserted")
+            .responded = true;
+        self.conn
+            .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+        let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
+            && self.conn.queue_end(self.stream_id, std::iter::empty());
+        debug_assert!(ok);
+    }
+
+    fn insert_app_done_stream(&mut self) {
         self.conn.streams.insert(
             self.stream_id,
             Stream {
@@ -363,12 +637,6 @@ impl<'a> FastH2Responder<'a> {
                 scheduled: false,
             },
         );
-        let ok = self
-            .conn
-            .send_preencoded_response(self.stream_id, blocks, false)
-            && self.conn.queue_data_shared(self.stream_id, bytes, 0)
-            && self.conn.queue_end(self.stream_id, std::iter::empty());
-        debug_assert!(ok);
     }
 }
 
@@ -1272,5 +1540,110 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(headers_seen, TOTAL);
         assert_eq!(data_bytes, TOTAL as usize * body.len());
+    }
+
+    #[test]
+    fn empty_body_head_and_zero_byte_get_respect_ready_fairness_and_do_not_starve_queued_streams() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, Event, PREFACE},
+            hpack::{Encoder, encode_stateless_status},
+        };
+
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let now = Instant::now();
+
+        let mut preface = PREFACE.to_vec();
+        frame::settings(&mut preface, &[]);
+        frame::window_update(&mut preface, 0, 1024 * 1024);
+        assert_eq!(conn.recv(&preface, now), preface.len());
+        conn.advance_output(conn.pending_output_len());
+
+        let mut hdr = Vec::new();
+        encode_stateless_status(200, &mut hdr);
+
+        let make_req = |enc: &mut Encoder, sid: u32, method: &[u8], path: &[u8]| -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], method),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, &block, true, 16_384);
+            wire
+        };
+
+        // Queue a large 70 KiB response on stream 1 so `ready` stays non empty.
+        let large: Arc<[u8]> = Arc::from(vec![b'L'; 70_000]);
+        let w1 = make_req(&mut client_enc, 1, b"GET", b"/big");
+        assert_eq!(
+            conn.recv_with_fast_path(&w1, now, |_req, resp| {
+                assert!(resp.send_preencoded(&[&hdr], Some(Arc::clone(&large))));
+            }),
+            w1.len()
+        );
+        assert_eq!(conn.active_streams(), 1);
+        assert!(conn.has_pending_output());
+
+        // Exercise all four inline responder methods with empty bodies (HEAD and
+        // 0 byte GET). Exactly 16 (BYPASS_MAX_HEAD_AGE) bypass before fairness
+        // stops them so output stays far below OUTPUT_HIGH_WATER and queued
+        // stream 1 can flush immediately.
+        let mut bypassed = 0usize;
+        let mut declined = 0usize;
+        for i in 0..24u32 {
+            let sid = 3 + i * 2;
+            let method: &[u8] = if i % 2 == 0 { b"HEAD" } else { b"GET" };
+            let wire = make_req(&mut client_enc, sid, method, b"/empty");
+            assert_eq!(
+                conn.recv_with_fast_path(&wire, now, |_req, resp| {
+                    let ok = match i % 4 {
+                        0 => resp.send_preencoded(&[&hdr], None),
+                        1 => resp.send_preencoded_inline(&[&hdr], &[]),
+                        2 => resp.send_dynamic_headers(200, &[], None),
+                        _ => resp.send_dynamic_shared(200, &[], None),
+                    };
+                    if ok {
+                        bypassed += 1;
+                    } else {
+                        declined += 1;
+                    }
+                }),
+                wire.len()
+            );
+            while let Some(ev) = conn.poll_event() {
+                if let Event::Request { stream, .. } = ev {
+                    assert!(conn.send_preencoded_response(stream, &[&hdr], true));
+                    conn.app_done(stream);
+                }
+            }
+        }
+        assert_eq!(bypassed, 16);
+        assert_eq!(declined, 8);
+        assert!(conn.pending_output_len() < OUTPUT_HIGH_WATER);
+
+        // `flush_batched` services a 16 KiB quantum from queued stream 1 and
+        // resets bypass head age so inline HEAD responses resume afterwards.
+        conn.flush_batched();
+        assert_eq!(conn.take_direct_drained(), 16 * 1024);
+
+        let resume_wire = make_req(&mut client_enc, 51, b"HEAD", b"/after-flush");
+        let mut resumed = false;
+        assert_eq!(
+            conn.recv_with_fast_path(&resume_wire, now, |_req, resp| {
+                assert!(resp.can_try_inline());
+                resumed = resp.send_preencoded(&[&hdr], None);
+            }),
+            resume_wire.len()
+        );
+        assert!(resumed);
     }
 }

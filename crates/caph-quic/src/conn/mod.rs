@@ -43,9 +43,25 @@ use crate::{
     error::TransportError,
     packet::ConnectionId,
     params::TransportParams,
-    recovery::{Recovery, Space},
+    recovery::{Recovery, SentFrame, Space},
     streams::{Limits, Streams},
 };
+
+/// Tracks whether the peer's TLS `ClientHello` carried the QUIC v1
+/// `quic_transport_parameters` extension (`0x0039`, RFC 9001 section 8.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialClientHello {
+    /// Waiting to reassemble a complete TLS `ClientHello` in Initial CRYPTO.
+    Awaiting,
+    /// Complete `ClientHello` inspected and contains extension `0x0039`.
+    Valid,
+    /// Complete `ClientHello` inspected and lacks extension `0x0039`
+    /// (for example draft-only `0xffa5`).
+    MissingV1Params,
+    /// Non-`ClientHello` or oversize (`> 65535` B) Initial payload passed
+    /// directly to `rustls`.
+    Passthrough,
+}
 
 /// Our max_ack_delay: the default, so it is not sent (section 18.2).
 const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
@@ -65,8 +81,9 @@ pub(super) const PMTU_MAX_PROBES: u8 = 2;
 pub(super) const PMTU_BLACKHOLE_PTO_THRESHOLD: u8 = 2;
 /// Cooldown after a PMTU blackhole drop before attempting to probe again.
 pub(super) const PMTU_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(60);
-/// CRYPTO data buffered beyond what TLS consumed (section 7.5).
-const MAX_CRYPTO_BUFFER: u64 = 64 << 10;
+/// CRYPTO data buffered beyond what TLS consumed (section 7.5): sized to fit a
+/// maximum 65,535 byte ClientHello body plus its 4 byte TLS handshake header.
+const MAX_CRYPTO_BUFFER: u64 = (64 << 10) + 4;
 /// How many connection IDs we keep issued at once.
 const MAX_ISSUED_CIDS: u64 = 4;
 /// Upper bound on queued RETIRE_CONNECTION_ID frames (RFC 9000 section 5.1.2).
@@ -217,6 +234,9 @@ pub struct Connection {
     write_space: Space,
     /// The encryption level incoming CRYPTO frames must use (RFC 9001 section 4.1.3).
     read_space: Space,
+    /// RFC 9001 section 8.2: enforces QUIC v1 `0x0039` transport parameters
+    /// presence on the client's `ClientHello` (rejecting draft-only `0xffa5`).
+    initial_client_hello: InitialClientHello,
     handshake_complete: bool,
     handshake_done_pending: bool,
     /// When to drop the previous 1-RTT receive key after an update.
@@ -387,6 +407,7 @@ impl Connection {
             one_rtt: None,
             write_space: Space::Initial,
             read_space: Space::Initial,
+            initial_client_hello: InitialClientHello::Awaiting,
             handshake_complete: false,
             handshake_done_pending: false,
             previous_keys_until: None,
@@ -537,6 +558,12 @@ impl Connection {
 
     pub fn streams(&mut self) -> &mut Streams {
         &mut self.streams
+    }
+
+    /// Immutable access to stream state (for zero-copy [`crate::streams::Streams::peek_chunk`]).
+    #[inline]
+    pub fn streams_ref(&self) -> &Streams {
+        &self.streams
     }
 
     /// Configures a worker CID stamper so future `NEW_CONNECTION_ID` frames
@@ -691,15 +718,12 @@ impl Connection {
     }
 
     pub(super) fn refresh_path_challenge(&mut self) {
-        if self.amplification.is_some()
-            && !self.path_challenge_pending
-            && let Some(old) = self.path_challenge.replace(cid::random())
-        {
-            // RFC 9000 section 8.2.1: never reuse PATH_CHALLENGE data; only
-            // rotate once the current token has actually been transmitted.
-            self.prev_path_challenge = Some(old);
-            self.path_challenge_pending = true;
-        }
+        refresh_path_challenge_parts(
+            &self.amplification,
+            &mut self.path_challenge_pending,
+            &mut self.path_challenge,
+            &mut self.prev_path_challenge,
+        );
     }
 
     fn amplification_blocked(&self) -> bool {
@@ -840,31 +864,90 @@ impl Connection {
     }
 
     fn on_loss_timeout(&mut self, now: Instant) {
-        use crate::recovery::Timeout;
-        match self.recovery.on_timeout(self.handshake_complete, now) {
-            Some(Timeout::Lost(space, packets)) => {
-                self.stats.packets_lost += packets.len() as u64;
-                for packet in packets {
-                    self.trace.record_at(
-                        now,
-                        "lost (timer) pn={a} space={b}",
-                        packet.pn,
-                        space.index() as u64,
-                    );
-                    if space == Space::Data {
-                        self.on_pmtu_probe_lost(packet.pn);
-                    }
-                    for frame in &packet.frames {
-                        self.on_frame_lost(space, frame);
-                    }
+        use crate::recovery::TimeoutEvent;
+        let probe_pn = match self.pmtu {
+            PmtuState::Probing { in_flight_pn, .. } => in_flight_pn,
+            _ => None,
+        };
+        let mut pmtu_lost_pn = None;
+        let event = {
+            let recovery = &mut self.recovery;
+            let spaces = &mut self.spaces;
+            let streams = &mut self.streams;
+            let trace = &mut self.trace;
+            let stats = &mut self.stats;
+            let handshake_done_pending = &mut self.handshake_done_pending;
+            let amplification = &self.amplification;
+            let path_challenge_pending = &mut self.path_challenge_pending;
+            let path_challenge = &mut self.path_challenge;
+            let prev_path_challenge = &mut self.prev_path_challenge;
+            let issued = &mut self.issued;
+            let retire_pending = &mut self.retire_pending;
+
+            recovery.on_timeout_with(self.handshake_complete, now, |space, packet| {
+                stats.packets_lost += 1;
+                trace.record_at(
+                    now,
+                    "lost (timer) pn={a} space={b}",
+                    packet.pn,
+                    space.index() as u64,
+                );
+                if space == Space::Data && probe_pn == Some(packet.pn) {
+                    pmtu_lost_pn = Some(packet.pn);
                 }
-            }
-            Some(Timeout::Probe(space)) => {
+                for frame in &packet.frames {
+                    on_frame_lost_parts(
+                        space,
+                        frame,
+                        spaces,
+                        streams,
+                        handshake_done_pending,
+                        amplification,
+                        path_challenge_pending,
+                        path_challenge,
+                        prev_path_challenge,
+                        issued,
+                        retire_pending,
+                    );
+                }
+            })
+        };
+        if let Some(pn) = pmtu_lost_pn {
+            self.on_pmtu_probe_lost(pn);
+        }
+        match event {
+            Some(TimeoutEvent::Lost(_, _)) | None => {}
+            Some(TimeoutEvent::Probe(space)) => {
                 self.trace
                     .record_at(now, "PTO probe space={a}", space.index() as u64, 0);
                 // RFC 9002 section 6.2.4: repeat the oldest data in probes.
-                for frame in self.recovery.probe_frames(space, 2) {
-                    self.on_frame_lost(space, &frame);
+                {
+                    let recovery = &self.recovery;
+                    let spaces = &mut self.spaces;
+                    let streams = &mut self.streams;
+                    let handshake_done_pending = &mut self.handshake_done_pending;
+                    let amplification = &self.amplification;
+                    let path_challenge_pending = &mut self.path_challenge_pending;
+                    let path_challenge = &mut self.path_challenge;
+                    let prev_path_challenge = &mut self.prev_path_challenge;
+                    let issued = &mut self.issued;
+                    let retire_pending = &mut self.retire_pending;
+
+                    recovery.for_each_probe_frame(space, 2, |frame| {
+                        on_frame_lost_parts(
+                            space,
+                            &frame,
+                            spaces,
+                            streams,
+                            handshake_done_pending,
+                            amplification,
+                            path_challenge_pending,
+                            path_challenge,
+                            prev_path_challenge,
+                            issued,
+                            retire_pending,
+                        );
+                    });
                 }
                 if space == Space::Data {
                     self.refresh_path_challenge();
@@ -900,7 +983,6 @@ impl Connection {
                 }
                 self.spaces[space.index()].probes = 2;
             }
-            None => {}
         }
     }
 
@@ -925,5 +1007,92 @@ impl Connection {
                 };
             }
         }
+    }
+}
+
+fn refresh_path_challenge_parts(
+    amplification: &Option<(u64, u64)>,
+    path_challenge_pending: &mut bool,
+    path_challenge: &mut Option<[u8; 8]>,
+    prev_path_challenge: &mut Option<[u8; 8]>,
+) {
+    if amplification.is_some()
+        && !*path_challenge_pending
+        && let Some(old) = path_challenge.replace(cid::random())
+    {
+        // RFC 9000 section 8.2.1: never reuse PATH_CHALLENGE data; only
+        // rotate once the current token has actually been transmitted.
+        *prev_path_challenge = Some(old);
+        *path_challenge_pending = true;
+    }
+}
+
+fn on_frame_acked_parts(
+    space: Space,
+    frame: &SentFrame,
+    spaces: &mut [PacketSpace; 3],
+    streams: &mut Streams,
+) {
+    match *frame {
+        SentFrame::Crypto { offset, len } => {
+            if !spaces[space.index()].discarded {
+                spaces[space.index()]
+                    .crypto_send
+                    .on_acked(offset, len, false);
+            }
+        }
+        SentFrame::Ack { .. }
+        | SentFrame::HandshakeDone
+        | SentFrame::PathChallenge
+        | SentFrame::NewConnectionId { .. }
+        | SentFrame::RetireConnectionId { .. }
+        | SentFrame::Ping => {}
+        _ => streams.on_frame_acked(frame),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_frame_lost_parts(
+    space: Space,
+    frame: &SentFrame,
+    spaces: &mut [PacketSpace; 3],
+    streams: &mut Streams,
+    handshake_done_pending: &mut bool,
+    amplification: &Option<(u64, u64)>,
+    path_challenge_pending: &mut bool,
+    path_challenge: &mut Option<[u8; 8]>,
+    prev_path_challenge: &mut Option<[u8; 8]>,
+    issued: &mut [Issued],
+    retire_pending: &mut Vec<u64>,
+) {
+    match *frame {
+        SentFrame::Crypto { offset, len } => {
+            if !spaces[space.index()].discarded {
+                spaces[space.index()]
+                    .crypto_send
+                    .on_lost(offset, len, false);
+            }
+        }
+        SentFrame::HandshakeDone => *handshake_done_pending = true,
+        SentFrame::PathChallenge => refresh_path_challenge_parts(
+            amplification,
+            path_challenge_pending,
+            path_challenge,
+            prev_path_challenge,
+        ),
+        SentFrame::NewConnectionId { sequence } => {
+            if let Some(issued) = issued.iter_mut().find(|i| i.sequence == sequence) {
+                issued.announce = true;
+            }
+        }
+        SentFrame::RetireConnectionId { sequence } => {
+            // Already accepted when received: always re-queue on packet loss
+            // so a retirement obligation is never silently dropped.
+            if !retire_pending.contains(&sequence) {
+                retire_pending.push(sequence);
+            }
+        }
+        SentFrame::Ack { .. } | SentFrame::Ping => {}
+        _ => streams.on_frame_lost(frame),
     }
 }

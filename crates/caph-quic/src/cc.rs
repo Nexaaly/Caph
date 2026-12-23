@@ -128,15 +128,32 @@ pub fn initial_window(max_datagram_size: u64) -> u64 {
 /// Upper ceiling for a single paced GSO burst (64 KiB, matching Linux UDP GSO).
 pub const MAX_PACER_BURST: u64 = 65_536;
 const ONE_MS_NANOS: u128 = 1_000_000;
+/// Fractional precision bits for the cached fixed-point refill rate (`bytes/ns`
+/// scaled by `2^48`, supporting rates from `~100 B/s` to `65 TB/s` inside `u64`).
+const RATE_FRAC_BITS: u32 = 48;
+const RATE_FRAC_MASK: u64 = (1u64 << RATE_FRAC_BITS) - 1;
+/// Minimum Q48 floor rate before falling back to exact `u128` division so
+/// ceiling rounding error stays below `0.1%` (and `< 1e-7` above 100 B/s).
+const MIN_CACHED_RATE_Q48: u128 = 1024;
 
 /// A leaky bucket filled at 1.25 * window / RTT (section 7.7), with a dynamic
 /// burst ceiling `initial_window(mss).max(rate_bytes_per_ms).min(65_536)`
 /// capped by `cwnd`, so high-throughput flows emit full GSO bursts per 1 ms
 /// quantum without stalling every 10 packets.
+///
+/// Caches the fixed-point refill rate and burst capacity for `(window, srtt)`
+/// so refills run in a single `u64 * u64 -> u128` multiply with zero divisions,
+/// and exposes [`Pacer::burst_allowance`] for once-per-GSO-burst pacing.
 pub struct Pacer {
     tokens: u64,
+    /// Sub-byte fractional token remainder in Q48 (`0..2^48`).
+    frac_q48: u64,
     min_capacity: u64,
     last: Option<Instant>,
+    cached_window: u64,
+    cached_srtt_nanos: u128,
+    cached_burst_cap: u64,
+    cached_rate_q48: Option<u64>,
 }
 
 /// Computes `num / den` via hardware 64-bit division when operands fit in
@@ -166,28 +183,202 @@ impl Pacer {
         let min_capacity = initial_window(max_datagram_size);
         Pacer {
             tokens: min_capacity,
+            frac_q48: 0,
             min_capacity,
             last: None,
+            cached_window: 0,
+            cached_srtt_nanos: 0,
+            cached_burst_cap: min_capacity,
+            cached_rate_q48: None,
         }
     }
 
     /// Updates the baseline initial-window burst floor when the path MTU changes.
     pub fn set_max_datagram_size(&mut self, max_datagram_size: u64) {
         self.min_capacity = initial_window(max_datagram_size);
+        // Invalidate cached burst ceiling so the new min_capacity takes effect.
+        self.cached_window = 0;
+    }
+
+    /// Remaining byte tokens currently available in the bucket.
+    #[inline]
+    pub fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    #[inline]
+    fn ensure_rate_cache(&mut self, window: u64, srtt_nanos: u128) {
+        if self.cached_window == window && self.cached_srtt_nanos == srtt_nanos {
+            return;
+        }
+        self.recompute_rate_cache(window, srtt_nanos);
+    }
+
+    #[cold]
+    fn recompute_rate_cache(&mut self, window: u64, srtt_nanos: u128) {
+        let rate_num = u128::from(window) * 5;
+        let rate_den = 4 * srtt_nanos;
+        let rate_bytes_per_ms = div_u128_fast(rate_num.saturating_mul(ONE_MS_NANOS), rate_den)
+            .min(u128::from(MAX_PACER_BURST)) as u64;
+        self.cached_burst_cap = self
+            .min_capacity
+            .max(rate_bytes_per_ms)
+            .min(MAX_PACER_BURST)
+            .min(window);
+
+        let scaled = rate_num << RATE_FRAC_BITS;
+        let floor_q48 = div_u128_fast(scaled, rate_den);
+        self.cached_rate_q48 = if floor_q48 >= MIN_CACHED_RATE_Q48 {
+            let ceil_q48 = scaled
+                .checked_add(rate_den - 1)
+                .map_or(u128::MAX, |n| div_u128_fast(n, rate_den));
+            u64::try_from(ceil_q48).ok()
+        } else {
+            None
+        };
+        self.cached_window = window;
+        self.cached_srtt_nanos = srtt_nanos;
     }
 
     /// Dynamic burst ceiling for `window` and `srtt`:
     /// `initial_window(mss).max(rate_bytes_per_ms).min(65_536)`, capped by `cwnd`.
     pub fn burst_capacity(&self, window: u64, srtt: Duration) -> u64 {
         let window = window.max(1);
+        let srtt_nanos = srtt.as_nanos().max(1);
+        if self.cached_window == window && self.cached_srtt_nanos == srtt_nanos {
+            return self.cached_burst_cap;
+        }
         let rate_num = u128::from(window) * 5;
-        let rate_den = 4 * srtt.as_nanos().max(1);
+        let rate_den = 4 * srtt_nanos;
         let rate_bytes_per_ms = div_u128_fast(rate_num.saturating_mul(ONE_MS_NANOS), rate_den)
             .min(u128::from(MAX_PACER_BURST)) as u64;
         self.min_capacity
             .max(rate_bytes_per_ms)
             .min(MAX_PACER_BURST)
             .min(window)
+    }
+
+    /// Refills the leaky bucket up to `now` using the cached fixed-point refill
+    /// rate (zero divisions on the steady-state hot path).
+    #[inline]
+    fn refill(&mut self, bytes: u64, window: u64, srtt_nanos: u128, now: Instant) {
+        self.ensure_rate_cache(window, srtt_nanos);
+        let capacity = self.cached_burst_cap.max(bytes);
+        if self.tokens > capacity {
+            self.tokens = capacity;
+            self.frac_q48 = 0;
+        }
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            return;
+        };
+        if now <= last {
+            return;
+        }
+        if self.tokens >= capacity {
+            self.last = Some(now);
+            self.frac_q48 = 0;
+            return;
+        }
+        let elapsed_nanos = now.duration_since(last).as_nanos();
+        if let (Some(rate_q48), Ok(elapsed_u64)) =
+            (self.cached_rate_q48, u64::try_from(elapsed_nanos))
+        {
+            // Single 64x64->128 hardware multiply + shift: zero divisions, and
+            // `frac_q48` preserves sub-byte credit across frequent polls.
+            let delta_q48 =
+                u128::from(elapsed_u64) * u128::from(rate_q48) + u128::from(self.frac_q48);
+            let whole = (delta_q48 >> RATE_FRAC_BITS).min(u128::from(capacity)) as u64;
+            let new_tokens = self.tokens.saturating_add(whole);
+            if new_tokens >= capacity {
+                self.tokens = capacity;
+                self.frac_q48 = 0;
+            } else {
+                self.tokens = new_tokens;
+                self.frac_q48 = (delta_q48 as u64) & RATE_FRAC_MASK;
+            }
+            self.last = Some(now);
+            return;
+        }
+        self.refill_slow(capacity, window, srtt_nanos, last, elapsed_nanos, now);
+    }
+
+    #[cold]
+    fn refill_slow(
+        &mut self,
+        capacity: u64,
+        window: u64,
+        srtt_nanos: u128,
+        last: Instant,
+        elapsed_nanos: u128,
+        now: Instant,
+    ) {
+        let rate_num = u128::from(window) * 5;
+        let rate_den = 4 * srtt_nanos;
+        let refill_u128 = div_u128_fast(rate_num.saturating_mul(elapsed_nanos), rate_den)
+            .min(u128::from(capacity));
+        let refill = refill_u128 as u64;
+        if refill > 0 {
+            self.tokens = self.tokens.saturating_add(refill).min(capacity);
+            self.frac_q48 = 0;
+            if self.tokens == capacity {
+                self.last = Some(now);
+            } else {
+                let used_nanos = div_u128_fast(refill_u128.saturating_mul(rate_den), rate_num)
+                    .min(elapsed_nanos);
+                let step = Duration::from_nanos(used_nanos.min(u128::from(u64::MAX)) as u64);
+                self.last = Some(last.checked_add(step).unwrap_or(now).min(now));
+            }
+        } else if self.tokens >= capacity {
+            self.last = Some(now);
+            self.frac_q48 = 0;
+        }
+    }
+
+    #[cold]
+    fn wait_until(&self, missing: u64, window: u64, srtt_nanos: u128, now: Instant) -> Instant {
+        let rate_num = u128::from(window) * 5;
+        let rate_den = 4 * srtt_nanos;
+        let wait_nanos = div_u128_fast(u128::from(missing).saturating_mul(rate_den), rate_num)
+            .max(1)
+            .min(u128::from(u64::MAX));
+        now + Duration::from_nanos(wait_nanos as u64)
+    }
+
+    /// Refills once at `now` and returns how many full `segment_size`-byte
+    /// segments may be transmitted in one GSO burst (`floor(tokens / segment_size)`).
+    #[inline]
+    pub fn burst_allowance(
+        &mut self,
+        segment_size: u64,
+        window: u64,
+        srtt: Duration,
+        now: Instant,
+    ) -> u64 {
+        let seg = segment_size.max(1);
+        let window = window.max(1);
+        let srtt_nanos = srtt.as_nanos().max(1);
+        self.refill(seg, window, srtt_nanos, now);
+        self.tokens / seg
+    }
+
+    /// Computes when `bytes` will be available assuming the bucket has already
+    /// been refilled at `now` (avoids re-running refill checks when a GSO burst
+    /// exhausts its precomputed allowance).
+    #[inline]
+    pub fn delay_without_refill(
+        &self,
+        bytes: u64,
+        window: u64,
+        srtt: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
+        if self.tokens >= bytes {
+            return None;
+        }
+        let window = window.max(1);
+        let srtt_nanos = srtt.as_nanos().max(1);
+        Some(self.wait_until(bytes - self.tokens, window, srtt_nanos, now))
     }
 
     /// When `bytes` may go out, or `None` for now. Refills first.
@@ -199,55 +390,22 @@ impl Pacer {
         now: Instant,
     ) -> Option<Instant> {
         let window = window.max(1);
-        let rate_num = u128::from(window) * 5;
-        let rate_den = 4 * srtt.as_nanos().max(1);
-        let rate_bytes_per_ms = div_u128_fast(rate_num.saturating_mul(ONE_MS_NANOS), rate_den)
-            .min(u128::from(MAX_PACER_BURST)) as u64;
-        let capacity = self
-            .min_capacity
-            .max(rate_bytes_per_ms)
-            .min(MAX_PACER_BURST)
-            .min(window)
-            .max(bytes);
-        if self.tokens > capacity {
-            self.tokens = capacity;
-        }
-        if let Some(last) = self.last {
-            let elapsed = now.saturating_duration_since(last);
-            // tokens += 1.25 * window * elapsed / srtt, clamped before cast.
-            let refill_u128 = div_u128_fast(rate_num.saturating_mul(elapsed.as_nanos()), rate_den)
-                .min(u128::from(capacity));
-            let refill = refill_u128 as u64;
-            if refill > 0 {
-                self.tokens = self.tokens.saturating_add(refill).min(capacity);
-                if self.tokens == capacity {
-                    self.last = Some(now);
-                } else {
-                    // Advance `last` only by the time spent on whole tokens so
-                    // frequent polls never discard fractional refill credit.
-                    let used_nanos = div_u128_fast(refill_u128.saturating_mul(rate_den), rate_num)
-                        .min(elapsed.as_nanos());
-                    let step = Duration::from_nanos(used_nanos.min(u128::from(u64::MAX)) as u64);
-                    self.last = Some(last.checked_add(step).unwrap_or(now).min(now));
-                }
-            } else if self.tokens >= capacity {
-                self.last = Some(now);
-            }
-        } else {
-            self.last = Some(now);
-        }
+        let srtt_nanos = srtt.as_nanos().max(1);
+        self.refill(bytes, window, srtt_nanos, now);
         if self.tokens >= bytes {
             return None;
         }
-        let missing = bytes - self.tokens;
-        let wait_nanos = div_u128_fast(u128::from(missing).saturating_mul(rate_den), rate_num)
-            .max(1)
-            .min(u128::from(u64::MAX));
-        Some(now + Duration::from_nanos(wait_nanos as u64))
+        Some(self.wait_until(bytes - self.tokens, window, srtt_nanos, now))
     }
 
+    #[inline]
     pub fn on_sent(&mut self, bytes: u64) {
-        self.tokens = self.tokens.saturating_sub(bytes);
+        if bytes <= self.tokens {
+            self.tokens -= bytes;
+        } else {
+            self.tokens = 0;
+            self.frac_q48 = 0;
+        }
     }
 }
 
@@ -435,5 +593,66 @@ mod tests {
             pacer.delay(1200, cwnd, srtt, t1).is_some(),
             "55th packet exceeds 64 KiB burst ceiling"
         );
+    }
+
+    #[test]
+    fn pacer_cached_rate_and_burst_allowance_match_per_packet_pacing() {
+        let now = Instant::now();
+        let srtt = Duration::from_millis(2);
+        let cwnd = 256_000;
+        let seg = 1452u64;
+
+        let mut burst_pacer = Pacer::new(seg);
+        let mut step_pacer = Pacer::new(seg);
+        // Drain initial window on both.
+        let init = burst_pacer.tokens();
+        burst_pacer.on_sent(init);
+        step_pacer.on_sent(init);
+        let _ = burst_pacer.delay(seg, cwnd, srtt, now);
+        let _ = step_pacer.delay(seg, cwnd, srtt, now);
+
+        // Advance 300 us: burst_allowance must equal the exact number of
+        // segments step_pacer allows one by one.
+        let t1 = now + Duration::from_micros(300);
+        let allowed = burst_pacer.burst_allowance(seg, cwnd, srtt, t1);
+        assert!(allowed > 0);
+        let mut stepped = 0u64;
+        while step_pacer.delay(seg, cwnd, srtt, t1).is_none() {
+            step_pacer.on_sent(seg);
+            stepped += 1;
+        }
+        assert_eq!(allowed, stepped);
+        for _ in 0..allowed {
+            burst_pacer.on_sent(seg);
+        }
+        assert_eq!(
+            burst_pacer.delay_without_refill(seg, cwnd, srtt, t1),
+            step_pacer.delay(seg, cwnd, srtt, t1)
+        );
+
+        // Changing max_datagram_size invalidates cached burst_capacity.
+        let mut p = Pacer::new(1200);
+        assert_eq!(p.burst_capacity(200_000, Duration::from_secs(1)), 12_000);
+        let _ = p.delay(1200, 200_000, Duration::from_secs(1), now);
+        p.set_max_datagram_size(1452);
+        assert_eq!(p.burst_capacity(200_000, Duration::from_secs(1)), 14_520);
+    }
+
+    #[test]
+    fn pacer_refill_saturates_when_delta_q48_exceeds_u64_whole_tokens() {
+        let now = Instant::now();
+        let mut pacer = Pacer::new(1200);
+        // cwnd = 13_107_200, srtt = 1 us gives exact rate = 16_384 B/ns (2^14 B/ns),
+        // so rate_q48 = 2^62. Over elapsed = 2^50 ns (~13 days), delta_q48 >> 48 == 2^64,
+        // which would truncate to 0 without saturating against capacity.
+        let cwnd = 13_107_200;
+        let srtt = Duration::from_micros(1);
+        let init = pacer.tokens();
+        pacer.on_sent(init);
+        let _ = pacer.delay(1200, cwnd, srtt, now);
+        assert_eq!(pacer.tokens(), 0);
+        let later = now + Duration::from_nanos(1u64 << 50);
+        assert_eq!(pacer.delay(1200, cwnd, srtt, later), None);
+        assert_eq!(pacer.tokens(), MAX_PACER_BURST);
     }
 }

@@ -20,12 +20,27 @@
 //!
 //! Names are lowercased, as HTTP/2 requires (RFC 9113 section 8.2).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{
     encode_int, encode_str, huffman,
     stateless::{cached_date_parts, connection_specific, format_status, trim_ows},
     table::{DynamicTable, ENTRY_OVERHEAD, find_static},
     tables::STATIC,
 };
+
+/// Monotonic identity generator for [`Encoder`] instances (never `0`).
+static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_encoder_id() -> u64 {
+    loop {
+        let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 /// The table size we use, even if the peer allows more.
 const TABLE_SIZE: usize = 4096;
@@ -151,6 +166,8 @@ impl Default for DateEpochSlot {
 
 #[derive(Debug)]
 pub struct Encoder {
+    /// Monotonic unique identity for this encoder instance (never `0`).
+    encoder_id: u64,
     table: DynamicTable,
     /// Table size changes not yet signalled: the smallest, then the final.
     update: Option<(usize, usize)>,
@@ -187,6 +204,7 @@ impl Encoder {
     /// The peer's decoder starts at 4096 bytes (RFC 7541 section 4.2).
     pub fn new() -> Encoder {
         Encoder {
+            encoder_id: next_encoder_id(),
             table: DynamicTable::new(TABLE_SIZE),
             update: None,
             name: Vec::new(),
@@ -210,6 +228,12 @@ impl Encoder {
         }
     }
 
+    /// Monotonic unique identity for this encoder instance (never `0`).
+    #[inline]
+    pub fn encoder_id(&self) -> u64 {
+        self.encoder_id
+    }
+
     /// Monotonic epoch incremented on every dynamic table insertion, eviction,
     /// clear, or `SETTINGS_HEADER_TABLE_SIZE` change.
     #[inline]
@@ -224,11 +248,16 @@ impl Encoder {
         self.update.is_some()
     }
 
-    /// True when an indexed-only HPACK replay plan captured at `plan_epoch` is
-    /// still guaranteed bit-for-bit valid against the current dynamic table.
+    /// True when an indexed-only HPACK replay plan captured from
+    /// `plan_encoder_id` at `plan_epoch` is still guaranteed bit-for-bit valid
+    /// against this encoder's current dynamic table.
     #[inline]
-    pub fn is_plan_valid(&self, plan_epoch: u64) -> bool {
-        self.update.is_none() && plan_epoch != 0 && self.table_epoch == plan_epoch
+    pub fn is_plan_valid(&self, plan_encoder_id: u64, plan_epoch: u64) -> bool {
+        self.update.is_none()
+            && plan_encoder_id != 0
+            && self.encoder_id == plan_encoder_id
+            && plan_epoch != 0
+            && self.table_epoch == plan_epoch
     }
 
     /// Applies the peer's SETTINGS_HEADER_TABLE_SIZE.
@@ -449,27 +478,39 @@ impl Encoder {
 
     /// Read-only tighter upper bound (in bytes) checking static and live
     /// dynamic hits without mutating any encoder or dynamic table state.
+    ///
+    /// Once any earlier field in the block misses and may insert into the
+    /// dynamic table without enough free room to avoid eviction, every later
+    /// dynamic hit and trailing `date` field is priced conservatively at
+    /// literal length so the bound never underestimates an eviction.
     pub(crate) fn estimate_response_block_len_tight<'f>(
         &self,
         status: u16,
         fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
         date_epoch: Option<i64>,
     ) -> usize {
+        let table_max = self.table.max();
+        let mut remaining_free = table_max.saturating_sub(self.table.size());
+        let mut may_evict = false;
         let mut total = if self.update.is_some() { 6usize } else { 0 };
         total += match status {
             200 | 204 | 206 | 304 | 400 | 404 | 500 => 1,
-            _ => 6,
-        };
-        if let Some(epoch) = date_epoch {
-            if self.date_slot.epoch_secs == epoch
-                && self.date_slot.abs_id != 0
-                && self.table.wire_index(self.date_slot.abs_id).is_some()
-            {
-                total += 2;
-            } else {
-                total += 35;
+            _ => {
+                if table_max > 0 {
+                    // Non-static `:status` (up to 5 digits) may be admitted to the
+                    // dynamic table before regular fields are encoded.
+                    let status_cost = 7 + 5 + ENTRY_OVERHEAD;
+                    if status_cost <= table_max / 2 {
+                        if status_cost <= remaining_free {
+                            remaining_free -= status_cost;
+                        } else {
+                            may_evict = true;
+                        }
+                    }
+                }
+                6
             }
-        }
+        };
         let mut stack_name = [0u8; 128];
         for (name, raw_value) in fields {
             if connection_specific(name) {
@@ -491,19 +532,45 @@ impl Encoder {
             if !is_sensitive(lower) {
                 let (exact, _) = find_static(lower, value);
                 if exact.is_some() {
-                    total += 1;
+                    total = total.saturating_add(1);
                     continue;
                 }
-                let h = fnv1a_pair(lower, value);
-                if self.lookup_dynamic_pair(lower, value, h).is_some() {
-                    total += 2;
-                    continue;
+                if !may_evict {
+                    let h = fnv1a_pair(lower, value);
+                    if self.lookup_dynamic_pair(lower, value, h).is_some() {
+                        total = total.saturating_add(2);
+                        continue;
+                    }
+                    if table_max > 0 {
+                        let cost = lower
+                            .len()
+                            .saturating_add(value.len())
+                            .saturating_add(ENTRY_OVERHEAD);
+                        if cost <= table_max / 2 {
+                            if cost <= remaining_free {
+                                remaining_free -= cost;
+                            } else {
+                                may_evict = true;
+                            }
+                        }
+                    }
                 }
             }
             total = total
                 .saturating_add(lower.len())
                 .saturating_add(value.len())
                 .saturating_add(16);
+        }
+        if let Some(epoch) = date_epoch {
+            if !may_evict
+                && self.date_slot.epoch_secs == epoch
+                && self.date_slot.abs_id != 0
+                && self.table.wire_index(self.date_slot.abs_id).is_some()
+            {
+                total = total.saturating_add(2);
+            } else {
+                total = total.saturating_add(35);
+            }
         }
         total
     }
@@ -1339,7 +1406,30 @@ mod tests {
             3,
             "expected 3 B (:status, content-type, date)"
         );
-        assert!(enc.is_plan_valid(plan_epoch));
+        let enc_id = enc.encoder_id();
+        assert_ne!(enc_id, 0);
+        assert!(enc.is_plan_valid(enc_id, plan_epoch));
+        assert!(!enc.is_plan_valid(0, plan_epoch));
+
+        // A second Encoder with the exact same table_epoch must NEVER validate
+        // a plan captured from `enc`.
+        let mut other = Encoder::new();
+        assert_ne!(other.encoder_id(), enc_id);
+        while other.table_epoch() < plan_epoch {
+            let mut tmp = Vec::new();
+            let key = format!("x-other-{}", other.table_epoch());
+            other.encode_response(
+                200,
+                [(key.as_bytes(), &b"val"[..])].into_iter(),
+                None,
+                &mut tmp,
+            );
+        }
+        assert_eq!(other.table_epoch(), plan_epoch);
+        assert!(
+            !other.is_plan_valid(enc_id, plan_epoch),
+            "plans from one Encoder must never validate on another Encoder"
+        );
 
         // Replaying plan_bytes directly decodes bit-exact while epoch matches.
         dec.decode(&plan_bytes, 64 * 1024, &mut out).unwrap();
@@ -1354,7 +1444,7 @@ mod tests {
             &mut mut_block,
         );
         dec.decode(&mut_block, 64 * 1024, &mut out).unwrap();
-        assert!(!enc.is_plan_valid(plan_epoch));
+        assert!(!enc.is_plan_valid(enc_id, plan_epoch));
 
         // Peer SETTINGS_HEADER_TABLE_SIZE invalidates any newer plan immediately too.
         let mut rebuilt = Vec::new();
@@ -1366,9 +1456,67 @@ mod tests {
             &mut rebuilt
         ));
         let rebuilt_epoch = enc.table_epoch();
-        assert!(enc.is_plan_valid(rebuilt_epoch));
+        assert!(enc.is_plan_valid(enc_id, rebuilt_epoch));
         enc.set_peer_max(1024);
         assert!(enc.has_pending_table_update());
-        assert!(!enc.is_plan_valid(rebuilt_epoch));
+        assert!(!enc.is_plan_valid(enc_id, rebuilt_epoch));
+    }
+
+    #[test]
+    fn estimate_response_block_len_tight_stays_conservative_across_mid_block_eviction() {
+        let mut enc = Encoder::new();
+        enc.set_peer_max(256);
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let epoch = 1_766_467_200i64;
+
+        // Warm `date` and a cached header until the 256-byte table is nearly full.
+        let cached_val = b"v".repeat(60);
+        for _ in 0..4 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [(&b"x-cached"[..], cached_val.as_slice())].into_iter(),
+                Some(epoch),
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+        }
+        // Add one more filler header so free room is small (< 64 bytes).
+        let filler_val = b"f".repeat(40);
+        let mut fill_block = Vec::new();
+        enc.encode_response(
+            200,
+            [(&b"x-fill"[..], filler_val.as_slice())].into_iter(),
+            None,
+            &mut fill_block,
+        );
+        dec.decode(&fill_block, 64 * 1024, &mut out).unwrap();
+
+        // Warm hit block without misses keeps tight bound strictly smaller than loose bound.
+        let warm_fields: [(&[u8], &[u8]); 1] = [(b"x-cached", cached_val.as_slice())];
+        let warm_tight =
+            enc.estimate_response_block_len_tight(200, warm_fields.into_iter(), Some(epoch));
+        let warm_loose = enc.estimate_response_block_len(200, warm_fields.into_iter(), true);
+        assert!(warm_tight < warm_loose / 2);
+
+        // Now place a new 110-byte miss BEFORE `x-cached` and `date` so inserting it
+        // evicts both `x-cached` and `date` mid-block. The tight estimate MUST stay
+        // >= actual encoded length!
+        let evictor_val = b"E".repeat(80);
+        let evicting_fields: [(&[u8], &[u8]); 2] = [
+            (b"x-evictor", evictor_val.as_slice()),
+            (b"x-cached", cached_val.as_slice()),
+        ];
+        let tight_bound =
+            enc.estimate_response_block_len_tight(200, evicting_fields.into_iter(), Some(epoch));
+        let mut actual = Vec::new();
+        enc.encode_response(200, evicting_fields.into_iter(), Some(epoch), &mut actual);
+        dec.decode(&actual, 64 * 1024, &mut out).unwrap();
+        assert!(
+            tight_bound >= actual.len(),
+            "tight bound {tight_bound} underestimated actual encoded length {} across mid-block eviction",
+            actual.len()
+        );
     }
 }

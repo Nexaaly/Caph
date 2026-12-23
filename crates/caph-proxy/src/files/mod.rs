@@ -220,9 +220,12 @@ impl FastStaticHit {
 /// [`REVALIDATE_INFLIGHT_WINDOW`], [`MAX_STALE_AGE`]), sidecar negotiation,
 /// dynamic compression, and body residency invariants as [`serve`].
 ///
-/// Returns `None` on any miss, stale entry needing revalidation, unchecked
-/// sidecar, dynamic compression candidate, uncached body (`> MAX_CACHED_FILE`),
-/// or non-static header rule so callers fall seamlessly through to [`serve`].
+/// Returns `None` on any miss, for the single leader crossing
+/// [`REVALIDATE_INTERVAL`] to trigger disk revalidation (while concurrent
+/// inline requests stay on the fast path during the bounded revalidation window
+/// up to [`MAX_STALE_AGE`]), unchecked sidecar, dynamic compression candidate,
+/// uncached body (`> MAX_CACHED_FILE`), or non static header rule so callers
+/// fall seamlessly through to [`serve`].
 pub fn try_fast_static_hit(
     q: &FastStaticQuery<'_>,
     now: std::time::Instant,

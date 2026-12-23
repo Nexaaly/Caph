@@ -1756,7 +1756,7 @@ fn h2_gold_dynamic_static_hpack_altsvc_frame_and_minimal_content_length_e2e() {
 }
 
 #[test]
-fn h2spec_and_curl_pass_with_minimal_content_length_and_altsvc_frame() {
+fn h2spec_passes_with_minimal_content_length_and_curl_accepts_altsvc_frame() {
     let h2spec = std::env::var("H2SPEC")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
@@ -1768,6 +1768,17 @@ fn h2spec_and_curl_pass_with_minimal_content_length_and_altsvc_frame() {
                 PathBuf::from("h2spec")
             }
         });
+    let has_h2spec = have(h2spec.to_str().unwrap(), "--version");
+    if !has_h2spec {
+        common::skip("no h2spec (go install github.com/summerwind/h2spec/cmd/h2spec@latest)");
+    }
+    let has_curl = have("curl", "--version");
+    if !has_curl {
+        common::skip("no curl");
+    }
+    if !has_h2spec && !has_curl {
+        return;
+    }
     block_on(async {
         use std::sync::Arc;
 
@@ -1777,11 +1788,11 @@ fn h2spec_and_curl_pass_with_minimal_content_length_and_altsvc_frame() {
         let site = site("h2-h2spec-gold");
         let d = site.0.display();
 
-        // 1. Run all 146/146 h2spec checks under `contentLength minimal` (note:
-        // h2spec v2.2.1 panics on any extension frame type such as RFC 7838
-        // ALTSVC 0x0a because its `getEventByFrame` returns nil for UnknownFrame,
-        // so we verify `altSvc frame` against real nghttp2 (`curl`) and our own
-        // wire frame decoder, and run `h2spec` before enabling H3 Alt-Svc).
+        // 1. Run all 146 h2spec checks under `contentLength minimal`. Because
+        // h2spec v2.2.1 panics on unknown extension frames such as RFC 7838
+        // `ALTSVC` (0x0a), h2spec runs before `shared.set_alt_svc(...)` is
+        // enabled; exact wire `ALTSVC` frame assertions live in
+        // `h2_gold_dynamic_static_hpack_altsvc_frame_and_minimal_content_length_e2e` above.
         let caphfile = format!(
             "{{\n  access_log off\n  http2 {{\n    altSvc frame\n    contentLength minimal\n  }}\n}}\n\
              localhost {{\n  \
@@ -1804,7 +1815,7 @@ fn h2spec_and_curl_pass_with_minimal_content_length_and_altsvc_frame() {
             stopped,
         ));
 
-        if have(h2spec.to_str().unwrap(), "--version") {
+        if has_h2spec {
             let mut command = Command::new(&h2spec);
             command
                 .args([
@@ -1834,10 +1845,11 @@ fn h2spec_and_curl_pass_with_minimal_content_length_and_altsvc_frame() {
             );
         }
 
-        // 2. Enable H3 Alt-Svc on the live server and verify real nghttp2 (`curl --http2`)
-        // accepts our RFC 7838 ALTSVC frame + minimal content-length across GET, HEAD, and 3 MB files.
+        // 2. Enable H3 `Alt-Svc` on the live server and confirm nghttp2
+        // (`curl --http2`) completes GET, HEAD, and 3 MB transfers cleanly
+        // with `altSvc frame` and `contentLength minimal` active.
         shared.set_alt_svc(443, Some(caph_proxy::h3::alt_svc(443)));
-        if have("curl", "--version") {
+        if has_curl {
             let cert = site.0.join("cert.pem");
             let out = curl(addr, &cert, &["-D", "-", &url(addr, "/hello")]).await;
             let text = String::from_utf8_lossy(&out);

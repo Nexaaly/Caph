@@ -332,6 +332,10 @@ struct PrebuiltHeadsInner {
 pub struct PrebuiltHeads(Arc<PrebuiltHeadsInner>);
 
 impl PrebuiltHeads {
+    /// Inline size of the heap-allocated `PrebuiltHeadsInner` backing struct.
+    #[cfg(test)]
+    pub(super) const INNER_SIZE: usize = std::mem::size_of::<PrebuiltHeadsInner>();
+
     /// Monotonic unique identity for this immutable header set.
     #[inline]
     pub fn head_id(&self) -> u64 {
@@ -400,9 +404,8 @@ impl PrebuiltHeads {
                 .saturating_mul(std::mem::size_of::<StaticH2FieldSpan>())
                 .saturating_add(ARC_ALLOC_OVERHEAD)
         });
-        self.0
-            .buf
-            .len()
+        std::mem::size_of::<PrebuiltHeadsInner>()
+            .saturating_add(self.0.buf.len())
             .saturating_add(ARC_ALLOC_OVERHEAD)
             .saturating_add(overflow)
     }
@@ -664,6 +667,12 @@ pub(super) struct CachedEntry {
     pub(super) start_seq: u64,
     /// Active bounded revalidation lease `(token, lease_expiry)`.
     pub(super) inflight: Option<(u64, Instant)>,
+    /// Short bounded handoff lease granting a single stale fast path caller
+    /// exclusive entry into `files::serve` to acquire `inflight` while
+    /// concurrent inline fast path requests keep serving warm hits within
+    /// `MAX_STALE_AGE`. Cleared once `inflight` is acquired, dropped, or
+    /// refreshed.
+    pub(super) fast_handoff_until: Option<Instant>,
     pub(super) base_id: FileIdentity,
     pub(super) already_compressed: bool,
     pub(super) content_type: &'static str,
@@ -700,6 +709,7 @@ impl CachedEntry {
             base_checked_at: now,
             start_seq,
             inflight: None,
+            fast_handoff_until: None,
             base_id,
             already_compressed,
             content_type,
@@ -804,6 +814,7 @@ impl Drop for RevalidateGuard {
                     && entry.inflight.is_some_and(|(t, _)| t == self.token)
                 {
                     entry.inflight = None;
+                    entry.fast_handoff_until = None;
                     cleared = true;
                 }
             }
@@ -967,6 +978,32 @@ pub(super) struct FileCache {
     loading: HashMap<CacheSlotKey, LoadingSlot>,
 }
 
+/// Collects cold fill waiter notifications while holding `Mutex<FileCache>` and
+/// wakes every waiter only after the guard drops so `notify_waiters()` never
+/// executes inside the lock.
+struct DeferredNotify(Vec<Arc<Notify>>);
+
+impl DeferredNotify {
+    #[inline]
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline]
+    fn wake(&mut self) {
+        for notify in self.0.drain(..) {
+            notify.notify_waiters();
+        }
+    }
+}
+
+impl Drop for DeferredNotify {
+    #[inline]
+    fn drop(&mut self) {
+        self.wake();
+    }
+}
+
 impl FileCache {
     pub(super) fn new(budget: usize) -> FileCache {
         FileCache {
@@ -992,8 +1029,14 @@ impl FileCache {
     /// so an in-flight request from an older reload generation can never roll
     /// back or wipe a newer generation's cache. Switching to a different
     /// `instance` or a newer `generation` clears cached entries, tombstones,
-    /// and in-flight cold-fill waiters cleanly and shrinks sparse map capacity.
-    pub(super) fn sync_generation(&mut self, instance: u64, generation: u64) -> bool {
+    /// and collects in-flight cold-fill waiters into `waiters` so callers wake
+    /// them after dropping `Mutex<FileCache>`.
+    pub(super) fn sync_generation(
+        &mut self,
+        instance: u64,
+        generation: u64,
+        waiters: &mut Vec<Arc<Notify>>,
+    ) -> bool {
         if self.instance == instance && generation < self.generation {
             return false;
         }
@@ -1002,9 +1045,7 @@ impl FileCache {
             self.tombstones.clear();
             self.tombstone_floor = 0;
             self.total_bytes = 0;
-            for (_, slot) in self.loading.drain() {
-                slot.notify.notify_waiters();
-            }
+            waiters.extend(self.loading.drain().map(|(_, slot)| slot.notify));
             self.maybe_shrink();
             self.instance = instance;
             self.generation = generation;
@@ -1090,6 +1131,7 @@ impl FileCache {
             return None;
         }
         entry.inflight = Some((token, now + REVALIDATE_INFLIGHT_WINDOW));
+        entry.fast_handoff_until = None;
         Some(RevalidateGuard {
             cache: Arc::clone(owner),
             key,
@@ -1099,8 +1141,19 @@ impl FileCache {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn remove_entry(&mut self, key: FileCacheKey, path: &[u8]) {
-        if !self.sync_generation(key.instance, key.generation) {
+        let mut waiters = DeferredNotify::new();
+        self.remove_entry_with_waiters(key, path, &mut waiters.0);
+    }
+
+    fn remove_entry_with_waiters(
+        &mut self,
+        key: FileCacheKey,
+        path: &[u8],
+        waiters: &mut Vec<Arc<Notify>>,
+    ) {
+        if !self.sync_generation(key.instance, key.generation, waiters) {
             return;
         }
         let lookup = LookupKey(key, path);
@@ -1116,20 +1169,22 @@ impl FileCache {
     /// `done_seq`: removes an existing entry ONLY if `entry.start_seq < done_seq`
     /// and records `tombstones[slot] = max(old, done_seq)` so older overlapping
     /// reads can never resurrect the invalidated entry.
-    pub(super) fn invalidate(
+    pub(super) fn invalidate_with_waiters(
         &mut self,
         key: FileCacheKey,
         path: &[u8],
         done_seq: u64,
         guard_token: Option<u64>,
+        waiters: &mut Vec<Arc<Notify>>,
     ) {
-        if !self.sync_generation(key.instance, key.generation) {
+        if !self.sync_generation(key.instance, key.generation, waiters) {
             return;
         }
         let lookup = LookupKey(key, path);
         let should_remove = if let Some(entry) = self.entries.get_mut(&lookup as &dyn SlotKeyRef) {
             if guard_token.is_some_and(|t| entry.inflight.is_some_and(|(cur, _)| cur == t)) {
                 entry.inflight = None;
+                entry.fast_handoff_until = None;
             }
             entry.start_seq < done_seq
         } else {
@@ -1469,6 +1524,9 @@ pub(super) fn lookup_cache_singleflight_at(
     enable_singleflight: bool,
     allow_wait: bool,
 ) -> SingleFlightLookup {
+    // Declared before `cache` so `MutexGuard<FileCache>` always drops first
+    // and waiters are notified strictly outside the lock on every return path.
+    let mut waiters = DeferredNotify::new();
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
@@ -1479,7 +1537,7 @@ pub(super) fn lookup_cache_singleflight_at(
         q.path,
     ));
     let tick = cache.next_tick();
-    if !cache.sync_generation(q.key.instance, q.key.generation) {
+    if !cache.sync_generation(q.key.instance, q.key.generation, &mut waiters.0) {
         return SingleFlightLookup::Miss {
             hint: None,
             guard: None,
@@ -1922,6 +1980,7 @@ pub(super) fn lookup_fast_with_lease_at(
     sidecar_cands: &[Coding],
     now: Instant,
 ) -> Option<FastLookupResult> {
+    let mut waiters = DeferredNotify::new();
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
@@ -1929,7 +1988,7 @@ pub(super) fn lookup_fast_with_lease_at(
     let eff_revalidate = revalidate.saturating_sub(jitter);
     let standard_timeouts = revalidate == REVALIDATE_INTERVAL && max_stale_age == MAX_STALE_AGE;
     let tick = cache.next_tick();
-    if !cache.sync_generation(q.key.instance, q.key.generation) {
+    if !cache.sync_generation(q.key.instance, q.key.generation, &mut waiters.0) {
         return None;
     }
     let lookup = LookupKey(q.key, q.path);
@@ -1939,9 +1998,18 @@ pub(super) fn lookup_fast_with_lease_at(
         .inflight
         .map(|(_, until)| until)
         .filter(|&until| now < until);
-    let inflight_active = inflight_until.is_some();
+    let handoff_until = entry.fast_handoff_until.filter(|&until| now < until);
+    let stale_until = inflight_until.or(handoff_until);
+    let stale_active = stale_until.is_some();
     let base_age = now.saturating_duration_since(entry.base_checked_at);
-    if base_age >= max_stale_age || (base_age >= eff_revalidate && !inflight_active) {
+    if base_age >= max_stale_age {
+        return None;
+    }
+    if base_age >= eff_revalidate && !stale_active {
+        // Hand off one single leader to `files::serve` for disk revalidation
+        // while concurrent inline fast path requests keep serving warm hits
+        // within `REVALIDATE_INFLIGHT_WINDOW` and `MAX_STALE_AGE`.
+        entry.fast_handoff_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
         return None;
     }
 
@@ -1954,12 +2022,29 @@ pub(super) fn lookup_fast_with_lease_at(
             let Some(slot) = sidecar_slot(coding) else {
                 continue;
             };
-            match &entry.sidecars[slot] {
+            let sidecar_needs_leader = match &entry.sidecars[slot] {
                 SidecarState::Present(sc) => {
                     let sc_age = now.saturating_duration_since(sc.checked_at);
-                    if sc_age >= max_stale_age || (sc_age >= eff_revalidate && !inflight_active) {
+                    if sc_age >= max_stale_age {
                         return None;
                     }
+                    sc_age >= eff_revalidate && !stale_active
+                }
+                SidecarState::Missing { checked_at, .. } => {
+                    let sc_age = now.saturating_duration_since(*checked_at);
+                    if sc_age >= max_stale_age {
+                        return None;
+                    }
+                    sc_age >= eff_revalidate && !stale_active
+                }
+                SidecarState::Unknown => return None,
+            };
+            if sidecar_needs_leader {
+                entry.fast_handoff_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
+                return None;
+            }
+            match &entry.sidecars[slot] {
+                SidecarState::Present(sc) => {
                     effective_checked_at = effective_checked_at.min(sc.checked_at);
                     let heads = sc.fast_heads.as_ref()?;
                     let cached_body = sc
@@ -1985,7 +2070,7 @@ pub(super) fn lookup_fast_with_lease_at(
                         body: if sc.id.len == 0 { None } else { cached_body },
                         body_len: sc.id.len,
                     };
-                    let lease_checked_at = if inflight_active {
+                    let lease_checked_at = if stale_active {
                         effective_checked_at
                     } else {
                         effective_checked_at
@@ -1995,15 +2080,11 @@ pub(super) fn lookup_fast_with_lease_at(
                     return Some(FastLookupResult {
                         hit,
                         front_hit,
-                        lease: Lease::with_inflight(lease_checked_at, inflight_until),
+                        lease: Lease::with_inflight(lease_checked_at, stale_until),
                         standard_timeouts,
                     });
                 }
                 SidecarState::Missing { checked_at, .. } => {
-                    let sc_age = now.saturating_duration_since(*checked_at);
-                    if sc_age >= max_stale_age || (sc_age >= eff_revalidate && !inflight_active) {
-                        return None;
-                    }
                     effective_checked_at = effective_checked_at.min(*checked_at);
                     continue;
                 }
@@ -2055,7 +2136,7 @@ pub(super) fn lookup_fast_with_lease_at(
         },
         body_len: entry.base_id.len,
     };
-    let lease_checked_at = if inflight_active {
+    let lease_checked_at = if stale_active {
         effective_checked_at
     } else {
         effective_checked_at
@@ -2065,7 +2146,7 @@ pub(super) fn lookup_fast_with_lease_at(
     Some(FastLookupResult {
         hit,
         front_hit,
-        lease: Lease::with_inflight(lease_checked_at, inflight_until),
+        lease: Lease::with_inflight(lease_checked_at, stale_until),
         standard_timeouts,
     })
 }
@@ -2077,7 +2158,17 @@ pub(super) fn invalidate_cache(
     done_seq: u64,
     guard_token: Option<u64>,
 ) {
-    lock_cache(cache_arc).invalidate(key, path, done_seq, guard_token);
+    let mut waiters = DeferredNotify::new();
+    {
+        lock_cache(cache_arc).invalidate_with_waiters(
+            key,
+            path,
+            done_seq,
+            guard_token,
+            &mut waiters.0,
+        );
+    }
+    waiters.wake();
     front_invalidate_path(key, path);
 }
 
@@ -2091,13 +2182,15 @@ pub(super) fn update_cache(
     rules: &[HeaderOp],
     guard_token: Option<u64>,
 ) {
+    let mut waiters = DeferredNotify::new();
     let mut cache = lock_cache(cache_arc);
-    if !cache.sync_generation(key.instance, key.generation) {
+    if !cache.sync_generation(key.instance, key.generation, &mut waiters.0) {
         return;
     }
     if loaded.rewritten {
-        cache.invalidate(key, path, loaded.done_seq, guard_token);
+        cache.invalidate_with_waiters(key, path, loaded.done_seq, guard_token, &mut waiters.0);
         drop(cache);
+        waiters.wake();
         front_invalidate_path(key, path);
         return;
     }
@@ -2111,6 +2204,7 @@ pub(super) fn update_cache(
             && guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t))
         {
             existing.inflight = None;
+            existing.fast_handoff_until = None;
         }
         return;
     }
@@ -2122,6 +2216,7 @@ pub(super) fn update_cache(
         if existing.start_seq > loaded.start_seq {
             if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.inflight = None;
+                existing.fast_handoff_until = None;
             }
             return;
         }
@@ -2144,6 +2239,7 @@ pub(super) fn update_cache(
             if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.inflight = None;
             }
+            existing.fast_handoff_until = None;
             existing.last_used = tick;
         }
         existing
@@ -2267,11 +2363,12 @@ pub(super) fn update_cache(
     let entry_bytes = entry.bytes_used;
     cache.total_bytes = cache.total_bytes.saturating_add_signed(delta_bytes);
     if entry_bytes > cache.budget {
-        cache.remove_entry(key, path);
+        cache.remove_entry_with_waiters(key, path, &mut waiters.0);
     } else {
         cache.evict_if_needed(key, path);
     }
     drop(cache);
+    waiters.wake();
     front_invalidate_path(key, path);
 }
 
@@ -2346,7 +2443,18 @@ mod h2_gold_tests {
         .unwrap();
         let fields: Vec<(&[u8], &[u8])> = overflow_heads.h2_fields(true, None).unwrap().collect();
         assert!(fields.len() >= 20);
-        assert!(overflow_heads.heap_bytes() > overflow_heads.0.buf.len() + ARC_ALLOC_OVERHEAD);
+        assert!(
+            heads.heap_bytes()
+                >= std::mem::size_of::<PrebuiltHeadsInner>()
+                    + heads.0.buf.len()
+                    + ARC_ALLOC_OVERHEAD
+        );
+        assert!(
+            overflow_heads.heap_bytes()
+                > std::mem::size_of::<PrebuiltHeadsInner>()
+                    + overflow_heads.0.buf.len()
+                    + ARC_ALLOC_OVERHEAD
+        );
     }
 
     #[test]
@@ -2432,7 +2540,18 @@ mod h2_gold_tests {
             };
             let waiter3_task = tokio::spawn(w3.wait());
             tokio::task::yield_now().await;
-            assert!(lock_cache(&cache).sync_generation(500, 2));
+            // `sync_generation` collects waiters under the lock and only notifies
+            // after `Mutex<FileCache>` is dropped.
+            let mut reload_waiters = Vec::new();
+            {
+                let mut locked = lock_cache(&cache);
+                assert!(locked.sync_generation(500, 2, &mut reload_waiters));
+                assert_eq!(reload_waiters.len(), 1);
+                assert!(!waiter3_task.is_finished());
+            }
+            for notify in reload_waiters {
+                notify.notify_waiters();
+            }
             tokio::time::timeout(Duration::from_secs(1), waiter3_task)
                 .await
                 .expect("generation reload must wake old-generation waiters")
@@ -2440,6 +2559,144 @@ mod h2_gold_tests {
             leader2.finish();
             assert!(lock_cache(&cache).loading.is_empty());
         });
+    }
+
+    #[test]
+    fn stale_while_revalidate_hands_off_single_leader_and_keeps_concurrent_fast_hits_warm() {
+        let dir = std::env::temp_dir().join(format!("caph-swr-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.txt");
+        std::fs::write(&file, b"VERSION_ONE").unwrap();
+
+        let key = FileCacheKey {
+            instance: 701,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let t0 = Instant::now();
+        let cache = current_cache();
+        front_cache_clear();
+
+        let make_loaded = |body: &[u8], checked_at: Instant, seq: u64| {
+            let id = FileIdentity::from_metadata(&std::fs::metadata(&file).unwrap()).unwrap();
+            let validators = Validators::from_identity(&id);
+            LoadedFile {
+                checked_at,
+                start_seq: seq,
+                done_seq: seq + 1,
+                rewritten: false,
+                base_id: id,
+                base_path: file.clone(),
+                content_type: mime::content_type(&file),
+                base_body: OwnedBody::Memory(Arc::from(body)),
+                base_cacheable: true,
+                rep: SelectedRep::Identity {
+                    etag: validators.etag(),
+                    last_modified: validators.last_modified(),
+                },
+                outcome: FileOutcome::Full,
+                missing_sidecars: 0,
+            }
+        };
+
+        update_cache(
+            &cache,
+            key,
+            b"/app.txt",
+            &make_loaded(b"VERSION_ONE", t0, 1),
+            &[],
+            &[],
+            None,
+        );
+        let q = FastStaticQuery {
+            key,
+            path: b"/app.txt",
+            head_only: false,
+            can_stream: true,
+            accept_encoding: None,
+            encode: None,
+            rules: &[],
+        };
+        let fresh = super::super::try_fast_static_hit(&q, t0 + Duration::from_millis(50))
+            .expect("warm hit before revalidate_at");
+        assert_eq!(fresh.body.as_deref(), Some(&b"VERSION_ONE"[..]));
+
+        // Modify file on disk, then cross REVALIDATE_INTERVAL.
+        let tmp = dir.join("app.txt.tmp");
+        std::fs::write(&tmp, b"VERSION_TWO_REFRESHED").unwrap();
+        std::fs::rename(&tmp, &file).unwrap();
+
+        let t_stale = t0 + REVALIDATE_INTERVAL;
+        // 1. First request past revalidate_at misses fast path to act as leader.
+        assert!(
+            super::super::try_fast_static_hit(&q, t_stale).is_none(),
+            "first request past revalidate_at must hand off to disk revalidation"
+        );
+        // 2. Concurrent inline requests in the same batch remain on the fast path!
+        for step in 0..200u64 {
+            let hit =
+                super::super::try_fast_static_hit(&q, t_stale + Duration::from_micros(step * 100))
+                    .expect(
+                        "concurrent inline requests during single flight handoff must stay fast",
+                    );
+            assert_eq!(hit.body.as_deref(), Some(&b"VERSION_ONE"[..]));
+        }
+
+        // 3. Leader enters `lookup_cache_singleflight_at` and acquires `RevalidateGuard`.
+        let cond = Conditions {
+            method: b"GET",
+            ..Conditions::default()
+        };
+        let cq = CacheQuery {
+            key,
+            path: b"/app.txt",
+            head_only: false,
+            can_stream: true,
+            conditions: &cond,
+            accept_encoding: None,
+            encode: None,
+            sidecar_cands: &[],
+        };
+        let mut guard = match lookup_cache_singleflight_at(&cache, &cq, t_stale, true, true) {
+            SingleFlightLookup::Miss { guard: Some(g), .. } => g,
+            _ => panic!("leader must acquire RevalidateGuard to refresh disk changes"),
+        };
+
+        // 4. While `inflight` is active (`revalidating == true`), concurrent inline
+        //    requests STILL stay on the fast path within MAX_STALE_AGE!
+        let during = super::super::try_fast_static_hit(&q, t_stale + Duration::from_millis(50))
+            .expect("concurrent inline hits must stay fast while revalidating");
+        assert_eq!(during.body.as_deref(), Some(&b"VERSION_ONE"[..]));
+
+        // 5. Hard MAX_STALE_AGE (2s) still refuses stale hits even while revalidating.
+        assert!(
+            super::super::try_fast_static_hit(&q, t0 + MAX_STALE_AGE).is_none(),
+            "hard MAX_STALE_AGE cap must never serve stale hits"
+        );
+
+        // 6. Leader publishes refreshed disk bytes; next fast hit serves VERSION_TWO!
+        let t_refresh = t_stale + Duration::from_millis(60);
+        let token = Some(guard.token);
+        update_cache(
+            &cache,
+            key,
+            b"/app.txt",
+            &make_loaded(b"VERSION_TWO_REFRESHED", t_refresh, 10),
+            &[],
+            &[],
+            token,
+        );
+        guard.disarm();
+        let refreshed = super::super::try_fast_static_hit(&q, t_refresh + Duration::from_millis(5))
+            .expect("refreshed entry must serve immediately on fast path");
+        assert_eq!(
+            refreshed.body.as_deref(),
+            Some(&b"VERSION_TWO_REFRESHED"[..])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

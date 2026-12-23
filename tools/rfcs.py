@@ -192,7 +192,7 @@ SECTIONS = [
         (9369, "LATER", "QUIC version 2."),
         (8899, "LATER", "Path MTU discovery for datagram transports."),
         (9412, "LATER", "ORIGIN extension in HTTP/3."),
-        (7838, "LATER", "Alt-Svc: advertising HTTP/3 on TCP responses."),
+        (7838, "SHOULD", "Advertising HTTP/3 on TCP responses via the `Alt-Svc` header and HTTP/2 `ALTSVC` frame."),
         (9297, "LATER", "HTTP datagrams and capsules."),
         (9298, "LATER", "Proxying UDP in HTTP (CONNECT-UDP)."),
         (9484, "LATER", "Proxying IP in HTTP (CONNECT-IP)."),

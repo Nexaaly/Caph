@@ -47,6 +47,7 @@ pub const MAX_INDEXED_PLAN_BYTES: usize = 32;
 /// `SETTINGS_HEADER_TABLE_SIZE` update is pending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexedFieldPlan {
+    pub(super) encoder_id: u64,
     pub(super) table_epoch: u64,
     date_epoch: Option<i64>,
     len: u8,
@@ -55,21 +56,32 @@ pub struct IndexedFieldPlan {
 
 impl IndexedFieldPlan {
     pub(super) fn from_encoded(
+        encoder_id: u64,
         table_epoch: u64,
         date_epoch: Option<i64>,
         encoded: &[u8],
     ) -> Option<Self> {
-        if table_epoch == 0 || encoded.is_empty() || encoded.len() > MAX_INDEXED_PLAN_BYTES {
+        if encoder_id == 0
+            || table_epoch == 0
+            || encoded.is_empty()
+            || encoded.len() > MAX_INDEXED_PLAN_BYTES
+        {
             return None;
         }
         let mut bytes = [0u8; MAX_INDEXED_PLAN_BYTES];
         bytes[..encoded.len()].copy_from_slice(encoded);
         Some(Self {
+            encoder_id,
             table_epoch,
             date_epoch,
             len: encoded.len() as u8,
             bytes,
         })
+    }
+
+    #[inline]
+    pub fn encoder_id(&self) -> u64 {
+        self.encoder_id
     }
 
     #[inline]
@@ -230,11 +242,14 @@ impl<'a> FastH2Responder<'a> {
         self.conn.send_altsvc(origin, alt_svc)
     }
 
-    /// True when `plan` is valid against the connection encoder's current
-    /// dynamic table epoch and no `SETTINGS_HEADER_TABLE_SIZE` update is pending.
+    /// True when `plan` is valid against the connection encoder's instance
+    /// identity and current dynamic table epoch with no pending
+    /// `SETTINGS_HEADER_TABLE_SIZE` update.
     #[inline]
     pub fn is_plan_valid(&self, plan: &IndexedFieldPlan) -> bool {
-        self.conn.encoder.is_plan_valid(plan.table_epoch)
+        self.conn
+            .encoder
+            .is_plan_valid(plan.encoder_id, plan.table_epoch)
     }
 
     /// Answers the stream inline with pre-encoded stateless HPACK header
@@ -581,7 +596,12 @@ impl<'a> FastH2Responder<'a> {
         plan: &IndexedFieldPlan,
         body: Option<&[u8]>,
     ) -> bool {
-        if self.handled || !self.conn.encoder.is_plan_valid(plan.table_epoch) {
+        if self.handled
+            || !self
+                .conn
+                .encoder
+                .is_plan_valid(plan.encoder_id, plan.table_epoch)
+        {
             return false;
         }
 
@@ -822,7 +842,12 @@ impl<'a> FastH2Responder<'a> {
         plan: &IndexedFieldPlan,
         body: Option<Arc<[u8]>>,
     ) -> bool {
-        if self.handled || !self.conn.encoder.is_plan_valid(plan.table_epoch) {
+        if self.handled
+            || !self
+                .conn
+                .encoder
+                .is_plan_valid(plan.encoder_id, plan.table_epoch)
+        {
             return false;
         }
 
@@ -1980,5 +2005,97 @@ mod tests {
             resume_wire.len()
         );
         assert!(resumed);
+    }
+
+    #[test]
+    fn indexed_field_plan_rejects_cross_connection_encoder_with_same_epoch() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, PREFACE},
+            hpack::Encoder,
+        };
+
+        let now = Instant::now();
+        let make_conn = || {
+            let mut conn = Connection::new(Config::default());
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            assert_eq!(conn.recv(&init, now), init.len());
+            conn.advance_output(conn.pending_output_len());
+            conn
+        };
+        let make_req = |enc: &mut Encoder, sid: u32| -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", b"/item"),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, &block, true, 16_384);
+            wire
+        };
+
+        let mut conn_a = make_conn();
+        let mut enc_a = Encoder::new();
+        let mut captured: Option<IndexedFieldPlan> = None;
+        for i in 0..4u32 {
+            let w = make_req(&mut enc_a, 1 + i * 2);
+            conn_a.recv_with_fast_path(&w, now, |_req, resp| {
+                let mut plan = None;
+                assert!(resp.send_dynamic_headers_with_date_plan(
+                    200,
+                    [(&b"content-type"[..], &b"text/plain"[..])].into_iter(),
+                    None,
+                    Some(b"ok"),
+                    &mut plan,
+                ));
+                if plan.is_some() {
+                    captured = plan;
+                }
+            });
+            conn_a.advance_output(conn_a.pending_output_len());
+        }
+        let plan_a = captured.expect("warm response must yield an IndexedFieldPlan");
+        assert_ne!(plan_a.encoder_id(), 0);
+
+        // Bring conn_b to the exact same table_epoch with a different dynamic entry.
+        let mut conn_b = make_conn();
+        let mut enc_b = Encoder::new();
+        let mut sid_b = 1u32;
+        while conn_b.encoder.table_epoch() < plan_a.table_epoch() {
+            let w = make_req(&mut enc_b, sid_b);
+            sid_b += 2;
+            let val = format!("other-{sid_b}");
+            conn_b.recv_with_fast_path(&w, now, |_req, resp| {
+                assert!(resp.send_dynamic_headers(
+                    200,
+                    &[(b"x-other", val.as_bytes())],
+                    Some(b"ok"),
+                ));
+            });
+            conn_b.advance_output(conn_b.pending_output_len());
+        }
+        assert_eq!(conn_b.encoder.table_epoch(), plan_a.table_epoch());
+
+        // Plan from conn_a must be rejected on conn_b by every plan API.
+        let probe = make_req(&mut enc_b, sid_b);
+        let mut valid_on_b = true;
+        let mut inline_on_b = true;
+        let mut shared_on_b = true;
+        conn_b.recv_with_fast_path(&probe, now, |_req, resp| {
+            valid_on_b = resp.is_plan_valid(&plan_a);
+            inline_on_b = resp.send_indexed_plan_inline(&plan_a, Some(b"ok"));
+            shared_on_b = resp.send_indexed_plan_shared(&plan_a, Some(Arc::from(&b"ok"[..])));
+        });
+        assert!(!valid_on_b);
+        assert!(!inline_on_b);
+        assert!(!shared_on_b);
     }
 }

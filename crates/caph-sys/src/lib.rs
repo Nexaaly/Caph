@@ -26,7 +26,7 @@ pub use identity::{effective_user_id, peer_user_id};
 pub use memory::{disable_transparent_huge_pages, trim_allocator};
 pub use socket::{
     DEFAULT_TCP_NOTSENT_LOWAT, DEFAULT_TCP_USER_TIMEOUT, set_linger_abort, set_tcp_nodelay,
-    set_tcp_notsent_lowat, set_tcp_user_timeout,
+    set_tcp_notsent_lowat, set_tcp_user_timeout, tcp_notsent_bytes,
 };
 pub use udp::{
     DEFAULT_UDP_BUF_SIZE, MAX_UDP_BATCH, UdpBindOptions, UdpRxSlot, UdpTxSlot, bind_udp_dual_stack,

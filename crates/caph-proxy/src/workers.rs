@@ -20,7 +20,10 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
 };
 
-use crate::runtime::Shared;
+use crate::{
+    runtime::Shared,
+    tls_admission::{TLS_HANDSHAKE_MAX, TLS_PENDING_MAX, TlsAdmission},
+};
 
 /// Blocking threads allowed per worker runtime, avoiding tokio's 512 default
 /// multiplying across every core.
@@ -118,6 +121,8 @@ struct Worker {
     cmd: mpsc::UnboundedSender<WorkerCmd>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
+    #[cfg(test)]
+    tls_admission: Arc<TlsAdmission>,
 }
 
 pub struct Workers {
@@ -127,11 +132,33 @@ pub struct Workers {
 impl Workers {
     /// Starts `count` worker threads, each running until [`Workers`] drops.
     pub fn start(count: usize) -> io::Result<Workers> {
+        Self::start_with_tls_limits_inner(count, TLS_PENDING_MAX, TLS_HANDSHAKE_MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_tls_limits(
+        count: usize,
+        pending: usize,
+        handshakes: usize,
+    ) -> io::Result<Workers> {
+        Self::start_with_tls_limits_inner(count, pending, handshakes)
+    }
+
+    fn start_with_tls_limits_inner(
+        count: usize,
+        pending: usize,
+        handshakes: usize,
+    ) -> io::Result<Workers> {
         let mut workers = Vec::with_capacity(count);
         for index in 0..count {
             let (ready, handle) = std::sync::mpsc::channel();
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
             let (stop, stopped) = oneshot::channel::<()>();
+            // Instantiate one independent `Arc<TlsAdmission>` per worker
+            // thread (never global across workers) so every TLS listener on
+            // this worker shares its local cap with zero cross-core contention.
+            let tls_admission = Arc::new(TlsAdmission::with_limits(pending, handshakes));
+            let worker_tls_admission = Arc::clone(&tls_admission);
             let thread = thread::Builder::new()
                 .name(format!("caph-w{index}"))
                 .spawn(move || {
@@ -158,7 +185,10 @@ impl Workers {
                     // cancels async tasks and refuses to block forever on
                     // stuck blocking threads.
                     runtime.block_on(crate::server::run_worker_accept_root(
-                        index, cmd_rx, stopped,
+                        index,
+                        cmd_rx,
+                        stopped,
+                        worker_tls_admission,
                     ));
                     runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
                 })?;
@@ -170,6 +200,8 @@ impl Workers {
                 cmd: cmd_tx,
                 stop: Some(stop),
                 thread: Some(thread),
+                #[cfg(test)]
+                tls_admission,
             });
         }
         Ok(Workers { workers })
@@ -201,6 +233,11 @@ impl Workers {
             .is_some_and(|w| w.cmd.send(cmd).is_ok())
     }
 
+    #[cfg(test)]
+    pub(crate) fn tls_admission(&self, index: usize) -> Arc<TlsAdmission> {
+        Arc::clone(&self.workers[index].tls_admission)
+    }
+
     /// Constructs a synthetic worker set backed by caller-owned command
     /// channels so listener startup failure and timeout paths can be tested
     /// deterministically without spawning extra threads.
@@ -217,6 +254,7 @@ impl Workers {
                     cmd,
                     stop: None,
                     thread: None,
+                    tls_admission: Arc::new(TlsAdmission::new()),
                 })
                 .collect(),
         }

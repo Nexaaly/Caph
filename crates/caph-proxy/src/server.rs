@@ -50,6 +50,7 @@ use crate::{
     runtime::{Runtime, Shared},
     slow::RateWatch,
     supervise::{BACKOFF, LOOP_BUDGET, TICK},
+    tls_admission::{TLS_ACCEPT_QUANTUM, TlsAdmission, TlsPendingGate, TlsPendingPermit},
     workers::{WorkerCmd, WorkerListenerSpec},
 };
 
@@ -145,7 +146,7 @@ fn admit_and_spawn(
     peer: SocketAddr,
     port: u16,
     local_port: u16,
-    tls: bool,
+    tls: Option<(Arc<TlsAdmission>, TlsPendingPermit)>,
     nodelay: &mut InheritedOpt,
     user_timeout_inherited: bool,
 ) {
@@ -158,7 +159,7 @@ fn admit_and_spawn(
         .admission
         .admit(peer.ip(), caps, global.trusts(peer.ip()))
     else {
-        return; // dropping `stream` closes it, unread
+        return; // dropping `stream` closes it unread and drops any `TlsPendingPermit`
     };
     match *nodelay {
         InheritedOpt::Inherited => {}
@@ -182,10 +183,22 @@ fn admit_and_spawn(
     let conn = ConnGuard::new(Arc::clone(&shared));
     // Both guards live across handshake, active serving, and idle parking so
     // neither admission nor shutdown drain leaks.
-    if tls {
+    if let Some((tls_admission, pending_permit)) = tls {
+        let accepted_at = Instant::now();
         tokio::spawn(async move {
             let _admitted = admitted;
-            handshake_then_serve(shared, stream, peer, port, local_port, conn).await;
+            handshake_then_serve(
+                shared,
+                stream,
+                peer,
+                port,
+                local_port,
+                conn,
+                tls_admission,
+                pending_permit,
+                accepted_at,
+            )
+            .await;
         });
     } else {
         // Mirror `idle.rs`: keep the spawned Tokio task shell compact and box
@@ -361,17 +374,20 @@ pub(crate) async fn run_worker_accept_root(
     worker_index: usize,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     stopped: oneshot::Receiver<()>,
+    tls_admission: Arc<TlsAdmission>,
 ) {
     let mut stopped = std::pin::pin!(stopped);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     let mut armed: Option<tokio::time::Instant> = None;
     let mut next_beat = tokio::time::Instant::now() + TICK;
     let mut listeners: Vec<WorkerListener> = Vec::new();
+    let mut tls_gate = TlsPendingGate::new(tls_admission);
     let mut rr_cursor = 0usize;
     let mut cmd_open = true;
 
     std::future::poll_fn(|cx| {
         if stopped.as_mut().poll(cx).is_ready() {
+            tls_gate.clear();
             for entry in listeners.drain(..) {
                 entry.stop_task();
             }
@@ -441,11 +457,19 @@ pub(crate) async fn run_worker_accept_root(
             }
         }
 
+        if !listeners.iter().any(|l| l.tls && l.paused_until.is_none()) {
+            tls_gate.clear();
+        }
+
         let mut more_ready = false;
         let len = listeners.len();
         if len > 0 {
             let start = rr_cursor % len;
             let mut accepted_total = 0usize;
+            let mut tls_accepted = 0usize;
+            let mut tls_saturated = false;
+            let mut tls_quantum_hit = false;
+            let mut transient_budget_hit = false;
             for offset in 0..len {
                 if accepted_total >= ACCEPT_BATCH {
                     more_ready = true;
@@ -455,12 +479,44 @@ pub(crate) async fn run_worker_accept_root(
                 if entry.paused_until.is_some() {
                     continue;
                 }
+                if entry.tls {
+                    if tls_saturated {
+                        continue;
+                    }
+                    if tls_accepted >= TLS_ACCEPT_QUANTUM {
+                        tls_quantum_hit = true;
+                        continue;
+                    }
+                }
+                let transient_limit = if entry.tls {
+                    TLS_ACCEPT_QUANTUM
+                } else {
+                    ACCEPT_BATCH
+                };
                 let mut accepted_entry = 0usize;
+                let mut transient_errs = 0usize;
                 let mut err_backoff = false;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     while accepted_total < ACCEPT_BATCH {
+                        if entry.tls && tls_accepted >= TLS_ACCEPT_QUANTUM {
+                            tls_quantum_hit = true;
+                            break;
+                        }
+                        let pending_permit = if entry.tls {
+                            match tls_gate.poll_reserve(cx) {
+                                Poll::Ready(Some(permit)) => Some(permit),
+                                Poll::Ready(None) | Poll::Pending => {
+                                    tls_saturated = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         match entry.listener.poll_accept(cx) {
                             Poll::Ready(Ok((stream, peer))) => {
+                                let tls_ctx = pending_permit
+                                    .map(|permit| (Arc::clone(tls_gate.admission()), permit));
                                 admit_and_spawn(
                                     &entry.shared,
                                     &mut entry.runtime,
@@ -468,22 +524,34 @@ pub(crate) async fn run_worker_accept_root(
                                     peer,
                                     entry.port,
                                     entry.local_port,
-                                    entry.tls,
+                                    tls_ctx,
                                     &mut entry.nodelay,
                                     entry.user_timeout_inherited,
                                 );
                                 accepted_entry += 1;
                                 accepted_total += 1;
+                                if entry.tls {
+                                    tls_accepted += 1;
+                                }
                             }
                             Poll::Ready(Err(e)) => {
+                                drop(pending_permit);
                                 if is_transient_accept_err(&e) {
+                                    transient_errs += 1;
+                                    if transient_errs >= transient_limit {
+                                        transient_budget_hit = true;
+                                        break;
+                                    }
                                     continue;
                                 }
                                 warn_accept_error(entry.port, &e);
                                 err_backoff = true;
                                 break;
                             }
-                            Poll::Pending => break,
+                            Poll::Pending => {
+                                drop(pending_permit);
+                                break;
+                            }
                         }
                     }
                     if accepted_entry > 0 {
@@ -497,7 +565,13 @@ pub(crate) async fn run_worker_accept_root(
                     entry.paused_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
                 }
             }
-            if accepted_total >= ACCEPT_BATCH {
+            if !listeners.iter().any(|l| l.tls && l.paused_until.is_none()) {
+                tls_gate.clear();
+            }
+            if accepted_total >= ACCEPT_BATCH
+                || transient_budget_hit
+                || (tls_quantum_hit && !tls_saturated)
+            {
                 more_ready = true;
             }
             rr_cursor = (start + 1) % len;
@@ -554,8 +628,24 @@ pub async fn accept_on(
     listener: Arc<TcpListener>,
     port: u16,
     tls: bool,
+    stop: watch::Receiver<bool>,
+    beat: Heartbeat,
+) {
+    let tls_admission = tls.then(|| Arc::new(TlsAdmission::new()));
+    accept_on_with_tls_admission(shared, listener, port, tls, stop, beat, tls_admission).await;
+}
+
+/// Fallback accept loop wired with shared per-runtime [`TlsAdmission`] when
+/// running without worker threads (non-worker [`crate::listeners::Listeners`]
+/// mode and tests).
+pub(crate) async fn accept_on_with_tls_admission(
+    shared: Arc<Shared>,
+    listener: Arc<TcpListener>,
+    port: u16,
+    tls: bool,
     mut stop: watch::Receiver<bool>,
     beat: Heartbeat,
+    tls_admission: Option<Arc<TlsAdmission>>,
 ) {
     let (local_port, mut nodelay, user_timeout_inherited) =
         configure_listener_opts(&listener, port);
@@ -567,10 +657,21 @@ pub async fn accept_on(
     let mut timer = std::pin::pin!(tokio::time::sleep_until(next_beat));
     let mut armed: Option<tokio::time::Instant> = Some(next_beat);
     let mut backoff_until: Option<tokio::time::Instant> = None;
+    let mut tls_gate = tls.then(|| {
+        TlsPendingGate::new(tls_admission.unwrap_or_else(|| Arc::new(TlsAdmission::new())))
+    });
+    let batch_limit = if tls {
+        TLS_ACCEPT_QUANTUM
+    } else {
+        ACCEPT_BATCH
+    };
 
     beat.beat();
     std::future::poll_fn(|cx| {
         if stop_fut.as_mut().poll(cx).is_ready() || shutdown_fut.as_mut().poll(cx).is_ready() {
+            if let Some(gate) = tls_gate.as_mut() {
+                gate.clear();
+            }
             return Poll::Ready(());
         }
 
@@ -591,9 +692,29 @@ pub async fn accept_on(
         let mut more_ready = false;
         if backoff_until.is_none() {
             let mut accepted = 0usize;
-            while accepted < ACCEPT_BATCH {
+            let mut transient_errs = 0usize;
+            let mut tls_saturated = false;
+            let mut transient_budget_hit = false;
+            while accepted < batch_limit {
+                let pending_permit = if let Some(gate) = tls_gate.as_mut() {
+                    match gate.poll_reserve(cx) {
+                        Poll::Ready(Some(permit)) => Some(permit),
+                        Poll::Ready(None) | Poll::Pending => {
+                            tls_saturated = true;
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
                 match listener.poll_accept(cx) {
                     Poll::Ready(Ok((stream, peer))) => {
+                        let tls_ctx = match (tls_gate.as_ref(), pending_permit) {
+                            (Some(gate), Some(permit)) => {
+                                Some((Arc::clone(gate.admission()), permit))
+                            }
+                            _ => None,
+                        };
                         admit_and_spawn(
                             &shared,
                             &mut runtime,
@@ -601,29 +722,43 @@ pub async fn accept_on(
                             peer,
                             port,
                             local_port,
-                            tls,
+                            tls_ctx,
                             &mut nodelay,
                             user_timeout_inherited,
                         );
                         accepted += 1;
                     }
                     Poll::Ready(Err(e)) => {
+                        drop(pending_permit);
                         if is_transient_accept_err(&e) {
+                            transient_errs += 1;
+                            if transient_errs >= batch_limit {
+                                transient_budget_hit = true;
+                                break;
+                            }
                             continue;
                         }
                         warn_accept_error(port, &e);
                         backoff_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
+                        if let Some(gate) = tls_gate.as_mut() {
+                            gate.clear();
+                        }
                         break;
                     }
-                    Poll::Pending => break,
+                    Poll::Pending => {
+                        drop(pending_permit);
+                        break;
+                    }
                 }
             }
             if accepted > 0 {
                 beat.beat();
             }
-            if accepted >= ACCEPT_BATCH {
+            if (accepted >= batch_limit && !tls_saturated) || transient_budget_hit {
                 more_ready = true;
             }
+        } else if let Some(gate) = tls_gate.as_mut() {
+            gate.clear();
         }
 
         let due = backoff_until.map_or(next_beat, |until| next_beat.min(until));
@@ -1107,8 +1242,119 @@ async fn serve_plain_active(
     (client.stream, park, aborted_slow)
 }
 
-/// Completes the TLS handshake (bounded by the header read timeout, so a
-/// silent client cannot hold the socket) and then serves HTTP over it.
+/// Runs the two-stage admitted TLS handshake under one absolute `read_header`
+/// deadline measured from `accepted_at`:
+///
+/// 1. Holds `pending_permit` while waiting for at least one real client byte
+///    via non-consuming `TcpStream::peek` (silent TCP sockets never acquire an
+///    active handshake permit or allocate `rustls::ServerConnection`).
+/// 2. Acquires an active handshake permit from `tls_admission` under the same
+///    deadline.
+/// 3. Only after acquiring the active permit, constructs and boxes
+///    `caph_tls::accept(...)` and races it against the same deadline.
+///
+/// Both TLS admission permits drop before this function returns, strictly
+/// before ALPN dispatch to HTTP/2 or HTTP/1.1.
+pub(crate) async fn admit_and_handshake(
+    shared: &Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    tls_admission: Arc<TlsAdmission>,
+    pending_permit: TlsPendingPermit,
+    accepted_at: Instant,
+) -> Option<caph_tls::ServerTls<tokio::net::TcpStream>> {
+    let _pending_permit = pending_permit;
+    let limit = shared.current().config.global.timeouts.read_header;
+    let deadline = deadline_after(accepted_at, limit);
+    let fd = stream.as_raw_fd();
+
+    if Instant::now() >= deadline {
+        record_tls_handshake_timeout(fd, peer);
+        drop(stream);
+        return None;
+    }
+
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline.into()));
+
+    // Stage 1: wait for at least one real client byte via non-consuming TCP
+    // MSG_PEEK under the single absolute deadline.
+    let mut first_byte = [0u8; 1];
+    match race(stream.peek(&mut first_byte), &mut timer).await {
+        Either::Left(Ok(0)) => {
+            let eof = io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed during TLS handshake",
+            );
+            record_tls_handshake_error(peer, &eof);
+            return None;
+        }
+        Either::Left(Ok(_)) => {}
+        Either::Left(Err(e)) => {
+            record_tls_handshake_error(peer, &e);
+            return None;
+        }
+        Either::Right(()) => {
+            record_tls_handshake_timeout(fd, peer);
+            drop(stream);
+            return None;
+        }
+    }
+
+    if Instant::now() >= deadline {
+        record_tls_handshake_timeout(fd, peer);
+        drop(stream);
+        return None;
+    }
+
+    // Stage 2: acquire an active handshake permit under the same deadline.
+    let _handshake_permit = match tls_admission.try_acquire_handshake() {
+        Some(permit) => permit,
+        None => match race(tls_admission.acquire_handshake(), &mut timer).await {
+            Either::Left(Some(permit)) => permit,
+            Either::Left(None) => return None,
+            Either::Right(()) => {
+                record_tls_handshake_timeout(fd, peer);
+                drop(stream);
+                return None;
+            }
+        },
+    };
+
+    if Instant::now() >= deadline {
+        record_tls_handshake_timeout(fd, peer);
+        drop(stream);
+        return None;
+    }
+
+    // Stage 3: ONLY after acquiring `_handshake_permit`, construct and box
+    // `caph_tls::accept(...)` so pending tasks never reserve
+    // `ServerConnection` stack/frame space.
+    //
+    // Cancel safety: `accept_fut` remains alive in this binding while `timer`
+    // fires, so `fd` is still owned by `stream` inside `accept_fut` when
+    // `record_tls_handshake_timeout` sets `SO_LINGER(1, 0)` right before
+    // `accept_fut` drops.
+    let mut accept_fut = Box::pin(caph_tls::accept(stream, shared.tls_for_port(port)));
+    match race(&mut accept_fut, &mut timer).await {
+        Either::Left(Ok(tls)) => Some(tls),
+        // Counted by kind (a client rejecting our certificate shows up as
+        // its alert); each is the client's doing, so logged at info.
+        Either::Left(Err(e)) => {
+            record_tls_handshake_error(peer, &e);
+            None
+        }
+        Either::Right(()) => {
+            record_tls_handshake_timeout(fd, peer);
+            drop(accept_fut);
+            None
+        }
+    }
+}
+
+/// Completes the two-stage admitted TLS handshake (bounded by a single
+/// absolute `read_header` deadline from accept) and then serves HTTP over it.
+#[allow(clippy::too_many_arguments)]
 async fn handshake_then_serve(
     shared: Arc<Shared>,
     stream: tokio::net::TcpStream,
@@ -1116,48 +1362,51 @@ async fn handshake_then_serve(
     port: u16,
     local_port: u16,
     conn: ConnGuard,
+    tls_admission: Arc<TlsAdmission>,
+    pending_permit: TlsPendingPermit,
+    accepted_at: Instant,
 ) {
-    let limit = shared.current().config.global.timeouts.read_header;
-    let fd = stream.as_raw_fd();
-    // Cancel safety: `accept_fut` remains alive on stack while `timer` fires,
-    // so `fd` is still owned by `stream` when we set `SO_LINGER(1, 0)` right
-    // before dropping `accept_fut`.
-    let mut accept_fut = std::pin::pin!(caph_tls::accept(stream, shared.tls_for_port(port)));
-    let mut timer = std::pin::pin!(tokio::time::sleep(limit));
-    match race(&mut accept_fut, &mut timer).await {
-        Either::Left(Ok(tls)) => {
-            let sni = tls.server_name().map(str::to_owned);
-            let leaf_cert_der = shared.certs_for_port(port).leaf_der(sni.as_deref());
-            // RFC 9113 section 3.2: HTTP/2 over TLS is chosen by ALPN "h2".
-            // Box each post-handshake protocol driver so TLS HTTP/1.1 tasks do
-            // not reserve space for the HTTP/2 driver and `accept_on` avoids
-            // copying a combined ~11.7 KiB future on stack per accept.
-            if tls.alpn_protocol() == Some(b"h2") {
-                let mut info = ConnInfo::new(peer, port, true, sni)
-                    .with_local_port(local_port)
-                    .with_leaf_cert_der(leaf_cert_der);
-                info.alt_svc = shared.alt_svc(port);
-                Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
-            } else {
-                Box::pin(serve_connection_with_shutdown(
-                    shared,
-                    tls,
-                    peer,
-                    port,
-                    local_port,
-                    true,
-                    sni,
-                    leaf_cert_der,
-                    conn,
-                    SHUTDOWN_TIMEOUT,
-                ))
-                .await;
-            }
-        }
-        // Counted by kind (a client rejecting our certificate shows up as
-        // its alert); each is the client's doing, so logged at info.
-        Either::Left(Err(e)) => record_tls_handshake_error(peer, &e),
-        Either::Right(()) => record_tls_handshake_timeout(fd, peer),
+    // Both TLS admission permits (and the `Arc<TlsAdmission>` handle) drop as
+    // `admit_and_handshake` returns, strictly before ALPN dispatch to H2/H1.
+    let Some(tls) = admit_and_handshake(
+        &shared,
+        stream,
+        peer,
+        port,
+        tls_admission,
+        pending_permit,
+        accepted_at,
+    )
+    .await
+    else {
+        return;
+    };
+    let sni = tls.server_name().map(str::to_owned);
+    let leaf_cert_der = shared.certs_for_port(port).leaf_der(sni.as_deref());
+    // RFC 9113 section 3.2: HTTP/2 over TLS is chosen by ALPN "h2".
+    // Box each post-handshake protocol driver so TLS HTTP/1.1 tasks do
+    // not reserve space for the HTTP/2 driver and `accept_on` avoids
+    // copying a combined ~11.7 KiB future on stack per accept.
+    if tls.alpn_protocol() == Some(b"h2") {
+        let mut info = ConnInfo::new(peer, port, true, sni)
+            .with_local_port(local_port)
+            .with_leaf_cert_der(leaf_cert_der);
+        info.alt_svc = shared.alt_svc(port);
+        Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
+    } else {
+        Box::pin(serve_connection_with_shutdown(
+            shared,
+            tls,
+            peer,
+            port,
+            local_port,
+            true,
+            sni,
+            leaf_cert_der,
+            conn,
+            SHUTDOWN_TIMEOUT,
+        ))
+        .await;
     }
 }
 

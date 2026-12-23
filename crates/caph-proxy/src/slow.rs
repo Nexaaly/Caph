@@ -8,7 +8,7 @@
 //! - Transferring `n` real HTTP payload bytes earns `n * 1_000_000_000` units,
 //!   strictly capped at `max_credit = grace_ns * min_rate`.
 //!
-//! Capping credit at `grace` (`5s.min(body_idle / 2)`) defeats both kernel
+//! Capping credit at `grace` (`6s.min(body_idle / 2)`) defeats both kernel
 //! `SO_SNDBUF` prefill bursts and burst-then-drip attacks. Metering ONLY
 //! active peer blocked wait (never upstream think time or quiet periods)
 //! ensures zero false positives on SSE, LLM token streaming, slow upstreams,
@@ -26,9 +26,9 @@ use std::{
 
 use tokio::{io::AsyncWrite, time::Sleep};
 
-/// Maximum burst/stall credit window (`5s`) before sustained rate enforcement
+/// Maximum burst/stall credit window (`6s`) before sustained rate enforcement
 /// disconnects a stalled or dripping peer.
-pub const MAX_RATE_GRACE: Duration = Duration::from_secs(5);
+pub const MAX_RATE_GRACE: Duration = Duration::from_secs(6);
 
 /// Error message used when a watched write or flush aborts a slow client.
 pub const SLOW_WRITE_MSG: &str = "client write too slow";
@@ -37,7 +37,7 @@ const NS_PER_SEC: u128 = 1_000_000_000;
 
 /// Derives the grace window for [`RateWatch`] from `body_idle`.
 ///
-/// With default `body_idle = 60s` (or anything `>= 10s`), grace is `5s`.
+/// With default `body_idle = 60s` (or anything `>= 12s`), grace is `6s`.
 /// When tests or operators set a smaller `body_idle` (for example `1s`),
 /// grace shrinks proportionally (`body_idle / 2`, capped by `body_idle`) so
 /// slow-drip detection trips well before `body_idle` without test hooks.
@@ -92,7 +92,7 @@ impl RateWatch {
         if grace_ns == 0 {
             return Self::disabled();
         }
-        // `grace_ns <= 5_000_000_000` and `rate <= u64::MAX`, so the product
+        // `grace_ns <= 6_000_000_000` and `rate <= u64::MAX`, so the product
         // is at most ~9.2e28 << u128::MAX (~3.4e38) and can never overflow.
         let max_credit = u128::from(grace_ns) * u128::from(rate);
         Self {
@@ -137,7 +137,7 @@ impl RateWatch {
             return idle;
         }
         // `credit <= grace_ns * min_rate` fits in `u64` for every practical
-        // `minBodyRate <= 3.44 GiB/s` at 5s grace, so hardware 64-bit `div`
+        // `minBodyRate <= 2.86 GiB/s` at 6s grace, so hardware 64-bit `div`
         // handles all normal rates without invoking 128-bit `__udivti3`.
         let capped = if self.credit <= u128::from(u64::MAX) {
             (self.credit as u64).div_ceil(self.min_rate)
@@ -476,7 +476,8 @@ mod tests {
         assert!(original.is_enabled());
         assert_eq!(original.min_rate(), 1024);
 
-        assert_eq!(rate_grace(Duration::from_secs(60)), Duration::from_secs(5));
+        assert_eq!(rate_grace(Duration::from_secs(60)), Duration::from_secs(6));
+        assert_eq!(rate_grace(Duration::from_secs(12)), Duration::from_secs(6));
         assert_eq!(rate_grace(Duration::from_secs(10)), Duration::from_secs(5));
         assert_eq!(
             rate_grace(Duration::from_secs(1)),

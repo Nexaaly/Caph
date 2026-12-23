@@ -21,7 +21,7 @@ use caph_quic::{
     conn::{CidEvent, Connection, State},
     endpoint::Router,
     packet::ConnectionId,
-    streams::ReadChunk,
+    streams::{BidiProgressEvent, ClosedStream, PeekChunk},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -30,6 +30,7 @@ use crate::{
     admission::Admitted,
     downstream::{ConnInfo, Protocol},
     h2::run_stream,
+    module::PooledModuleScratch,
     mux::{Command, MuxStream, PayloadChunk, Shared},
     runtime::{Runtime, Shared as Server},
     server::ConnGuard,
@@ -38,6 +39,10 @@ use crate::{
 
 /// Request body bytes a spawned handler may hold unreleased before reading pauses.
 pub(super) const INBOUND_LIMIT: usize = 256 * 1024;
+/// Maximum contiguous peek slice fed into HTTP/3 per iteration so upload
+/// backpressure (`INBOUND_LIMIT`) remains granular without copying into a
+/// 64 KiB bounce buffer.
+const MAX_PEEK_CHUNK: usize = 64 * 1024;
 /// Unacknowledged bytes one slow-path QUIC stream may buffer before backpressure.
 pub(super) const SEND_BUFFER: usize = 256 * 1024;
 /// Maximum time graceful shutdown waits for QUIC to drain `GOAWAY` and
@@ -47,15 +52,70 @@ pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// (`"date"` 4 B + 29 B IMF-fixdate + 32 B per-field overhead).
 const DATE_FIELD_SECTION_SIZE: u64 = 4 + 29 + 32;
 
-/// Tracks unacknowledged bytes on a client bidirectional stream so `RateWatch`
-/// meters real QUIC ACK progress (including after `fin = true` via
-/// `Streams::send_buffered`) without penalizing quiet SSE/WebSocket streams.
-#[derive(Default)]
-pub(super) struct PendingBidi {
-    /// Last observed `streams.send_buffered(id)`.
-    pub(super) buffered: usize,
-    /// True once `finish()` or `write_shared(..., fin = true)` was called.
-    pub(super) fin_sent: bool,
+/// Unwind-safe RAII scope activating a batch timestamp on `conn.quic.trace_mut()`
+/// for one `drive` / `on_timeout` step, matching [`caph_obs::trace::Trace::with_batch_now`]
+/// without holding a long-lived mutable borrow on `conn.quic`.
+struct BatchTraceGuard<'a> {
+    conn: &'a mut H3Conn,
+    was_active: bool,
+}
+
+impl<'a> BatchTraceGuard<'a> {
+    #[inline]
+    fn enter(conn: &'a mut H3Conn, now: Instant) -> Self {
+        let was_active = conn.quic.trace().batch_active();
+        let _ = conn.quic.trace_mut().set_batch_now(now);
+        Self { conn, was_active }
+    }
+}
+
+impl Drop for BatchTraceGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.was_active {
+            self.conn.quic.trace_mut().clear_batch_now();
+        }
+    }
+}
+
+/// Compact prefix locator for a fast-path static file response: either a
+/// length into the caller's reusable `[u8; 512]` stack buffer or a rare heap
+/// buffer for > 512-byte response headers.
+enum StaticPrefix {
+    Stack(usize),
+    Heap(Vec<u8>),
+}
+
+impl StaticPrefix {
+    #[inline]
+    fn as_slice<'a>(&'a self, stack: &'a [u8; 512]) -> &'a [u8] {
+        match *self {
+            Self::Stack(len) => &stack[..len],
+            Self::Heap(ref v) => v,
+        }
+    }
+}
+
+/// Deferred inline fast-path response produced while borrowing unread stream
+/// bytes via [`caph_quic::streams::Streams::peek_chunk`], then committed to
+/// `self.quic` immediately after the immutable stream borrow ends.
+enum FastReply {
+    Static {
+        prefix: StaticPrefix,
+        body: Option<Arc<[u8]>>,
+    },
+    /// Complete small module response (`HEADERS` + optional `DATA`, `<= SEND_BUFFER`)
+    /// already encoded in the hoisted [`PooledModuleScratch::wire`].
+    ModuleInline,
+    /// Oversized inline module response (`> SEND_BUFFER`) queued into `outgoing`.
+    ModuleQueued {
+        head: Vec<u8>,
+        body: Option<Vec<u8>>,
+    },
+    /// Cold 500 error response after catching a module panic.
+    ModuleError(Vec<u8>),
+    /// Module response headers exceeded peer `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+    ResetInternalError,
 }
 
 /// A running slow-path request's state on the reactor side.
@@ -91,8 +151,15 @@ pub(super) struct H3Conn {
     pub(super) h3: h3::Connection,
     pub(super) requests: HashMap<u64, Request>,
     pub(super) outgoing: HashMap<u64, Outgoing>,
-    /// Unacknowledged response state on client bidirectional streams (`id & 3 == 0`).
-    pub(super) pending_bidi: HashMap<u64, PendingBidi>,
+    /// FIFO queue of client bidirectional streams currently awaiting initial
+    /// `HEADERS`, keeping `next_deadline` and `expire_headers` O(1) when empty.
+    pub(super) pending_headers: VecDeque<(u64, Instant)>,
+    /// Streams newly queued onto `outgoing` since the last `flush_outgoing`.
+    pub(super) outgoing_dirty: Vec<u64>,
+    /// Reusable scratch buffers for zero-allocation event-driven stream drains.
+    pub(super) writable_buf: Vec<u64>,
+    pub(super) closed_buf: Vec<ClosedStream>,
+    pub(super) bidi_progress_buf: Vec<BidiProgressEvent>,
     /// Streams whose reading resumes after a release.
     pub(super) resume: Vec<u64>,
     /// Streams whose reading is paused for inbound backpressure.
@@ -158,7 +225,11 @@ impl H3Conn {
             h3: h3::Connection::new(h3::Config::default()),
             requests: HashMap::new(),
             outgoing: HashMap::new(),
-            pending_bidi: HashMap::new(),
+            pending_headers: VecDeque::new(),
+            outgoing_dirty: Vec::new(),
+            writable_buf: Vec::new(),
+            closed_buf: Vec::new(),
+            bidi_progress_buf: Vec::new(),
             resume: Vec::new(),
             paused: Vec::new(),
             control: None,
@@ -187,7 +258,9 @@ impl H3Conn {
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         let mut earliest = self.quic.poll_timeout();
         if !self.quic.is_closing() {
-            if let Some(d) = self.h3.next_header_deadline(self.read_header) {
+            if !self.pending_headers.is_empty()
+                && let Some(d) = self.h3.next_header_deadline(self.read_header)
+            {
                 earliest = Some(earliest.map_or(d, |e| e.min(d)));
             }
             if let Some(d) = self
@@ -201,6 +274,63 @@ impl H3Conn {
             }
         }
         earliest
+    }
+
+    #[inline]
+    fn record_pending_header(&mut self, id: u64, now: Instant) {
+        if !self.pending_headers.iter().any(|&(stream, _)| stream == id) {
+            self.pending_headers.push_back((id, now));
+        }
+    }
+
+    #[inline]
+    fn remove_pending_header(&mut self, id: u64) {
+        if let Some(pos) = self
+            .pending_headers
+            .iter()
+            .position(|&(stream, _)| stream == id)
+        {
+            self.pending_headers.remove(pos);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expire_due_headers(&mut self, now: Instant) -> bool {
+        match self.h3.expire_headers(now, self.read_header) {
+            Ok(expired) => {
+                let any = !expired.is_empty();
+                for id in expired {
+                    self.remove_pending_header(id);
+                }
+                while self.pending_headers.front().is_some_and(|&(_, started)| {
+                    now.saturating_duration_since(started) >= self.read_header
+                }) {
+                    self.pending_headers.pop_front();
+                }
+                any
+            }
+            Err(error) => {
+                self.close_h3_error(error, now);
+                false
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn close_h3_error(&mut self, error: h3::H3Error, now: Instant) {
+        self.quic
+            .trace_mut()
+            .record("h3 connection error code={a:x}", error.code, 0);
+        self.quic.close(error.code, error.reason.as_bytes(), now);
+    }
+
+    #[inline]
+    fn mark_outgoing_dirty(&mut self, id: u64) {
+        if self.outgoing_dirty.last() != Some(&id) {
+            self.outgoing_dirty.push(id);
+        }
     }
 
     /// Starts graceful HTTP/3 shutdown (`GOAWAY`, RFC 9114 section 5.2) once.
@@ -217,9 +347,9 @@ impl H3Conn {
     }
 
     /// Runs one synchronous state-machine step for this connection: handshake
-    /// completion, H3 stream intake (with inline static fast path), header
-    /// expiration, H3 actions, `RateWatch` progress, outgoing flush, CID sync,
-    /// shutdown drain, and close transitions.
+    /// completion, H3 stream intake (with inline static/module fast path),
+    /// header expiration, H3 actions, event-driven `RateWatch` progress,
+    /// outgoing flush, CID sync, shutdown drain, and close transitions.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn drive(
         &mut self,
@@ -228,8 +358,35 @@ impl H3Conn {
         runtime: &Runtime,
         process_shutting_down: bool,
         commands_tx: &UnboundedSender<(u64, Command)>,
-        read_buf: &mut Vec<u8>,
         ready_streams: &mut Vec<u64>,
+        module_scratch: &mut Option<PooledModuleScratch>,
+        router: &mut Router,
+        tx_queue: &mut TxQueue,
+    ) {
+        let guard = BatchTraceGuard::enter(self, now);
+        guard.conn.drive_inner(
+            now,
+            server,
+            runtime,
+            process_shutting_down,
+            commands_tx,
+            ready_streams,
+            module_scratch,
+            router,
+            tx_queue,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drive_inner(
+        &mut self,
+        now: Instant,
+        server: &Arc<Server>,
+        runtime: &Runtime,
+        process_shutting_down: bool,
+        commands_tx: &UnboundedSender<(u64, Command)>,
+        ready_streams: &mut Vec<u64>,
+        module_scratch: &mut Option<PooledModuleScratch>,
         router: &mut Router,
         tx_queue: &mut TxQueue,
     ) {
@@ -255,54 +412,46 @@ impl H3Conn {
                     runtime,
                     process_shutting_down,
                     commands_tx,
-                    read_buf,
                     ready_streams,
+                    module_scratch,
                 )
             {
-                self.quic.trace_mut().record_at(
-                    now,
-                    "h3 connection error code={a:x}",
-                    error.code,
-                    0,
-                );
-                self.quic.close(error.code, error.reason.as_bytes(), now);
+                self.close_h3_error(error, now);
             }
-            if !self.quic.is_closing() {
-                match self.h3.expire_headers(now, self.read_header) {
-                    Ok(_) => {}
-                    Err(error) => {
-                        self.quic.trace_mut().record_at(
-                            now,
-                            "h3 connection error code={a:x}",
-                            error.code,
-                            0,
-                        );
-                        self.quic.close(error.code, error.reason.as_bytes(), now);
-                    }
-                }
+            if !self.quic.is_closing()
+                && !self.pending_headers.is_empty()
+                && self.pending_headers.front().is_some_and(|&(_, started)| {
+                    now.saturating_duration_since(started) >= self.read_header
+                })
+            {
+                let _ = self.expire_due_headers(now);
             }
             if process_shutting_down && !self.shutting_down && !self.quic.is_closing() {
                 self.begin_shutdown(now, runtime.config.global.timeouts.grace);
             }
             if !self.quic.is_closing() {
-                self.act(now);
-                acked_bytes += self.reap_bidi_progress();
+                self.act();
+                self.bidi_progress_buf.clear();
+                acked_bytes += self
+                    .quic
+                    .streams()
+                    .drain_bidi_progress(&mut self.bidi_progress_buf);
                 self.flush_outgoing();
             }
         }
-        for id in self.quic.streams().take_closed() {
-            self.h3.forget(id);
-            if let Some(entry) = self.pending_bidi.remove(&id) {
-                acked_bytes += entry.buffered;
+        self.closed_buf.clear();
+        self.quic
+            .streams()
+            .drain_closed_events(&mut self.closed_buf);
+        for i in 0..self.closed_buf.len() {
+            let ev = self.closed_buf[i];
+            self.h3.forget(ev.id);
+            if !self.pending_headers.is_empty() {
+                self.remove_pending_header(ev.id);
             }
+            acked_bytes += ev.acked_bytes;
         }
-        // Drop any stale pending_bidi entries whose send stream no longer exists
-        // (for instance after a reset that didn't emit take_closed yet).
-        {
-            let streams = self.quic.streams();
-            self.pending_bidi
-                .retain(|&id, _| streams.send_buffered(id).is_some());
-        }
+        acked_bytes += self.quic.streams().take_bidi_acked_bytes();
         // Apply CID events directly to this worker's router before any
         // `NEW_CONNECTION_ID` packet leaves the socket.
         for event in self.quic.take_cid_events() {
@@ -341,23 +490,17 @@ impl H3Conn {
 
     /// Fires QUIC transport timeout and checks H3 slow/shutdown timers at `now`.
     pub(super) fn on_timeout(&mut self, now: Instant, tx_queue: &mut TxQueue) {
+        let guard = BatchTraceGuard::enter(self, now);
+        guard.conn.on_timeout_inner(now, tx_queue);
+    }
+
+    fn on_timeout_inner(&mut self, now: Instant, tx_queue: &mut TxQueue) {
         self.quic.handle_timeout(now);
-        if !self.quic.is_closing() {
-            match self.h3.expire_headers(now, self.read_header) {
-                Ok(expired) if !expired.is_empty() => {
-                    self.act(now);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    self.quic.trace_mut().record_at(
-                        now,
-                        "h3 connection error code={a:x}",
-                        error.code,
-                        0,
-                    );
-                    self.quic.close(error.code, error.reason.as_bytes(), now);
-                }
-            }
+        if !self.quic.is_closing()
+            && !self.pending_headers.is_empty()
+            && self.expire_due_headers(now)
+        {
+            self.act();
         }
         if !self.quic.is_closing() {
             let write_deadline = self
@@ -366,10 +509,7 @@ impl H3Conn {
             if write_deadline.is_some_and(|d| now >= d)
                 && let Some(started) = self.write_stall_at.take()
             {
-                let _ = self
-                    .write_watch
-                    .charge(now.saturating_duration_since(started));
-                self.quic.close(code::EXCESSIVE_LOAD, b"slow read", now);
+                self.close_slow_read(now, started);
             }
         }
         if self.shutting_down
@@ -381,31 +521,23 @@ impl H3Conn {
         self.on_close_transition(true, tx_queue);
     }
 
-    fn has_pending_response(&self) -> bool {
-        self.outgoing
-            .iter()
-            .any(|(&id, out)| id & 0x3 == 0 && (!out.chunks.is_empty() || out.fin))
-            || self
-                .pending_bidi
-                .values()
-                .any(|entry| entry.buffered > 0 || entry.fin_sent)
+    #[cold]
+    #[inline(never)]
+    fn close_slow_read(&mut self, now: Instant, started: Instant) {
+        let _ = self
+            .write_watch
+            .charge(now.saturating_duration_since(started));
+        self.quic.close(code::EXCESSIVE_LOAD, b"slow read", now);
     }
 
-    /// Reconciles unacknowledged QUIC send buffers for active bidi response
-    /// streams (including streams with `fin = true`) and returns bytes
-    /// acknowledged since the previous step.
-    fn reap_bidi_progress(&mut self) -> usize {
-        let mut acked = 0usize;
-        let streams = self.quic.streams();
-        for (&id, entry) in &mut self.pending_bidi {
-            if let Some(now_buffered) = streams.send_buffered(id) {
-                if now_buffered < entry.buffered {
-                    acked += entry.buffered - now_buffered;
-                }
-                entry.buffered = now_buffered;
-            }
-        }
-        acked
+    #[inline]
+    fn has_pending_response(&self) -> bool {
+        self.quic.streams_ref().has_pending_bidi_send()
+            || (!self.outgoing.is_empty()
+                && self
+                    .outgoing
+                    .iter()
+                    .any(|(&id, out)| id & 0x3 == 0 && (!out.chunks.is_empty() || out.fin)))
     }
 
     /// Updates `RateWatch` slow-read metering (defeating `initial_max_stream_data = 0`
@@ -438,7 +570,7 @@ impl H3Conn {
             if acked_bytes > 0 {
                 self.write_watch.credit_bytes(acked_bytes);
             }
-            if self.requests.is_empty() && self.pending_bidi.is_empty() {
+            if self.requests.is_empty() && !self.quic.streams_ref().has_pending_bidi_send() {
                 self.write_watch.reset();
             }
         }
@@ -448,10 +580,7 @@ impl H3Conn {
             && now >= deadline
         {
             self.write_stall_at = None;
-            let _ = self
-                .write_watch
-                .charge(now.saturating_duration_since(started));
-            self.quic.close(code::EXCESSIVE_LOAD, b"slow read", now);
+            self.close_slow_read(now, started);
         }
     }
 
@@ -459,14 +588,24 @@ impl H3Conn {
     /// draining, and drops stale queued datagrams from `tx_queue` so
     /// `Draining`/`Closed` stays silent and `Closing` emits `CONNECTION_CLOSE`
     /// instead of pre-close application data (RFC 9000 sections 10.2.1/10.2.2).
+    #[inline]
     pub(super) fn on_close_transition(
         &mut self,
         drop_unsent_if_closing: bool,
         tx_queue: &mut TxQueue,
     ) {
-        if self.quic.is_closing() && !self.requests_cancelled_on_close {
+        if self.quic.is_closing() {
+            self.on_close_transition_cold(drop_unsent_if_closing, tx_queue);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_close_transition_cold(&mut self, drop_unsent_if_closing: bool, tx_queue: &mut TxQueue) {
+        if !self.requests_cancelled_on_close {
             self.requests_cancelled_on_close = true;
-            self.pending_bidi.clear();
+            self.pending_headers.clear();
+            self.outgoing_dirty.clear();
             self.write_stall_at = None;
             self.shutdown_deadline = None;
             if drop_unsent_if_closing {
@@ -485,6 +624,8 @@ impl H3Conn {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn claim_share(&mut self, server: &Server, runtime: &Runtime, now: Instant) {
         let global = &runtime.config.global;
         let peer = self.quic.remote().ip();
@@ -501,6 +642,8 @@ impl H3Conn {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn open_control(&mut self) {
         if let Some(id) = self.quic.streams().open_uni() {
             self.control = Some(id);
@@ -509,10 +652,17 @@ impl H3Conn {
         }
     }
 
+    #[inline]
     fn ensure_info(&mut self, server: &Server) -> Arc<ConnInfo> {
         if let Some(info) = &self.info {
             return Arc::clone(info);
         }
+        self.init_info(server)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_info(&mut self, server: &Server) -> Arc<ConnInfo> {
         let sni = self.quic.server_name().map(str::to_owned);
         let leaf_cert_der = server.certs_for_port(self.port).leaf_der(sni.as_deref());
         let info = Arc::new(
@@ -524,8 +674,25 @@ impl H3Conn {
         info
     }
 
-    /// Reads every readable stream into HTTP/3, serving eligible cached static
-    /// `GET`/`HEAD` requests inline with zero task spawn and zero body copy.
+    #[cold]
+    #[inline(never)]
+    fn handle_stream_reset(
+        &mut self,
+        id: u64,
+        error: u64,
+        now: Instant,
+    ) -> Result<(), h3::H3Error> {
+        if !self.pending_headers.is_empty() {
+            self.remove_pending_header(id);
+        }
+        self.h3.on_reset(id, error, now)?;
+        self.paused.retain(|&p| p != id);
+        Ok(())
+    }
+
+    /// Reads every readable stream into HTTP/3 with zero-copy `peek_chunk` +
+    /// `consume`, serving eligible cached static and module `GET`/`HEAD`
+    /// requests inline with zero task spawn and zero body copy.
     #[allow(clippy::too_many_arguments)]
     fn read_streams(
         &mut self,
@@ -534,37 +701,41 @@ impl H3Conn {
         runtime: &Runtime,
         process_shutting_down: bool,
         commands_tx: &UnboundedSender<(u64, Command)>,
-        read_buf: &mut Vec<u8>,
         ready_streams: &mut Vec<u64>,
+        module_scratch: &mut Option<PooledModuleScratch>,
     ) -> Result<(), h3::H3Error> {
         for (id, code) in self.quic.streams().take_peer_stopped() {
-            self.pending_bidi.remove(&id);
+            if !self.pending_headers.is_empty() {
+                self.remove_pending_header(id);
+            }
             self.h3.on_stop_sending(id, code, now)?;
         }
-        self.dispatch(server, commands_tx, now);
+        self.dispatch(server, commands_tx);
 
         ready_streams.clear();
         {
             let streams = self.quic.streams();
             while let Some(id) = streams.accept_bidi() {
-                ready_streams.push(id);
+                if !streams.is_readable(id) {
+                    ready_streams.push(id);
+                }
             }
             while streams.accept_uni().is_some() {}
         }
         for &id in ready_streams.iter() {
-            // Start `readHeader` immediately even if the peer opened a bidi
-            // stream without sending frame bytes (RFC 9114 section 4.1).
+            // Start `readHeader` immediately when the peer opened a bidi
+            // stream without readable frame bytes (RFC 9114 section 4.1).
             self.h3.recv_at(id, &[], false, now)?;
+            self.record_pending_header(id, now);
         }
 
         ready_streams.clear();
-        ready_streams.extend(self.quic.streams().take_readable());
-        ready_streams.append(&mut self.resume);
+        self.quic.streams().drain_readable(ready_streams);
+        if !self.resume.is_empty() {
+            ready_streams.append(&mut self.resume);
+        }
         if ready_streams.is_empty() {
             return Ok(());
-        }
-        if read_buf.is_empty() {
-            read_buf.resize(64 * 1024, 0);
         }
         // Process unidirectional streams (client control SETTINGS updating
         // `peer_max_field_section`) before client bidi request streams.
@@ -576,84 +747,213 @@ impl H3Conn {
             && !process_shutting_down
             && !runtime.config.global.access_log
             && !self.quic.is_closing();
-        if fast_allowed {
+        if fast_allowed && self.info.is_none() {
             let _ = self.ensure_info(server);
         }
 
+        let mut static_prefix_buf = [0u8; 512];
         for &id in ready_streams.iter() {
             loop {
-                // Check peer RESET_STREAM before the inbound backpressure gate
-                // so a client cancelling a paused upload aborts the handler at once.
-                if let Some(error) = self.quic.streams().take_reset(id) {
-                    self.h3.on_reset(id, error, now)?;
-                    self.paused.retain(|&p| p != id);
-                    break;
-                }
-                if self
-                    .requests
-                    .get(&id)
-                    .is_some_and(|r| r.inbound >= INBOUND_LIMIT)
+                if !self.requests.is_empty()
+                    && self
+                        .requests
+                        .get(&id)
+                        .is_some_and(|r| r.inbound >= INBOUND_LIMIT)
                 {
+                    // Check peer RESET_STREAM before the inbound backpressure gate
+                    // so a client cancelling a paused upload aborts the handler at once.
+                    if let Some(error) = self.quic.streams().take_reset(id) {
+                        self.handle_stream_reset(id, error, now)?;
+                        break;
+                    }
                     if !self.paused.contains(&id) {
                         self.paused.push(id);
                     }
                     break;
                 }
-                let read = self.quic.streams().read_chunk(id, read_buf);
-                match read {
-                    Some(ReadChunk::Data { len, fin }) => {
-                        if fast_allowed && (id & 0x3 == 0) && fin {
-                            let peer_max = self.h3.peer_max_field_section();
-                            let info = self.info.as_ref().expect("ensured above");
-                            let quic = &mut self.quic;
-                            let outgoing = &mut self.outgoing;
-                            let pending_bidi = &mut self.pending_bidi;
-                            self.h3.recv_at_with_fast_path(
-                                id,
-                                &read_buf[..len],
-                                true,
-                                now,
-                                |stream_id, req| {
-                                    try_serve_h3_fast(
-                                        quic,
-                                        outgoing,
-                                        pending_bidi,
-                                        runtime,
-                                        info,
-                                        peer_max,
-                                        stream_id,
-                                        req,
-                                        now,
-                                    )
-                                },
-                            )?;
-                        } else {
-                            self.h3.recv_at(id, &read_buf[..len], fin, now)?;
+
+                let mut fast_reply: Option<FastReply> = None;
+                let (consumed, chunk_fin, was_reset) = {
+                    let streams = self.quic.streams_ref();
+                    match streams.peek_chunk(id) {
+                        Some(PeekChunk::Data { data, fin }) => {
+                            let (chunk, chunk_fin) = if data.len() > MAX_PEEK_CHUNK {
+                                (&data[..MAX_PEEK_CHUNK], false)
+                            } else {
+                                (data, fin)
+                            };
+                            let consumed = chunk.len();
+                            let can_fast = fast_allowed
+                                && (id & 0x3 == 0)
+                                && chunk_fin
+                                && streams.send_room(id, SEND_BUFFER).is_some();
+                            if can_fast {
+                                let peer_max = self.h3.peer_max_field_section();
+                                let info = self.info.as_ref().expect("ensured above");
+                                let trace = self.quic.trace();
+                                self.h3.recv_at_with_fast_path(
+                                    id,
+                                    chunk,
+                                    true,
+                                    now,
+                                    |stream_id, req| {
+                                        if let Some(reply) = prepare_h3_fast(
+                                            runtime,
+                                            info,
+                                            trace,
+                                            peer_max,
+                                            stream_id,
+                                            req,
+                                            now,
+                                            &mut static_prefix_buf,
+                                            module_scratch,
+                                        ) {
+                                            fast_reply = Some(reply);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                )?;
+                            } else {
+                                self.h3.recv_at(id, chunk, chunk_fin, now)?;
+                            }
+                            (consumed, chunk_fin, false)
                         }
-                        if fin {
-                            break;
-                        }
+                        Some(PeekChunk::Reset(_)) => (0, false, true),
+                        Some(PeekChunk::Blocked) | None => break,
                     }
-                    Some(ReadChunk::Reset(error)) => {
-                        self.h3.on_reset(id, error, now)?;
-                        self.paused.retain(|&p| p != id);
-                        break;
+                };
+
+                if was_reset {
+                    if let Some(error) = self.quic.streams().take_reset(id) {
+                        self.handle_stream_reset(id, error, now)?;
                     }
-                    Some(ReadChunk::Blocked) | None => break,
+                    break;
                 }
-                self.dispatch(server, commands_tx, now);
+
+                let _ = self.quic.streams().consume(id, consumed);
+                if let Some(reply) = fast_reply {
+                    if !self.pending_headers.is_empty() {
+                        self.remove_pending_header(id);
+                    }
+                    self.apply_fast_reply(id, reply, &static_prefix_buf, module_scratch);
+                    break;
+                }
+                self.dispatch(server, commands_tx);
+                if id & 0x3 == 0 {
+                    if chunk_fin {
+                        if !self.pending_headers.is_empty() {
+                            self.remove_pending_header(id);
+                        }
+                    } else if !self.requests.contains_key(&id) {
+                        self.record_pending_header(id, now);
+                    }
+                }
+                if chunk_fin {
+                    break;
+                }
             }
-            self.dispatch(server, commands_tx, now);
+            self.dispatch(server, commands_tx);
         }
         Ok(())
     }
 
-    fn dispatch(
+    #[inline]
+    fn apply_fast_reply(
         &mut self,
-        server: &Arc<Server>,
-        commands_tx: &UnboundedSender<(u64, Command)>,
-        now: Instant,
+        stream_id: u64,
+        reply: FastReply,
+        static_prefix_buf: &[u8; 512],
+        module_scratch: &mut Option<PooledModuleScratch>,
     ) {
+        match reply {
+            FastReply::ModuleInline => {
+                let wire = &mut module_scratch
+                    .as_mut()
+                    .expect("module scratch populated on inline module hit")
+                    .wire;
+                self.write_or_queue_h3_inline(stream_id, wire);
+            }
+            FastReply::Static { prefix, body } => {
+                let slice = prefix.as_slice(static_prefix_buf);
+                match body {
+                    Some(body) => {
+                        let ok = self.quic.write_shared(stream_id, slice, body, true).is_ok();
+                        debug_assert!(ok, "static fast write_shared checked send_room");
+                    }
+                    None => {
+                        let ok = self.quic.streams().write_fin(stream_id, slice);
+                        debug_assert!(ok, "static fast write_fin checked send_room");
+                    }
+                }
+            }
+            other => self.apply_fast_reply_cold(stream_id, other),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_fast_reply_cold(&mut self, stream_id: u64, reply: FastReply) {
+        match reply {
+            FastReply::ModuleQueued { head, body } => {
+                self.queue_h3_inline_chunks(stream_id, head, body);
+            }
+            FastReply::ModuleError(mut err_wire) => {
+                if err_wire.len() <= SEND_BUFFER {
+                    self.write_or_queue_h3_inline(stream_id, &mut err_wire);
+                } else {
+                    self.queue_h3_inline_chunks(stream_id, err_wire, None);
+                }
+            }
+            FastReply::ResetInternalError => {
+                let streams = self.quic.streams();
+                streams.reset(stream_id, code::INTERNAL_ERROR);
+                streams.stop(stream_id, code::INTERNAL_ERROR);
+            }
+            FastReply::ModuleInline | FastReply::Static { .. } => unreachable!(),
+        }
+    }
+
+    /// Writes an inline HTTP/3 response (`<= SEND_BUFFER`, including `<= 128 B`
+    /// `SendBuf::Inline` zero-alloc responses) via `Streams::write_fin`,
+    /// falling back to `outgoing` only if `write_fin` returns `false`.
+    #[inline]
+    fn write_or_queue_h3_inline(&mut self, stream_id: u64, wire: &mut Vec<u8>) {
+        if self.quic.streams().write_fin(stream_id, wire) {
+            return;
+        }
+        self.queue_h3_inline_chunks(stream_id, std::mem::take(wire), None);
+    }
+
+    /// Queues already-encoded HTTP/3 wire chunks onto `outgoing` with `fin = true`
+    /// so `flush_outgoing` drains them under QUIC flow control without ever
+    /// re-dispatching the request.
+    #[cold]
+    #[inline(never)]
+    fn queue_h3_inline_chunks(&mut self, stream_id: u64, head: Vec<u8>, body: Option<Vec<u8>>) {
+        if self
+            .quic
+            .streams_ref()
+            .send_room(stream_id, SEND_BUFFER)
+            .is_none()
+        {
+            return;
+        }
+        let out = self.outgoing.entry(stream_id).or_default();
+        if !head.is_empty() {
+            out.chunks.push_back((PayloadChunk::from_raw(head), 0));
+        }
+        if let Some(body) = body
+            && !body.is_empty()
+        {
+            out.chunks.push_back((PayloadChunk::from_raw(body), 0));
+        }
+        out.fin = true;
+        self.mark_outgoing_dirty(stream_id);
+    }
+
+    fn dispatch(&mut self, server: &Arc<Server>, commands_tx: &UnboundedSender<(u64, Command)>) {
         while let Some(event) = self.h3.poll_event() {
             match event {
                 Event::Request {
@@ -661,6 +961,9 @@ impl H3Conn {
                     request,
                     end_stream,
                 } => {
+                    if !self.pending_headers.is_empty() {
+                        self.remove_pending_header(stream);
+                    }
                     let shared = Arc::new(Shared::default());
                     shared
                         .inbound
@@ -686,8 +989,7 @@ impl H3Conn {
                         self.handle,
                         commands_tx.clone(),
                     );
-                    self.quic.trace_mut().record_at(
-                        now,
+                    self.quic.trace_mut().record(
                         "h3 request stream={a} (body follows: {b})",
                         stream,
                         u64::from(!end_stream),
@@ -724,8 +1026,10 @@ impl H3Conn {
                     }
                 }
                 Event::Reset { stream, code } => {
-                    self.quic.trace_mut().record_at(
-                        now,
+                    if !self.pending_headers.is_empty() {
+                        self.remove_pending_header(stream);
+                    }
+                    self.quic.trace_mut().record(
                         "h3 request stream={a} reset code={b:x}",
                         stream,
                         code,
@@ -741,44 +1045,27 @@ impl H3Conn {
         }
     }
 
-    fn act(&mut self, now: Instant) -> bool {
+    fn act(&mut self) -> bool {
         let mut any = false;
         while let Some(action) = self.h3.poll_action() {
             any = true;
             match action {
                 Action::Write { stream, data, fin } => {
+                    if fin && !self.pending_headers.is_empty() {
+                        self.remove_pending_header(stream);
+                    }
                     let out = self.outgoing.entry(stream).or_default();
                     if !data.is_empty() {
                         out.chunks.push_back((PayloadChunk::from_raw(data), 0));
                     }
                     out.fin |= fin;
+                    self.mark_outgoing_dirty(stream);
                 }
                 Action::Abort { stream, code } => {
-                    self.quic.trace_mut().record_at(
-                        now,
-                        "h3 abort stream={a} code={b:x}",
-                        stream,
-                        code,
-                    );
-                    let streams = self.quic.streams();
-                    streams.reset(stream, code);
-                    streams.stop(stream, code);
-                    self.outgoing.remove(&stream);
-                    self.pending_bidi.remove(&stream);
-                    if let Some(request) = self.requests.get(&stream) {
-                        request.shared.reset(code);
-                    }
+                    self.act_abort_cold(stream, code);
                 }
                 Action::Reset { stream, code } => {
-                    self.quic.trace_mut().record_at(
-                        now,
-                        "h3 reset stream={a} code={b:x}",
-                        stream,
-                        code,
-                    );
-                    self.quic.streams().reset(stream, code);
-                    self.outgoing.remove(&stream);
-                    self.pending_bidi.remove(&stream);
+                    self.act_reset_cold(stream, code);
                 }
                 Action::StopReading { stream, code } => self.quic.streams().stop(stream, code),
             }
@@ -786,6 +1073,39 @@ impl H3Conn {
         any
     }
 
+    #[cold]
+    #[inline(never)]
+    fn act_abort_cold(&mut self, stream: u64, code: u64) {
+        if !self.pending_headers.is_empty() {
+            self.remove_pending_header(stream);
+        }
+        self.quic
+            .trace_mut()
+            .record("h3 abort stream={a} code={b:x}", stream, code);
+        let streams = self.quic.streams();
+        streams.reset(stream, code);
+        streams.stop(stream, code);
+        self.outgoing.remove(&stream);
+        if let Some(request) = self.requests.get(&stream) {
+            request.shared.reset(code);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn act_reset_cold(&mut self, stream: u64, code: u64) {
+        if !self.pending_headers.is_empty() {
+            self.remove_pending_header(stream);
+        }
+        self.quic
+            .trace_mut()
+            .record("h3 reset stream={a} code={b:x}", stream, code);
+        self.quic.streams().reset(stream, code);
+        self.outgoing.remove(&stream);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn reject_oversized_field_section(&mut self, stream: u64, now: Instant) {
         self.quic.trace_mut().record_at(
             now,
@@ -797,7 +1117,6 @@ impl H3Conn {
         streams.reset(stream, code::INTERNAL_ERROR);
         streams.stop(stream, code::INTERNAL_ERROR);
         self.outgoing.remove(&stream);
-        self.pending_bidi.remove(&stream);
         if let Some(request) = self.requests.get_mut(&stream) {
             request.shared.reset(code::INTERNAL_ERROR);
         }
@@ -888,7 +1207,6 @@ impl H3Conn {
                         streams.reset(stream, reset_code);
                         streams.stop(stream, reset_code);
                         self.outgoing.remove(&stream);
-                        self.pending_bidi.remove(&stream);
                     } else {
                         self.quic.trace_mut().record_at(
                             now,
@@ -900,7 +1218,6 @@ impl H3Conn {
                         streams.reset(stream, code::INTERNAL_ERROR);
                         streams.stop(stream, code::INTERNAL_ERROR);
                         self.outgoing.remove(&stream);
-                        self.pending_bidi.remove(&stream);
                     }
                 }
                 self.paused.retain(|&id| id != stream);
@@ -922,196 +1239,189 @@ impl H3Conn {
             out.chunks.push_back((data, drained));
         }
         out.fin |= fin;
+        self.mark_outgoing_dirty(stream);
     }
 
-    /// Moves queued slow-path bytes into QUIC stream buffers while they have
-    /// room, handing shared `Arc<[u8]>` bodies straight to `write_shared` with
-    /// zero memcpy.
+    /// Moves queued slow-path bytes into QUIC stream buffers for newly queued
+    /// or newly writable streams (via `Streams::drain_writable`), handing
+    /// shared `Arc<[u8]>` bodies to `write_shared` and terminal single chunks
+    /// to `write_fin` with zero heap allocation.
     pub(super) fn flush_outgoing(&mut self) {
-        let mut done = Vec::new();
-        for (&id, out) in &mut self.outgoing {
-            let is_bidi = id & 0x3 == 0;
-            let streams = self.quic.streams();
-            loop {
-                let Some(room) = streams.send_room(id, SEND_BUFFER) else {
-                    if let Some(request) = self.requests.get(&id) {
-                        request.shared.reset(code::REQUEST_CANCELLED);
-                    }
-                    self.pending_bidi.remove(&id);
-                    done.push(id);
-                    break;
+        self.writable_buf.clear();
+        self.quic.streams().drain_writable(&mut self.writable_buf);
+        if self.outgoing.is_empty() {
+            self.outgoing_dirty.clear();
+            return;
+        }
+        if !self.outgoing_dirty.is_empty() {
+            self.writable_buf.append(&mut self.outgoing_dirty);
+        }
+        for i in 0..self.writable_buf.len() {
+            let id = self.writable_buf[i];
+            let remove = {
+                let Some(out) = self.outgoing.get_mut(&id) else {
+                    continue;
                 };
-                if out.chunks.is_empty() {
-                    if out.fin {
-                        streams.finish(id);
-                        if is_bidi {
-                            let entry = self.pending_bidi.entry(id).or_default();
-                            entry.fin_sent = true;
-                            entry.buffered = streams.send_buffered(id).unwrap_or(entry.buffered);
-                        }
-                    }
-                    done.push(id);
-                    break;
-                }
-                if room == 0 {
-                    break;
-                }
-
-                // Zero-copy fast path for shared `Arc<[u8]>` bodies when the
-                // whole chunk fits inside `room` (or when the stream buffer is
-                // completely empty for 256..512 KiB cached files).
-                let is_last_with_fin = out.fin && out.chunks.len() == 1;
-                let shared_fit = {
-                    let front_chunk = &out.chunks[0].0;
-                    let chunk_len = front_chunk.len();
-                    (room >= chunk_len || (room == SEND_BUFFER && chunk_len > SEND_BUFFER))
-                        && front_chunk.h3_shared().is_some()
-                };
-                if shared_fit {
-                    let (chunk, drained) = out.chunks.pop_front().expect("checked non-empty");
-                    let (prefix, body) = chunk.h3_shared().expect("checked shared");
-                    let res = streams.write_shared(id, prefix, Arc::clone(body), is_last_with_fin);
-                    if res.is_err() {
+                let streams = self.quic.streams();
+                let mut remove = false;
+                loop {
+                    let Some(room) = streams.send_room(id, SEND_BUFFER) else {
                         if let Some(request) = self.requests.get(&id) {
                             request.shared.reset(code::REQUEST_CANCELLED);
                         }
-                        self.pending_bidi.remove(&id);
-                        done.push(id);
+                        remove = true;
+                        break;
+                    };
+                    if out.chunks.is_empty() {
+                        if out.fin {
+                            streams.finish(id);
+                        }
+                        remove = true;
                         break;
                     }
-                    if is_bidi {
-                        let entry = self.pending_bidi.entry(id).or_default();
-                        entry.buffered = streams.send_buffered(id).unwrap_or(0);
-                        entry.fin_sent |= is_last_with_fin;
+                    if room == 0 {
+                        break;
                     }
+
+                    // Zero-copy fast path for shared `Arc<[u8]>` bodies when the
+                    // whole chunk fits inside `room` (or when the stream buffer is
+                    // completely empty for 256..512 KiB cached files).
+                    let is_last_with_fin = out.fin && out.chunks.len() == 1;
+                    let shared_fit = {
+                        let front_chunk = &out.chunks[0].0;
+                        let chunk_len = front_chunk.len();
+                        (room >= chunk_len || (room == SEND_BUFFER && chunk_len > SEND_BUFFER))
+                            && front_chunk.h3_shared().is_some()
+                    };
+                    if shared_fit {
+                        let (chunk, drained) = out.chunks.pop_front().expect("checked non-empty");
+                        let (prefix, body) = chunk.h3_shared().expect("checked shared");
+                        if streams
+                            .write_shared(id, prefix, Arc::clone(body), is_last_with_fin)
+                            .is_err()
+                        {
+                            if let Some(request) = self.requests.get(&id) {
+                                request.shared.reset(code::REQUEST_CANCELLED);
+                            }
+                            remove = true;
+                            break;
+                        }
+                        if drained > 0
+                            && let Some(request) = self.requests.get(&id)
+                        {
+                            request.shared.queued.fetch_sub(drained, Ordering::AcqRel);
+                            request.shared.drained.notify_one();
+                        }
+                        if is_last_with_fin {
+                            remove = true;
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let (chunk, drained) = out.chunks.front_mut().expect("checked non-empty");
+                    let slice = chunk.as_slice();
+                    if is_last_with_fin && slice.len() == chunk.len() && slice.len() <= room {
+                        if !streams.write_fin(id, slice) {
+                            if let Some(request) = self.requests.get(&id) {
+                                request.shared.reset(code::REQUEST_CANCELLED);
+                            }
+                            remove = true;
+                            break;
+                        }
+                        let drained = *drained;
+                        out.chunks.pop_front();
+                        if drained > 0
+                            && let Some(request) = self.requests.get(&id)
+                        {
+                            request.shared.queued.fetch_sub(drained, Ordering::AcqRel);
+                            request.shared.drained.notify_one();
+                        }
+                        remove = true;
+                        break;
+                    }
+
+                    let n = room.min(slice.len());
+                    streams.write(id, &slice[..n]);
+                    chunk.advance(n);
+                    if !chunk.is_empty() {
+                        if n == room {
+                            break;
+                        }
+                        continue;
+                    }
+                    let drained = *drained;
+                    out.chunks.pop_front();
                     if drained > 0
                         && let Some(request) = self.requests.get(&id)
                     {
                         request.shared.queued.fetch_sub(drained, Ordering::AcqRel);
                         request.shared.drained.notify_one();
                     }
-                    if is_last_with_fin {
-                        done.push(id);
-                        break;
-                    }
-                    continue;
                 }
-
-                let (chunk, drained) = out.chunks.front_mut().expect("checked non-empty");
-                let slice = chunk.as_slice();
-                let n = room.min(slice.len());
-                streams.write(id, &slice[..n]);
-                if is_bidi {
-                    let entry = self.pending_bidi.entry(id).or_default();
-                    entry.buffered = streams.send_buffered(id).unwrap_or(0);
-                }
-                chunk.advance(n);
-                if !chunk.is_empty() {
-                    if n == room {
-                        break;
-                    }
-                    continue;
-                }
-                let drained = *drained;
-                out.chunks.pop_front();
-                if drained > 0
-                    && let Some(request) = self.requests.get(&id)
-                {
-                    request.shared.queued.fetch_sub(drained, Ordering::AcqRel);
-                    request.shared.drained.notify_one();
-                }
+                remove
+            };
+            if remove {
+                self.outgoing.remove(&id);
             }
         }
-        for id in done {
-            self.outgoing.remove(&id);
-        }
     }
 }
 
-/// Queues already-encoded HTTP/3 wire chunks onto `outgoing` with `fin = true`
-/// and initializes `pending_bidi` so `flush_outgoing` drains them under QUIC
-/// flow control without ever re-dispatching the request.
-fn queue_h3_inline_chunks(
-    streams: &mut caph_quic::streams::Streams,
-    outgoing: &mut HashMap<u64, Outgoing>,
-    pending_bidi: &mut HashMap<u64, PendingBidi>,
-    stream_id: u64,
-    head: Vec<u8>,
-    body: Option<Vec<u8>>,
-) {
-    if streams.send_room(stream_id, SEND_BUFFER).is_none() {
-        return;
-    }
-    let out = outgoing.entry(stream_id).or_default();
-    if !head.is_empty() {
-        out.chunks.push_back((PayloadChunk::from_raw(head), 0));
-    }
-    if let Some(body) = body
-        && !body.is_empty()
-    {
-        out.chunks.push_back((PayloadChunk::from_raw(body), 0));
-    }
-    out.fin = true;
-    let buffered = streams.send_buffered(stream_id).unwrap_or(0);
-    let entry = pending_bidi.entry(stream_id).or_default();
-    entry.buffered = buffered;
-}
-
-/// Writes an inline HTTP/3 response whose total length is already known to be
-/// `<= SEND_BUFFER` in a single `streams.write` attempt, falling back directly
-/// to `outgoing` if `write` returns `false` (never retrying `streams.write`).
-fn write_or_queue_h3_inline(
-    quic: &mut Connection,
-    outgoing: &mut HashMap<u64, Outgoing>,
-    pending_bidi: &mut HashMap<u64, PendingBidi>,
-    stream_id: u64,
-    wire: &mut Vec<u8>,
-) {
-    let streams = quic.streams();
-    if streams.write(stream_id, wire) {
-        streams.finish(stream_id);
-        let buffered = streams.send_buffered(stream_id).unwrap_or(wire.len());
-        pending_bidi.insert(
-            stream_id,
-            PendingBidi {
-                buffered,
-                fin_sent: true,
-            },
-        );
-        return;
-    }
-    queue_h3_inline_chunks(
-        streams,
-        outgoing,
-        pending_bidi,
-        stream_id,
-        std::mem::take(wire),
-        None,
+/// Builds the cold 500 error reply after catching a module handler panic.
+#[cold]
+#[inline(never)]
+fn build_h3_module_panic_reply(
+    is_head: bool,
+    site_headers: &[caph_config::HeaderOp],
+    peer_max_field_section: Option<u64>,
+) -> FastReply {
+    let err_body = b"500 Internal Server Error\n";
+    let err_resp = crate::module::ModuleResponse {
+        status: 500,
+        content_type: Some(b"text/plain; charset=utf-8"),
+        extra_headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let mut err_wire = Vec::with_capacity(128);
+    let err_size = crate::module::encode_h3_module_headers(
+        &mut err_wire,
+        500,
+        &err_resp,
+        err_body.len(),
+        site_headers,
     );
+    if peer_max_field_section.is_some_and(|max| err_size as u64 > max) {
+        return FastReply::ResetInternalError;
+    }
+    if !is_head {
+        let (data_buf, data_len) = caph_http::h3::encode_data_frame_prefix(err_body.len());
+        err_wire.extend_from_slice(&data_buf[..data_len]);
+        err_wire.extend_from_slice(err_body);
+    }
+    FastReply::ModuleError(err_wire)
 }
 
-/// Attempts to answer an RFC 9114 validated `GET`/`HEAD` request inline inside
-/// the worker reactor using `server::try_fast_static` (static files) or
-/// `server::try_fast_module` (`Handler::Module`), stateless QPACK, and direct
-/// QUIC stream writes.
+/// Attempts to prepare an inline response for an RFC 9114 validated `GET`/`HEAD`
+/// request inside the worker reactor using `server::try_fast_static` (static
+/// files) or `server::try_fast_module` (`Handler::Module`) with stateless QPACK
+/// and hoisted [`PooledModuleScratch`].
 ///
-/// Returns `true` when answered inline, or `false` on any miss/gate so
-/// `recv_at_with_fast_path` emits the normal `Event::Request`.
+/// Runs while unread bytes are borrowed zero-copy via `Streams::peek_chunk`,
+/// returning `Some(FastReply)` when answered inline or `None` on any miss/gate
+/// so `recv_at_with_fast_path` emits the normal `Event::Request`.
 #[allow(clippy::too_many_arguments)]
-fn try_serve_h3_fast(
-    quic: &mut Connection,
-    outgoing: &mut HashMap<u64, Outgoing>,
-    pending_bidi: &mut HashMap<u64, PendingBidi>,
+fn prepare_h3_fast(
     runtime: &Runtime,
     info: &ConnInfo,
+    trace: &caph_obs::trace::Trace,
     peer_max_field_section: Option<u64>,
     stream_id: u64,
     req: &FastH3Request<'_>,
     now: Instant,
-) -> bool {
-    if quic.is_closing() {
-        return false;
-    }
+    static_prefix_buf: &mut [u8; 512],
+    module_scratch: &mut Option<PooledModuleScratch>,
+) -> Option<FastReply> {
     if !req.has_query()
         && let Some(mut hit) = crate::server::try_fast_static(
             runtime,
@@ -1127,7 +1437,7 @@ fn try_serve_h3_fast(
         if peer_max_field_section
             .is_some_and(|max| hit.h3_field_section_size() as u64 + DATE_FIELD_SECTION_SIZE > max)
         {
-            return false;
+            return None;
         }
 
         let body = (!req.method.is_head())
@@ -1147,27 +1457,26 @@ fn try_serve_h3_fast(
         };
         let prefix_total = headers_frame_len + data_prefix_len;
 
-        let mut stack_buf = [0u8; 512];
-        let mut heap_buf = Vec::new();
-        let prefix: &[u8] = if prefix_total <= stack_buf.len() {
+        let prefix = if prefix_total <= static_prefix_buf.len() {
             let mut pos = 0;
-            stack_buf[pos..pos + hdr_prefix_len].copy_from_slice(&hdr_prefix[..hdr_prefix_len]);
+            static_prefix_buf[pos..pos + hdr_prefix_len]
+                .copy_from_slice(&hdr_prefix[..hdr_prefix_len]);
             pos += hdr_prefix_len;
-            stack_buf[pos..pos + 2].copy_from_slice(&caph_http::qpack::STATELESS_PREFIX);
+            static_prefix_buf[pos..pos + 2].copy_from_slice(&caph_http::qpack::STATELESS_PREFIX);
             pos += 2;
-            stack_buf[pos..pos + h3_head.len()].copy_from_slice(h3_head);
+            static_prefix_buf[pos..pos + h3_head.len()].copy_from_slice(h3_head);
             pos += h3_head.len();
-            stack_buf[pos..pos + date_len].copy_from_slice(&date_buf[..date_len]);
+            static_prefix_buf[pos..pos + date_len].copy_from_slice(&date_buf[..date_len]);
             pos += date_len;
             if data_prefix_len > 0 {
-                stack_buf[pos..pos + data_prefix_len]
+                static_prefix_buf[pos..pos + data_prefix_len]
                     .copy_from_slice(&data_prefix[..data_prefix_len]);
                 pos += data_prefix_len;
             }
             debug_assert_eq!(pos, prefix_total);
-            &stack_buf[..pos]
+            StaticPrefix::Stack(pos)
         } else {
-            heap_buf.reserve_exact(prefix_total);
+            let mut heap_buf = Vec::with_capacity(prefix_total);
             heap_buf.extend_from_slice(&hdr_prefix[..hdr_prefix_len]);
             heap_buf.extend_from_slice(&caph_http::qpack::STATELESS_PREFIX);
             heap_buf.extend_from_slice(h3_head);
@@ -1175,43 +1484,18 @@ fn try_serve_h3_fast(
             if data_prefix_len > 0 {
                 heap_buf.extend_from_slice(&data_prefix[..data_prefix_len]);
             }
-            &heap_buf
+            StaticPrefix::Heap(heap_buf)
         };
 
-        let written = match body {
-            Some(body) => match quic.write_shared(stream_id, prefix, body, true) {
-                Ok(n) => n,
-                Err(_) => return false,
-            },
-            None => {
-                let streams = quic.streams();
-                if !streams.write(stream_id, prefix) {
-                    return false;
-                }
-                streams.finish(stream_id);
-                prefix.len()
-            }
-        };
-
-        pending_bidi.insert(
-            stream_id,
-            PendingBidi {
-                buffered: written,
-                fin_sent: true,
-            },
-        );
-        return true;
+        return Some(FastReply::Static { prefix, body });
     }
 
-    let Some(matched) = crate::server::try_fast_module(runtime, info, req.path, req.authority)
-    else {
-        return false;
-    };
+    let matched = crate::server::try_fast_module(runtime, info, req.path, req.authority)?;
     if matched.module.needs_headers() && req.has_multi_cookie {
-        return false;
+        return None;
     }
-    let mut scratch_guard = crate::module::PooledModuleScratch::take();
-    scratch_guard.resp.reset();
+    let scratch_guard = module_scratch.get_or_insert_with(PooledModuleScratch::take);
+    scratch_guard.reset_inline();
     let mod_req = crate::module::ModuleRequest {
         method: req.method_bytes(),
         path: req.path,
@@ -1230,57 +1514,24 @@ fn try_serve_h3_fast(
         &mod_req,
         &mut scratch_guard.resp,
         format_args!("h3 stream {stream_id} from {}", info.remote),
-        Some(quic.trace()),
+        Some(trace),
     )
     .is_err()
     {
-        scratch_guard.discard();
-        let err_body = b"500 Internal Server Error\n";
-        let err_resp = crate::module::ModuleResponse {
-            status: 500,
-            content_type: Some(b"text/plain; charset=utf-8"),
-            extra_headers: Vec::new(),
-            body: Vec::new(),
-        };
-        let mut err_wire = Vec::with_capacity(128);
-        let err_size = crate::module::encode_h3_module_headers(
-            &mut err_wire,
-            500,
-            &err_resp,
-            err_body.len(),
-            matched.site_headers,
-        );
-        if peer_max_field_section.is_some_and(|max| err_size as u64 > max) {
-            let streams = quic.streams();
-            streams.reset(stream_id, code::INTERNAL_ERROR);
-            streams.stop(stream_id, code::INTERNAL_ERROR);
-        } else {
-            if !req.method.is_head() {
-                let (data_buf, data_len) = caph_http::h3::encode_data_frame_prefix(err_body.len());
-                err_wire.extend_from_slice(&data_buf[..data_len]);
-                err_wire.extend_from_slice(err_body);
-            }
-            if err_wire.len() <= SEND_BUFFER {
-                write_or_queue_h3_inline(quic, outgoing, pending_bidi, stream_id, &mut err_wire);
-            } else {
-                queue_h3_inline_chunks(
-                    quic.streams(),
-                    outgoing,
-                    pending_bidi,
-                    stream_id,
-                    err_wire,
-                    None,
-                );
-            }
+        if let Some(tainted) = module_scratch.take() {
+            tainted.discard();
         }
-        return true;
+        return Some(build_h3_module_panic_reply(
+            req.method.is_head(),
+            matched.site_headers,
+            peer_max_field_section,
+        ));
     }
-    let scratch = &mut *scratch_guard;
+    let scratch = &mut **scratch_guard;
     let status = crate::module::sanitize_status(scratch.resp.status);
     // Encode ONLY the H3 `HEADERS` frame first so `SETTINGS_MAX_FIELD_SECTION_SIZE`
     // rejects oversized header sections before touching `resp.body`, and oversized
     // bodies (> SEND_BUFFER) queue zero-copy without being copied into `scratch.wire`.
-    scratch.wire.clear();
     let field_section_size = crate::module::encode_h3_module_headers(
         &mut scratch.wire,
         status,
@@ -1289,10 +1540,7 @@ fn try_serve_h3_fast(
         matched.site_headers,
     );
     if peer_max_field_section.is_some_and(|max| field_section_size as u64 > max) {
-        let streams = quic.streams();
-        streams.reset(stream_id, code::INTERNAL_ERROR);
-        streams.stop(stream_id, code::INTERNAL_ERROR);
-        return true;
+        return Some(FastReply::ResetInternalError);
     }
     // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
     let suppress_body = req.method.is_head() || matches!(status, 204 | 205 | 304);
@@ -1316,9 +1564,9 @@ fn try_serve_h3_fast(
             scratch.wire.extend_from_slice(&data_buf[..data_prefix_len]);
             scratch.wire.extend_from_slice(&scratch.resp.body);
         }
-        write_or_queue_h3_inline(quic, outgoing, pending_bidi, stream_id, &mut scratch.wire);
+        Some(FastReply::ModuleInline)
     } else {
-        // Never copy an oversize body into `scratch.wire` and never return `false`
+        // Never copy an oversize body into `scratch.wire` and never return `None`
         // after `Module::handle` ran: queue `HEADERS` + `DATA` prefix followed by
         // the owned body `Vec` via `mem::take` so `flush_outgoing` drains them
         // with zero body copy and `Module::handle` executes at most once.
@@ -1327,20 +1575,14 @@ fn try_serve_h3_fast(
         }
         let head = std::mem::take(&mut scratch.wire);
         let body = (body_len > 0).then(|| std::mem::take(&mut scratch.resp.body));
-        queue_h3_inline_chunks(
-            quic.streams(),
-            outgoing,
-            pending_bidi,
-            stream_id,
-            head,
-            body,
-        );
+        Some(FastReply::ModuleQueued { head, body })
     }
-    true
 }
 
 /// Logs how a connection ended, and records abnormal endings in the anomaly
 /// registry with the connection's trace.
+#[cold]
+#[inline(never)]
 fn report(quic: &Connection) {
     use caph_obs::trace::{Blame, anomaly};
     use caph_quic::{conn::Ending, error};

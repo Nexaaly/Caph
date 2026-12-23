@@ -611,3 +611,309 @@ fn inline_fast_path_response_enforces_rate_watch_slow_read() {
         );
     });
 }
+
+#[test]
+fn baseline_h3_inline_module_uses_static_qpack_indices_inline_send_and_zero_pending_headers() {
+    use caph_http::h3::frame::{FrameReader, Item, kind};
+    use caph_quic::streams::{INLINE_SEND_CAP, SendStream};
+
+    struct BaselineText;
+    impl crate::module::Module for BaselineText {
+        fn needs_headers(&self) -> bool {
+            false
+        }
+
+        fn handle(
+            &self,
+            req: &crate::module::ModuleRequest<'_>,
+            resp: &mut crate::module::ModuleResponse,
+        ) {
+            resp.set_status(200);
+            resp.set_content_type(b"text/plain");
+            if req.path != b"/empty" {
+                resp.set_body(b"55");
+            }
+        }
+    }
+
+    struct BaselineJson;
+    impl crate::module::Module for BaselineJson {
+        fn needs_headers(&self) -> bool {
+            false
+        }
+
+        fn handle(
+            &self,
+            _req: &crate::module::ModuleRequest<'_>,
+            resp: &mut crate::module::ModuleResponse,
+        ) {
+            resp.set_status(200);
+            resp.set_content_type(b"application/json");
+            resp.set_body(br#"{"sum":55}"#);
+        }
+    }
+
+    run_rt(async {
+        let dir = super::TempDir(
+            std::env::temp_dir().join(format!("caph-h3-baseline-mod-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+
+        let issued =
+            caph_tls::selfsigned::generate(&["h3.test"], Duration::from_secs(3600), &[]).unwrap();
+        std::fs::write(
+            dir.0.join("cert.pem"),
+            caph_codec::base64::pem("CERTIFICATE", &issued.cert_der),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("key.pem"),
+            caph_codec::base64::pem("PRIVATE KEY", &issued.key_pkcs8),
+        )
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(issued.cert_der))
+            .unwrap();
+        let client_tls = caph_tls::config::client_config(roots, &[b"h3"]).unwrap();
+
+        let d = dir.0.display();
+        let caphfile = format!(
+            "{{\n  https_port 8443\n  accessLog off\n}}\n\
+             h3.test {{\n\
+               tls {d}/cert.pem {d}/key.pem\n\
+               module /baseline /empty baseline_text\n\
+               module /json baseline_json\n\
+             }}\n"
+        );
+        let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+        let mut modules = crate::module::ModuleRegistry::new();
+        modules.register("baseline_text", Arc::new(BaselineText));
+        modules.register("baseline_json", Arc::new(BaselineJson));
+        let server = Server::new_with_modules(config, modules).unwrap();
+
+        let socket = MockBatchSocket::new(false);
+        let mut client = Box::new(TestClient::with_window(client_tls, 8 << 20, 4 << 20));
+        let remote = "127.0.0.1:51100".parse().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (port_shared, mut rxs) = PortGroup::create(1);
+        let rx_slot = Arc::new(Mutex::new(rxs.pop()));
+        let gso_flag = Arc::new(AtomicBool::new(true));
+        let mut reactor = Box::new(Reactor::new(
+            Arc::clone(&server),
+            socket.clone(),
+            8443,
+            0,
+            port_shared,
+            Some(rx_slot),
+            stop_rx,
+            None,
+            caph_obs::tasks::Heartbeat::detached(),
+            RetryPolicy::Never,
+            Some(Arc::clone(&gso_flag)),
+        ));
+        while let Some(d) = client.datagram() {
+            socket.push_rx(remote, d);
+        }
+        let (_, waker) = counting_waker();
+        let _ = reactor.poll(&mut Context::from_waker(&waker));
+
+        let mut h = Box::new(Harness {
+            dir,
+            server,
+            socket,
+            client,
+            reactor,
+            _stop_tx: stop_tx,
+            remote,
+            gso_flag,
+        });
+        h.establish_h3().await;
+
+        struct BaselineCase<'a> {
+            stream_id: u64,
+            path: &'a str,
+            expected_ct_byte: u8,
+            expected_cl_byte: Option<u8>,
+            expected_body: &'a [u8],
+            /// Exact non-date wire bytes (`HEADERS` prefix + QPACK prefix +
+            /// `:status` + `content-type` + `content-length` + optional `DATA`).
+            fixed_wire_bytes: usize,
+        }
+        let cases: &[BaselineCase<'_>] = &[
+            BaselineCase {
+                stream_id: 0,
+                path: "/baseline",
+                expected_ct_byte: 0xc0 | 53,
+                expected_cl_byte: None,
+                expected_body: b"55",
+                // 2 (HEADERS hdr) + 2 (prefix) + 1 (:status) + 1 (ct) + 3 (cl:2) + 2 (DATA hdr) + 2 (body)
+                fixed_wire_bytes: 13,
+            },
+            BaselineCase {
+                stream_id: 4,
+                path: "/empty",
+                expected_ct_byte: 0xc0 | 53,
+                expected_cl_byte: Some(0xc0 | 4),
+                expected_body: b"",
+                // 2 (HEADERS hdr) + 2 (prefix) + 1 (:status) + 1 (ct) + 1 (cl:0)
+                fixed_wire_bytes: 7,
+            },
+            BaselineCase {
+                stream_id: 8,
+                path: "/json",
+                expected_ct_byte: 0xc0 | 46,
+                expected_cl_byte: None,
+                expected_body: br#"{"sum":55}"#,
+                // 2 (HEADERS hdr) + 2 (prefix) + 1 (:status) + 1 (ct) + 4 (cl:10) + 2 (DATA hdr) + 10 (body)
+                fixed_wire_bytes: 22,
+            },
+        ];
+
+        for case in cases {
+            let BaselineCase {
+                stream_id,
+                path,
+                expected_ct_byte,
+                expected_cl_byte,
+                expected_body,
+                fixed_wire_bytes,
+            } = *case;
+            let (hdrs, body) = request_stream(
+                &mut h,
+                stream_id,
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "h3.test"),
+                    (":path", path),
+                ],
+            )
+            .await;
+            assert_eq!(body, expected_body, "body mismatch for {path}");
+            assert_eq!(
+                hdrs.get(":status").map(Vec::as_slice),
+                Some(&["200".into()][..])
+            );
+
+            let (wire, fin) = h.client.streams.get(&stream_id).unwrap();
+            assert!(*fin);
+            let (_, date_len) = caph_http::qpack::http_date_qpack_field();
+            // `date` Huffman length is 23..=25 B (1 B name ref + 1 B len + 21..=23 B Huffman),
+            // tolerating a 1-second rollover between response encode and assertion.
+            assert!(
+                (fixed_wire_bytes + 23..=fixed_wire_bytes + 25).contains(&wire.len())
+                    && wire.len() <= INLINE_SEND_CAP,
+                "{path} wire len {} outside exact compact range {}..={} (date_len={date_len}, cap {INLINE_SEND_CAP})",
+                wire.len(),
+                fixed_wire_bytes + 23,
+                fixed_wire_bytes + 25,
+            );
+
+            // Confirm SendStream keeps the full response wire bytes in SendBuf::Inline.
+            let mut send = SendStream::new(1 << 16);
+            send.write(wire);
+            send.finish();
+            assert!(
+                send.is_inline(),
+                "{path} wire ({} B) must stay SendBuf::Inline",
+                wire.len()
+            );
+
+            // Confirm static QPACK 1-byte indices on the wire (no literal content-type!).
+            let mut fr = FrameReader::default();
+            fr.push(wire);
+            let limit = caph_http::h3::H3Error::new(code::EXCESSIVE_LOAD, "");
+            let Item::Frame {
+                ty: kind::HEADERS,
+                payload,
+            } = fr.next(4096, limit).unwrap().unwrap()
+            else {
+                panic!("expected HEADERS frame for {path}");
+            };
+            assert_eq!(&payload[..3], &[0x00, 0x00, 0xc0 | 25]);
+            assert_eq!(
+                payload[3], expected_ct_byte,
+                "{path} content-type must use 1-byte static index 0x{expected_ct_byte:02x}"
+            );
+            if let Some(cl_byte) = expected_cl_byte {
+                assert_eq!(
+                    payload[4], cl_byte,
+                    "{path} content-length: 0 must use 1-byte static index 0x{cl_byte:02x}"
+                );
+            }
+            assert!(!payload.windows(10).any(|w| w == b"text/plain"));
+            assert!(!payload.windows(16).any(|w| w == b"application/json"));
+
+            let trace = h.conn().quic.trace().render();
+            assert!(
+                !trace.contains(&format!("h3 request stream={stream_id} ")),
+                "{path} stream {stream_id} must answer inline without spawning slow task"
+            );
+        }
+
+        // Pump one extra ACK round-trip so all 3 bidi streams retire cleanly.
+        h.pump().await;
+        assert!(h.conn().outgoing.is_empty());
+        assert!(h.conn().pending_headers.is_empty());
+        assert!(!h.conn().quic.streams_ref().has_pending_bidi_send());
+        assert!(!h.conn().quic.trace().batch_active());
+    });
+}
+
+#[test]
+fn reactor_rejects_draft_0xffa5_only_client_with_missing_extension_0x016d() {
+    run_rt(async {
+        let (_dir, server, client_tls) = super::test_server_with_global("  accessLog off", "");
+        let socket = MockBatchSocket::new(false);
+        let mut client = Box::new(TestClient::with_version(
+            client_tls,
+            rustls::quic::Version::V1Draft,
+            4 << 20,
+            4 << 20,
+        ));
+        let remote = "127.0.0.1:51200".parse().unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let (port_shared, mut rxs) = PortGroup::create(1);
+        let rx_slot = Arc::new(Mutex::new(rxs.pop()));
+        let mut reactor = Box::new(Reactor::new(
+            Arc::clone(&server),
+            socket.clone(),
+            8443,
+            0,
+            port_shared,
+            Some(rx_slot),
+            stop_rx,
+            None,
+            caph_obs::tasks::Heartbeat::detached(),
+            RetryPolicy::Never,
+            None,
+        ));
+        let (_, waker) = counting_waker();
+
+        for _ in 0..16 {
+            while let Some(d) = client.datagram() {
+                socket.push_rx(remote, d);
+            }
+            let _ = reactor.poll(&mut Context::from_waker(&waker));
+            for (_, d) in socket.take_sent() {
+                client.receive(d);
+            }
+            if client.closed.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            client.closed,
+            Some(0x016d),
+            "draft-only 0xffa5 ClientHello must close with 0x016d (CRYPTO_ERROR + MissingExtension)"
+        );
+        assert!(
+            client.tls.is_handshaking(),
+            "handshake must never complete for draft-only 0xffa5 client"
+        );
+    });
+}

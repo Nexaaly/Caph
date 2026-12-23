@@ -8,7 +8,7 @@
 
 use std::{
     any::Any,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::Future,
     io,
     net::SocketAddr,
@@ -27,7 +27,7 @@ use caph_http::{
     buf::RecvBuf,
     h1::{Framing, Limits, Version},
     io::{Either, race, shutdown},
-    uri::{TargetForm, split_canonical_origin},
+    uri::TargetForm,
 };
 use caph_obs::tasks::{self, Heartbeat, State};
 use tokio::{
@@ -38,8 +38,8 @@ use tokio::{
 use crate::{
     admission::Admitted,
     conn::{
-        Client, HeadRead, Quiet, Stream, authority_port, deadline_after, host_without_port,
-        same_authority, valid_authority,
+        BufferedBody, BufferedBodyError, Client, HeadRead, Quiet, QuietState, Stream,
+        authority_port, deadline_after, host_without_port, same_authority, valid_authority,
     },
     downstream::{ConnInfo, Downstream, Next, Protocol},
     files,
@@ -50,7 +50,14 @@ use crate::{
     runtime::{Runtime, Shared},
     slow::RateWatch,
     supervise::{BACKOFF, LOOP_BUDGET, TICK},
-    workers::{WorkerCmd, WorkerListenerSpec},
+    tls_admission::{
+        TLS_ACCEPT_QUANTUM, TLS_PRESSURE_CLIENT_HELLO_TIMEOUT, TlsAdmission, TlsClientQuota,
+        TlsPendingGate, TlsPendingPermit,
+    },
+    workers::{
+        HandedOffConn, PeerTlsReservation, WorkerBalance, WorkerCmd, WorkerConnGuard,
+        WorkerListenerSpec, advance_probe_cursor,
+    },
 };
 
 /// Bounds graceful close and error-rejection writes so a stalled peer cannot
@@ -66,21 +73,40 @@ const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(100);
 /// Healthy runtime window after which a worker accept loop resets crash backoff.
 const ACCEPT_CRASH_STABLE: Duration = Duration::from_secs(10 * 60);
 
-/// RAII counter for `Shared::connections`: increments on accept/spawn (closing
-/// the accept-to-TLS-handshake drain window) and decrements on drop, including
-/// on task unwind or parked-registry teardown.
-pub(crate) struct ConnGuard(Arc<Shared>);
+/// RAII counter for `Shared::connections` and optional per worker load slot:
+/// increments on accept/spawn (closing the accept to TLS handshake drain
+/// window) and decrements on drop, including on task unwind or parked registry
+/// teardown.
+pub(crate) struct ConnGuard {
+    shared: Arc<Shared>,
+    _worker: Option<WorkerConnGuard>,
+}
 
 impl ConnGuard {
     pub(crate) fn new(shared: Arc<Shared>) -> ConnGuard {
+        Self::with_worker(shared, None)
+    }
+
+    pub(crate) fn with_worker(shared: Arc<Shared>, worker: Option<WorkerConnGuard>) -> ConnGuard {
         shared.connections.fetch_add(1, Ordering::Relaxed);
-        ConnGuard(shared)
+        ConnGuard {
+            shared,
+            _worker: worker,
+        }
+    }
+
+    pub(crate) fn attach_worker(&mut self, worker: WorkerConnGuard) {
+        debug_assert!(
+            self._worker.is_none(),
+            "ConnGuard already holds a WorkerConnGuard"
+        );
+        self._worker = Some(worker);
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+        self.shared.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -137,29 +163,12 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
         .unwrap_or_else(|| "(non-string panic payload)".to_owned())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn admit_and_spawn(
-    shared: &Arc<Shared>,
-    runtime: &mut Arc<Runtime>,
-    stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-    port: u16,
-    local_port: u16,
-    tls: bool,
+#[inline]
+fn apply_accepted_socket_opts(
+    stream: &tokio::net::TcpStream,
     nodelay: &mut InheritedOpt,
     user_timeout_inherited: bool,
 ) {
-    if runtime.generation != shared.generation() {
-        *runtime = shared.current();
-    }
-    let global = &runtime.config.global;
-    let caps = shared.admission.caps(global);
-    let Ok(admitted) = shared
-        .admission
-        .admit(peer.ip(), caps, global.trusts(peer.ip()))
-    else {
-        return; // dropping `stream` closes it, unread
-    };
     match *nodelay {
         InheritedOpt::Inherited => {}
         InheritedOpt::Fallback => {
@@ -178,14 +187,307 @@ fn admit_and_spawn(
         let _ =
             caph_sys::set_tcp_user_timeout(stream.as_raw_fd(), caph_sys::DEFAULT_TCP_USER_TIMEOUT);
     }
+}
+
+/// Result of attempting admission time one hop handoff for a freshly accepted
+/// TCP socket.
+enum HandoffOutcome {
+    HandedOff,
+    ServeLocal {
+        stream: tokio::net::TcpStream,
+        admitted: Admitted,
+        conn: ConnGuard,
+        local_tls_permit: Option<TlsPendingPermit>,
+    },
+    Dropped,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_handoff_accepted(
+    balance: &WorkerBalance,
+    worker_index: usize,
+    probe_cursor: &mut usize,
+    shared: &Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    is_tls: bool,
+    accepted_at: Instant,
+    admitted: Admitted,
+    mut conn: ConnGuard,
+    local_tls_permit: Option<TlsPendingPermit>,
+    tls_client_quota: Option<TlsClientQuota>,
+    nodelay: &mut InheritedOpt,
+    user_timeout_inherited: bool,
+) -> HandoffOutcome {
+    let Some(target_idx) = balance.select_handoff_target_excluding_reserved(
+        worker_index,
+        *probe_cursor,
+        is_tls,
+        usize::from(local_tls_permit.is_some()),
+    ) else {
+        return HandoffOutcome::ServeLocal {
+            stream,
+            admitted,
+            conn,
+            local_tls_permit,
+        };
+    };
+    advance_probe_cursor(probe_cursor, balance.len());
+    let target = balance.slot(target_idx);
+
+    // Reserve a channel slot BEFORE deregistering `stream` via `into_std()` so
+    // sending is infallible with zero `EPOLL_CTL_DEL`/`EPOLL_CTL_ADD` rollback.
+    let Ok(send_permit) = target.try_reserve() else {
+        return HandoffOutcome::ServeLocal {
+            stream,
+            admitted,
+            conn,
+            local_tls_permit,
+        };
+    };
+
+    // Reserve target Stage 1 TLS permit (and per-client quota if enabled)
+    // before deregistering `stream` so target never exceeds its caps.
+    let target_tls_permit = if is_tls {
+        let Ok(permit) = target
+            .tls_admission()
+            .try_acquire_pending_for(tls_client_quota)
+        else {
+            return HandoffOutcome::ServeLocal {
+                stream,
+                admitted,
+                conn,
+                local_tls_permit,
+            };
+        };
+        Some(permit)
+    } else {
+        None
+    };
+
+    // Apply inheritable socket options on the fd before deregistering from the
+    // source reactor (zero syscalls on Linux once inherited).
+    apply_accepted_socket_opts(&stream, nodelay, user_timeout_inherited);
+
+    // Cleanly deregister from the source worker's epoll reactor before moving
+    // the raw nonblocking socket to the target worker's runtime.
+    let Ok(std_stream) = stream.into_std() else {
+        return HandoffOutcome::Dropped;
+    };
+
+    // Reserve target load slot and attach it to `conn` before sending so
+    // concurrent accepts observe the updated load immediately and `conn` owns
+    // both `shared.connections` and `target.active_conns` across handoff.
+    conn.attach_worker(target.acquire_conn());
+
+    let msg = HandedOffConn {
+        shared: Arc::clone(shared),
+        stream: std_stream,
+        peer,
+        port,
+        local_port,
+        is_tls,
+        accepted_at,
+        admitted,
+        conn,
+        tls_permit: target_tls_permit,
+    };
+
+    send_permit.send(msg);
+    drop(local_tls_permit);
+    HandoffOutcome::HandedOff
+}
+
+#[cfg(test)]
+pub(crate) enum TestHandoffResult {
+    HandedOff,
+    ServeLocal {
+        stream: tokio::net::TcpStream,
+        admitted: Admitted,
+        conn: ConnGuard,
+        local_tls_permit: Option<TlsPendingPermit>,
+    },
+    Dropped,
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_try_handoff_accepted(
+    balance: &WorkerBalance,
+    worker_index: usize,
+    probe_cursor: &mut usize,
+    shared: &Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    is_tls: bool,
+    accepted_at: Instant,
+    admitted: Admitted,
+    conn: ConnGuard,
+    local_tls_permit: Option<TlsPendingPermit>,
+    tls_client_quota: Option<TlsClientQuota>,
+) -> TestHandoffResult {
+    let mut nodelay = InheritedOpt::Inherited;
+    match try_handoff_accepted(
+        balance,
+        worker_index,
+        probe_cursor,
+        shared,
+        stream,
+        peer,
+        port,
+        local_port,
+        is_tls,
+        accepted_at,
+        admitted,
+        conn,
+        local_tls_permit,
+        tls_client_quota,
+        &mut nodelay,
+        true,
+    ) {
+        HandoffOutcome::HandedOff => TestHandoffResult::HandedOff,
+        HandoffOutcome::ServeLocal {
+            stream,
+            admitted,
+            conn,
+            local_tls_permit,
+        } => TestHandoffResult::ServeLocal {
+            stream,
+            admitted,
+            conn,
+            local_tls_permit,
+        },
+        HandoffOutcome::Dropped => TestHandoffResult::Dropped,
+    }
+}
+
+/// Spawns a handed off connection directly on the target worker runtime
+/// without ever re forwarding (strictly one hop maximum).
+///
+/// Already-accepted sockets are ALWAYS spawned even when `shared.is_shutting_down()`
+/// is true: they were removed from the kernel listen backlog and counted in
+/// `shared.connections` on the accepting worker, so serving and closing them
+/// with `Connection: close` preserves zero-downtime `SIGTERM` / `caph upgrade`.
+fn spawn_handed_off(conn: HandedOffConn, tls_admission: &Arc<TlsAdmission>) {
+    let HandedOffConn {
+        shared,
+        stream,
+        peer,
+        port,
+        local_port,
+        is_tls,
+        accepted_at,
+        admitted,
+        conn,
+        tls_permit,
+    } = conn;
+    let tls_ctx = if is_tls {
+        let Some(permit) = tls_permit else {
+            return;
+        };
+        Some((Arc::clone(tls_admission), permit, accepted_at))
+    } else {
+        None
+    };
+    let Ok(stream) = tokio::net::TcpStream::from_std(stream) else {
+        return;
+    };
+    spawn_admitted(
+        &shared, stream, peer, port, local_port, admitted, conn, tls_ctx,
+    );
+}
+
+/// Phase 1 handoff budgets: reserve half of `ACCEPT_BATCH` when local
+/// listeners exist and half of `TLS_ACCEPT_QUANTUM` when an unpaused local TLS
+/// listener exists so handed-off TLS bursts never starve local TLS accepts;
+/// Phase 3 reclaims unused budget up to the full caps.
+#[inline]
+fn phase1_handoff_limits(listener_count: usize, has_local_tls: bool) -> (usize, usize) {
+    let total_limit = if listener_count == 0 {
+        ACCEPT_BATCH
+    } else {
+        ACCEPT_BATCH / 2
+    };
+    let tls_limit = if has_local_tls {
+        TLS_ACCEPT_QUANTUM / 2
+    } else {
+        TLS_ACCEPT_QUANTUM
+    };
+    (total_limit, tls_limit)
+}
+
+/// Drains handed off TCP connections up to `total_limit` (stopping if
+/// `tls_accepted` reaches `tls_limit`) and returns `true` if draining
+/// stopped on a budget cap rather than observing `Poll::Pending` or closure.
+#[allow(clippy::too_many_arguments)]
+fn drain_handoff_rx(
+    cx: &mut std::task::Context<'_>,
+    handoff_rx: &mut mpsc::Receiver<HandedOffConn>,
+    handoff_open: &mut bool,
+    tls_admission: &Arc<TlsAdmission>,
+    accepted_total: &mut usize,
+    tls_accepted: &mut usize,
+    total_limit: usize,
+    tls_limit: usize,
+) -> bool {
+    while *accepted_total < total_limit {
+        if *tls_accepted >= tls_limit {
+            return true;
+        }
+        match handoff_rx.poll_recv(cx) {
+            Poll::Ready(Some(conn)) => {
+                let is_tls = conn.is_tls;
+                spawn_handed_off(conn, tls_admission);
+                *accepted_total += 1;
+                if is_tls {
+                    *tls_accepted += 1;
+                }
+            }
+            Poll::Ready(None) => {
+                *handoff_open = false;
+                return false;
+            }
+            Poll::Pending => return false,
+        }
+    }
+    true
+}
+
+/// Spawns an already-admitted TCP connection whose `Admitted` and `ConnGuard`
+/// (with any owning `WorkerConnGuard`) were created at accept time.
+#[allow(clippy::too_many_arguments)]
+fn spawn_admitted(
+    shared: &Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    tls: Option<(Arc<TlsAdmission>, TlsPendingPermit, Instant)>,
+) {
     let shared = Arc::clone(shared);
-    let conn = ConnGuard::new(Arc::clone(&shared));
     // Both guards live across handshake, active serving, and idle parking so
-    // neither admission nor shutdown drain leaks.
-    if tls {
+    // neither admission, worker load accounting, nor shutdown drain leaks.
+    if let Some((tls_admission, pending_permit, accepted_at)) = tls {
         tokio::spawn(async move {
             let _admitted = admitted;
-            handshake_then_serve(shared, stream, peer, port, local_port, conn).await;
+            handshake_then_serve(
+                shared,
+                stream,
+                peer,
+                port,
+                local_port,
+                conn,
+                tls_admission,
+                pending_permit,
+                accepted_at,
+            )
+            .await;
         });
     } else {
         // Mirror `idle.rs`: keep the spawned Tokio task shell compact and box
@@ -195,6 +497,49 @@ fn admit_and_spawn(
             Box::pin(serve).await
         });
     }
+}
+
+/// General admission + optional per-client TLS pending quota check + local
+/// spawn for the non-worker fallback `accept_on_with_tls_admission` loop.
+#[allow(clippy::too_many_arguments)]
+fn admit_and_spawn_local(
+    shared: &Arc<Shared>,
+    runtime: &mut Arc<Runtime>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    tls: Option<(Arc<TlsAdmission>, TlsPendingPermit, Instant)>,
+    nodelay: &mut InheritedOpt,
+    user_timeout_inherited: bool,
+) {
+    if runtime.generation != shared.generation() {
+        *runtime = shared.current();
+    }
+    let global = &runtime.config.global;
+    let caps = shared.admission.caps(global);
+    let exempt = global.trusts(peer.ip());
+    let Ok(admitted) = shared.admission.admit(peer.ip(), caps, exempt) else {
+        return; // dropping `stream` closes it unread and drops any `TlsPendingPermit`
+    };
+    let tls = match tls {
+        Some((tls_admission, mut pending_permit, accepted_at)) => {
+            if let Some(quota) =
+                TlsClientQuota::from_per_client_limit(peer.ip(), caps.per_client, exempt)
+                && let Err(enforced_cap) =
+                    tls_admission.bind_pending_client(&mut pending_permit, quota)
+            {
+                drop(pending_permit);
+                tls_admission.record_client_pending_refused(quota.client, enforced_cap);
+                return;
+            }
+            Some((tls_admission, pending_permit, accepted_at))
+        }
+        None => None,
+    };
+    apply_accepted_socket_opts(&stream, nodelay, user_timeout_inherited);
+    let conn = ConnGuard::new(Arc::clone(shared));
+    spawn_admitted(shared, stream, peer, port, local_port, admitted, conn, tls);
 }
 
 /// One listening TCP socket polled directly inside a worker runtime's
@@ -353,25 +698,205 @@ fn poll_listener_stop_or_shutdown(
     }
 }
 
+/// State machine for a persistent pinned `tokio::time::Sleep` in accept loops.
+///
+/// Tracks an explicit `due_now` deadline whenever `reset(due)` + `poll(cx)`
+/// immediately returns `Poll::Ready(())` so the next poll ALWAYS processes
+/// expiration (`next_beat` advance / `paused_until` clear) instead of dropping
+/// `armed` to `None` and spinning in a 100% CPU livelock.
+struct AcceptTimer {
+    armed: Option<tokio::time::Instant>,
+    due_now: Option<tokio::time::Instant>,
+}
+
+impl AcceptTimer {
+    fn new(armed: Option<tokio::time::Instant>) -> Self {
+        Self {
+            armed,
+            due_now: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.armed = None;
+        self.due_now = None;
+    }
+
+    fn poll_expired(
+        &mut self,
+        timer: Pin<&mut tokio::time::Sleep>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Option<tokio::time::Instant> {
+        if let Some(due) = self.due_now.take() {
+            return Some(due);
+        }
+        let due = self.armed?;
+        if timer.poll(cx).is_ready() {
+            self.armed = None;
+            Some(due)
+        } else {
+            None
+        }
+    }
+
+    /// Arms `timer` for `due` unless already armed at that exact instant.
+    /// Returns `true` when `due` already elapsed (recording `due_now` so the
+    /// next poll processes expiry cleanly).
+    fn rearm(
+        &mut self,
+        mut timer: Pin<&mut tokio::time::Sleep>,
+        due: tokio::time::Instant,
+        cx: &mut std::task::Context<'_>,
+    ) -> bool {
+        if self.armed == Some(due) {
+            return false;
+        }
+        timer.as_mut().reset(due);
+        self.armed = Some(due);
+        if timer.poll(cx).is_ready() {
+            self.armed = None;
+            self.due_now = Some(due);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Worker-wide per-poll-tick accept and transient error budget across all
+/// listeners on a worker (`ACCEPT_BATCH` total, `TLS_ACCEPT_QUANTUM` TLS),
+/// preventing abort storms across `M` listening ports from scaling per-tick
+/// root work linearly with `M` or starving plain HTTP listeners.
+struct AcceptTickBudget {
+    accepted_total: usize,
+    tls_accepted: usize,
+    transient_errs_total: usize,
+    tls_transient_errs: usize,
+    tls_saturated: bool,
+    tls_quantum_hit: bool,
+    transient_budget_hit: bool,
+}
+
+impl AcceptTickBudget {
+    fn new(accepted_total: usize, tls_accepted: usize) -> Self {
+        Self {
+            accepted_total,
+            tls_accepted,
+            transient_errs_total: 0,
+            tls_transient_errs: 0,
+            tls_saturated: false,
+            tls_quantum_hit: false,
+            transient_budget_hit: false,
+        }
+    }
+
+    #[inline]
+    fn can_continue_tick(&mut self) -> bool {
+        if self.accepted_total >= ACCEPT_BATCH {
+            return false;
+        }
+        if self.transient_errs_total >= ACCEPT_BATCH {
+            self.transient_budget_hit = true;
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn can_poll_listener(&mut self, is_tls: bool) -> bool {
+        if !self.can_continue_tick() {
+            return false;
+        }
+        if is_tls {
+            if self.tls_saturated {
+                return false;
+            }
+            if self.tls_accepted >= TLS_ACCEPT_QUANTUM {
+                self.tls_quantum_hit = true;
+                return false;
+            }
+            if self.tls_transient_errs >= TLS_ACCEPT_QUANTUM {
+                self.transient_budget_hit = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn record_accepted(&mut self, is_tls: bool) {
+        self.accepted_total += 1;
+        if is_tls {
+            self.tls_accepted += 1;
+        }
+    }
+
+    #[inline]
+    fn record_transient_err(&mut self, is_tls: bool) -> bool {
+        self.transient_errs_total += 1;
+        if is_tls {
+            self.tls_transient_errs += 1;
+        }
+        if self.transient_errs_total >= ACCEPT_BATCH
+            || (is_tls && self.tls_transient_errs >= TLS_ACCEPT_QUANTUM)
+        {
+            self.transient_budget_hit = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    #[inline]
+    fn needs_repoll(&self) -> bool {
+        self.accepted_total >= ACCEPT_BATCH
+            || self.transient_budget_hit
+            || (self.tls_quantum_hit && !self.tls_saturated)
+    }
+}
+
 /// Worker `block_on` root future: multiplexes dynamic listener add/remove
 /// commands, graceful shutdown, and bounded-batch TCP accepts directly in the
 /// root future so Tokio's `current_thread` scheduler polls acceptors every
 /// `event_interval` (61 tasks) ahead of `core.tasks`.
 pub(crate) async fn run_worker_accept_root(
     worker_index: usize,
+    cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
+    stopped: oneshot::Receiver<()>,
+    balance: Arc<WorkerBalance>,
+    handoff_rx: mpsc::Receiver<HandedOffConn>,
+) {
+    run_worker_accept_root_with_tick(worker_index, cmd_rx, stopped, balance, handoff_rx, TICK)
+        .await;
+}
+
+async fn run_worker_accept_root_with_tick(
+    worker_index: usize,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     stopped: oneshot::Receiver<()>,
+    balance: Arc<WorkerBalance>,
+    mut handoff_rx: mpsc::Receiver<HandedOffConn>,
+    tick: Duration,
 ) {
     let mut stopped = std::pin::pin!(stopped);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
-    let mut armed: Option<tokio::time::Instant> = None;
-    let mut next_beat = tokio::time::Instant::now() + TICK;
+    let mut accept_timer = AcceptTimer::new(None);
+    let mut next_beat = tokio::time::Instant::now() + tick;
     let mut listeners: Vec<WorkerListener> = Vec::new();
+    let self_slot = Arc::clone(balance.slot(worker_index));
+    let mut tls_gate = TlsPendingGate::new(Arc::clone(self_slot.tls_admission()));
+    let mut peer_tls_waiter: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>> = None;
     let mut rr_cursor = 0usize;
+    let mut probe_cursor = 1usize;
     let mut cmd_open = true;
+    let mut handoff_open = true;
 
     std::future::poll_fn(|cx| {
         if stopped.as_mut().poll(cx).is_ready() {
+            tls_gate.clear();
+            peer_tls_waiter = None;
+            handoff_rx.close();
+            while handoff_rx.try_recv().is_ok() {}
             for entry in listeners.drain(..) {
                 entry.stop_task();
             }
@@ -414,7 +939,7 @@ pub(crate) async fn run_worker_accept_root(
             }
         }
         if was_empty && !listeners.is_empty() {
-            next_beat = tokio::time::Instant::now() + TICK;
+            next_beat = tokio::time::Instant::now() + tick;
         }
 
         // Remove any listener whose stop or shutdown signal resolved.
@@ -428,62 +953,306 @@ pub(crate) async fn run_worker_accept_root(
             }
         }
 
-        // Handle persistent heartbeat / backoff timer expiry.
-        if armed.is_some() && timer.as_mut().poll(cx).is_ready() {
-            armed = None;
-            let now = tokio::time::Instant::now();
+        // Handle persistent heartbeat / backoff timer expiry (including
+        // deadlines that had already elapsed at the previous rearm).
+        if listeners.is_empty() {
+            accept_timer.clear();
+        } else if let Some(fired_due) = accept_timer.poll_expired(timer.as_mut(), cx) {
+            let now = tokio::time::Instant::now().max(fired_due);
             let beat_due = now >= next_beat;
             if beat_due {
-                next_beat = now + TICK;
+                next_beat = now + tick;
             }
             for entry in &mut listeners {
                 handle_worker_listener_tick(entry, now, beat_due);
             }
         }
 
+        let has_local_tls = listeners.iter().any(|l| l.tls && l.paused_until.is_none());
+        if !has_local_tls {
+            tls_gate.clear();
+            peer_tls_waiter = None;
+        }
+
         let mut more_ready = false;
+        let mut accepted_total = 0usize;
+        let mut tls_accepted = 0usize;
+        let mut handoff_more = false;
         let len = listeners.len();
+
+        if handoff_open {
+            let handoff_was_full = !self_slot.has_handoff_capacity();
+            let before_drain = accepted_total;
+            let (phase1_limit, phase1_tls_limit) = phase1_handoff_limits(len, has_local_tls);
+            handoff_more = drain_handoff_rx(
+                cx,
+                &mut handoff_rx,
+                &mut handoff_open,
+                tls_gate.admission(),
+                &mut accepted_total,
+                &mut tls_accepted,
+                phase1_limit,
+                phase1_tls_limit,
+            );
+            if handoff_was_full && accepted_total > before_drain && self_slot.has_handoff_capacity()
+            {
+                balance.notify_peer_tls_capacity();
+            }
+        }
+
         if len > 0 {
             let start = rr_cursor % len;
-            let mut accepted_total = 0usize;
+            let mut budget = AcceptTickBudget::new(accepted_total, tls_accepted);
             for offset in 0..len {
-                if accepted_total >= ACCEPT_BATCH {
-                    more_ready = true;
+                if !budget.can_continue_tick() {
                     break;
                 }
                 let entry = &mut listeners[(start + offset) % len];
                 if entry.paused_until.is_some() {
                     continue;
                 }
+                if !budget.can_poll_listener(entry.tls) {
+                    continue;
+                }
+                enum AcceptedTlsPermit<'a> {
+                    Plain,
+                    Local(TlsPendingPermit),
+                    Peer(PeerTlsReservation<'a>),
+                }
+
                 let mut accepted_entry = 0usize;
                 let mut err_backoff = false;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    while accepted_total < ACCEPT_BATCH {
+                    while budget.can_poll_listener(entry.tls) {
+                        let accepted_tls = if entry.tls {
+                            match tls_gate.poll_reserve(cx) {
+                                Poll::Ready(Some(permit)) => {
+                                    peer_tls_waiter = None;
+                                    AcceptedTlsPermit::Local(permit)
+                                }
+                                Poll::Ready(None) | Poll::Pending => {
+                                    match balance.try_reserve_peer_tls_handoff(
+                                        worker_index,
+                                        &mut probe_cursor,
+                                    ) {
+                                        Some(peer_res) => {
+                                            peer_tls_waiter = None;
+                                            AcceptedTlsPermit::Peer(peer_res)
+                                        }
+                                        None => {
+                                            // Register on `peer_tls_notify` BEFORE rechecking
+                                            // peers so a peer release can never be missed.
+                                            let waiter = peer_tls_waiter.get_or_insert_with(|| {
+                                                Box::pin(
+                                                    Arc::clone(balance.peer_tls_notify())
+                                                        .notified_owned(),
+                                                )
+                                            });
+                                            if waiter.as_mut().poll(cx).is_ready() {
+                                                *waiter = Box::pin(
+                                                    Arc::clone(balance.peer_tls_notify())
+                                                        .notified_owned(),
+                                                );
+                                                let _ = waiter.as_mut().poll(cx);
+                                            }
+                                            match balance.try_reserve_peer_tls_handoff(
+                                                worker_index,
+                                                &mut probe_cursor,
+                                            ) {
+                                                Some(peer_res) => {
+                                                    peer_tls_waiter = None;
+                                                    AcceptedTlsPermit::Peer(peer_res)
+                                                }
+                                                None => {
+                                                    budget.tls_saturated = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            AcceptedTlsPermit::Plain
+                        };
                         match entry.listener.poll_accept(cx) {
                             Poll::Ready(Ok((stream, peer))) => {
-                                admit_and_spawn(
-                                    &entry.shared,
-                                    &mut entry.runtime,
-                                    stream,
-                                    peer,
-                                    entry.port,
-                                    entry.local_port,
-                                    entry.tls,
-                                    &mut entry.nodelay,
-                                    entry.user_timeout_inherited,
-                                );
+                                let accepted_at = Instant::now();
+                                if entry.runtime.generation != entry.shared.generation() {
+                                    entry.runtime = entry.shared.current();
+                                }
+                                let global = &entry.runtime.config.global;
+                                let caps = entry.shared.admission.caps(global);
+                                let exempt = global.trusts(peer.ip());
+                                if let Ok(admitted) =
+                                    entry.shared.admission.admit(peer.ip(), caps, exempt)
+                                {
+                                    let tls_client_quota = entry
+                                        .tls
+                                        .then(|| {
+                                            TlsClientQuota::from_per_client_limit(
+                                                peer.ip(),
+                                                caps.per_client,
+                                                exempt,
+                                            )
+                                        })
+                                        .flatten();
+                                    match accepted_tls {
+                                        AcceptedTlsPermit::Peer(mut peer_res) => {
+                                            let target = balance.slot(peer_res.target_idx);
+                                            let target_adm = target.tls_admission();
+                                            if let Some(quota) = tls_client_quota
+                                                && let Err(enforced_cap) = target_adm
+                                                    .bind_pending_client(
+                                                        &mut peer_res.tls_permit,
+                                                        quota,
+                                                    )
+                                            {
+                                                drop(peer_res);
+                                                drop(stream);
+                                                drop(admitted);
+                                                target_adm.record_client_pending_refused(
+                                                    quota.client,
+                                                    enforced_cap,
+                                                );
+                                                accepted_entry += 1;
+                                                budget.record_accepted(entry.tls);
+                                                continue;
+                                            }
+                                            apply_accepted_socket_opts(
+                                                &stream,
+                                                &mut entry.nodelay,
+                                                entry.user_timeout_inherited,
+                                            );
+                                            if let Ok(std_stream) = stream.into_std() {
+                                                let conn = ConnGuard::with_worker(
+                                                    Arc::clone(&entry.shared),
+                                                    Some(target.acquire_conn()),
+                                                );
+                                                peer_res.send_permit.send(HandedOffConn {
+                                                    shared: Arc::clone(&entry.shared),
+                                                    stream: std_stream,
+                                                    peer,
+                                                    port: entry.port,
+                                                    local_port: entry.local_port,
+                                                    is_tls: true,
+                                                    accepted_at,
+                                                    admitted,
+                                                    conn,
+                                                    tls_permit: Some(peer_res.tls_permit),
+                                                });
+                                            } else {
+                                                drop(peer_res);
+                                                drop(admitted);
+                                            }
+                                        }
+                                        AcceptedTlsPermit::Plain | AcceptedTlsPermit::Local(_) => {
+                                            let pending_permit = match accepted_tls {
+                                                AcceptedTlsPermit::Local(p) => Some(p),
+                                                AcceptedTlsPermit::Plain
+                                                | AcceptedTlsPermit::Peer(_) => None,
+                                            };
+                                            let conn = ConnGuard::new(Arc::clone(&entry.shared));
+                                            match try_handoff_accepted(
+                                                &balance,
+                                                worker_index,
+                                                &mut probe_cursor,
+                                                &entry.shared,
+                                                stream,
+                                                peer,
+                                                entry.port,
+                                                entry.local_port,
+                                                entry.tls,
+                                                accepted_at,
+                                                admitted,
+                                                conn,
+                                                pending_permit,
+                                                tls_client_quota,
+                                                &mut entry.nodelay,
+                                                entry.user_timeout_inherited,
+                                            ) {
+                                                HandoffOutcome::HandedOff
+                                                | HandoffOutcome::Dropped => {}
+                                                HandoffOutcome::ServeLocal {
+                                                    stream,
+                                                    admitted,
+                                                    mut conn,
+                                                    local_tls_permit,
+                                                } => {
+                                                    let local_adm = tls_gate.admission();
+                                                    let tls_ctx = match local_tls_permit {
+                                                        Some(mut permit) => {
+                                                            if let Some(quota) = tls_client_quota
+                                                                && let Err(enforced_cap) = local_adm
+                                                                    .bind_pending_client(
+                                                                        &mut permit,
+                                                                        quota,
+                                                                    )
+                                                            {
+                                                                drop(permit);
+                                                                drop(stream);
+                                                                drop(conn);
+                                                                drop(admitted);
+                                                                local_adm
+                                                                    .record_client_pending_refused(
+                                                                        quota.client,
+                                                                        enforced_cap,
+                                                                    );
+                                                                accepted_entry += 1;
+                                                                budget.record_accepted(entry.tls);
+                                                                continue;
+                                                            }
+                                                            Some((
+                                                                Arc::clone(local_adm),
+                                                                permit,
+                                                                accepted_at,
+                                                            ))
+                                                        }
+                                                        None => None,
+                                                    };
+                                                    apply_accepted_socket_opts(
+                                                        &stream,
+                                                        &mut entry.nodelay,
+                                                        entry.user_timeout_inherited,
+                                                    );
+                                                    conn.attach_worker(self_slot.acquire_conn());
+                                                    spawn_admitted(
+                                                        &entry.shared,
+                                                        stream,
+                                                        peer,
+                                                        entry.port,
+                                                        entry.local_port,
+                                                        admitted,
+                                                        conn,
+                                                        tls_ctx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    drop(accepted_tls);
+                                    drop(stream);
+                                }
                                 accepted_entry += 1;
-                                accepted_total += 1;
+                                budget.record_accepted(entry.tls);
                             }
                             Poll::Ready(Err(e)) => {
+                                drop(accepted_tls);
                                 if is_transient_accept_err(&e) {
+                                    if !budget.record_transient_err(entry.tls) {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 warn_accept_error(entry.port, &e);
                                 err_backoff = true;
                                 break;
                             }
-                            Poll::Pending => break,
+                            Poll::Pending => {
+                                drop(accepted_tls);
+                                break;
+                            }
                         }
                     }
                     if accepted_entry > 0 {
@@ -497,7 +1266,13 @@ pub(crate) async fn run_worker_accept_root(
                     entry.paused_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
                 }
             }
-            if accepted_total >= ACCEPT_BATCH {
+            accepted_total = budget.accepted_total;
+            tls_accepted = budget.tls_accepted;
+            if !listeners.iter().any(|l| l.tls && l.paused_until.is_none()) {
+                tls_gate.clear();
+                peer_tls_waiter = None;
+            }
+            if budget.needs_repoll() {
                 more_ready = true;
             }
             rr_cursor = (start + 1) % len;
@@ -506,16 +1281,38 @@ pub(crate) async fn run_worker_accept_root(
                 .iter()
                 .filter_map(|l| l.paused_until)
                 .fold(next_beat, tokio::time::Instant::min);
-            if armed != Some(due) {
-                timer.as_mut().reset(due);
-                armed = Some(due);
-                if timer.as_mut().poll(cx).is_ready() {
-                    armed = None;
-                    more_ready = true;
-                }
+            if accept_timer.rearm(timer.as_mut(), due, cx) {
+                more_ready = true;
             }
         } else {
-            armed = None;
+            accept_timer.clear();
+        }
+
+        if handoff_open
+            && handoff_more
+            && accepted_total < ACCEPT_BATCH
+            && tls_accepted < TLS_ACCEPT_QUANTUM
+        {
+            let handoff_was_full = !self_slot.has_handoff_capacity();
+            let before_drain = accepted_total;
+            handoff_more = drain_handoff_rx(
+                cx,
+                &mut handoff_rx,
+                &mut handoff_open,
+                tls_gate.admission(),
+                &mut accepted_total,
+                &mut tls_accepted,
+                ACCEPT_BATCH,
+                TLS_ACCEPT_QUANTUM,
+            );
+            if handoff_was_full && accepted_total > before_drain && self_slot.has_handoff_capacity()
+            {
+                balance.notify_peer_tls_capacity();
+            }
+        }
+
+        if handoff_more || accepted_total >= ACCEPT_BATCH {
+            more_ready = true;
         }
 
         if more_ready {
@@ -554,8 +1351,38 @@ pub async fn accept_on(
     listener: Arc<TcpListener>,
     port: u16,
     tls: bool,
+    stop: watch::Receiver<bool>,
+    beat: Heartbeat,
+) {
+    let tls_admission = tls.then(|| Arc::new(TlsAdmission::new()));
+    accept_on_with_tls_admission(shared, listener, port, tls, stop, beat, tls_admission).await;
+}
+
+/// Fallback accept loop wired with shared per-runtime [`TlsAdmission`] when
+/// running without worker threads (non-worker [`crate::listeners::Listeners`]
+/// mode and tests).
+pub(crate) async fn accept_on_with_tls_admission(
+    shared: Arc<Shared>,
+    listener: Arc<TcpListener>,
+    port: u16,
+    tls: bool,
+    stop: watch::Receiver<bool>,
+    beat: Heartbeat,
+    tls_admission: Option<Arc<TlsAdmission>>,
+) {
+    accept_on_with_tick(shared, listener, port, tls, stop, beat, tls_admission, TICK).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_on_with_tick(
+    shared: Arc<Shared>,
+    listener: Arc<TcpListener>,
+    port: u16,
+    tls: bool,
     mut stop: watch::Receiver<bool>,
     beat: Heartbeat,
+    tls_admission: Option<Arc<TlsAdmission>>,
+    tick: Duration,
 ) {
     let (local_port, mut nodelay, user_timeout_inherited) =
         configure_listener_opts(&listener, port);
@@ -563,27 +1390,37 @@ pub async fn accept_on(
     let mut runtime = shared.current();
     let mut stop_fut = std::pin::pin!(until_set(&mut stop));
     let mut shutdown_fut = std::pin::pin!(until_set(&mut shutdown_signal));
-    let mut next_beat = tokio::time::Instant::now() + TICK;
+    let mut next_beat = tokio::time::Instant::now() + tick;
     let mut timer = std::pin::pin!(tokio::time::sleep_until(next_beat));
-    let mut armed: Option<tokio::time::Instant> = Some(next_beat);
+    let mut accept_timer = AcceptTimer::new(Some(next_beat));
     let mut backoff_until: Option<tokio::time::Instant> = None;
+    let mut tls_gate = tls.then(|| {
+        TlsPendingGate::new(tls_admission.unwrap_or_else(|| Arc::new(TlsAdmission::new())))
+    });
+    let batch_limit = if tls {
+        TLS_ACCEPT_QUANTUM
+    } else {
+        ACCEPT_BATCH
+    };
 
     beat.beat();
     std::future::poll_fn(|cx| {
         if stop_fut.as_mut().poll(cx).is_ready() || shutdown_fut.as_mut().poll(cx).is_ready() {
+            if let Some(gate) = tls_gate.as_mut() {
+                gate.clear();
+            }
             return Poll::Ready(());
         }
 
-        if armed.is_some() && timer.as_mut().poll(cx).is_ready() {
-            armed = None;
-            let now = tokio::time::Instant::now();
+        if let Some(fired_due) = accept_timer.poll_expired(timer.as_mut(), cx) {
+            let now = tokio::time::Instant::now().max(fired_due);
             if let Some(until) = backoff_until
                 && now >= until
             {
                 backoff_until = None;
             }
             if now >= next_beat {
-                next_beat = now + TICK;
+                next_beat = now + tick;
                 beat.beat();
             }
         }
@@ -591,49 +1428,79 @@ pub async fn accept_on(
         let mut more_ready = false;
         if backoff_until.is_none() {
             let mut accepted = 0usize;
-            while accepted < ACCEPT_BATCH {
+            let mut transient_errs = 0usize;
+            let mut tls_saturated = false;
+            let mut transient_budget_hit = false;
+            while accepted < batch_limit {
+                let pending_permit = if let Some(gate) = tls_gate.as_mut() {
+                    match gate.poll_reserve(cx) {
+                        Poll::Ready(Some(permit)) => Some(permit),
+                        Poll::Ready(None) | Poll::Pending => {
+                            tls_saturated = true;
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
                 match listener.poll_accept(cx) {
                     Poll::Ready(Ok((stream, peer))) => {
-                        admit_and_spawn(
+                        let accepted_at = Instant::now();
+                        let tls_ctx = match (tls_gate.as_ref(), pending_permit) {
+                            (Some(gate), Some(permit)) => {
+                                Some((Arc::clone(gate.admission()), permit, accepted_at))
+                            }
+                            _ => None,
+                        };
+                        admit_and_spawn_local(
                             &shared,
                             &mut runtime,
                             stream,
                             peer,
                             port,
                             local_port,
-                            tls,
+                            tls_ctx,
                             &mut nodelay,
                             user_timeout_inherited,
                         );
                         accepted += 1;
                     }
                     Poll::Ready(Err(e)) => {
+                        drop(pending_permit);
                         if is_transient_accept_err(&e) {
+                            transient_errs += 1;
+                            if transient_errs >= batch_limit {
+                                transient_budget_hit = true;
+                                break;
+                            }
                             continue;
                         }
                         warn_accept_error(port, &e);
                         backoff_until = Some(tokio::time::Instant::now() + ACCEPT_ERR_BACKOFF);
+                        if let Some(gate) = tls_gate.as_mut() {
+                            gate.clear();
+                        }
                         break;
                     }
-                    Poll::Pending => break,
+                    Poll::Pending => {
+                        drop(pending_permit);
+                        break;
+                    }
                 }
             }
             if accepted > 0 {
                 beat.beat();
             }
-            if accepted >= ACCEPT_BATCH {
+            if (accepted >= batch_limit && !tls_saturated) || transient_budget_hit {
                 more_ready = true;
             }
+        } else if let Some(gate) = tls_gate.as_mut() {
+            gate.clear();
         }
 
         let due = backoff_until.map_or(next_beat, |until| next_beat.min(until));
-        if armed != Some(due) {
-            timer.as_mut().reset(due);
-            armed = Some(due);
-            if timer.as_mut().poll(cx).is_ready() {
-                armed = None;
-                more_ready = true;
-            }
+        if accept_timer.rearm(timer.as_mut(), due, cx) {
+            more_ready = true;
         }
         if more_ready {
             cx.waker().wake_by_ref();
@@ -856,6 +1723,44 @@ impl LastFastHost {
     }
 }
 
+#[cold]
+#[inline(never)]
+async fn read_non_burst_plain_head(
+    client: &mut Client<tokio::net::TcpStream>,
+    timeouts: &ServerTimeouts,
+    limits: &Limits,
+    partial_buf: bool,
+    parked_until: Option<Instant>,
+) -> HeadRead {
+    if partial_buf {
+        client.read_head(timeouts, limits).await
+    } else if let Some(at) = parked_until {
+        // A resumed socket's idle clock started at its last response;
+        // waking it (possibly for nothing) must not restart it.
+        client.read_head_until(timeouts, limits, at).await
+    } else {
+        // Brand-new silent connection before its first request: bound the
+        // wait by `read_header` (10s default) rather than `idle` (60s) so
+        // silent Slowloris sockets release their task and slot promptly.
+        let limit = timeouts.read_header.min(timeouts.idle);
+        client
+            .read_head_until(timeouts, limits, deadline_after(Instant::now(), limit))
+            .await
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn read_head_on_shutdown_drain(
+    client: &mut Client<tokio::net::TcpStream>,
+    timeouts: &ServerTimeouts,
+    limits: &Limits,
+    idle_at: Instant,
+) -> HeadRead {
+    client.leave_active();
+    client.read_head_until(timeouts, limits, idle_at).await
+}
+
 /// A deadline means an empty, quiet connection can park (warm when its last
 /// pause was short enough to expect it back soon); otherwise close it.
 async fn serve_plain_active(
@@ -875,6 +1780,7 @@ async fn serve_plain_active(
         ConnInfo::new(peer, port, false, None).with_local_port(local_port),
     );
     client.buf = buf;
+    client.set_retain_burst_buf(true);
     // Plain connections park into `crate::idle` (dropping this future and
     // `client`) once quiet; while live in `serve_plain_active` they represent
     // active non-parked plain load (released before WebSocket tunneling or
@@ -892,11 +1798,16 @@ async fn serve_plain_active(
     // its idle deadline, so its pause is known without a stored timestamp.
     let mut completed =
         parked_until.and_then(|at| at.checked_sub(runtime.config.global.timeouts.idle));
-    // The connection's quiet timer, re-armed per response (never polled, so
-    // never registered, until the first quiet wait).
+    // Persistent quiet timer extended lazily via `quiet_state` (never reset
+    // when `logical_quiet_at` advances during an active request burst).
     let mut quiet_timer = std::pin::pin!(tokio::time::sleep_until(
         parked_until.unwrap_or_else(Instant::now).into()
     ));
+    let mut quiet_state = QuietState::new();
+    // Hoisted across back-to-back pipelined module requests only; always
+    // dropped back to the thread-local pool before waiting, parking, or
+    // entering non-module handlers.
+    let mut hoisted_scratch: Option<PooledModuleScratch> = None;
     // The pause before the last request served: its rhythm.
     let mut rhythm: Option<Duration> = None;
     // Reuse `completed` as a batch-scoped monotonic timestamp across up to
@@ -918,40 +1829,43 @@ async fn serve_plain_active(
             match client.try_buffered_head(&limits) {
                 Some(head) => (head, true),
                 None => {
+                    hoisted_scratch = None;
                     batch_count = 0;
                     static_now_stale = false;
-                    (client.read_head(&timeouts, &limits).await, false)
+                    (
+                        read_non_burst_plain_head(&mut client, &timeouts, &limits, true, None)
+                            .await,
+                        false,
+                    )
                 }
             }
         } else if served {
+            hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
             let (_, quiet) =
                 idle_deadline.expect("a served keep-alive response has an idle deadline");
+            let completion_now =
+                completed.expect("a served keep-alive response records completion time");
             let quiet = match quiet {
-                Some(until) => Quiet::Until(until, quiet_timer.as_mut()),
+                Some(until) => Quiet::Burst {
+                    until,
+                    now: completion_now,
+                    timer: quiet_timer.as_mut(),
+                    state: &mut quiet_state,
+                },
                 None => Quiet::Now,
             };
             (
                 client.read_head_park(&timeouts, &limits, quiet).await,
                 false,
             )
-        } else if let Some(at) = parked_until {
-            batch_count = 0;
-            static_now_stale = false;
-            // A resumed socket's idle clock started at its last response;
-            // waking it (possibly for nothing) must not restart it.
-            (client.read_head_until(&timeouts, &limits, at).await, false)
         } else {
+            hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
-            // Brand-new silent connection before its first request: bound the
-            // wait by `read_header` (10s default) rather than `idle` (60s) so
-            // silent Slowloris sockets release their task and slot promptly.
-            let limit = timeouts.read_header.min(timeouts.idle);
             (
-                client
-                    .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                read_non_burst_plain_head(&mut client, &timeouts, &limits, false, parked_until)
                     .await,
                 false,
             )
@@ -961,15 +1875,21 @@ async fn serve_plain_active(
             // promised keep-alive. Honor its next request (RFC 9112 9.6)
             // until its idle deadline, not a fresh idle timeout. Check
             // shutdown only at a quiet transition, not each request.
-            client.leave_active();
             let (idle_at, _) = idle_deadline.expect("a quiet wait follows a keep-alive response");
-            client.read_head_until(&timeouts, &limits, idle_at).await
+            Box::pin(read_head_on_shutdown_drain(
+                &mut client,
+                &timeouts,
+                &limits,
+                idle_at,
+            ))
+            .await
         } else {
             head
         };
         match head {
             HeadRead::Ready => {}
             HeadRead::Park => {
+                hoisted_scratch = None;
                 let warm = rhythm.is_some_and(|gap| gap < crate::idle::WARM_FOR);
                 break idle_deadline
                     .map(|(idle, _)| (idle, warm))
@@ -977,11 +1897,13 @@ async fn serve_plain_active(
             }
             HeadRead::Closed => break None,
             HeadRead::Timeout => {
+                hoisted_scratch = None;
                 client.leave_active();
                 Box::pin(handle_head_timeout(&mut client, SHUTDOWN_TIMEOUT)).await;
                 break None;
             }
             HeadRead::Invalid(e) => {
+                hoisted_scratch = None;
                 client.leave_active();
                 Box::pin(handle_invalid_head(&mut client, e, SHUTDOWN_TIMEOUT)).await;
                 break None;
@@ -992,52 +1914,72 @@ async fn serve_plain_active(
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        let started = match completed {
-            Some(ts) if from_buf && batch_count > 0 && batch_count < MAX_BATCH_REUSE => {
-                batch_count += 1;
-                ts
-            }
-            _ => {
-                batch_count = 1;
-                static_now_stale = false;
-                Instant::now()
-            }
-        };
-        let gap = if from_buf && served {
-            Some(Duration::ZERO)
-        } else {
-            completed.map(|at| started.saturating_duration_since(at))
-        };
-        completed = Some(started);
-        rhythm = gap;
-        client.configure_write_watch(&timeouts);
+        client.configure_write_watch_for_generation(runtime.generation, &timeouts);
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
         let shed_keep_alive = crate::workers::should_shed_keep_alive();
-        let fast = {
-            let mut req_now = (!static_now_stale).then_some(started);
-            let dispatch = try_h1_fast(
-                shutting_down,
-                shed_keep_alive,
-                &runtime,
-                &client,
-                &mut last_host,
-                &mut req_now,
-            );
-            if static_now_stale && let Some(fresh) = req_now {
-                completed = Some(fresh);
-                batch_count = 1;
-                static_now_stale = false;
+        let prev_completed = completed;
+        let was_served = served;
+        // Defer `Instant::now()` on fast module requests (which have access_log
+        // off and do not need a pre-handler clock read): `try_h1_fast` only
+        // populates `req_now` for static hits, and the slow path captures it
+        // immediately before `serve_request_boxed`.
+        let mut req_now: Option<Instant> = match prev_completed {
+            Some(ts)
+                if from_buf
+                    && !static_now_stale
+                    && batch_count > 0
+                    && batch_count < MAX_BATCH_REUSE =>
+            {
+                batch_count += 1;
+                Some(ts)
             }
-            dispatch
+            _ => {
+                batch_count = 0;
+                None
+            }
         };
-        let keep_alive = match fast {
+        let fast = try_h1_fast(
+            shutting_down,
+            shed_keep_alive,
+            &runtime,
+            &client,
+            &mut last_host,
+            &mut req_now,
+        );
+        let (keep_alive, req_started) = match fast {
+            Some(H1FastDispatch::Module(fast_mod)) => {
+                match serve_h1_fast_module_with_scratch(
+                    &mut client,
+                    fast_mod,
+                    &[],
+                    &timeouts,
+                    &mut hoisted_scratch,
+                )
+                .await
+                {
+                    Ok((keep_alive, async_started)) => {
+                        static_now_stale = true;
+                        if async_started.is_some() || client.last_write_yielded() {
+                            batch_count = 0;
+                        }
+                        (keep_alive, async_started)
+                    }
+                    Err(_) => break None,
+                }
+            }
             Some(H1FastDispatch::Static {
                 hit,
                 head_only,
                 keep_alive,
             }) => {
+                hoisted_scratch = None;
+                if static_now_stale || batch_count == 0 {
+                    batch_count = 1;
+                    static_now_stale = false;
+                    completed = req_now;
+                }
                 let Ok(bytes_out) = send_h1_fast_static(
                     &mut client,
                     &hit,
@@ -1054,29 +1996,19 @@ async fn serve_plain_active(
                     batch_count = 0;
                     static_now_stale = true;
                 }
-                keep_alive
-            }
-            Some(H1FastDispatch::Module(fast_mod)) => {
-                match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
-                    Ok((keep_alive, async_body)) => {
-                        static_now_stale = true;
-                        if async_body || client.last_write_yielded() {
-                            batch_count = 0;
-                        }
-                        keep_alive
-                    }
-                    Err(_) => break None,
-                }
+                (keep_alive, req_now)
             }
             None => {
+                hoisted_scratch = None;
                 batch_count = 0;
                 static_now_stale = false;
+                let started = req_now.unwrap_or_else(Instant::now);
                 let outcome = match serve_request_boxed(shared, &runtime, &mut client).await {
                     Ok(outcome) => outcome,
                     Err(_) => break None,
                 };
                 log_access(&client, &runtime, &outcome, started);
-                outcome.keep_alive
+                (outcome.keep_alive, Some(started))
             }
         };
         served = true;
@@ -1088,9 +2020,17 @@ async fn serve_plain_active(
         // Only an empty buffer starts the keep-alive clock at response
         // completion (never restart it when the socket enters epoll).
         if client.buf.is_empty() {
+            hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
             let now = Instant::now();
+            let gap = if from_buf && was_served {
+                Some(Duration::ZERO)
+            } else {
+                let sample = req_started.unwrap_or(now);
+                prev_completed.map(|at| sample.saturating_duration_since(at))
+            };
+            rhythm = gap;
             completed = Some(now);
             let window = timeouts
                 .idle
@@ -1100,15 +2040,304 @@ async fn serve_plain_active(
                 (!window.is_zero()).then(|| deadline_after(now, window)),
             ));
         } else {
+            if from_buf && was_served {
+                rhythm = Some(Duration::ZERO);
+            } else if let Some(sample) = req_started {
+                rhythm = prev_completed.map(|at| sample.saturating_duration_since(at));
+                completed = Some(sample);
+            }
             idle_deadline = None;
         }
     };
+    drop(hoisted_scratch);
     let aborted_slow = client.was_aborted_slow();
     (client.stream, park, aborted_slow)
 }
 
-/// Completes the TLS handshake (bounded by the header read timeout, so a
-/// silent client cannot hold the socket) and then serves HTTP over it.
+const TLS_RECORD_HEADER_LEN: usize = 5;
+const TLS_HANDSHAKE_RECORD_TYPE: u8 = 0x16;
+const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
+const MAX_STAGE1_CLIENT_HELLO_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage1Need {
+    /// Complete `ClientHello` record(s) received (or non-`0x16` / malformed
+    /// record header ready for immediate `rustls` fast fail, or Stage 1 16 KiB
+    /// buffer cap reached).
+    Ready,
+    /// More bytes are still required before entering Stage 2.
+    More,
+}
+
+/// Inspects Stage 1 `prefix` to decide whether a complete TLS `ClientHello`
+/// handshake message (or a non-handshake fast fail prefix) has arrived.
+///
+/// Tracks handshake message length across TLS `0x16` record boundaries (capped
+/// at 16 KiB) so 1-byte stalls, 5-byte partial headers, and 1-byte fragmented
+/// TLS records all stay in Stage 1 without consuming Stage 2 `TLS_HANDSHAKE_MAX`.
+fn stage1_client_hello_status(prefix: &[u8]) -> Stage1Need {
+    if prefix.is_empty() {
+        return Stage1Need::More;
+    }
+    if prefix[0] != TLS_HANDSHAKE_RECORD_TYPE || prefix.len() >= MAX_STAGE1_CLIENT_HELLO_BYTES {
+        return Stage1Need::Ready;
+    }
+    let mut offset = 0usize;
+    let mut handshake_bytes = 0usize;
+    let mut hs_hdr = [0u8; 4];
+    let mut hs_hdr_len = 0usize;
+    let mut client_hello_total: Option<usize> = None;
+
+    while offset < prefix.len() {
+        if prefix[offset] != TLS_HANDSHAKE_RECORD_TYPE {
+            return Stage1Need::Ready;
+        }
+        let header_end = offset + TLS_RECORD_HEADER_LEN;
+        if prefix.len() < header_end {
+            return Stage1Need::More;
+        }
+        let record_len = u16::from_be_bytes([prefix[offset + 3], prefix[offset + 4]]) as usize;
+        if record_len == 0 {
+            return Stage1Need::Ready;
+        }
+        let record_end = header_end.saturating_add(record_len);
+        if record_end > MAX_STAGE1_CLIENT_HELLO_BYTES {
+            return Stage1Need::More;
+        }
+        if prefix.len() < record_end {
+            return Stage1Need::More;
+        }
+        let payload = &prefix[header_end..record_end];
+        if hs_hdr_len < 4 {
+            let take = (4 - hs_hdr_len).min(payload.len());
+            hs_hdr[hs_hdr_len..hs_hdr_len + take].copy_from_slice(&payload[..take]);
+            hs_hdr_len += take;
+            if hs_hdr_len == 4 {
+                if hs_hdr[0] != TLS_HANDSHAKE_CLIENT_HELLO {
+                    return Stage1Need::Ready;
+                }
+                let msg_len = ((hs_hdr[1] as usize) << 16)
+                    | ((hs_hdr[2] as usize) << 8)
+                    | (hs_hdr[3] as usize);
+                client_hello_total = Some(4usize.saturating_add(msg_len));
+            }
+        }
+        handshake_bytes = handshake_bytes.saturating_add(record_len);
+        offset = record_end;
+        if let Some(total) = client_hello_total
+            && handshake_bytes >= total
+        {
+            return Stage1Need::Ready;
+        }
+    }
+    Stage1Need::More
+}
+
+/// Consuming Stage 1 `ClientHello` reader with zero `MSG_PEEK` spinning, zero
+/// heap allocation while silent, and no stack buffer held across `.await`.
+async fn read_stage1_client_hello(stream: &tokio::net::TcpStream) -> io::Result<Option<Vec<u8>>> {
+    let mut prefix = Vec::new();
+    loop {
+        stream.readable().await?;
+        let mut scratch = [0u8; 2048];
+        loop {
+            let remaining = MAX_STAGE1_CLIENT_HELLO_BYTES.saturating_sub(prefix.len());
+            if remaining == 0 {
+                return Ok(Some(prefix));
+            }
+            let cap = remaining.min(scratch.len());
+            match stream.try_read(&mut scratch[..cap]) {
+                Ok(0) => return Ok(None),
+                Ok(n) => {
+                    prefix.extend_from_slice(&scratch[..n]);
+                    if stage1_client_hello_status(&prefix) == Stage1Need::Ready {
+                        return Ok(Some(prefix));
+                    }
+                }
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Runs the two-stage admitted TLS handshake under one absolute `read_header`
+/// deadline measured from `accepted_at`:
+///
+/// 1. Holds ONLY `pending_permit` while reading the complete `ClientHello`
+///    record(s) (or a non-`0x16` fast-fail prefix) via real consuming socket
+///    reads (silent and 1-byte stalled sockets never acquire an active
+///    handshake permit or allocate `rustls::ServerConnection`).
+/// 2. Acquires per-client and worker-wide active handshake permits from
+///    `tls_admission` under the remaining absolute `read_header` deadline.
+/// 3. Only after acquiring the active permit, constructs and boxes
+///    `caph_tls::accept_with_prefix(...)` and races it against the same
+///    deadline.
+///
+/// Both TLS admission permits drop before this function returns, strictly
+/// before ALPN dispatch to HTTP/2 or HTTP/1.1.
+pub(crate) async fn admit_and_handshake(
+    shared: &Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    tls_admission: Arc<TlsAdmission>,
+    pending_permit: TlsPendingPermit,
+    accepted_at: Instant,
+) -> Option<caph_tls::ServerTls<tokio::net::TcpStream>> {
+    let _pending_permit = pending_permit;
+    let limit = shared.current().config.global.timeouts.read_header;
+    let deadline = deadline_after(accepted_at, limit);
+    let fd = stream.as_raw_fd();
+
+    let now = Instant::now();
+    if now >= deadline {
+        record_tls_handshake_timeout(fd, peer);
+        drop(stream);
+        return None;
+    }
+
+    // Under local Stage 1 pending pressure (`in_flight_pending >= pending_limit / 2`),
+    // enforce the tightened `TLS_PRESSURE_CLIENT_HELLO_TIMEOUT` (2s) deadline
+    // across the ENTIRE Stage 1 ClientHello read so 1-byte / partial-header
+    // stalls clear promptly. Calm workers extend to the full `deadline` at the
+    // 2s checkpoint; sockets completing a ClientHello restore the remaining
+    // `deadline` for Stages 2 and 3.
+    let entered_under_pressure = tls_admission.check_and_record_pressure();
+    let mut stage1_deadline = deadline.min(deadline_after(now, TLS_PRESSURE_CLIENT_HELLO_TIMEOUT));
+    let mut timer = std::pin::pin!(tokio::time::sleep_until(stage1_deadline.into()));
+
+    // Stage 1: consume complete ClientHello record(s) (or non-0x16 prefix)
+    // before acquiring Stage 2 handshake permits or constructing rustls state.
+    let prefix = {
+        let mut read_fut = std::pin::pin!(read_stage1_client_hello(&stream));
+        loop {
+            match race(&mut read_fut, &mut timer).await {
+                Either::Left(Ok(Some(prefix))) => break Some(prefix),
+                Either::Left(Ok(None)) => {
+                    let eof = io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed during TLS handshake",
+                    );
+                    record_tls_handshake_error(peer, &eof);
+                    break None;
+                }
+                Either::Left(Err(e)) => {
+                    record_tls_handshake_error(peer, &e);
+                    break None;
+                }
+                Either::Right(()) => {
+                    if stage1_deadline >= deadline
+                        || entered_under_pressure
+                        || tls_admission
+                            .under_pending_pressure_recently(TLS_PRESSURE_CLIENT_HELLO_TIMEOUT)
+                    {
+                        record_tls_handshake_timeout(fd, peer);
+                        break None;
+                    }
+                    stage1_deadline = deadline;
+                    timer.as_mut().reset(deadline.into());
+                }
+            }
+        }
+    };
+    let Some(prefix) = prefix else {
+        drop(stream);
+        return None;
+    };
+
+    if Instant::now() >= deadline {
+        record_tls_handshake_timeout(fd, peer);
+        drop(stream);
+        return None;
+    }
+
+    if stage1_deadline < deadline {
+        timer.as_mut().reset(deadline.into());
+    }
+
+    // Stage 2a: enforce per-client active handshake quota (when enabled)
+    // before acquiring or queueing on the worker-wide handshake semaphore so
+    // one abusive client cannot monopolize active handshakes or FIFO waiters,
+    // while legitimate parallel bursts pace smoothly under `read_header`.
+    let _client_handshake_guard = match _pending_permit.client_handshake_quota() {
+        Some((client, handshake_max)) => {
+            match tls_admission.try_acquire_client_handshake(client, handshake_max) {
+                Some(guard) => Some(guard),
+                None => match race(
+                    tls_admission.acquire_client_handshake(client, handshake_max),
+                    &mut timer,
+                )
+                .await
+                {
+                    Either::Left(Some(guard)) => Some(guard),
+                    Either::Left(None) => return None,
+                    Either::Right(()) => {
+                        tls_admission.record_client_handshake_refused(client, handshake_max);
+                        record_tls_handshake_timeout(fd, peer);
+                        drop(stream);
+                        return None;
+                    }
+                },
+            }
+        }
+        None => None,
+    };
+
+    // Stage 2b: acquire a worker-wide active handshake permit under the same
+    // absolute deadline.
+    let _handshake_permit = match tls_admission.try_acquire_handshake() {
+        Some(permit) => permit,
+        None => match race(tls_admission.acquire_handshake(), &mut timer).await {
+            Either::Left(Some(permit)) => permit,
+            Either::Left(None) => return None,
+            Either::Right(()) => {
+                record_tls_handshake_timeout(fd, peer);
+                drop(stream);
+                return None;
+            }
+        },
+    };
+
+    if Instant::now() >= deadline {
+        record_tls_handshake_timeout(fd, peer);
+        drop(stream);
+        return None;
+    }
+
+    // Stage 3: ONLY after acquiring `_handshake_permit`, construct and box
+    // `caph_tls::accept_with_prefix(...)` so pending tasks never reserve
+    // `ServerConnection` stack/frame space.
+    //
+    // Cancel safety: `accept_fut` remains alive in this binding while `timer`
+    // fires, so `fd` is still owned by `stream` inside `accept_fut` when
+    // `record_tls_handshake_timeout` sets `SO_LINGER(1, 0)` right before
+    // `accept_fut` drops.
+    let mut accept_fut = Box::pin(caph_tls::accept_with_prefix(
+        stream,
+        &prefix,
+        shared.tls_for_port(port),
+    ));
+    match race(&mut accept_fut, &mut timer).await {
+        Either::Left(Ok(tls)) => Some(tls),
+        // Counted by kind (a client rejecting our certificate shows up as
+        // its alert); each is the client's doing, so logged at info.
+        Either::Left(Err(e)) => {
+            record_tls_handshake_error(peer, &e);
+            None
+        }
+        Either::Right(()) => {
+            record_tls_handshake_timeout(fd, peer);
+            drop(accept_fut);
+            None
+        }
+    }
+}
+
+/// Completes the two-stage admitted TLS handshake (bounded by a single
+/// absolute `read_header` deadline from accept) and then serves HTTP over it.
+#[allow(clippy::too_many_arguments)]
 async fn handshake_then_serve(
     shared: Arc<Shared>,
     stream: tokio::net::TcpStream,
@@ -1116,48 +2345,51 @@ async fn handshake_then_serve(
     port: u16,
     local_port: u16,
     conn: ConnGuard,
+    tls_admission: Arc<TlsAdmission>,
+    pending_permit: TlsPendingPermit,
+    accepted_at: Instant,
 ) {
-    let limit = shared.current().config.global.timeouts.read_header;
-    let fd = stream.as_raw_fd();
-    // Cancel safety: `accept_fut` remains alive on stack while `timer` fires,
-    // so `fd` is still owned by `stream` when we set `SO_LINGER(1, 0)` right
-    // before dropping `accept_fut`.
-    let mut accept_fut = std::pin::pin!(caph_tls::accept(stream, shared.tls_for_port(port)));
-    let mut timer = std::pin::pin!(tokio::time::sleep(limit));
-    match race(&mut accept_fut, &mut timer).await {
-        Either::Left(Ok(tls)) => {
-            let sni = tls.server_name().map(str::to_owned);
-            let leaf_cert_der = shared.certs_for_port(port).leaf_der(sni.as_deref());
-            // RFC 9113 section 3.2: HTTP/2 over TLS is chosen by ALPN "h2".
-            // Box each post-handshake protocol driver so TLS HTTP/1.1 tasks do
-            // not reserve space for the HTTP/2 driver and `accept_on` avoids
-            // copying a combined ~11.7 KiB future on stack per accept.
-            if tls.alpn_protocol() == Some(b"h2") {
-                let mut info = ConnInfo::new(peer, port, true, sni)
-                    .with_local_port(local_port)
-                    .with_leaf_cert_der(leaf_cert_der);
-                info.alt_svc = shared.alt_svc(port);
-                Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
-            } else {
-                Box::pin(serve_connection_with_shutdown(
-                    shared,
-                    tls,
-                    peer,
-                    port,
-                    local_port,
-                    true,
-                    sni,
-                    leaf_cert_der,
-                    conn,
-                    SHUTDOWN_TIMEOUT,
-                ))
-                .await;
-            }
-        }
-        // Counted by kind (a client rejecting our certificate shows up as
-        // its alert); each is the client's doing, so logged at info.
-        Either::Left(Err(e)) => record_tls_handshake_error(peer, &e),
-        Either::Right(()) => record_tls_handshake_timeout(fd, peer),
+    // Both TLS admission permits (and the `Arc<TlsAdmission>` handle) drop as
+    // `admit_and_handshake` returns, strictly before ALPN dispatch to H2/H1.
+    let Some(tls) = admit_and_handshake(
+        &shared,
+        stream,
+        peer,
+        port,
+        tls_admission,
+        pending_permit,
+        accepted_at,
+    )
+    .await
+    else {
+        return;
+    };
+    let sni = tls.server_name().map(str::to_owned);
+    let leaf_cert_der = shared.certs_for_port(port).leaf_der(sni.as_deref());
+    // RFC 9113 section 3.2: HTTP/2 over TLS is chosen by ALPN "h2".
+    // Box each post-handshake protocol driver so TLS HTTP/1.1 tasks do
+    // not reserve space for the HTTP/2 driver and `accept_on` avoids
+    // copying a combined ~11.7 KiB future on stack per accept.
+    if tls.alpn_protocol() == Some(b"h2") {
+        let mut info = ConnInfo::new(peer, port, true, sni)
+            .with_local_port(local_port)
+            .with_leaf_cert_der(leaf_cert_der);
+        info.alt_svc = shared.alt_svc(port);
+        Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
+    } else {
+        Box::pin(serve_connection_with_shutdown(
+            shared,
+            tls,
+            peer,
+            port,
+            local_port,
+            true,
+            sni,
+            leaf_cert_der,
+            conn,
+            SHUTDOWN_TIMEOUT,
+        ))
+        .await;
     }
 }
 
@@ -1330,7 +2562,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        client.configure_write_watch(&timeouts);
+        client.configure_write_watch_for_generation(runtime.generation, &timeouts);
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
@@ -1599,35 +2831,6 @@ struct TargetView<'a> {
     authority: Option<&'a str>,
 }
 
-const CANONICAL_PCHAR: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut b = 0usize;
-    while b < 256 {
-        let c = b as u8;
-        table[b] = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b'='
-                    | b':'
-                    | b'@'
-            );
-        b += 1;
-    }
-    table
-};
-
 #[inline]
 fn canonical_origin_ref(raw: &[u8]) -> Option<(&str, usize)> {
     if raw.first() != Some(&b'/') {
@@ -1647,7 +2850,7 @@ fn canonical_origin_ref(raw: &[u8]) -> Option<(&str, usize)> {
             prev_slash = true;
         } else if b == b'.' && prev_slash {
             return None;
-        } else if CANONICAL_PCHAR[usize::from(b)] {
+        } else if caph_http::uri::is_canonical_pchar(b) {
             prev_slash = false;
         } else {
             return None;
@@ -1668,7 +2871,7 @@ fn canonical_origin_ref(raw: &[u8]) -> Option<(&str, usize)> {
 
 #[inline]
 fn is_uri_pchar(b: u8) -> bool {
-    CANONICAL_PCHAR[usize::from(b)] || b == b';'
+    caph_http::uri::is_canonical_pchar(b) || b == b';'
 }
 
 #[inline]
@@ -2512,7 +3715,7 @@ fn try_h1_fast<'r, S: Stream>(
         return None;
     }
     let raw_target = head.target();
-    let (path, _query) = split_canonical_origin(raw_target)?;
+    let (path, _query) = head.canonical_origin()?;
     let raw_host = head.host()?;
 
     let site_index = match last_host.lookup(runtime.generation, raw_host) {
@@ -2678,7 +3881,7 @@ pub(crate) struct FastModuleMatch<'r> {
 ///
 /// Enforces every routing, host/port/SNI, rate-limit, access-log, static-header,
 /// and compression gate. `path` must already be canonical origin-form (from
-/// [`split_canonical_origin`]). Any ineligible condition returns `None` so the
+/// [`caph_http::uri::split_canonical_origin`]). Any ineligible condition returns `None` so the
 /// request falls seamlessly through to [`serve_request`].
 pub(crate) fn try_fast_module<'r>(
     runtime: &'r Runtime,
@@ -2855,9 +4058,95 @@ async fn read_module_body<D: Downstream>(
     }
 }
 
+/// Direct-mapped per-worker cache of validated static `Content-Type` slices
+/// keyed by `(ptr, len)` (sound because `&'static [u8]` bytes are immutable
+/// for the process lifetime). Caches both valid trimmed slices and invalid
+/// (`None`) results; dynamic `extra_headers` are never cached here.
+const STATIC_CT_CACHE_SLOTS: usize = 16;
+
+#[derive(Clone, Copy)]
+struct StaticCtEntry {
+    /// Non-zero slice data pointer (`0` marks an unoccupied slot; Rust slices
+    /// are always non-null).
+    ptr: usize,
+    len: usize,
+    validated: Option<&'static [u8]>,
+}
+
+impl StaticCtEntry {
+    const EMPTY: Self = Self {
+        ptr: 0,
+        len: 0,
+        validated: None,
+    };
+}
+
+thread_local! {
+    static STATIC_CT_CACHE: [Cell<StaticCtEntry>; STATIC_CT_CACHE_SLOTS] =
+        const { [const { Cell::new(StaticCtEntry::EMPTY) }; STATIC_CT_CACHE_SLOTS] };
+}
+
+#[inline]
+fn static_ct_slot(ptr: usize, len: usize) -> usize {
+    ((ptr >> 3) ^ (ptr >> 7) ^ len) & (STATIC_CT_CACHE_SLOTS - 1)
+}
+
+#[inline]
+fn cached_valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [u8]> {
+    let ct = ct?;
+    let ptr = ct.as_ptr() as usize;
+    let len = ct.len();
+    let idx = static_ct_slot(ptr, len);
+    STATIC_CT_CACHE.with(|table| {
+        let entry = table[idx].get();
+        if entry.ptr == ptr && entry.len == len {
+            return entry.validated;
+        }
+        validate_and_cache_static_ct(table, idx, ct, ptr, len)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn validate_and_cache_static_ct(
+    table: &[Cell<StaticCtEntry>; STATIC_CT_CACHE_SLOTS],
+    idx: usize,
+    ct: &'static [u8],
+    ptr: usize,
+    len: usize,
+) -> Option<&'static [u8]> {
+    let validated = module::valid_content_type(Some(ct));
+    table[idx].set(StaticCtEntry {
+        ptr,
+        len,
+        validated,
+    });
+    validated
+}
+
+#[cold]
+#[inline(never)]
+fn format_h1_module_extra_headers(
+    out: &mut Vec<u8>,
+    content_type: Option<(&[u8], &[u8])>,
+    resp: &ModuleResponse,
+    site_headers: &[caph_config::HeaderOp],
+) {
+    let extra = resp
+        .extra_headers
+        .iter()
+        .filter(|(name, value)| module::is_valid_module_header(name, value))
+        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)));
+    crate::headers::apply_static_response_rules(
+        content_type.into_iter().chain(extra),
+        site_headers,
+        |name, value| caph_http::h1::write::header(out, name, value),
+    );
+}
+
 /// Formats ONLY the HTTP/1.1 module response head into `out` with zero heap
-/// allocation when `out` has capacity so the body can be sent vectored without
-/// copying it into `out`.
+/// allocation when `out` has capacity so small bodies can coalesce onto `out`
+/// and large bodies can be sent vectored without copying into `out`.
 #[allow(clippy::too_many_arguments)]
 fn format_h1_module_head(
     out: &mut Vec<u8>,
@@ -2875,21 +4164,21 @@ fn format_h1_module_head(
     } else {
         caph_http::h1::write::status_line(out, status, b"");
     }
-    let date_line = caph_codec::time::http_date_header_line();
-    out.extend_from_slice(&date_line);
+    caph_codec::time::append_http_date_header_line(out);
 
-    let content_type =
-        module::valid_content_type(resp.content_type).map(|ct| (&b"Content-Type"[..], ct));
-    let extra = resp
-        .extra_headers
-        .iter()
-        .filter(|(name, value)| module::is_valid_module_header(name, value))
-        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)));
-    crate::headers::apply_static_response_rules(
-        content_type.into_iter().chain(extra),
-        site_headers,
-        |name, value| caph_http::h1::write::header(out, name, value),
-    );
+    let content_type = cached_valid_content_type(resp.content_type);
+    if site_headers.is_empty() && resp.extra_headers.is_empty() {
+        if let Some(ct) = content_type {
+            caph_http::h1::write::header(out, b"Content-Type", ct);
+        }
+    } else {
+        format_h1_module_extra_headers(
+            out,
+            content_type.map(|ct| (&b"Content-Type"[..], ct)),
+            resp,
+            site_headers,
+        );
+    }
 
     if !alt_svc_h1.is_empty() {
         out.extend_from_slice(alt_svc_h1);
@@ -2905,129 +4194,334 @@ fn format_h1_module_head(
     caph_http::h1::write::end_head(out);
 }
 
+/// Maximum effective module response body size coalesced directly onto
+/// `scratch.wire` for a single scalar watched write (avoiding `writev`).
+const H1_COALESCE_BODY_MAX: usize = 1024;
+/// Maximum total coalesced HTTP/1.1 module wire size (head + body).
+const H1_COALESCE_WIRE_MAX: usize = 4096;
+
+enum FastModulePrepared {
+    /// Complete response (head + optional small body) coalesced in `scratch.wire`.
+    Contiguous,
+    /// Head in `scratch.wire`, larger body in `scratch.resp.body` (vectored write).
+    Vectored { suppress_body: bool },
+    /// Body incomplete, chunked `> 4 KiB`, or awaiting `100-continue`.
+    NeedAsyncBody,
+    /// Synchronous request-body error (`413` / `400`).
+    BodyError(u16),
+    /// Module panicked; caller must discard the scratch and emit `500`.
+    Panicked,
+}
+
+#[inline]
+fn finalize_h1_fast_module_wire(
+    matched: &H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    scratch: &mut module::ModuleScratch,
+) -> FastModulePrepared {
+    let status = module::sanitize_status(scratch.resp.status);
+    let no_content_status = matches!(status, 204 | 304);
+    let suppress_body = no_content_status || status == 205;
+    let content_len = if suppress_body {
+        0
+    } else {
+        scratch.resp.body.len()
+    };
+    format_h1_module_head(
+        &mut scratch.wire,
+        status,
+        &scratch.resp,
+        content_len,
+        no_content_status,
+        matched.site_headers,
+        alt_svc_h1,
+        matched.keep_alive,
+    );
+    let effective_body: &[u8] = if matched.head_only || suppress_body {
+        &[]
+    } else {
+        &scratch.resp.body
+    };
+    if effective_body.len() <= H1_COALESCE_BODY_MAX
+        && scratch.wire.len().saturating_add(effective_body.len()) <= H1_COALESCE_WIRE_MAX
+    {
+        if !effective_body.is_empty() {
+            scratch.wire.extend_from_slice(effective_body);
+        }
+        FastModulePrepared::Contiguous
+    } else {
+        FastModulePrepared::Vectored { suppress_body }
+    }
+}
+
+/// Non-async hot path for HTTP/1.1 fast-path module requests: decodes complete
+/// buffered length/chunked bodies zero-copy, invokes the module synchronously,
+/// consumes the wire body bytes (including on caught panic), and formats the
+/// response head (plus coalesced small body) into `scratch.wire`.
+fn prepare_h1_fast_module_sync<S: Stream>(
+    client: &mut Client<S>,
+    matched: &H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    scratch: &mut module::ModuleScratch,
+) -> FastModulePrepared {
+    debug_assert!(
+        scratch.is_clean(),
+        "H1 fast module scratch must be clean before invoke"
+    );
+    let buffered = if matched.bodyful {
+        let max_bytes = matched.module.max_body_bytes();
+        match client.try_borrow_buffered_body(max_bytes, &mut scratch.req_body) {
+            Ok(BufferedBody::NeedMore) => return FastModulePrepared::NeedAsyncBody,
+            Ok(body) => body,
+            Err(BufferedBodyError::TooLarge) => return FastModulePrepared::BodyError(413),
+            Err(BufferedBodyError::Malformed) => return FastModulePrepared::BodyError(400),
+        }
+    } else {
+        BufferedBody::Empty { consumed: 0 }
+    };
+
+    let (consumed, invoke_res) = {
+        let raw_target = client.head.target();
+        let path = &raw_target[..matched.path_len];
+        let query = if matched.has_query {
+            &raw_target[matched.path_len + 1..]
+        } else {
+            b""
+        };
+        let (body_slice, consumed): (&[u8], usize) = match buffered {
+            BufferedBody::Empty { consumed } => (&[], consumed),
+            BufferedBody::Borrowed {
+                start,
+                len,
+                consumed,
+            } => (&client.buf.as_slice()[start..start + len], consumed),
+            BufferedBody::Collected { consumed } => (&scratch.req_body, consumed),
+            BufferedBody::NeedMore => unreachable!("handled above"),
+        };
+        let req = ModuleRequest {
+            method: client.head.method(),
+            path,
+            query,
+            headers: ModuleHeaders::Head(&client.head),
+            body: body_slice,
+            scheme: client.info.scheme(),
+            port: client.info.port,
+            remote: client.info.peer,
+        };
+        let res = module::invoke_module(
+            matched.module.as_ref(),
+            &req,
+            &mut scratch.resp,
+            format_args!("h1 fast from {}", client.info.remote),
+            None,
+        );
+        (consumed, res)
+    };
+
+    // Consume buffered request wire bytes right after `Module::handle`
+    // (including on panic) so keep-alive framing stays strictly aligned.
+    client.finish_buffered_body(consumed);
+
+    if invoke_res.is_err() {
+        return FastModulePrepared::Panicked;
+    }
+
+    if !scratch.req_body.is_empty() {
+        scratch.req_body.clear();
+        if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
+            scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
+        }
+    }
+
+    finalize_h1_fast_module_wire(matched, alt_svc_h1, scratch)
+}
+
+#[cold]
+#[inline(never)]
+async fn finish_h1_fast_module_cold<S: Stream>(
+    client: &mut Client<S>,
+    matched: H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    timeouts: &ServerTimeouts,
+    scratch_slot: &mut Option<PooledModuleScratch>,
+    prepared: FastModulePrepared,
+) -> io::Result<(bool, Option<Instant>)> {
+    let mut async_started = None;
+    let prepared = match prepared {
+        FastModulePrepared::NeedAsyncBody => {
+            async_started = Some(Instant::now());
+            let scratch: &mut module::ModuleScratch = scratch_slot
+                .as_mut()
+                .expect("scratch acquired before cold module path");
+            let max_bytes = matched.module.max_body_bytes();
+            if let Err(err) =
+                read_module_body(client, max_bytes, timeouts, &mut scratch.req_body).await
+            {
+                let status = match err {
+                    BodyReadError::TooLarge => 413,
+                    BodyReadError::SlowOrTimeout => 408,
+                    BodyReadError::Malformed => 400,
+                };
+                let _ = send_fast_module_error(
+                    client,
+                    status,
+                    matched.site_headers,
+                    false,
+                    timeouts.body_idle,
+                )
+                .await;
+                return Ok((false, async_started));
+            }
+            let raw_target = client.head.target();
+            let path = &raw_target[..matched.path_len];
+            let query = if matched.has_query {
+                &raw_target[matched.path_len + 1..]
+            } else {
+                b""
+            };
+            let req = ModuleRequest {
+                method: client.head.method(),
+                path,
+                query,
+                headers: ModuleHeaders::Head(&client.head),
+                body: &scratch.req_body,
+                scheme: client.info.scheme(),
+                port: client.info.port,
+                remote: client.info.peer,
+            };
+            if module::invoke_module(
+                matched.module.as_ref(),
+                &req,
+                &mut scratch.resp,
+                format_args!("h1 fast from {}", client.info.remote),
+                None,
+            )
+            .is_err()
+            {
+                FastModulePrepared::Panicked
+            } else {
+                scratch.req_body.clear();
+                if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
+                    scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
+                }
+                finalize_h1_fast_module_wire(&matched, alt_svc_h1, scratch)
+            }
+        }
+        other => other,
+    };
+
+    match prepared {
+        FastModulePrepared::Contiguous => {
+            let scratch = scratch_slot
+                .as_ref()
+                .expect("scratch alive for contiguous send");
+            client
+                .send_contiguous_response(&scratch.wire, matched.keep_alive, timeouts.body_idle)
+                .await?;
+            Ok((matched.keep_alive, async_started))
+        }
+        FastModulePrepared::Vectored { suppress_body } => {
+            let scratch = scratch_slot
+                .as_ref()
+                .expect("scratch alive for vectored send");
+            let body: &[u8] = if suppress_body {
+                &[]
+            } else {
+                &scratch.resp.body
+            };
+            client
+                .send_static_head_and_body(
+                    &[&scratch.wire],
+                    body,
+                    matched.head_only || suppress_body,
+                    matched.keep_alive,
+                    timeouts.body_idle,
+                    files::h1_static_chunk_size(body.len()),
+                )
+                .await?;
+            Ok((matched.keep_alive, async_started))
+        }
+        FastModulePrepared::BodyError(status) => {
+            let _ = send_fast_module_error(
+                client,
+                status,
+                matched.site_headers,
+                false,
+                timeouts.body_idle,
+            )
+            .await;
+            Ok((false, async_started))
+        }
+        FastModulePrepared::Panicked => {
+            if let Some(guard) = scratch_slot.take() {
+                guard.discard();
+            }
+            send_fast_module_error(
+                client,
+                500,
+                matched.site_headers,
+                matched.keep_alive,
+                timeouts.body_idle,
+            )
+            .await?;
+            Ok((matched.keep_alive, async_started))
+        }
+        FastModulePrepared::NeedAsyncBody => unreachable!("resolved above"),
+    }
+}
+
 /// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
-/// worker-local scratch buffers and writes head + body vectored with per-chunk
-/// slow-read timeouts. Returns `(keep_alive, async_body_read)`.
+/// worker-local scratch buffers, coalescing small responses onto `scratch.wire`
+/// for a single scalar watched write and outlining cold async/vectored/error
+/// continuations. Returns `(keep_alive, async_body_started)`.
+async fn serve_h1_fast_module_with_scratch<S: Stream>(
+    client: &mut Client<S>,
+    matched: H1FastModuleMatch<'_>,
+    alt_svc_h1: &[u8],
+    timeouts: &ServerTimeouts,
+    scratch_slot: &mut Option<PooledModuleScratch>,
+) -> io::Result<(bool, Option<Instant>)> {
+    let scratch = match scratch_slot {
+        Some(guard) => {
+            guard.reset_inline();
+            &mut **guard
+        }
+        None => &mut **scratch_slot.insert(PooledModuleScratch::take()),
+    };
+    match prepare_h1_fast_module_sync(client, &matched, alt_svc_h1, scratch) {
+        FastModulePrepared::Contiguous => {
+            let wire = &scratch_slot.as_ref().expect("scratch alive").wire;
+            client
+                .send_contiguous_response(wire, matched.keep_alive, timeouts.body_idle)
+                .await?;
+            Ok((matched.keep_alive, None))
+        }
+        other => {
+            Box::pin(finish_h1_fast_module_cold(
+                client,
+                matched,
+                alt_svc_h1,
+                timeouts,
+                scratch_slot,
+                other,
+            ))
+            .await
+        }
+    }
+}
+
+/// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
+/// worker-local scratch buffers (wrapper for non-parking TLS connections).
 async fn serve_h1_fast_module<S: Stream>(
     client: &mut Client<S>,
     matched: H1FastModuleMatch<'_>,
     alt_svc_h1: &[u8],
     timeouts: &ServerTimeouts,
 ) -> io::Result<(bool, bool)> {
-    let mut scratch_guard = PooledModuleScratch::take();
-    let scratch = &mut *scratch_guard;
-    let mut async_body_read = false;
-    if matched.bodyful {
-        let max_bytes = matched.module.max_body_bytes();
-        let body_res = match client.try_take_buffered_length_body(max_bytes, &mut scratch.req_body)
-        {
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                async_body_read = true;
-                Box::pin(read_module_body(
-                    client,
-                    max_bytes,
-                    timeouts,
-                    &mut scratch.req_body,
-                ))
-                .await
-            }
-            Err(()) => Err(BodyReadError::TooLarge),
-        };
-        if let Err(err) = body_res {
-            let status = match err {
-                BodyReadError::TooLarge => 413,
-                BodyReadError::SlowOrTimeout => 408,
-                BodyReadError::Malformed => 400,
-            };
-            let _ = Box::pin(send_fast_module_error(
-                client,
-                status,
-                matched.site_headers,
-                false,
-                timeouts.body_idle,
-            ))
-            .await;
-            return Ok((false, async_body_read));
-        }
-    } else {
-        scratch.req_body.clear();
-    }
-
-    let raw_target = client.head.target();
-    let path = &raw_target[..matched.path_len];
-    let query = if matched.has_query {
-        &raw_target[matched.path_len + 1..]
-    } else {
-        b""
-    };
-    scratch.resp.reset();
-    let req = ModuleRequest {
-        method: client.head.method(),
-        path,
-        query,
-        headers: ModuleHeaders::Head(&client.head),
-        body: &scratch.req_body,
-        scheme: client.info.scheme(),
-        port: client.info.port,
-        remote: client.info.peer,
-    };
-    if module::invoke_module(
-        matched.module.as_ref(),
-        &req,
-        &mut scratch.resp,
-        format_args!("h1 fast from {}", client.info.remote),
-        None,
-    )
-    .is_err()
-    {
-        scratch_guard.discard();
-        Box::pin(send_fast_module_error(
-            client,
-            500,
-            matched.site_headers,
-            matched.keep_alive,
-            timeouts.body_idle,
-        ))
-        .await?;
-        return Ok((matched.keep_alive, async_body_read));
-    }
-    // Release request body bytes right after `Module::handle` so uploads are
-    // not held across a potentially slow response write.
-    scratch.req_body.clear();
-    if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
-        scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
-    }
-
-    let status = module::sanitize_status(scratch.resp.status);
-    let no_content_status = matches!(status, 204 | 304);
-    let suppress_body = no_content_status || status == 205;
-    let body: &[u8] = if suppress_body {
-        &[]
-    } else {
-        &scratch.resp.body
-    };
-    format_h1_module_head(
-        &mut scratch.wire,
-        status,
-        &scratch.resp,
-        body.len(),
-        no_content_status,
-        matched.site_headers,
-        alt_svc_h1,
-        matched.keep_alive,
-    );
-    client
-        .send_static_head_and_body(
-            &[&scratch.wire],
-            body,
-            matched.head_only || suppress_body,
-            matched.keep_alive,
-            timeouts.body_idle,
-            files::h1_static_chunk_size(body.len()),
-        )
-        .await?;
-    Ok((matched.keep_alive, async_body_read))
+    let mut slot = None;
+    let (keep_alive, async_started) =
+        serve_h1_fast_module_with_scratch(client, matched, alt_svc_h1, timeouts, &mut slot).await?;
+    Ok((keep_alive, async_started.is_some()))
 }
 
 /// General `Handler::Module` execution path for `serve_request` (covers
@@ -5699,5 +7193,758 @@ mod tests {
             assert!(entry.started_at > initial_started);
             entry.stop_task();
         });
+    }
+
+    #[test]
+    fn static_content_type_cache_validates_and_caches_valid_and_invalid_without_bypassing_extra() {
+        use super::{cached_valid_content_type, format_h1_module_head};
+        use crate::module::ModuleResponse;
+
+        static VALID_TRIM: &[u8] = b"  text/plain \t";
+        static VALID_JSON: &[u8] = b"application/json";
+        static INVALID_CRLF: &[u8] = b"text/plain\r\nX-Injected: 1";
+        static INVALID_BLANK: &[u8] = b"   \t  ";
+        static INVALID_EMPTY: &[u8] = b"";
+
+        // First call populates cache; second call hits cache with exact result.
+        for _ in 0..2 {
+            assert_eq!(cached_valid_content_type(None), None);
+            assert_eq!(
+                cached_valid_content_type(Some(VALID_TRIM)),
+                Some(&b"text/plain"[..])
+            );
+            assert_eq!(
+                cached_valid_content_type(Some(VALID_JSON)),
+                Some(&b"application/json"[..])
+            );
+            assert_eq!(cached_valid_content_type(Some(INVALID_CRLF)), None);
+            assert_eq!(cached_valid_content_type(Some(INVALID_BLANK)), None);
+            assert_eq!(cached_valid_content_type(Some(INVALID_EMPTY)), None);
+        }
+
+        // Dynamic `extra_headers` are ALWAYS validated and never bypassed even
+        // when `content_type` hits the static cache.
+        let mut resp = ModuleResponse::new();
+        resp.set_content_type(VALID_JSON);
+        resp.extra_headers
+            .push((b"X-Good".to_vec(), b"  ok  ".to_vec()));
+        resp.extra_headers
+            .push((b"X-Evil".to_vec(), b"bad\r\nInjected: 1".to_vec()));
+        resp.extra_headers
+            .push((b"Content-Length".to_vec(), b"999".to_vec()));
+        let mut wire = Vec::new();
+        format_h1_module_head(&mut wire, 200, &resp, 5, false, &[], b"", true);
+        let text = String::from_utf8(wire).unwrap();
+        assert!(text.contains("Content-Type: application/json\r\n"));
+        assert!(text.contains("X-Good: ok\r\n"));
+        assert!(!text.contains("X-Evil"));
+        assert!(!text.contains("Injected"));
+        assert!(text.contains("Content-Length: 5\r\n"));
+        assert!(!text.contains("Content-Length: 999"));
+    }
+
+    #[test]
+    fn h1_fast_module_coalesced_vs_head_204_304_205_large_chunked_and_panic_framing() {
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::watch,
+        };
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        struct MultiShapeModule;
+        impl Module for MultiShapeModule {
+            fn accepts_body(&self) -> bool {
+                true
+            }
+            fn max_body_bytes(&self) -> usize {
+                4096
+            }
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                match req.path {
+                    b"/small" => {
+                        resp.set_status(200);
+                        resp.set_content_type(b"text/plain");
+                        resp.body_mut().extend_from_slice(b"body=");
+                        resp.body_mut().extend_from_slice(req.body);
+                    }
+                    b"/204" => {
+                        resp.set_status(204);
+                        resp.set_body(b"must-be-suppressed");
+                    }
+                    b"/304" => {
+                        resp.set_status(304);
+                        resp.set_body(b"must-be-suppressed");
+                    }
+                    b"/205" => {
+                        resp.set_status(205);
+                        resp.set_body(b"must-be-suppressed");
+                    }
+                    b"/large" => {
+                        resp.set_status(200);
+                        resp.set_content_type(b"application/octet-stream");
+                        resp.body_mut().resize(2048, b'L');
+                    }
+                    b"/panic" => {
+                        panic!("simulated module panic on borrowed body");
+                    }
+                    _ => {
+                        resp.set_status(404);
+                        resp.set_body(b"missing");
+                    }
+                }
+            }
+        }
+
+        async fn read_h1(
+            stream: &mut TcpStream,
+            buf: &mut Vec<u8>,
+            head_only: bool,
+        ) -> (u16, ResponseHead, Vec<u8>) {
+            let mut head = ResponseHead::new();
+            let consumed = loop {
+                if let Some(n) = head.parse(buf, &Limits::default()).unwrap() {
+                    break n;
+                }
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("head timeout")
+                    .unwrap();
+                assert!(n > 0);
+            };
+            buf.drain(..consumed);
+            let status = head.status();
+            let cl = if head_only || matches!(status, 204 | 304) {
+                0
+            } else {
+                head.content_length().unwrap_or(0) as usize
+            };
+            while buf.len() < cl {
+                let n = tokio::time::timeout(Duration::from_secs(3), read_buf(stream, buf))
+                    .await
+                    .expect("body timeout")
+                    .unwrap();
+                assert!(n > 0);
+            }
+            let body = buf.drain(..cl).collect();
+            (status, head, body)
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reg = ModuleRegistry::new();
+            reg.register("multi", Arc::new(MultiShapeModule));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n  access_log off\n}\nhttp://localhost:8080 {\n  module /* multi\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(cfg, reg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stop, stopped) = watch::channel(false);
+            let server = tokio::spawn(accept_loop(shared, listener, 8080, false, stopped));
+
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let mut buf = Vec::new();
+
+            // 1. Single-chunk zero-copy POST -> coalesced scalar 200 response.
+            write_all(
+                &mut conn,
+                b"POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n20\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (st, head, body) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st, 200);
+            assert_eq!(head.content_length(), Some(7));
+            assert_eq!(body, b"body=20");
+
+            // 2. HEAD on /large emits Content-Length: 2048 with zero body bytes.
+            write_all(
+                &mut conn,
+                b"HEAD /large HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (st, head, body) = read_h1(&mut conn, &mut buf, true).await;
+            assert_eq!(st, 200);
+            assert_eq!(head.content_length(), Some(2048));
+            assert!(body.is_empty());
+
+            // 3. GET /large (> 1024 B) takes vectored path and delivers full 2048 B.
+            write_all(&mut conn, b"GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let (st, head, body) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st, 200);
+            assert_eq!(head.content_length(), Some(2048));
+            assert_eq!(body, vec![b'L'; 2048]);
+
+            // 4. 204 and 304 omit Content-Length and body; 205 emits Content-Length: 0 and no body.
+            write_all(
+                &mut conn,
+                concat!(
+                    "GET /204 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    "GET /304 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    "GET /205 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (st204, h204, b204) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!((st204, h204.content_length(), b204.is_empty()), (204, None, true));
+            let (st304, h304, b304) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!((st304, h304.content_length(), b304.is_empty()), (304, None, true));
+            let (st205, h205, b205) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(
+                (st205, h205.content_length(), b205.is_empty()),
+                (205, Some(0), true)
+            );
+
+            // 5. Pipelined panicking module on a borrowed chunked POST MUST consume
+            //    its request body before replying 500 so the pipelined follow-up
+            //    request parses cleanly with zero framing desync!
+            write_all(
+                &mut conn,
+                concat!(
+                    "POST /panic HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nboom\r\n0\r\n\r\n",
+                    "POST /small HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let (st_p, _, _) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st_p, 500);
+            let (st_ok, _, body_ok) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st_ok, 200);
+            assert_eq!(body_ok, b"body=ok");
+
+            // 6. Malformed chunked POST returns 400 and closes cleanly.
+            write_all(
+                &mut conn,
+                b"POST /small HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiBAD",
+            )
+            .await
+            .unwrap();
+            let (st_bad, _, _) = read_h1(&mut conn, &mut buf, false).await;
+            assert_eq!(st_bad, 400);
+            assert_eq!(read_buf(&mut conn, &mut buf).await.unwrap(), 0);
+
+            let _ = stop.send(true);
+            server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn accept_timer_expired_rearm_advances_deadlines_without_livelock() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            task::{Wake, Waker},
+        };
+
+        use tokio::{
+            net::TcpListener,
+            sync::{mpsc, oneshot, watch},
+        };
+
+        use super::{
+            AcceptTimer, WorkerListener, accept_on_with_tick, handle_worker_listener_tick,
+            run_worker_accept_root_with_tick,
+        };
+        use crate::{
+            supervise::TICK,
+            tls_admission::TlsAdmission,
+            workers::{WorkerBalance, WorkerCmd, WorkerListenerSpec, WorkerSlot},
+        };
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let wakes = Arc::new(CountWake(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+
+            // 1. Direct state-machine reproduction of Nexus-A H1:
+            //    Listener 1 expires while Phase 2 runs past BOTH Listener 2's
+            //    `paused_until` AND `next_beat`. Rearming with the already-elapsed
+            //    `due` MUST mark `due_now` so the very next poll processes expiry,
+            //    unpauses Listener 2, advances `next_beat`, and sleeps cleanly.
+            let t0 = tokio::time::Instant::now();
+            let mut timer = std::pin::pin!(tokio::time::sleep_until(t0));
+            let mut state = AcceptTimer::new(None);
+            let l_sock = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (_s_tx, s_rx) = watch::channel(false);
+            let mut entry = WorkerListener::new(
+                92,
+                WorkerListenerSpec {
+                    id: 92,
+                    shared: Arc::clone(&shared),
+                    listener: l_sock,
+                    port: 9092,
+                    tls: false,
+                    stop: s_rx,
+                },
+            );
+            let mut next_beat = t0 + Duration::from_millis(12);
+            entry.paused_until = Some(t0 + Duration::from_millis(8));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // Both `entry.paused_until` and `next_beat` have already elapsed.
+            let due = entry.paused_until.map_or(next_beat, |u| next_beat.min(u));
+            assert!(
+                state.rearm(timer.as_mut(), due, &mut cx),
+                "rearm on already-elapsed deadline must signal immediate repoll"
+            );
+            let fired = state
+                .poll_expired(timer.as_mut(), &mut cx)
+                .expect("next poll MUST process expired rearm deadline");
+            assert_eq!(fired, due);
+            let now = tokio::time::Instant::now().max(fired);
+            let beat_due = now >= next_beat;
+            assert!(beat_due);
+            next_beat = now + TICK;
+            handle_worker_listener_tick(&mut entry, now, beat_due);
+            assert!(
+                entry.paused_until.is_none(),
+                "paused listener must unpause cleanly"
+            );
+            assert!(
+                !state.rearm(timer.as_mut(), next_beat, &mut cx),
+                "rearm with future deadline must sleep cleanly without livelock"
+            );
+            assert_eq!(state.poll_expired(timer.as_mut(), &mut cx), None);
+            entry.stop_task();
+
+            // 2. End-to-end `run_worker_accept_root_with_tick`: sleep past 2
+            //    ticks and verify bounded polls (zero 100% CPU self-wake loop).
+            let short_tick = Duration::from_millis(15);
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (stop_worker_tx, stop_worker_rx) = oneshot::channel();
+            let (handoff_tx, handoff_rx) = mpsc::channel(8);
+            let balance = Arc::new(WorkerBalance::new(vec![Arc::new(WorkerSlot::new(
+                Arc::new(TlsAdmission::new()),
+                handoff_tx,
+            ))]));
+            let mut root = std::pin::pin!(run_worker_accept_root_with_tick(
+                0,
+                cmd_rx,
+                stop_worker_rx,
+                Arc::clone(&balance),
+                handoff_rx,
+                short_tick,
+            ));
+
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let (ready_tx, ready_rx) = oneshot::channel();
+            cmd_tx
+                .send(WorkerCmd::AddListener {
+                    spec: WorkerListenerSpec {
+                        id: 700,
+                        shared: Arc::clone(&shared),
+                        listener,
+                        port: 8080,
+                        tls: false,
+                        stop: stop_rx,
+                    },
+                    ready: ready_tx,
+                })
+                .unwrap();
+
+            assert!(root.as_mut().poll(&mut cx).is_pending());
+            ready_rx.await.unwrap();
+
+            // Sleep past 2 ticks so the armed timer has expired before re-polling.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            wakes.0.store(0, Ordering::SeqCst);
+            let mut polls = 0usize;
+            loop {
+                let before = wakes.0.load(Ordering::SeqCst);
+                assert!(root.as_mut().poll(&mut cx).is_pending());
+                polls += 1;
+                assert!(
+                    polls <= 4,
+                    "run_worker_accept_root livelocked after expired timer"
+                );
+                if wakes.0.load(Ordering::SeqCst) == before {
+                    break;
+                }
+            }
+            stop_tx.send_replace(true);
+            let _ = stop_worker_tx.send(());
+            assert!(root.as_mut().poll(&mut cx).is_ready());
+
+            // 3. End-to-end `accept_on_with_tick`: sleep past 2 ticks BEFORE
+            //    first poll so initial `next_beat` is already expired, and verify
+            //    clean advance and sleep with zero livelock.
+            let listener2 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (stop_tx2, stop_rx2) = watch::channel(false);
+            let mut accept_fut = std::pin::pin!(accept_on_with_tick(
+                Arc::clone(&shared),
+                listener2,
+                8080,
+                false,
+                stop_rx2,
+                caph_obs::tasks::Heartbeat::detached(),
+                None,
+                short_tick,
+            ));
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            wakes.0.store(0, Ordering::SeqCst);
+            let mut polls2 = 0usize;
+            loop {
+                let before = wakes.0.load(Ordering::SeqCst);
+                assert!(accept_fut.as_mut().poll(&mut cx).is_pending());
+                polls2 += 1;
+                assert!(
+                    polls2 <= 4,
+                    "accept_on_with_tls_admission livelocked after expired timer"
+                );
+                if wakes.0.load(Ordering::SeqCst) == before {
+                    break;
+                }
+            }
+            stop_tx2.send_replace(true);
+            assert!(accept_fut.as_mut().poll(&mut cx).is_ready());
+        });
+    }
+
+    #[test]
+    fn phase1_tls_handoff_quantum_splits_with_local_tls_and_reclaims_in_phase3() {
+        use std::{task::Waker, time::Instant};
+
+        use tokio::{net::TcpListener, sync::mpsc};
+
+        use super::{ACCEPT_BATCH, ConnGuard, drain_handoff_rx, phase1_handoff_limits};
+        use crate::{
+            tls_admission::{TLS_ACCEPT_QUANTUM, TlsAdmission},
+            workers::{HandedOffConn, WorkerSlot},
+        };
+
+        assert_eq!(
+            phase1_handoff_limits(1, true),
+            (ACCEPT_BATCH / 2, TLS_ACCEPT_QUANTUM / 2)
+        );
+        assert_eq!(
+            phase1_handoff_limits(1, false),
+            (ACCEPT_BATCH / 2, TLS_ACCEPT_QUANTUM)
+        );
+        assert_eq!(
+            phase1_handoff_limits(0, false),
+            (ACCEPT_BATCH, TLS_ACCEPT_QUANTUM)
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let caps = shared.admission.caps(&shared.current().config.global);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let adm = Arc::new(TlsAdmission::with_limits(32, 16));
+            let (tx, mut rx) = mpsc::channel(32);
+            let slot = Arc::new(WorkerSlot::new(Arc::clone(&adm), tx));
+
+            // Queue 20 handed-off TLS sockets (> TLS_ACCEPT_QUANTUM = 16).
+            let mut clients = Vec::with_capacity(20);
+            for _ in 0..20 {
+                clients.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+                let (srv, peer) = listener.accept().await.unwrap();
+                let permit = adm.try_acquire_pending().unwrap();
+                slot.try_send(HandedOffConn {
+                    shared: Arc::clone(&shared),
+                    stream: srv.into_std().unwrap(),
+                    peer,
+                    port: 8443,
+                    local_port: 8443,
+                    is_tls: true,
+                    accepted_at: Instant::now(),
+                    admitted: shared.admission.admit(peer.ip(), caps, false).unwrap(),
+                    conn: ConnGuard::with_worker(Arc::clone(&shared), Some(slot.acquire_conn())),
+                    tls_permit: Some(permit),
+                })
+                .unwrap();
+            }
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut handoff_open = true;
+            let mut accepted_total = 0usize;
+            let mut tls_accepted = 0usize;
+
+            // Phase 1 with an unpaused local TLS listener caps handed-off TLS at 8.
+            let (p1_total, p1_tls) = phase1_handoff_limits(1, true);
+            let more_after_p1 = drain_handoff_rx(
+                &mut cx,
+                &mut rx,
+                &mut handoff_open,
+                &adm,
+                &mut accepted_total,
+                &mut tls_accepted,
+                p1_total,
+                p1_tls,
+            );
+            assert!(more_after_p1);
+            assert_eq!(accepted_total, TLS_ACCEPT_QUANTUM / 2);
+            assert_eq!(tls_accepted, TLS_ACCEPT_QUANTUM / 2);
+
+            // Suppose Phase 2 local TLS listener was idle (0 local accepts):
+            // Phase 3 reclaims up to the full TLS_ACCEPT_QUANTUM (16).
+            let more_after_p3 = drain_handoff_rx(
+                &mut cx,
+                &mut rx,
+                &mut handoff_open,
+                &adm,
+                &mut accepted_total,
+                &mut tls_accepted,
+                ACCEPT_BATCH,
+                TLS_ACCEPT_QUANTUM,
+            );
+            assert!(more_after_p3);
+            assert_eq!(accepted_total, TLS_ACCEPT_QUANTUM);
+            assert_eq!(tls_accepted, TLS_ACCEPT_QUANTUM);
+
+            // Drain remaining 4 in the next tick.
+            let mut next_total = 0usize;
+            let mut next_tls = 0usize;
+            let more_next = drain_handoff_rx(
+                &mut cx,
+                &mut rx,
+                &mut handoff_open,
+                &adm,
+                &mut next_total,
+                &mut next_tls,
+                ACCEPT_BATCH,
+                TLS_ACCEPT_QUANTUM,
+            );
+            assert!(!more_next);
+            assert_eq!(next_total, 4);
+            assert_eq!(next_tls, 4);
+
+            drop(clients);
+            tokio::task::yield_now().await;
+        });
+    }
+
+    #[test]
+    fn aggregate_transient_accept_error_budget_bounds_multi_listener_abort_storms() {
+        use super::{ACCEPT_BATCH, AcceptTickBudget};
+        use crate::tls_admission::TLS_ACCEPT_QUANTUM;
+
+        // 1. 8 plain listeners in an abort-storm must stop at ACCEPT_BATCH (64)
+        //    aggregate transient errors, NOT 8 * 64 = 512.
+        let mut budget = AcceptTickBudget::new(0, 0);
+        let mut total_polls = 0usize;
+        for _listener in 0..8 {
+            if !budget.can_continue_tick() {
+                break;
+            }
+            while budget.can_poll_listener(false) {
+                total_polls += 1;
+                if !budget.record_transient_err(false) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(total_polls, ACCEPT_BATCH);
+        assert_eq!(budget.transient_errs_total, ACCEPT_BATCH);
+        assert!(budget.needs_repoll());
+
+        // 2. 4 TLS listeners in an abort-storm + 1 healthy plain listener:
+        //    aggregate TLS transient errors stop at TLS_ACCEPT_QUANTUM (16),
+        //    NOT 4 * 16 = 64, and the plain listener still accepts in the same tick.
+        let mut mixed = AcceptTickBudget::new(0, 0);
+        let mut tls_polls = 0usize;
+        for _tls_listener in 0..4 {
+            if !mixed.can_poll_listener(true) {
+                continue;
+            }
+            while mixed.can_poll_listener(true) {
+                tls_polls += 1;
+                if !mixed.record_transient_err(true) {
+                    break;
+                }
+            }
+        }
+        assert_eq!(tls_polls, TLS_ACCEPT_QUANTUM);
+        assert_eq!(mixed.tls_transient_errs, TLS_ACCEPT_QUANTUM);
+        assert!(!mixed.can_poll_listener(true));
+        // Plain HTTP listener on the exact same worker stays completely unstarved.
+        assert!(mixed.can_poll_listener(false));
+        mixed.record_accepted(false);
+        assert_eq!(mixed.accepted_total, 1);
+        assert!(mixed.needs_repoll());
+    }
+
+    #[test]
+    fn pipelined_head_static_hits_past_max_batch_reuse_reset_batch_cleanly() {
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-head-batch-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("app.txt"), b"hello-head-batch").unwrap();
+            let cfg = format!(
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let shared =
+                Shared::new(caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // Warm static file cache first.
+            let mut c_warm = TcpStream::connect(addr).await.unwrap();
+            let (s_warm, p_warm) = listener.accept().await.unwrap();
+            let warm_task = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    super::serve_plain_active(&shared, s_warm, p_warm, 8080, 8080, None).await;
+                }
+            });
+            write_all(
+                &mut c_warm,
+                b"GET /app.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut warm_buf = Vec::new();
+            while read_buf(&mut c_warm, &mut warm_buf).await.unwrap() > 0 {}
+            warm_task.await.unwrap();
+            assert!(warm_buf.ends_with(b"hello-head-batch"));
+
+            // Pipeline 24 HEAD requests (> MAX_BATCH_REUSE = 16) + 1 final GET.
+            let mut c_pipe = TcpStream::connect(addr).await.unwrap();
+            let (s_pipe, p_pipe) = listener.accept().await.unwrap();
+            let pipe_task = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    super::serve_plain_active(&shared, s_pipe, p_pipe, 8080, 8080, None).await;
+                }
+            });
+            let mut reqs = String::new();
+            for _ in 0..24 {
+                reqs.push_str("HEAD /app.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            }
+            reqs.push_str("GET /app.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n");
+            write_all(&mut c_pipe, reqs.as_bytes()).await.unwrap();
+
+            let mut buf = Vec::new();
+            for i in 0..25 {
+                let mut head = ResponseHead::new();
+                let consumed = loop {
+                    if let Some(n) = head.parse(&buf, &Limits::default()).unwrap() {
+                        break n;
+                    }
+                    let n = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        read_buf(&mut c_pipe, &mut buf),
+                    )
+                    .await
+                    .expect("response head timeout")
+                    .unwrap();
+                    assert!(n > 0, "unexpected EOF on response {i}");
+                };
+                buf.drain(..consumed);
+                assert_eq!(head.status(), 200);
+                assert_eq!(head.content_length(), Some(16));
+                if i == 24 {
+                    while buf.len() < 16 {
+                        assert!(read_buf(&mut c_pipe, &mut buf).await.unwrap() > 0);
+                    }
+                    assert_eq!(&buf[..16], b"hello-head-batch");
+                }
+            }
+            pipe_task.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn stage1_client_hello_status_blocks_partial_and_fragmented_stalls() {
+        use super::{MAX_STAGE1_CLIENT_HELLO_BYTES, Stage1Need, stage1_client_hello_status};
+
+        assert_eq!(stage1_client_hello_status(&[]), Stage1Need::More);
+        // Non-handshake (plain HTTP on HTTPS port) fast-fails immediately.
+        assert_eq!(stage1_client_hello_status(b"GET /"), Stage1Need::Ready);
+        // 1-byte and 5-byte incomplete handshake records stay in Stage 1.
+        assert_eq!(stage1_client_hello_status(&[0x16]), Stage1Need::More);
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x40]),
+            Stage1Need::More
+        );
+        // 1-byte and 4-byte fragmented TLS records with incomplete ClientHello
+        // stay in Stage 1 instead of bypassing into Stage 2.
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x01, 0x01]),
+            Stage1Need::More
+        );
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x40]),
+            Stage1Need::More
+        );
+        // Complete single-record ClientHello (4-byte handshake header + 4-byte body).
+        assert_eq!(
+            stage1_client_hello_status(&[
+                0x16, 0x03, 0x01, 0x00, 0x08, 0x01, 0x00, 0x00, 0x04, 1, 2, 3, 4
+            ]),
+            Stage1Need::Ready
+        );
+        // Complete 2-record fragmented ClientHello becomes Ready once all bytes arrive.
+        assert_eq!(
+            stage1_client_hello_status(&[
+                0x16, 0x03, 0x01, 0x00, 0x04, 0x01, 0x00, 0x00, 0x04, 0x16, 0x03, 0x01, 0x00, 0x04,
+                1, 2, 3, 4
+            ]),
+            Stage1Need::Ready
+        );
+        // Zero-length handshake record or non-ClientHello handshake message fast-fails.
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x00]),
+            Stage1Need::Ready
+        );
+        assert_eq!(
+            stage1_client_hello_status(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00]),
+            Stage1Need::Ready
+        );
+        // Stage 1 caps buffering at 16 KiB even for oversized record lengths.
+        let mut oversized = vec![0x00u8; MAX_STAGE1_CLIENT_HELLO_BYTES];
+        oversized[..5].copy_from_slice(&[0x16, 0x03, 0x01, 0x40, 0x00]);
+        assert_eq!(stage1_client_hello_status(&oversized), Stage1Need::Ready);
     }
 }

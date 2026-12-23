@@ -76,6 +76,7 @@ pub(crate) const GLOBAL: Keywords = Keywords(&[
     ("email", "email"),
     ("trustedProxies", "trusted_proxies"),
     ("timeouts", "timeouts"),
+    ("http2", "http2"),
     ("certificateAuthority", "acme_ca"),
     ("certificateAuthorityRoot", "acme_ca_root"),
     ("certificateProfile", "acme_profile"),
@@ -91,6 +92,9 @@ pub(crate) const SERVER_TIMEOUTS: Keywords = Keywords(&[
     ("shutdownGrace", "grace"),
     ("minBodyRate", "min_body_rate"),
 ]);
+
+pub(crate) const HTTP2: Keywords =
+    Keywords(&[("altSvc", "alt_svc"), ("contentLength", "content_length")]);
 
 pub(crate) const PROXY: Keywords = Keywords(&[
     ("loadBalance", "balance"),

@@ -178,6 +178,9 @@ struct Stream {
     offset: usize,
     end: Option<End>,
     scheduled: bool,
+    /// True while an entry for this stream sits in [`Connection::blocked`],
+    /// guaranteeing at most one queued entry per stream.
+    in_blocked: bool,
 }
 
 impl Stream {
@@ -508,8 +511,15 @@ const MAX_CONTINUATION_FRAMES: u16 = 32;
 const CLOSED_MEMORY: usize = 512;
 /// Output queued beyond this pauses reading and data flushing.
 const OUTPUT_HIGH_WATER: usize = 256 * 1024;
-/// Bytes one stream may send before the next stream gets a turn.
+/// Bytes one stream may send before the next stream gets a turn when multiple
+/// streams are runnable.
 const QUANTUM: usize = 16 * 1024;
+/// Work-conserving flush budget when only 1 stream is runnable so a single
+/// large static response drains up to a full 128 KiB TLS write pass instead
+/// of pausing every 16 KiB.
+const SINGLE_STREAM_FLUSH_BUDGET: usize = 128 * 1024;
+/// Maximum `IoSlice` descriptors gathered per vectored write pass.
+pub const OUTPUT_IOV_LIMIT: usize = 64;
 /// Target chunk size coalesced per [`Connection::fill_output_slices`] call
 /// (matches TLS 1.3 maximum plaintext record length of 16 KiB).
 pub const TLS_RECORD_CHUNK: usize = 16 * 1024;
@@ -577,6 +587,9 @@ pub struct Connection {
     events: VecDeque<Event>,
     /// Runnable streams with body data or ending to send, in turn order.
     ready: VecDeque<u32>,
+    /// Window-blocked streams with queued body data waiting on stream or
+    /// connection `WINDOW_UPDATE` / `SETTINGS_INITIAL_WINDOW_SIZE`.
+    blocked: VecDeque<u32>,
     /// Inline payload bytes bypassed ahead of a non-empty `ready` queue.
     bypass_immediate_bytes: u64,
     /// Queued payload bytes serviced from `ready` since `ready` became non-empty.
@@ -644,6 +657,7 @@ impl Connection {
             continuation: None,
             events: VecDeque::new(),
             ready: VecDeque::new(),
+            blocked: VecDeque::new(),
             bypass_immediate_bytes: 0,
             bypass_serviced_queued_bytes: 0,
             bypass_head_age: 0,
@@ -861,11 +875,21 @@ impl Connection {
     /// Whether any open stream still has response data or an ending queued
     /// behind peer flow control or output backpressure (RFC 9113 section 6.9).
     pub fn has_pending_output(&self) -> bool {
-        self.phase != Phase::Failed
-            && self
+        if self.phase == Phase::Failed || self.streams.is_empty() {
+            return false;
+        }
+        !self.ready.is_empty()
+            || self
                 .streams
                 .values()
                 .any(|stream| stream.send_open && stream.closed_by.is_none() && stream.has_output())
+    }
+
+    /// True when at least one stream in `ready` can currently emit frames
+    /// without waiting on peer flow control windows.
+    #[inline]
+    pub fn has_runnable_output(&self) -> bool {
+        self.phase != Phase::Failed && !self.ready.is_empty()
     }
 
     /// Consumes complete frames from `input` while [`Connection::wants_read`]
@@ -1071,7 +1095,21 @@ impl Connection {
         // Body the handler never read would otherwise hold connection window forever.
         self.recv_credit += stream.unreleased as u32;
         self.remember_closed(id, stream.closed_by.unwrap_or(ClosedBy::Other));
+        self.compact_blocked_if_oversized();
         self.return_connection_credit();
+    }
+
+    fn compact_blocked_if_oversized(&mut self) {
+        let cap = (self.config.max_concurrent_streams as usize)
+            .saturating_mul(2)
+            .max(64);
+        if self.blocked.len() > cap {
+            self.blocked.retain(|id| {
+                self.streams
+                    .get(id)
+                    .is_some_and(|s| s.in_blocked && s.send_open && s.closed_by.is_none())
+            });
+        }
     }
 
     /// Returns connection window once enough is consumed (RFC 1122-style
@@ -1106,10 +1144,29 @@ impl Connection {
 
     fn schedule_blocked(&mut self) {
         let conn_window = self.send_window;
-        for (&id, stream) in self.streams.iter_mut() {
-            if !stream.scheduled && stream.is_runnable(conn_window) {
-                stream.scheduled = true;
-                self.ready.push_back(id);
+        let count = self.blocked.len();
+        for _ in 0..count {
+            let Some(id) = self.blocked.pop_front() else {
+                break;
+            };
+            let Some(stream) = self.streams.get_mut(&id) else {
+                continue;
+            };
+            if !stream.in_blocked {
+                continue;
+            }
+            if !stream.send_open || stream.closed_by.is_some() || !stream.has_output() {
+                stream.in_blocked = false;
+                continue;
+            }
+            if stream.is_runnable(conn_window) {
+                stream.in_blocked = false;
+                if !stream.scheduled {
+                    stream.scheduled = true;
+                    self.ready.push_back(id);
+                }
+            } else {
+                self.blocked.push_back(id);
             }
         }
     }
@@ -1119,7 +1176,10 @@ mod app;
 mod fast;
 mod frames;
 
-pub use fast::{FastH2Method, FastH2Request, FastH2Responder, validate_fast_request};
+pub use fast::{
+    AdmissionHint, FastH2Method, FastH2Request, FastH2Responder, IndexedFieldPlan,
+    MAX_INDEXED_PLAN_BYTES, validate_fast_request,
+};
 
 /// Trace names for received frames (static, so recording stays cheap).
 fn rx_name(kind: u8, end_stream: bool) -> &'static str {

@@ -313,6 +313,7 @@ impl Connection {
                         offset: 0,
                         end: None,
                         scheduled: false,
+                        in_blocked: false,
                     },
                 );
                 self.events.push_back(Event::Request {
@@ -592,6 +593,12 @@ impl Connection {
                     return self.stream_error(id, ErrorCode::FlowControl, now);
                 }
                 if !stream.scheduled && stream.is_runnable(conn_window) {
+                    if stream.in_blocked {
+                        stream.in_blocked = false;
+                        if let Some(pos) = self.blocked.iter().position(|&queued| queued == id) {
+                            self.blocked.remove(pos);
+                        }
+                    }
                     stream.scheduled = true;
                     self.ready.push_back(id);
                 }

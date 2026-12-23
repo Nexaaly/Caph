@@ -20,12 +20,27 @@
 //!
 //! Names are lowercased, as HTTP/2 requires (RFC 9113 section 8.2).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::{
     encode_int, encode_str, huffman,
     stateless::{cached_date_parts, connection_specific, format_status, trim_ows},
     table::{DynamicTable, ENTRY_OVERHEAD, find_static},
     tables::STATIC,
 };
+
+/// Monotonic identity generator for [`Encoder`] instances (never `0`).
+static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_encoder_id() -> u64 {
+    loop {
+        let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 /// The table size we use, even if the peer allows more.
 const TABLE_SIZE: usize = 4096;
@@ -43,8 +58,36 @@ const PAIR_SETS: usize = 64;
 const PAIR_WAYS: usize = 4;
 const PAIR_SLOTS: usize = PAIR_SETS * PAIR_WAYS;
 
-/// Compact 16-slot candidate filter for volatile-class admission tracking.
-const CANDIDATE_SLOTS: usize = 16;
+/// Compact 64-slot (16 sets x 4 ways) candidate filter for volatile-class
+/// admission tracking so 20+ static files never thrash before reaching reuse
+/// admission.
+const CANDIDATE_SETS: usize = 16;
+const CANDIDATE_WAYS: usize = 4;
+const CANDIDATE_SLOTS: usize = CANDIDATE_SETS * CANDIDATE_WAYS;
+
+/// Admission hint for [`Encoder::encode_response_tracked`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AdmissionHint {
+    /// Adaptive reuse admission for volatile-class fields (`etag`,
+    /// `last-modified`, `content-length`, `date`, ...).
+    #[default]
+    Default,
+    /// Stable cached static file representation: representation validators and
+    /// length (`etag`, `last-modified`, `content-length`) admit directly when
+    /// dynamic table policy allows. Sensitive credentials remain strictly
+    /// `NeverIndex`, and `SETTINGS_HEADER_TABLE_SIZE = 0` disables all indexing.
+    StableRepresentation,
+}
+
+#[inline]
+fn is_stable_representation_field(lower_name: &[u8]) -> bool {
+    match lower_name.len() {
+        4 => lower_name == b"etag",
+        13 => lower_name == b"last-modified",
+        14 => lower_name == b"content-length",
+        _ => false,
+    }
+}
 
 #[inline]
 pub(super) fn is_sensitive(lower_name: &[u8]) -> bool {
@@ -123,6 +166,8 @@ impl Default for DateEpochSlot {
 
 #[derive(Debug)]
 pub struct Encoder {
+    /// Monotonic unique identity for this encoder instance (never `0`).
+    encoder_id: u64,
     table: DynamicTable,
     /// Table size changes not yet signalled: the smallest, then the final.
     update: Option<(usize, usize)>,
@@ -130,6 +175,10 @@ pub struct Encoder {
     name: Vec<u8>,
     /// Monotonic header-block counter for recency/eviction scoring.
     block_seq: u32,
+    /// Monotonic dynamic-table mutation epoch (never `0`). Increments on every
+    /// dynamic table insertion, resize, clear, or pending `SETTINGS_HEADER_TABLE_SIZE`
+    /// change so cached indexed field plans self-invalidate in O(1).
+    table_epoch: u64,
     /// 64-set × 4-way O(1) index from `(name, value)` hash -> `abs_id`.
     pair_hashes: [u32; PAIR_SLOTS],
     pair_ids: [u64; PAIR_SLOTS],
@@ -155,10 +204,12 @@ impl Encoder {
     /// The peer's decoder starts at 4096 bytes (RFC 7541 section 4.2).
     pub fn new() -> Encoder {
         Encoder {
+            encoder_id: next_encoder_id(),
             table: DynamicTable::new(TABLE_SIZE),
             update: None,
             name: Vec::new(),
             block_seq: 0,
+            table_epoch: 1,
             pair_hashes: [0; PAIR_SLOTS],
             pair_ids: [0; PAIR_SLOTS],
             pair_overflow: 0,
@@ -169,6 +220,46 @@ impl Encoder {
         }
     }
 
+    #[inline]
+    fn bump_table_epoch(&mut self) {
+        self.table_epoch = self.table_epoch.wrapping_add(1);
+        if self.table_epoch == 0 {
+            self.table_epoch = 1;
+        }
+    }
+
+    /// Monotonic unique identity for this encoder instance (never `0`).
+    #[inline]
+    pub fn encoder_id(&self) -> u64 {
+        self.encoder_id
+    }
+
+    /// Monotonic epoch incremented on every dynamic table insertion, eviction,
+    /// clear, or `SETTINGS_HEADER_TABLE_SIZE` change.
+    #[inline]
+    pub fn table_epoch(&self) -> u64 {
+        self.table_epoch
+    }
+
+    /// True when a `SETTINGS_HEADER_TABLE_SIZE` update is queued to be emitted
+    /// at offset 0 of the next header block.
+    #[inline]
+    pub fn has_pending_table_update(&self) -> bool {
+        self.update.is_some()
+    }
+
+    /// True when an indexed-only HPACK replay plan captured from
+    /// `plan_encoder_id` at `plan_epoch` is still guaranteed bit-for-bit valid
+    /// against this encoder's current dynamic table.
+    #[inline]
+    pub fn is_plan_valid(&self, plan_encoder_id: u64, plan_epoch: u64) -> bool {
+        self.update.is_none()
+            && plan_encoder_id != 0
+            && self.encoder_id == plan_encoder_id
+            && plan_epoch != 0
+            && self.table_epoch == plan_epoch
+    }
+
     /// Applies the peer's SETTINGS_HEADER_TABLE_SIZE.
     pub fn set_peer_max(&mut self, max: usize) {
         let size = max.min(TABLE_SIZE);
@@ -176,6 +267,7 @@ impl Encoder {
             return;
         }
         self.table.set_max(size);
+        self.bump_table_epoch();
         if self.table.is_empty() {
             self.pair_overflow = 0;
             self.date_slot.abs_id = 0;
@@ -235,18 +327,58 @@ impl Encoder {
         date_epoch: Option<i64>,
         out: &mut Vec<u8>,
     ) {
+        let _ = self.encode_response_tracked(status, fields, date_epoch, false, out);
+    }
+
+    /// Encodes a cached static file response header block with
+    /// `StableRepresentation` admission so stable file metadata (`etag`,
+    /// `last-modified`, `content-length`, `content-type`, `content-encoding`,
+    /// `vary`) admits cleanly into the dynamic table while keeping sensitive
+    /// credentials strictly `NeverIndex` and honoring `SETTINGS_HEADER_TABLE_SIZE = 0`.
+    pub fn encode_response_stable<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        out: &mut Vec<u8>,
+    ) {
+        let _ = self.encode_response_tracked(status, fields, date_epoch, true, out);
+    }
+
+    /// Encodes a response header block and returns `true` iff NO table size
+    /// update was flushed, NO dynamic table mutation occurred, and EVERY field
+    /// was emitted as a pure HPACK indexed representation (`0x80..`), meaning
+    /// the emitted slice can safely be replayed while [`Self::is_plan_valid`]
+    /// holds for the current [`Self::table_epoch`].
+    pub fn encode_response_tracked<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        stable_representation: bool,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let hint = if stable_representation {
+            AdmissionHint::StableRepresentation
+        } else {
+            AdmissionHint::Default
+        };
         self.block_seq = self.block_seq.wrapping_add(1);
+        let had_update = self.update.is_some();
+        let epoch_before = self.table_epoch;
         self.flush_table_size_updates(out);
-        self.encode_status_field(status, out);
+        let mut all_indexed = !had_update;
+        all_indexed &= self.encode_status_field(status, out);
         for (name, value) in fields {
             if connection_specific(name) {
                 continue;
             }
-            self.field(name, trim_ows(value), out);
+            all_indexed &= self.field_with_hint(name, trim_ows(value), hint, out);
         }
         if let Some(epoch) = date_epoch {
-            self.encode_date_epoch(epoch, out);
+            all_indexed &= self.encode_date_epoch_tracked(epoch, out);
         }
+        all_indexed && self.table_epoch == epoch_before
     }
 
     /// Encodes an HTTP `date` header keyed by 1-second Unix `epoch_secs` using
@@ -254,12 +386,16 @@ impl Encoder {
     /// admitted within the second). Caller must flush pending table size
     /// updates at offset 0 of the block first.
     pub fn encode_date_epoch(&mut self, epoch_secs: i64, out: &mut Vec<u8>) {
+        let _ = self.encode_date_epoch_tracked(epoch_secs, out);
+    }
+
+    fn encode_date_epoch_tracked(&mut self, epoch_secs: i64, out: &mut Vec<u8>) -> bool {
         if self.date_slot.epoch_secs == epoch_secs && self.date_slot.abs_id != 0 {
             if let Some(wire_idx) = self.table.wire_index(self.date_slot.abs_id) {
                 self.table
                     .touch_by_id(self.date_slot.abs_id, self.block_seq);
                 encode_int(out, 0x80, 7, wire_idx as u64);
-                return;
+                return true;
             }
             self.date_slot.abs_id = 0;
         }
@@ -274,7 +410,7 @@ impl Encoder {
                 seen: VOLATILE_ADMIT_THRESHOLD,
             };
             encode_int(out, 0x80, 7, wire_idx as u64);
-            return;
+            return true;
         }
 
         if self.date_slot.epoch_secs == epoch_secs {
@@ -306,6 +442,7 @@ impl Encoder {
             out.push((DATE_STATIC_INDEX - 15) as u8);
             out.extend_from_slice(&val_buf[..val_len]);
         }
+        false
     }
 
     /// Read-only conservative upper bound (in bytes) for `encode_response`,
@@ -341,27 +478,39 @@ impl Encoder {
 
     /// Read-only tighter upper bound (in bytes) checking static and live
     /// dynamic hits without mutating any encoder or dynamic table state.
+    ///
+    /// Once any earlier field in the block misses and may insert into the
+    /// dynamic table without enough free room to avoid eviction, every later
+    /// dynamic hit and trailing `date` field is priced conservatively at
+    /// literal length so the bound never underestimates an eviction.
     pub(crate) fn estimate_response_block_len_tight<'f>(
         &self,
         status: u16,
         fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
         date_epoch: Option<i64>,
     ) -> usize {
+        let table_max = self.table.max();
+        let mut remaining_free = table_max.saturating_sub(self.table.size());
+        let mut may_evict = false;
         let mut total = if self.update.is_some() { 6usize } else { 0 };
         total += match status {
             200 | 204 | 206 | 304 | 400 | 404 | 500 => 1,
-            _ => 6,
-        };
-        if let Some(epoch) = date_epoch {
-            if self.date_slot.epoch_secs == epoch
-                && self.date_slot.abs_id != 0
-                && self.table.wire_index(self.date_slot.abs_id).is_some()
-            {
-                total += 2;
-            } else {
-                total += 35;
+            _ => {
+                if table_max > 0 {
+                    // Non-static `:status` (up to 5 digits) may be admitted to the
+                    // dynamic table before regular fields are encoded.
+                    let status_cost = 7 + 5 + ENTRY_OVERHEAD;
+                    if status_cost <= table_max / 2 {
+                        if status_cost <= remaining_free {
+                            remaining_free -= status_cost;
+                        } else {
+                            may_evict = true;
+                        }
+                    }
+                }
+                6
             }
-        }
+        };
         let mut stack_name = [0u8; 128];
         for (name, raw_value) in fields {
             if connection_specific(name) {
@@ -383,13 +532,28 @@ impl Encoder {
             if !is_sensitive(lower) {
                 let (exact, _) = find_static(lower, value);
                 if exact.is_some() {
-                    total += 1;
+                    total = total.saturating_add(1);
                     continue;
                 }
-                let h = fnv1a_pair(lower, value);
-                if self.lookup_dynamic_pair(lower, value, h).is_some() {
-                    total += 2;
-                    continue;
+                if !may_evict {
+                    let h = fnv1a_pair(lower, value);
+                    if self.lookup_dynamic_pair(lower, value, h).is_some() {
+                        total = total.saturating_add(2);
+                        continue;
+                    }
+                    if table_max > 0 {
+                        let cost = lower
+                            .len()
+                            .saturating_add(value.len())
+                            .saturating_add(ENTRY_OVERHEAD);
+                        if cost <= table_max / 2 {
+                            if cost <= remaining_free {
+                                remaining_free -= cost;
+                            } else {
+                                may_evict = true;
+                            }
+                        }
+                    }
                 }
             }
             total = total
@@ -397,11 +561,22 @@ impl Encoder {
                 .saturating_add(value.len())
                 .saturating_add(16);
         }
+        if let Some(epoch) = date_epoch {
+            if !may_evict
+                && self.date_slot.epoch_secs == epoch
+                && self.date_slot.abs_id != 0
+                && self.table.wire_index(self.date_slot.abs_id).is_some()
+            {
+                total = total.saturating_add(2);
+            } else {
+                total = total.saturating_add(35);
+            }
+        }
         total
     }
 
     #[inline]
-    fn encode_status_field(&mut self, status: u16, out: &mut Vec<u8>) {
+    fn encode_status_field(&mut self, status: u16, out: &mut Vec<u8>) -> bool {
         let static_idx = match status {
             200 => Some(8u8),
             204 => Some(9),
@@ -414,50 +589,67 @@ impl Encoder {
         };
         if let Some(idx) = static_idx {
             out.push(0x80 | idx);
-            return;
+            return true;
         }
         let mut buf = [0u8; 5];
         let text = format_status(status, &mut buf);
-        self.field(b":status", text, out);
+        self.field_with_hint(b":status", text, AdmissionHint::Default, out)
     }
 
     fn field(&mut self, name: &[u8], value: &[u8], out: &mut Vec<u8>) {
+        let _ = self.field_with_hint(name, value, AdmissionHint::Default, out);
+    }
+
+    fn field_with_hint(
+        &mut self,
+        name: &[u8],
+        value: &[u8],
+        hint: AdmissionHint,
+        out: &mut Vec<u8>,
+    ) -> bool {
         if !name.iter().any(u8::is_ascii_uppercase) {
-            self.field_lower(name, value, out);
-            return;
+            return self.field_lower(name, value, hint, out);
         }
         let mut stack_name = [0u8; 128];
         if name.len() <= stack_name.len() {
             for (dst, &src) in stack_name[..name.len()].iter_mut().zip(name.iter()) {
                 *dst = src.to_ascii_lowercase();
             }
-            self.field_lower(&stack_name[..name.len()], value, out);
-            return;
+            return self.field_lower(&stack_name[..name.len()], value, hint, out);
         }
         let mut owned = std::mem::take(&mut self.name);
         owned.clear();
         owned.extend(name.iter().map(u8::to_ascii_lowercase));
-        self.field_lower(&owned, value, out);
+        let indexed = self.field_lower(&owned, value, hint, out);
         self.name = owned;
+        indexed
     }
 
-    fn field_lower(&mut self, name_bytes: &[u8], value: &[u8], out: &mut Vec<u8>) {
+    fn field_lower(
+        &mut self,
+        name_bytes: &[u8],
+        value: &[u8],
+        hint: AdmissionHint,
+        out: &mut Vec<u8>,
+    ) -> bool {
         let sensitive = is_sensitive(name_bytes);
         let (exact, static_name) = find_static(name_bytes, value);
         if !sensitive {
             if let Some(index) = exact {
                 encode_int(out, 0x80, 7, index as u64);
-                return;
+                return true;
             }
             let pair_hash = fnv1a_pair(name_bytes, value);
             if let Some((wire_idx, abs_id)) = self.lookup_dynamic_pair(name_bytes, value, pair_hash)
             {
                 self.table.touch_by_id(abs_id, self.block_seq);
                 encode_int(out, 0x80, 7, wire_idx as u64);
-                return;
+                return true;
             }
             let name_index = static_name.or_else(|| self.lookup_dynamic_name(name_bytes));
-            let volatile = is_volatile(name_bytes);
+            let volatile = is_volatile(name_bytes)
+                && !(hint == AdmissionHint::StableRepresentation
+                    && is_stable_representation_field(name_bytes));
             let cost = name_bytes.len() + value.len() + ENTRY_OVERHEAD;
             let seen = if volatile {
                 self.observe_volatile(pair_hash)
@@ -479,7 +671,7 @@ impl Encoder {
             if index_it {
                 let _ = self.insert_dynamic(name_bytes, value, pair_hash);
             }
-            return;
+            return false;
         }
 
         // Sensitive credentials: strictly Literal Never Indexed (0x10), never
@@ -493,6 +685,7 @@ impl Encoder {
             }
         }
         encode_str(out, 0, 7, value);
+        false
     }
 
     fn lookup_dynamic_pair(&self, name: &[u8], value: &[u8], hash: u64) -> Option<(usize, u64)> {
@@ -546,6 +739,7 @@ impl Encoder {
     }
 
     fn insert_dynamic(&mut self, name: &[u8], value: &[u8], pair_hash: u64) -> Option<u64> {
+        self.bump_table_epoch();
         let abs_id = self.table.insert_id_at(name, value, self.block_seq)?;
         let set = (pair_hash as usize) & (PAIR_SETS - 1);
         let tag = (pair_hash >> 32) as u32;
@@ -586,9 +780,15 @@ impl Encoder {
     fn observe_volatile(&mut self, hash: u64) -> u16 {
         const WINDOW: u32 = 4096;
         let now = self.block_seq;
-        let mut victim = 0usize;
+        let set = (hash as usize) & (CANDIDATE_SETS - 1);
+        let base = set * CANDIDATE_WAYS;
+        let mut victim = base;
         let mut oldest_age = 0u32;
-        for (i, slot) in self.candidates.iter_mut().enumerate() {
+        for (offset, slot) in self.candidates[base..base + CANDIDATE_WAYS]
+            .iter_mut()
+            .enumerate()
+        {
+            let i = base + offset;
             if slot.hash == hash && slot.seen > 0 {
                 let age = now.wrapping_sub(slot.last_block);
                 if age <= WINDOW {
@@ -1056,5 +1256,267 @@ mod tests {
                 "sensitive header leaked at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn stable_representation_compresses_20_static_files_above_90_percent_and_preserves_security() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let epoch = 1_766_467_200i64;
+        let expected_date = super::super::imf_fixdate_at(epoch);
+
+        let files: Vec<(String, &'static str, String)> = (0..20usize)
+            .map(|i| {
+                let etag = format!("\"0123456789abcdef{:016x}\"", i + 1);
+                let ct = match i % 5 {
+                    0 => "text/javascript; charset=utf-8",
+                    1 => "text/css; charset=utf-8",
+                    2 => "text/html; charset=utf-8",
+                    3 => "application/json",
+                    _ => "image/svg+xml",
+                };
+                let cl = format!("{}", 2048 + i * 3317);
+                (etag, ct, cl)
+            })
+            .collect();
+
+        // Warm 20 static files over 2 passes so every file's representation metadata
+        // and the per-second Date header admit cleanly into the 4 KiB table.
+        let mut cold_bytes = 0usize;
+        let mut warm_bytes = 0usize;
+        let mut uncompressed_bytes = 0usize;
+        for pass in 0..3usize {
+            for (etag, ct, cl) in &files {
+                let fields: [(&[u8], &[u8]); 7] = [
+                    (b"etag", etag.as_bytes()),
+                    (b"last-modified", b"Mon, 21 Oct 2024 12:00:00 GMT"),
+                    (b"content-type", ct.as_bytes()),
+                    (b"content-encoding", b"br"),
+                    (b"vary", b"Accept-Encoding"),
+                    (b"content-length", cl.as_bytes()),
+                    (b"alt-svc", b"h3=\":443\"; ma=86400"),
+                ];
+                let mut block = Vec::new();
+                let all_indexed = enc.encode_response_tracked(
+                    200,
+                    fields.into_iter(),
+                    Some(epoch),
+                    true,
+                    &mut block,
+                );
+                dec.decode(&block, 64 * 1024, &mut out).unwrap();
+                let decoded: Vec<(&[u8], &[u8])> = out.iter().collect();
+                assert_eq!(decoded.len(), 9);
+                assert_eq!(decoded[0], (&b":status"[..], &b"200"[..]));
+                assert_eq!(decoded[1], (&b"etag"[..], etag.as_bytes()));
+                assert_eq!(decoded[6], (&b"content-length"[..], cl.as_bytes()));
+                assert_eq!(decoded[8], (&b"date"[..], &expected_date[..]));
+
+                if pass == 0 {
+                    cold_bytes += block.len();
+                    uncompressed_bytes +=
+                        10 + fields.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>() + 4 + 29;
+                } else if pass == 2 {
+                    assert!(
+                        all_indexed,
+                        "warm static file must encode strictly as indexed fields, got {block:02x?}"
+                    );
+                    warm_bytes += block.len();
+                }
+            }
+        }
+        let avg_warm = warm_bytes as f64 / files.len() as f64;
+        let savings = 1.0 - (warm_bytes as f64 / uncompressed_bytes as f64);
+        assert!(
+            avg_warm <= 15.0,
+            "expected <= 15 B/req warm static HPACK across 20 files, got {avg_warm:.2} B/req (cold={:.1} B)",
+            cold_bytes as f64 / files.len() as f64
+        );
+        assert!(
+            savings > 0.90,
+            "expected > 90% HPACK header savings across 20 static files, got {:.2}%",
+            savings * 100.0
+        );
+
+        // Even under StableRepresentation, sensitive headers stay NeverIndex.
+        let mut sec_block = Vec::new();
+        let all_indexed = enc.encode_response_tracked(
+            200,
+            [
+                (&b"etag"[..], &b"\"sec\""[..]),
+                (b"set-cookie", b"sid=topsecret; HttpOnly"),
+            ]
+            .into_iter(),
+            None,
+            true,
+            &mut sec_block,
+        );
+        assert!(
+            !all_indexed,
+            "sensitive header must never produce indexed plan"
+        );
+        dec.decode(&sec_block, 64 * 1024, &mut out).unwrap();
+        assert!(!dec.table().iter().any(|(n, _)| is_sensitive(n)));
+
+        // SETTINGS_HEADER_TABLE_SIZE = 0 disables all indexing even under StableRepresentation.
+        enc.set_peer_max(0);
+        let mut zero_block = Vec::new();
+        let all_indexed = enc.encode_response_tracked(
+            200,
+            [(&b"etag"[..], &b"\"zero\""[..]), (b"content-length", b"42")].into_iter(),
+            Some(epoch),
+            true,
+            &mut zero_block,
+        );
+        assert!(!all_indexed);
+        dec.decode(&zero_block, 64 * 1024, &mut out).unwrap();
+        assert!(enc.table().is_empty());
+        assert!(dec.table().is_empty());
+    }
+
+    #[test]
+    fn indexed_field_plan_tracking_and_epoch_invalidation() {
+        let mut enc = Encoder::new();
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let epoch = 1_766_467_200i64;
+        let fields: [(&[u8], &[u8]); 1] = [(b"content-type", b"text/plain")];
+
+        let mut plan_bytes = Vec::new();
+        let mut plan_epoch = 0u64;
+        for _ in 0..5 {
+            let mut block = Vec::new();
+            let all_indexed = enc.encode_response_tracked(
+                200,
+                fields.into_iter(),
+                Some(epoch),
+                false,
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+            if all_indexed {
+                plan_bytes = block;
+                plan_epoch = enc.table_epoch();
+                break;
+            }
+        }
+        assert_eq!(
+            plan_bytes.len(),
+            3,
+            "expected 3 B (:status, content-type, date)"
+        );
+        let enc_id = enc.encoder_id();
+        assert_ne!(enc_id, 0);
+        assert!(enc.is_plan_valid(enc_id, plan_epoch));
+        assert!(!enc.is_plan_valid(0, plan_epoch));
+
+        // A second Encoder with the exact same table_epoch must NEVER validate
+        // a plan captured from `enc`.
+        let mut other = Encoder::new();
+        assert_ne!(other.encoder_id(), enc_id);
+        while other.table_epoch() < plan_epoch {
+            let mut tmp = Vec::new();
+            let key = format!("x-other-{}", other.table_epoch());
+            other.encode_response(
+                200,
+                [(key.as_bytes(), &b"val"[..])].into_iter(),
+                None,
+                &mut tmp,
+            );
+        }
+        assert_eq!(other.table_epoch(), plan_epoch);
+        assert!(
+            !other.is_plan_valid(enc_id, plan_epoch),
+            "plans from one Encoder must never validate on another Encoder"
+        );
+
+        // Replaying plan_bytes directly decodes bit-exact while epoch matches.
+        dec.decode(&plan_bytes, 64 * 1024, &mut out).unwrap();
+        assert_eq!(out.len(), 3);
+
+        // Any dynamic table insertion invalidates the plan epoch immediately.
+        let mut mut_block = Vec::new();
+        enc.encode_response(
+            200,
+            [(&b"x-new-header"[..], &b"v1"[..])].into_iter(),
+            None,
+            &mut mut_block,
+        );
+        dec.decode(&mut_block, 64 * 1024, &mut out).unwrap();
+        assert!(!enc.is_plan_valid(enc_id, plan_epoch));
+
+        // Peer SETTINGS_HEADER_TABLE_SIZE invalidates any newer plan immediately too.
+        let mut rebuilt = Vec::new();
+        assert!(enc.encode_response_tracked(
+            200,
+            fields.into_iter(),
+            Some(epoch),
+            false,
+            &mut rebuilt
+        ));
+        let rebuilt_epoch = enc.table_epoch();
+        assert!(enc.is_plan_valid(enc_id, rebuilt_epoch));
+        enc.set_peer_max(1024);
+        assert!(enc.has_pending_table_update());
+        assert!(!enc.is_plan_valid(enc_id, rebuilt_epoch));
+    }
+
+    #[test]
+    fn estimate_response_block_len_tight_stays_conservative_across_mid_block_eviction() {
+        let mut enc = Encoder::new();
+        enc.set_peer_max(256);
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let epoch = 1_766_467_200i64;
+
+        // Warm `date` and a cached header until the 256-byte table is nearly full.
+        let cached_val = b"v".repeat(60);
+        for _ in 0..4 {
+            let mut block = Vec::new();
+            enc.encode_response(
+                200,
+                [(&b"x-cached"[..], cached_val.as_slice())].into_iter(),
+                Some(epoch),
+                &mut block,
+            );
+            dec.decode(&block, 64 * 1024, &mut out).unwrap();
+        }
+        // Add one more filler header so free room is small (< 64 bytes).
+        let filler_val = b"f".repeat(40);
+        let mut fill_block = Vec::new();
+        enc.encode_response(
+            200,
+            [(&b"x-fill"[..], filler_val.as_slice())].into_iter(),
+            None,
+            &mut fill_block,
+        );
+        dec.decode(&fill_block, 64 * 1024, &mut out).unwrap();
+
+        // Warm hit block without misses keeps tight bound strictly smaller than loose bound.
+        let warm_fields: [(&[u8], &[u8]); 1] = [(b"x-cached", cached_val.as_slice())];
+        let warm_tight =
+            enc.estimate_response_block_len_tight(200, warm_fields.into_iter(), Some(epoch));
+        let warm_loose = enc.estimate_response_block_len(200, warm_fields.into_iter(), true);
+        assert!(warm_tight < warm_loose / 2);
+
+        // Now place a new 110-byte miss BEFORE `x-cached` and `date` so inserting it
+        // evicts both `x-cached` and `date` mid-block. The tight estimate MUST stay
+        // >= actual encoded length!
+        let evictor_val = b"E".repeat(80);
+        let evicting_fields: [(&[u8], &[u8]); 2] = [
+            (b"x-evictor", evictor_val.as_slice()),
+            (b"x-cached", cached_val.as_slice()),
+        ];
+        let tight_bound =
+            enc.estimate_response_block_len_tight(200, evicting_fields.into_iter(), Some(epoch));
+        let mut actual = Vec::new();
+        enc.encode_response(200, evicting_fields.into_iter(), Some(epoch), &mut actual);
+        dec.decode(&actual, 64 * 1024, &mut out).unwrap();
+        assert!(
+            tight_bound >= actual.len(),
+            "tight bound {tight_bound} underestimated actual encoded length {} across mid-block eviction",
+            actual.len()
+        );
     }
 }

@@ -472,6 +472,10 @@ pub struct MuxStream {
     sent_100: bool,
     /// The response ended with its head (no body).
     finished: bool,
+    /// Whether `MuxStream::start` appends Caph's automatic `info.alt_svc`
+    /// header on HTTP/2 (controlled by `http2 { altSvc header }`; HTTP/3 is
+    /// always unaffected).
+    emit_auto_alt_svc: bool,
 }
 
 /// A stream's request body: chunks the driver pushed into [`Shared`], whose
@@ -555,7 +559,16 @@ impl MuxStream {
             commands,
             sent_100: false,
             finished: false,
+            emit_auto_alt_svc: true,
         }
+    }
+
+    /// Controls whether `MuxStream::start` appends Caph's automatic
+    /// `info.alt_svc` header on HTTP/2 responses. Operator configured
+    /// `Alt-Svc` headers passed via `fields` are never stripped here, and
+    /// HTTP/3 behavior is always unchanged.
+    pub fn set_auto_alt_svc(&mut self, emit: bool) {
+        self.emit_auto_alt_svc = emit;
     }
 
     fn send(&self, command: Command) -> io::Result<()> {
@@ -932,7 +945,9 @@ impl Downstream for MuxStream {
                 _ => {}
             }
         }
-        if let Some(alt_svc) = &self.info.alt_svc {
+        if (self.protocol != Protocol::Http2 || self.emit_auto_alt_svc)
+            && let Some(alt_svc) = &self.info.alt_svc
+        {
             fields.push_lowercase(b"alt-svc", alt_svc.as_bytes());
         }
         // An upgraded WebSocket (the upstream's 101) is a successful
@@ -1353,6 +1368,91 @@ mod tests {
             assert!(saw_end, "idle timeout must send Command::End for clean FIN");
             assert!(saw_done);
             drop(up_peer);
+        });
+    }
+
+    #[test]
+    fn h2_auto_alt_svc_toggle_skips_automatic_header_keeps_operator_header_and_leaves_h3_unchanged()
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut head = RequestHead::new();
+            head.parse(
+                b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                &caph_http::h1::Limits::default(),
+            )
+            .unwrap();
+            let mut info = ConnInfo::new(
+                "127.0.0.1:1234".parse::<SocketAddr>().unwrap(),
+                443,
+                true,
+                None,
+            );
+            info.alt_svc = Some(Arc::from("h3=\":443\"; ma=86400"));
+            let info = Arc::new(info);
+
+            let start = ResponseStart {
+                status: 200,
+                reason: b"",
+                length: BodyLength::Known(2),
+                bodiless_length: None,
+                keep_alive: true,
+                upgrade: None,
+                flush: false,
+            };
+
+            // 1. HTTP/2 with automatic alt-svc disabled skips `info.alt_svc`
+            //    while keeping an explicit operator `Alt-Svc` header intact.
+            let shared_h2 = Arc::new(Shared::default());
+            let (tx_h2, mut rx_h2) = mpsc::unbounded_channel();
+            let mut h2_stream = MuxStream::new(
+                Protocol::Http2,
+                1,
+                head.clone(),
+                false,
+                Arc::clone(&info),
+                shared_h2,
+                tx_h2,
+            );
+            h2_stream.set_auto_alt_svc(false);
+            h2_stream
+                .start(&start, &|sink| {
+                    sink.field(b"Alt-Svc", b"h3=\":9443\"; ma=60");
+                })
+                .await
+                .unwrap();
+            let Command::Response { fields, .. } = rx_h2.try_recv().unwrap() else {
+                panic!("expected Command::Response");
+            };
+            let pairs: Vec<(&[u8], &[u8])> = fields.iter().collect();
+            assert_eq!(
+                pairs,
+                [
+                    (&b"alt-svc"[..], &b"h3=\":9443\"; ma=60"[..]),
+                    (b"content-length", b"2"),
+                ]
+            );
+
+            // 2. HTTP/3 is unaffected even if `set_auto_alt_svc(false)` is called.
+            let shared_h3 = Arc::new(Shared::default());
+            let (tx_h3, mut rx_h3) = mpsc::unbounded_channel();
+            let mut h3_stream =
+                MuxStream::new(Protocol::Http3, 4, head, false, info, shared_h3, tx_h3);
+            h3_stream.set_auto_alt_svc(false);
+            h3_stream.start(&start, &|_| {}).await.unwrap();
+            let Command::Response { fields, .. } = rx_h3.try_recv().unwrap() else {
+                panic!("expected Command::Response");
+            };
+            let h3_pairs: Vec<(&[u8], &[u8])> = fields.iter().collect();
+            assert_eq!(
+                h3_pairs,
+                [
+                    (&b"content-length"[..], &b"2"[..]),
+                    (b"alt-svc", b"h3=\":443\"; ma=86400"),
+                ]
+            );
         });
     }
 }

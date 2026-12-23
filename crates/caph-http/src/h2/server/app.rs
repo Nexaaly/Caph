@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use super::{
     ChunkBytes, ClosedBy, Connection, End, Event, OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM,
-    Stream,
+    SINGLE_STREAM_FLUSH_BUDGET, Stream,
+    fast::{IndexedFieldPlan, MAX_INDEXED_PLAN_BYTES},
 };
 use crate::{
     h2::{ErrorCode, frame},
@@ -278,9 +279,37 @@ impl Connection {
         date_epoch: Option<i64>,
         end_stream: bool,
     ) {
+        let _ =
+            self.write_dynamic_headers_tracked(id, status, fields, date_epoch, false, end_stream);
+    }
+
+    pub(super) fn write_dynamic_headers_tracked<'f>(
+        &mut self,
+        id: u32,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        stable_representation: bool,
+        end_stream: bool,
+    ) -> Option<IndexedFieldPlan> {
         self.block.clear();
-        self.encoder
-            .encode_response(status, fields, date_epoch, &mut self.block);
+        let all_indexed = self.encoder.encode_response_tracked(
+            status,
+            fields,
+            date_epoch,
+            stable_representation,
+            &mut self.block,
+        );
+        let plan = if all_indexed && self.block.len() <= MAX_INDEXED_PLAN_BYTES {
+            IndexedFieldPlan::from_encoded(
+                self.encoder.encoder_id(),
+                self.encoder.table_epoch(),
+                date_epoch,
+                &self.block,
+            )
+        } else {
+            None
+        };
         let max_frame = self.peer_max_frame;
         let block = &self.block;
         self.out
@@ -290,6 +319,46 @@ impl Connection {
             u64::from(id),
             u64::from(status),
         );
+        plan
+    }
+
+    pub(super) fn write_indexed_plan_headers(
+        &mut self,
+        id: u32,
+        plan: &IndexedFieldPlan,
+        end_stream: bool,
+    ) {
+        let block = plan.as_bytes();
+        let max_frame = self.peer_max_frame;
+        self.out
+            .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
+        self.trace.record(
+            "tx HEADERS stream={a} plan={b}",
+            u64::from(id),
+            block.len() as u64,
+        );
+    }
+
+    /// Queues an RFC 7838 section 4 `ALTSVC` frame (`0x0a`) on stream 0 for
+    /// `origin` and `alt_svc` when the connection is open and the payload fits
+    /// within `peer_max_frame`.
+    pub fn send_altsvc(&mut self, origin: &[u8], alt_svc: &[u8]) -> bool {
+        if self.phase != Phase::Open {
+            return false;
+        }
+        let max_frame = self.peer_max_frame;
+        let mut queued = false;
+        self.out.inline_write(|out| {
+            queued = frame::altsvc(out, origin, alt_svc, max_frame);
+        });
+        if queued {
+            self.trace.record(
+                "tx ALTSVC origin_len={a} val_len={b}",
+                origin.len() as u64,
+                alt_svc.len() as u64,
+            );
+        }
+        queued
     }
 
     pub(super) fn write_preencoded_headers(&mut self, id: u32, blocks: &[&[u8]], end_stream: bool) {
@@ -368,9 +437,14 @@ impl Connection {
                 data,
                 start: offset,
             });
-            if !stream.scheduled && stream.is_runnable(conn_window) {
-                stream.scheduled = true;
-                self.ready.push_back(id);
+            if !stream.scheduled {
+                if stream.is_runnable(conn_window) {
+                    stream.scheduled = true;
+                    self.ready.push_back(id);
+                } else if !stream.in_blocked {
+                    stream.in_blocked = true;
+                    self.blocked.push_back(id);
+                }
             }
         }
         true
@@ -400,9 +474,14 @@ impl Connection {
         } else {
             End::Trailers(packed)
         });
-        if !stream.scheduled && stream.is_runnable(conn_window) {
-            stream.scheduled = true;
-            self.ready.push_back(id);
+        if !stream.scheduled {
+            if stream.is_runnable(conn_window) {
+                stream.scheduled = true;
+                self.ready.push_back(id);
+            } else if !stream.in_blocked {
+                stream.in_blocked = true;
+                self.blocked.push_back(id);
+            }
         }
         true
     }
@@ -499,12 +578,25 @@ impl Connection {
 
     fn flush_inner(&mut self, batch_app_done: bool) {
         let mut turns = self.ready.len();
+        let solo_stream = turns == 1;
+        // Stream that spent the final connection flow-control credit during
+        // this flush pass. Deferring its push to `self.blocked` until after
+        // remaining streams that received 0 bytes enter `self.blocked`
+        // preserves strict round-robin fairness across connection WINDOW_UPDATEs.
+        let mut conn_exhausted_spender: Option<u32> = None;
         while turns > 0 && self.pending_output_len() < OUTPUT_HIGH_WATER {
             turns -= 1;
             let Some(id) = self.ready.pop_front() else {
                 break;
             };
             let max_frame = self.peer_max_frame;
+            let stream_budget = if solo_stream {
+                OUTPUT_HIGH_WATER
+                    .saturating_sub(self.pending_output_len())
+                    .clamp(QUANTUM, SINGLE_STREAM_FLUSH_BUDGET)
+            } else {
+                QUANTUM
+            };
             let Some(stream) = self.streams.get_mut(&id) else {
                 continue;
             };
@@ -518,7 +610,7 @@ impl Connection {
             loop {
                 if let Some(front) = stream.pending.front() {
                     let available = stream.send_window.min(self.send_window);
-                    if available <= 0 || sent >= QUANTUM {
+                    if available <= 0 || sent >= stream_budget {
                         break;
                     }
                     let slice_len = front.data.len();
@@ -527,7 +619,7 @@ impl Connection {
                     let n = remaining
                         .min(available as usize)
                         .min(max_frame)
-                        .min(QUANTUM - sent);
+                        .min(stream_budget - sent);
                     let seg_end = seg_start + n;
                     let chunk_done = seg_end == slice_len;
                     let last = chunk_done && stream.pending.len() == 1;
@@ -588,10 +680,19 @@ impl Connection {
                 }
                 break;
             }
-            let reschedule = !finished && stream.is_runnable(self.send_window);
-            if reschedule {
-                stream.scheduled = true;
-                self.ready.push_back(id);
+            if !finished {
+                if stream.is_runnable(self.send_window) {
+                    stream.scheduled = true;
+                    self.ready.push_back(id);
+                } else if stream.has_output() && !stream.in_blocked {
+                    stream.in_blocked = true;
+                    if sent > 0 && self.send_window <= 0 {
+                        debug_assert!(conn_exhausted_spender.is_none());
+                        conn_exhausted_spender = Some(id);
+                    } else {
+                        self.blocked.push_back(id);
+                    }
+                }
             }
             if sent > 0 || finished {
                 self.record_queued_serviced(sent);
@@ -609,6 +710,37 @@ impl Connection {
             if finished {
                 self.ended(id);
             }
+        }
+        if self.send_window <= 0 {
+            // Move any remaining connection-window-blocked streams out of
+            // `ready` in exact FIFO order BEFORE placing the spender at the
+            // tail of `blocked`, keeping 0-window END_STREAM/trailer streams
+            // runnable in `ready`.
+            let remaining = self.ready.len();
+            for _ in 0..remaining {
+                let Some(rid) = self.ready.pop_front() else {
+                    break;
+                };
+                let Some(stream) = self.streams.get_mut(&rid) else {
+                    continue;
+                };
+                if stream.is_runnable(self.send_window) {
+                    self.ready.push_back(rid);
+                } else {
+                    stream.scheduled = false;
+                    if stream.send_open
+                        && stream.closed_by.is_none()
+                        && stream.has_output()
+                        && !stream.in_blocked
+                    {
+                        stream.in_blocked = true;
+                        self.blocked.push_back(rid);
+                    }
+                }
+            }
+        }
+        if let Some(spender) = conn_exhausted_spender {
+            self.blocked.push_back(spender);
         }
         self.reset_bypass_if_idle();
     }
@@ -1079,5 +1211,151 @@ mod tests {
         conn.app_done(1);
         conn.app_done(5);
         assert_eq!(conn.active_streams(), 0);
+    }
+
+    #[test]
+    fn connection_window_updates_preserve_round_robin_fairness_without_starvation() {
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let now = Instant::now();
+        let mut init = PREFACE.to_vec();
+        // Give each stream a large 1 MiB stream window so ONLY the connection
+        // window limits throughput.
+        frame::settings(
+            &mut init,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+        );
+        for &(id, path) in &[(1u32, "/a"), (3, "/b")] {
+            let mut req_block = Vec::new();
+            client_enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", path.as_bytes()),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init, id, &req_block, true, 16_384);
+        }
+        assert_eq!(conn.recv(&init, now), init.len());
+        conn.advance_output(conn.pending_output_len());
+        while conn.poll_event().is_some() {}
+
+        let body_a = vec![b'A'; 128 * 1024];
+        let body_b = vec![b'B'; 128 * 1024];
+        assert!(conn.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn.send_response(3, 200, std::iter::empty(), false));
+        assert!(conn.queue_data(1, body_a));
+        assert!(conn.queue_data(3, body_b));
+        assert!(conn.queue_end(1, std::iter::empty()));
+        assert!(conn.queue_end(3, std::iter::empty()));
+
+        // Drain initial 65,535-byte connection window completely.
+        for _ in 0..4 {
+            conn.flush();
+            conn.advance_output(conn.pending_output_len());
+            while conn.poll_event().is_some() {}
+        }
+        assert!(
+            !conn.has_runnable_output(),
+            "both streams must be blocked once connection window hits 0"
+        );
+
+        // Now grant eight consecutive 16 KiB connection WINDOW_UPDATEs.
+        // Without fairness preservation, stream 1 would starve stream 3 for all 8 updates!
+        let mut winners = Vec::new();
+        for _ in 0..8 {
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, QUANTUM as u32);
+            assert_eq!(conn.recv(&wu, now), wu.len());
+            conn.flush();
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut rest = wire.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                rest = &rest[end..];
+                if hdr.kind == frame::DATA && hdr.length > 0 {
+                    winners.push(hdr.stream);
+                }
+            }
+            assert!(rest.is_empty());
+            while conn.poll_event().is_some() {}
+        }
+        assert_eq!(
+            winners,
+            vec![1, 3, 1, 3, 1, 3, 1, 3],
+            "repeated 16 KiB connection WINDOW_UPDATEs must alternate streams 1 and 3 fairly"
+        );
+
+        // Also check 3 streams with 24 KiB (1.5 * QUANTUM) updates: every stream
+        // must make balanced progress with zero starvation.
+        let mut conn3 = Connection::new(Config::default());
+        let mut enc3 = Encoder::new();
+        let mut init3 = PREFACE.to_vec();
+        frame::settings(
+            &mut init3,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+        );
+        for &(id, path) in &[(1u32, "/1"), (3, "/3"), (5, "/5")] {
+            let mut req_block = Vec::new();
+            enc3.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", path.as_bytes()),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init3, id, &req_block, true, 16_384);
+        }
+        assert_eq!(conn3.recv(&init3, now), init3.len());
+        conn3.advance_output(conn3.pending_output_len());
+        for id in [1u32, 3, 5] {
+            assert!(conn3.send_response(id, 200, std::iter::empty(), false));
+            assert!(conn3.queue_data(id, vec![b'X'; 128 * 1024]));
+            assert!(conn3.queue_end(id, std::iter::empty()));
+        }
+        for _ in 0..4 {
+            conn3.flush();
+            conn3.advance_output(conn3.pending_output_len());
+        }
+        let mut per_stream = [0usize; 3];
+        for _ in 0..6 {
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, 24 * 1024);
+            assert_eq!(conn3.recv(&wu, now), wu.len());
+            conn3.flush();
+            let mut wire = Vec::new();
+            while !conn3.output_slice().is_empty() {
+                let n = conn3.output_slice().len();
+                wire.extend_from_slice(conn3.output_slice());
+                conn3.advance_output(n);
+            }
+            let mut rest = wire.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                rest = &rest[end..];
+                if hdr.kind == frame::DATA {
+                    let idx = ((hdr.stream - 1) / 2) as usize;
+                    per_stream[idx] += hdr.length as usize;
+                }
+            }
+        }
+        assert_eq!(
+            per_stream,
+            [48 * 1024, 48 * 1024, 48 * 1024],
+            "3 streams under 24 KiB updates must split 144 KiB identically"
+        );
     }
 }

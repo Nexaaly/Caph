@@ -18,6 +18,8 @@
 //! the kernel accept queue hides them from Caph's per-client admission limits
 //! (`maxConnectionsPerClient`) and stalls TCP health probes.
 
+#[cfg(target_os = "linux")]
+use std::ffi::c_ulong;
 use std::{
     ffi::{c_int, c_void},
     io,
@@ -46,6 +48,9 @@ const TCP_NOTSENT_LOWAT: c_int = 25;
 const SOL_SOCKET: c_int = 1;
 const SO_LINGER: c_int = 13;
 const ENOPROTOOPT: i32 = 92;
+// include/uapi/linux/sockios.h: SIOCOUTQNSD = 0x894B
+#[cfg(target_os = "linux")]
+const SIOCOUTQNSD: c_ulong = 0x894B;
 
 /// Linux `struct linger` (`bits/socket.h`, 8 bytes).
 #[repr(C)]
@@ -57,6 +62,8 @@ struct Linger {
 
 unsafe extern "C" {
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+    #[cfg(target_os = "linux")]
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
 }
 
 /// Sets `TCP_NODELAY` on a listening or accepted TCP socket (`tcp(7)`).
@@ -174,6 +181,34 @@ pub fn set_linger_abort(fd: RawFd) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Queries unsent bytes currently queued in the Linux kernel TCP write buffer
+/// (`SIOCOUTQNSD = 0x894B`, `tcp(7)`).
+///
+/// Intended strictly for cold write stall checks before aborting so steady slow
+/// downloads survive under higher `TCP_NOTSENT_LOWAT` thresholds with zero hot
+/// path syscalls.
+#[cfg(target_os = "linux")]
+pub fn tcp_notsent_bytes(fd: RawFd) -> io::Result<u32> {
+    let mut val: c_int = 0;
+    // SAFETY: `val` is a valid initialized `c_int` for the duration of the
+    // call, `SIOCOUTQNSD` writes a single `int`, and `ioctl` does not retain
+    // the pointer.
+    let rc = unsafe { ioctl(fd, SIOCOUTQNSD, &mut val as *mut c_int) };
+    if rc == 0 {
+        Ok(u32::try_from(val).unwrap_or(0))
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn tcp_notsent_bytes(_fd: RawFd) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SIOCOUTQNSD is only supported on Linux",
+    ))
 }
 
 #[cfg(test)]
@@ -320,6 +355,21 @@ mod tests {
             16 * 1024
         );
 
+        // Negotiated HTTP/2 connections can raise TCP_NOTSENT_LOWAT per socket
+        // (64 KiB) while leaving the listener at 32 KiB and preserving
+        // TCP_USER_TIMEOUT on the accepted socket.
+        set_tcp_user_timeout(accepted.as_raw_fd(), DEFAULT_TCP_USER_TIMEOUT).unwrap();
+        set_tcp_notsent_lowat(accepted.as_raw_fd(), 64 * 1024).unwrap();
+        assert_eq!(
+            get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),
+            64 * 1024
+        );
+        assert_eq!(
+            get_tcp_notsent_lowat(listener.as_raw_fd()).unwrap(),
+            DEFAULT_TCP_NOTSENT_LOWAT
+        );
+        assert_eq!(get_tcp_user_timeout(accepted.as_raw_fd()).unwrap(), 30_000);
+
         set_tcp_notsent_lowat(accepted.as_raw_fd(), u32::MAX).unwrap();
         assert_eq!(
             get_tcp_notsent_lowat(accepted.as_raw_fd()).unwrap(),
@@ -403,5 +453,63 @@ mod tests {
         }
 
         assert!(set_tcp_nodelay(-1, true).is_err());
+    }
+
+    #[test]
+    fn tcp_notsent_bytes_tracks_queued_unsent_data_and_rejects_invalid_fds() {
+        use std::io::Write;
+
+        assert_eq!(SIOCOUTQNSD, 0x894B, "Linux SIOCOUTQNSD");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(
+            tcp_notsent_bytes(listener.as_raw_fd()).is_err(),
+            "TCP_LISTEN socket must reject SIOCOUTQNSD"
+        );
+        assert!(tcp_notsent_bytes(-1).is_err(), "invalid fd must fail");
+
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        set_tcp_notsent_lowat(server.as_raw_fd(), 64 * 1024).unwrap();
+
+        assert_eq!(tcp_notsent_bytes(server.as_raw_fd()).unwrap(), 0);
+
+        // Fill kernel buffers until nonblocking writes hit WouldBlock so unsent
+        // bytes sit in the kernel TCP write queue.
+        let chunk = vec![b'A'; 64 * 1024];
+        let mut pushed = 0usize;
+        for _ in 0..512 {
+            match server.write(&chunk) {
+                Ok(n) if n > 0 => pushed += n,
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected write error: {e}"),
+            }
+        }
+        assert!(pushed > 64 * 1024, "expected > 64 KiB queued, got {pushed}");
+        let initial_notsent = tcp_notsent_bytes(server.as_raw_fd()).unwrap();
+        assert!(
+            initial_notsent > 0,
+            "blocked TCP socket must report positive SIOCOUTQNSD"
+        );
+
+        // Reading from the peer drains kernel TCP unsent bytes cleanly.
+        let mut sink = vec![0u8; 64 * 1024];
+        let mut drained = 0usize;
+        while drained < 256 * 1024 && drained < pushed {
+            let n = client.read(&mut sink).unwrap();
+            assert!(n > 0);
+            drained += n;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let after_notsent = tcp_notsent_bytes(server.as_raw_fd()).unwrap();
+        assert!(
+            after_notsent < initial_notsent,
+            "SIOCOUTQNSD must drop as peer reads: before={initial_notsent} after={after_notsent}"
+        );
     }
 }

@@ -6,8 +6,8 @@ change the curation in `tools/rfcs.py` and regenerate. Titles and status are liv
 | Tier | Meaning | Count |
 | --- | --- | ---: |
 | **MUST** | Required before Caph replaces Caddy in production. | 58 |
-| **SHOULD** | Needed for good interoperability and a solid v1. | 19 |
-| **LATER** | Feature work after v1. | 31 |
+| **SHOULD** | Needed for good interoperability and a solid v1. | 20 |
+| **LATER** | Feature work after v1. | 30 |
 | **READ** | Guidance and background. Read it; there is nothing to implement directly. | 25 |
 
 ## Guidance
@@ -195,7 +195,7 @@ change the curation in `tools/rfcs.py` and regenerate. Titles and status are liv
 | [9369](https://www.rfc-editor.org/rfc/rfc9369) | LATER | QUIC Version 2 | Proposed Standard, 2023 | QUIC version 2. |
 | [8899](https://www.rfc-editor.org/rfc/rfc8899) | LATER | Packetization Layer Path MTU Discovery for Datagram Transports | Proposed Standard, 2020 | Path MTU discovery for datagram transports. |
 | [9412](https://www.rfc-editor.org/rfc/rfc9412) | LATER | The ORIGIN Extension in HTTP/3 | Proposed Standard, 2023 | ORIGIN extension in HTTP/3. |
-| [7838](https://www.rfc-editor.org/rfc/rfc7838) | LATER | HTTP Alternative Services | Proposed Standard, 2016 | Alt-Svc: advertising HTTP/3 on TCP responses. |
+| [7838](https://www.rfc-editor.org/rfc/rfc7838) | SHOULD | HTTP Alternative Services | Proposed Standard, 2016 | Advertising HTTP/3 on TCP responses via the `Alt-Svc` header and HTTP/2 `ALTSVC` frame. |
 | [9297](https://www.rfc-editor.org/rfc/rfc9297) | LATER | HTTP Datagrams and the Capsule Protocol | Proposed Standard, 2022 | HTTP datagrams and capsules. |
 | [9298](https://www.rfc-editor.org/rfc/rfc9298) | LATER | Proxying UDP in HTTP | Proposed Standard, 2022 | Proxying UDP in HTTP (CONNECT-UDP). |
 | [9484](https://www.rfc-editor.org/rfc/rfc9484) | LATER | Proxying IP in HTTP | Proposed Standard, 2023 | Proxying IP in HTTP (CONNECT-IP). |

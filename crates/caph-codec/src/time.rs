@@ -5,7 +5,7 @@
 //! `days_from_civil`, valid for the full proleptic Gregorian range we need.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -92,33 +92,70 @@ pub fn http_date_bytes(seconds: i64) -> [u8; 29] {
     out
 }
 
+struct CachedHttpDate {
+    seconds: i64,
+    line: [u8; 37],
+}
+
+thread_local! {
+    static CACHED_HTTP_DATE: RefCell<CachedHttpDate> = const {
+        RefCell::new(CachedHttpDate {
+            seconds: i64::MIN,
+            line: *b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n",
+        })
+    };
+}
+
+#[cold]
+#[inline(never)]
+fn refresh_http_date(cache: &mut CachedHttpDate, seconds: i64) {
+    cache.line[6..35].copy_from_slice(&http_date_bytes(seconds));
+    cache.seconds = seconds;
+}
+
+/// Appends the current time as a preformatted HTTP/1.1 `date` header line
+/// (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes) directly into `out`,
+/// cached per thread for the current second with zero heap allocation (when
+/// `out` has capacity) and a single copy straight into `out`.
+#[inline]
+pub fn append_http_date_header_line(out: &mut Vec<u8>) {
+    let seconds = unix_seconds(SystemTime::now());
+    CACHED_HTTP_DATE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.seconds != seconds {
+            refresh_http_date(&mut cache, seconds);
+        }
+        out.extend_from_slice(&cache.line);
+    });
+}
+
 /// Current time as a preformatted HTTP/1.1 `date` header line
 /// (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes), cached per thread
 /// for the current second with zero heap allocation.
+#[inline]
 pub fn http_date_header_line() -> [u8; 37] {
-    thread_local! {
-        static CACHED: Cell<(i64, [u8; 37])> = const {
-            Cell::new((i64::MIN, *b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"))
-        };
-    }
     let seconds = unix_seconds(SystemTime::now());
-    CACHED.with(|cell| {
-        let (cached_sec, cached_line) = cell.get();
-        if cached_sec == seconds {
-            return cached_line;
+    CACHED_HTTP_DATE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.seconds != seconds {
+            refresh_http_date(&mut cache, seconds);
         }
-        let mut fresh = *b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n";
-        fresh[6..35].copy_from_slice(&http_date_bytes(seconds));
-        cell.set((seconds, fresh));
-        fresh
+        cache.line
     })
 }
 
 /// Current time as an IMF-fixdate, cached per thread for the current second so
 /// high-throughput response paths avoid calendar math and heap allocation.
+#[inline]
 pub fn http_date_now() -> [u8; 29] {
-    let line = http_date_header_line();
-    line[6..35].try_into().expect("29-byte IMF-fixdate")
+    let seconds = unix_seconds(SystemTime::now());
+    CACHED_HTTP_DATE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.seconds != seconds {
+            refresh_http_date(&mut cache, seconds);
+        }
+        cache.line[6..35].try_into().expect("29-byte IMF-fixdate")
+    })
 }
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format a sender may generate.
@@ -469,15 +506,24 @@ mod tests {
             assert_eq!(line.as_slice(), expected.as_bytes());
         }
 
-        // Verify shared 1-second cache consistency with http_date_now() within a
-        // single clock second (retry once if a second boundary rolled over).
+        // Verify shared 1-second cache consistency across all three helpers within
+        // a single clock second (retry once if a second boundary rolled over).
         for _ in 0..2 {
             let s0 = unix_seconds(SystemTime::now());
             let line = http_date_header_line();
             let now = http_date_now();
+            let mut appended = Vec::with_capacity(64);
+            appended.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+            let cap = appended.capacity();
+            let ptr = appended.as_ptr();
+            append_http_date_header_line(&mut appended);
             let s1 = unix_seconds(SystemTime::now());
             if s0 == s1 {
                 assert_eq!(&line[6..35], &now);
+                assert_eq!(&appended[..17], b"HTTP/1.1 200 OK\r\n");
+                assert_eq!(&appended[17..], &line);
+                assert_eq!(appended.capacity(), cap);
+                assert_eq!(appended.as_ptr(), ptr);
                 return;
             }
         }

@@ -19,7 +19,96 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use super::{ClosedBy, Connection, OUTPUT_HIGH_WATER, Stream};
-use crate::hpack::FieldList;
+use crate::{h2::frame, hpack::FieldList};
+
+/// Admission hint for dynamic HPACK response encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdmissionHint {
+    /// Adaptive reuse admission for volatile-class fields (`etag`,
+    /// `last-modified`, `content-length`, `date`, ...).
+    #[default]
+    Default,
+    /// Stable cached static file representation: representation validators and
+    /// length (`etag`, `last-modified`, `content-length`) admit cleanly into
+    /// the dynamic table while sensitive headers remain strictly `NeverIndex`
+    /// and `SETTINGS_HEADER_TABLE_SIZE = 0` disables all indexing.
+    StableRepresentation,
+}
+
+/// Maximum encoded byte length cached in an [`IndexedFieldPlan`].
+pub const MAX_INDEXED_PLAN_BYTES: usize = 32;
+
+/// Epoch-validated replay plan for an HTTP/2 response header block made solely
+/// of static and dynamic HPACK indexed field instructions (`0x80..`).
+///
+/// Replaying a plan skips per-request FNV hashing and dynamic table probing
+/// while guaranteeing bit-exact HPACK synchronization: replay is permitted
+/// ONLY while the connection encoder's `table_epoch` matches and no
+/// `SETTINGS_HEADER_TABLE_SIZE` update is pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexedFieldPlan {
+    pub(super) encoder_id: u64,
+    pub(super) table_epoch: u64,
+    date_epoch: Option<i64>,
+    len: u8,
+    bytes: [u8; MAX_INDEXED_PLAN_BYTES],
+}
+
+impl IndexedFieldPlan {
+    pub(super) fn from_encoded(
+        encoder_id: u64,
+        table_epoch: u64,
+        date_epoch: Option<i64>,
+        encoded: &[u8],
+    ) -> Option<Self> {
+        if encoder_id == 0
+            || table_epoch == 0
+            || encoded.is_empty()
+            || encoded.len() > MAX_INDEXED_PLAN_BYTES
+        {
+            return None;
+        }
+        let mut bytes = [0u8; MAX_INDEXED_PLAN_BYTES];
+        bytes[..encoded.len()].copy_from_slice(encoded);
+        Some(Self {
+            encoder_id,
+            table_epoch,
+            date_epoch,
+            len: encoded.len() as u8,
+            bytes,
+        })
+    }
+
+    #[inline]
+    pub fn encoder_id(&self) -> u64 {
+        self.encoder_id
+    }
+
+    #[inline]
+    pub fn table_epoch(&self) -> u64 {
+        self.table_epoch
+    }
+
+    #[inline]
+    pub fn date_epoch(&self) -> Option<i64> {
+        self.date_epoch
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
 
 /// Request methods eligible for the inline HTTP/2 static fast path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +233,23 @@ impl<'a> FastH2Responder<'a> {
     #[inline]
     pub fn direct_data_bytes(&self) -> usize {
         self.direct_bytes
+    }
+
+    /// Queues an RFC 7838 section 4 `ALTSVC` frame on stream 0 for `origin`
+    /// and `alt_svc`. Call ONLY after an authoritative response has been queued.
+    #[inline]
+    pub fn send_altsvc(&mut self, origin: &[u8], alt_svc: &[u8]) -> bool {
+        self.conn.send_altsvc(origin, alt_svc)
+    }
+
+    /// True when `plan` is valid against the connection encoder's instance
+    /// identity and current dynamic table epoch with no pending
+    /// `SETTINGS_HEADER_TABLE_SIZE` update.
+    #[inline]
+    pub fn is_plan_valid(&self, plan: &IndexedFieldPlan) -> bool {
+        self.conn
+            .encoder
+            .is_plan_valid(plan.encoder_id, plan.table_epoch)
     }
 
     /// Answers the stream inline with pre-encoded stateless HPACK header
@@ -372,6 +478,22 @@ impl<'a> FastH2Responder<'a> {
         date_epoch: Option<i64>,
         body: Option<&[u8]>,
     ) -> bool {
+        let mut plan = None;
+        self.send_dynamic_headers_with_date_plan(status, fields, date_epoch, body, &mut plan)
+    }
+
+    /// Like [`Self::send_dynamic_headers_with_date`], also capturing an
+    /// epoch-validated [`IndexedFieldPlan`] into `plan_out` whenever every
+    /// emitted header resolved strictly to an indexed representation with zero
+    /// dynamic table mutations.
+    pub fn send_dynamic_headers_with_date_plan<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
+        date_epoch: Option<i64>,
+        body: Option<&[u8]>,
+        plan_out: &mut Option<IndexedFieldPlan>,
+    ) -> bool {
         if self.handled {
             return false;
         }
@@ -428,8 +550,14 @@ impl<'a> FastH2Responder<'a> {
             }
             self.handled = true;
             let before = self.conn.pending_output_len();
-            self.conn
-                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, true);
+            *plan_out = self.conn.write_dynamic_headers_tracked(
+                self.stream_id,
+                status,
+                fields,
+                date_epoch,
+                false,
+                true,
+            );
             let written = self.conn.pending_output_len().saturating_sub(before);
             self.conn.record_bypass(written);
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
@@ -438,8 +566,14 @@ impl<'a> FastH2Responder<'a> {
 
         self.handled = true;
 
-        self.conn
-            .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+        *plan_out = self.conn.write_dynamic_headers_tracked(
+            self.stream_id,
+            status,
+            fields,
+            date_epoch,
+            false,
+            false,
+        );
         self.conn
             .write_data_frames_end_stream(self.stream_id, payload);
         self.conn.send_window -= body_len;
@@ -447,6 +581,96 @@ impl<'a> FastH2Responder<'a> {
         self.direct_bytes = payload.len();
         self.conn.record_direct_drained(payload.len());
         self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+        true
+    }
+
+    /// Replays a validated [`IndexedFieldPlan`] and borrowed optional `body`
+    /// inline with zero FNV hashing, zero header iteration, and zero dynamic
+    /// table lookups.
+    ///
+    /// Returns `false` with ZERO state mutation if the encoder's dynamic table
+    /// epoch changed, a `SETTINGS_HEADER_TABLE_SIZE` update is pending, or flow
+    /// control / `OUTPUT_HIGH_WATER` prevents inline transmission.
+    pub fn send_indexed_plan_inline(
+        &mut self,
+        plan: &IndexedFieldPlan,
+        body: Option<&[u8]>,
+    ) -> bool {
+        if self.handled
+            || !self
+                .conn
+                .encoder
+                .is_plan_valid(plan.encoder_id, plan.table_epoch)
+        {
+            return false;
+        }
+
+        let payload: &[u8] = match self.method {
+            FastH2Method::Head => &[],
+            FastH2Method::Get => body.unwrap_or(&[]),
+        };
+        let block = plan.as_bytes();
+        let headers_wire = frame::HEADER_LEN + block.len();
+        let data_wire = self.conn.data_wire_len(payload.len());
+        let pending = self.conn.pending_output_len();
+
+        if pending
+            .saturating_add(headers_wire)
+            .saturating_add(data_wire)
+            > OUTPUT_HIGH_WATER
+        {
+            if pending > OUTPUT_HIGH_WATER / 2 {
+                self.conn.output_paused = true;
+            }
+            return false;
+        }
+
+        if payload.is_empty() {
+            if !self.conn.can_bypass_ready(headers_wire) {
+                return false;
+            }
+            self.handled = true;
+            self.conn
+                .write_indexed_plan_headers(self.stream_id, plan, true);
+            self.conn.record_bypass(headers_wire);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        }
+
+        let Ok(body_len) = i64::try_from(payload.len()) else {
+            return false;
+        };
+        if !self.conn.can_bypass_ready(payload.len())
+            || body_len > self.conn.peer_window
+            || body_len > self.conn.send_window
+        {
+            return false;
+        }
+
+        self.handled = true;
+        let max_frame = self.conn.peer_max_frame;
+        let sid = self.stream_id;
+        if block.len() <= max_frame && payload.len() <= max_frame {
+            self.conn.out.inline_write(|out| {
+                frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, sid);
+                out.extend_from_slice(block);
+                frame::write_header(out, payload.len(), frame::DATA, frame::END_STREAM, sid);
+                out.extend_from_slice(payload);
+            });
+            self.conn.trace.record(
+                "tx HEADERS stream={a} plan={b}",
+                u64::from(sid),
+                block.len() as u64,
+            );
+        } else {
+            self.conn.write_indexed_plan_headers(sid, plan, false);
+            self.conn.write_data_frames_end_stream(sid, payload);
+        }
+        self.conn.send_window -= body_len;
+        self.conn.record_bypass(payload.len());
+        self.direct_bytes = payload.len();
+        self.conn.record_direct_drained(payload.len());
+        self.conn.remember_closed(sid, ClosedBy::Other);
         true
     }
 
@@ -475,10 +699,35 @@ impl<'a> FastH2Responder<'a> {
         date_epoch: Option<i64>,
         body: Option<Arc<[u8]>>,
     ) -> bool {
+        let mut plan = None;
+        self.send_dynamic_shared_with_date_hint(
+            status,
+            fields,
+            date_epoch,
+            AdmissionHint::Default,
+            body,
+            &mut plan,
+        )
+    }
+
+    /// Like [`Self::send_dynamic_shared_with_date`], accepting an explicit
+    /// [`AdmissionHint`] (such as [`AdmissionHint::StableRepresentation`] for
+    /// cached static files) and optionally returning an epoch-validated
+    /// [`IndexedFieldPlan`].
+    pub fn send_dynamic_shared_with_date_hint<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone,
+        date_epoch: Option<i64>,
+        hint: AdmissionHint,
+        body: Option<Arc<[u8]>>,
+        plan_out: &mut Option<IndexedFieldPlan>,
+    ) -> bool {
         if self.handled {
             return false;
         }
 
+        let stable = hint == AdmissionHint::StableRepresentation;
         let pending = self.conn.pending_output_len();
         let mut headers_bound = self.conn.dynamic_headers_wire_upper_bound(
             status,
@@ -508,8 +757,14 @@ impl<'a> FastH2Responder<'a> {
             }
             self.handled = true;
             let before = self.conn.pending_output_len();
-            self.conn
-                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, true);
+            *plan_out = self.conn.write_dynamic_headers_tracked(
+                self.stream_id,
+                status,
+                fields,
+                date_epoch,
+                stable,
+                true,
+            );
             let written = self.conn.pending_output_len().saturating_sub(before);
             self.conn.record_bypass(written);
             self.conn.remember_closed(self.stream_id, ClosedBy::Other);
@@ -539,8 +794,105 @@ impl<'a> FastH2Responder<'a> {
             && body_len <= self.conn.peer_window
             && body_len <= self.conn.send_window
         {
+            *plan_out = self.conn.write_dynamic_headers_tracked(
+                self.stream_id,
+                status,
+                fields,
+                date_epoch,
+                stable,
+                false,
+            );
             self.conn
-                .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+                .write_data_frames_end_stream_shared(self.stream_id, bytes);
+            self.conn.send_window -= body_len;
+            self.conn.record_bypass(body_len_usize);
+            self.direct_bytes = body_len_usize;
+            self.conn.record_direct_drained(body_len_usize);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        }
+
+        self.insert_app_done_stream();
+        self.conn
+            .streams
+            .get_mut(&self.stream_id)
+            .expect("inserted")
+            .responded = true;
+        *plan_out = self.conn.write_dynamic_headers_tracked(
+            self.stream_id,
+            status,
+            fields,
+            date_epoch,
+            stable,
+            false,
+        );
+        let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
+            && self.conn.queue_end(self.stream_id, std::iter::empty());
+        debug_assert!(ok);
+        ok
+    }
+
+    /// Replays a validated [`IndexedFieldPlan`] with a shared `Arc<[u8]>` body
+    /// (inline zero-copy or queued zero-copy with `app_done = true`).
+    ///
+    /// Returns `false` with ZERO state mutation if the plan is invalid or
+    /// `HEADERS` would exceed `OUTPUT_HIGH_WATER`.
+    pub fn send_indexed_plan_shared(
+        &mut self,
+        plan: &IndexedFieldPlan,
+        body: Option<Arc<[u8]>>,
+    ) -> bool {
+        if self.handled
+            || !self
+                .conn
+                .encoder
+                .is_plan_valid(plan.encoder_id, plan.table_epoch)
+        {
+            return false;
+        }
+
+        let headers_wire = frame::HEADER_LEN + plan.len();
+        let pending = self.conn.pending_output_len();
+        if pending.saturating_add(headers_wire) > OUTPUT_HIGH_WATER {
+            if pending > 0 {
+                self.conn.output_paused = true;
+            }
+            return false;
+        }
+
+        let body = match self.method {
+            FastH2Method::Head => None,
+            FastH2Method::Get => body.filter(|b| !b.is_empty()),
+        };
+
+        let Some(bytes) = body else {
+            if !self.conn.can_bypass_ready(headers_wire) {
+                return false;
+            }
+            self.handled = true;
+            self.conn
+                .write_indexed_plan_headers(self.stream_id, plan, true);
+            self.conn.record_bypass(headers_wire);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        };
+
+        self.handled = true;
+
+        let body_len_usize = bytes.len();
+        let body_len = body_len_usize as i64;
+        let data_wire = self.conn.data_wire_len(body_len_usize);
+
+        if pending
+            .saturating_add(headers_wire)
+            .saturating_add(data_wire)
+            <= OUTPUT_HIGH_WATER
+            && self.conn.can_bypass_ready(body_len_usize)
+            && body_len <= self.conn.peer_window
+            && body_len <= self.conn.send_window
+        {
+            self.conn
+                .write_indexed_plan_headers(self.stream_id, plan, false);
             self.conn
                 .write_data_frames_end_stream_shared(self.stream_id, bytes);
             self.conn.send_window -= body_len;
@@ -558,7 +910,7 @@ impl<'a> FastH2Responder<'a> {
             .expect("inserted")
             .responded = true;
         self.conn
-            .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
+            .write_indexed_plan_headers(self.stream_id, plan, false);
         let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
             && self.conn.queue_end(self.stream_id, std::iter::empty());
         debug_assert!(ok);
@@ -635,6 +987,7 @@ impl<'a> FastH2Responder<'a> {
                 offset: 0,
                 end: None,
                 scheduled: false,
+                in_blocked: false,
             },
         );
     }
@@ -1556,7 +1909,10 @@ mod tests {
         let now = Instant::now();
 
         let mut preface = PREFACE.to_vec();
-        frame::settings(&mut preface, &[]);
+        frame::settings(
+            &mut preface,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 256 * 1024)],
+        );
         frame::window_update(&mut preface, 0, 1024 * 1024);
         assert_eq!(conn.recv(&preface, now), preface.len());
         conn.advance_output(conn.pending_output_len());
@@ -1581,8 +1937,10 @@ mod tests {
             wire
         };
 
-        // Queue a large 70 KiB response on stream 1 so `ready` stays non empty.
-        let large: Arc<[u8]> = Arc::from(vec![b'L'; 70_000]);
+        // Queue a 300 KiB response on stream 1 (> OUTPUT_HIGH_WATER so it queues
+        // rather than writing inline) so `ready` stays non empty even after a
+        // 128 KiB work-conserving solo-stream flush.
+        let large: Arc<[u8]> = Arc::from(vec![b'L'; 300_000]);
         let w1 = make_req(&mut client_enc, 1, b"GET", b"/big");
         assert_eq!(
             conn.recv_with_fast_path(&w1, now, |_req, resp| {
@@ -1630,10 +1988,12 @@ mod tests {
         assert_eq!(declined, 8);
         assert!(conn.pending_output_len() < OUTPUT_HIGH_WATER);
 
-        // `flush_batched` services a 16 KiB quantum from queued stream 1 and
-        // resets bypass head age so inline HEAD responses resume afterwards.
+        // `flush_batched` services a 128 KiB work-conserving solo flush from
+        // queued stream 1 (leaving 72 KiB still runnable in `ready`) and resets
+        // bypass head age so inline HEAD responses resume afterwards.
         conn.flush_batched();
-        assert_eq!(conn.take_direct_drained(), 16 * 1024);
+        assert_eq!(conn.take_direct_drained(), 128 * 1024);
+        assert!(conn.has_runnable_output());
 
         let resume_wire = make_req(&mut client_enc, 51, b"HEAD", b"/after-flush");
         let mut resumed = false;
@@ -1645,5 +2005,97 @@ mod tests {
             resume_wire.len()
         );
         assert!(resumed);
+    }
+
+    #[test]
+    fn indexed_field_plan_rejects_cross_connection_encoder_with_same_epoch() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, PREFACE},
+            hpack::Encoder,
+        };
+
+        let now = Instant::now();
+        let make_conn = || {
+            let mut conn = Connection::new(Config::default());
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            assert_eq!(conn.recv(&init, now), init.len());
+            conn.advance_output(conn.pending_output_len());
+            conn
+        };
+        let make_req = |enc: &mut Encoder, sid: u32| -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", b"/item"),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, &block, true, 16_384);
+            wire
+        };
+
+        let mut conn_a = make_conn();
+        let mut enc_a = Encoder::new();
+        let mut captured: Option<IndexedFieldPlan> = None;
+        for i in 0..4u32 {
+            let w = make_req(&mut enc_a, 1 + i * 2);
+            conn_a.recv_with_fast_path(&w, now, |_req, resp| {
+                let mut plan = None;
+                assert!(resp.send_dynamic_headers_with_date_plan(
+                    200,
+                    [(&b"content-type"[..], &b"text/plain"[..])].into_iter(),
+                    None,
+                    Some(b"ok"),
+                    &mut plan,
+                ));
+                if plan.is_some() {
+                    captured = plan;
+                }
+            });
+            conn_a.advance_output(conn_a.pending_output_len());
+        }
+        let plan_a = captured.expect("warm response must yield an IndexedFieldPlan");
+        assert_ne!(plan_a.encoder_id(), 0);
+
+        // Bring conn_b to the exact same table_epoch with a different dynamic entry.
+        let mut conn_b = make_conn();
+        let mut enc_b = Encoder::new();
+        let mut sid_b = 1u32;
+        while conn_b.encoder.table_epoch() < plan_a.table_epoch() {
+            let w = make_req(&mut enc_b, sid_b);
+            sid_b += 2;
+            let val = format!("other-{sid_b}");
+            conn_b.recv_with_fast_path(&w, now, |_req, resp| {
+                assert!(resp.send_dynamic_headers(
+                    200,
+                    &[(b"x-other", val.as_bytes())],
+                    Some(b"ok"),
+                ));
+            });
+            conn_b.advance_output(conn_b.pending_output_len());
+        }
+        assert_eq!(conn_b.encoder.table_epoch(), plan_a.table_epoch());
+
+        // Plan from conn_a must be rejected on conn_b by every plan API.
+        let probe = make_req(&mut enc_b, sid_b);
+        let mut valid_on_b = true;
+        let mut inline_on_b = true;
+        let mut shared_on_b = true;
+        conn_b.recv_with_fast_path(&probe, now, |_req, resp| {
+            valid_on_b = resp.is_plan_valid(&plan_a);
+            inline_on_b = resp.send_indexed_plan_inline(&plan_a, Some(b"ok"));
+            shared_on_b = resp.send_indexed_plan_shared(&plan_a, Some(Arc::from(&b"ok"[..])));
+        });
+        assert!(!valid_on_b);
+        assert!(!inline_on_b);
+        assert!(!shared_on_b);
     }
 }

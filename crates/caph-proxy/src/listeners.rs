@@ -26,8 +26,9 @@ use tokio::{
 
 use crate::{
     runtime::Shared,
-    server::accept_on,
+    server::accept_on_with_tls_admission,
     supervise::{LOOP_BUDGET, Supervised, supervise_stoppable},
+    tls_admission::TlsAdmission,
     workers::{WorkerCmd, WorkerListenerSpec, Workers},
 };
 
@@ -270,6 +271,10 @@ pub struct Listeners {
     active: HashMap<u16, Active>,
     draining_udp: HashMap<u16, DrainingQuic>,
     workers: Option<Arc<Workers>>,
+    /// Shared across all fallback `accept_on` TLS listeners on this runtime
+    /// when running without [`Workers`]. Unused in worker mode (where each
+    /// worker thread owns its own `Arc<TlsAdmission>`).
+    fallback_tls_admission: Option<Arc<TlsAdmission>>,
     quic_gate: Option<watch::Receiver<bool>>,
 }
 
@@ -280,6 +285,18 @@ impl Listeners {
             active: HashMap::new(),
             draining_udp: HashMap::new(),
             workers: Some(workers),
+            fallback_tls_admission: None,
+            quic_gate: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fallback_tls_admission(tls_admission: Arc<TlsAdmission>) -> Listeners {
+        Listeners {
+            active: HashMap::new(),
+            draining_udp: HashMap::new(),
+            workers: None,
+            fallback_tls_admission: Some(tls_admission),
             quic_gate: None,
         }
     }
@@ -898,20 +915,31 @@ impl Listeners {
             }
             (kept, ActiveTcp::Workers(entries))
         } else {
+            let tls_admission = tls.then(|| {
+                Arc::clone(
+                    self.fallback_tls_admission
+                        .get_or_insert_with(|| Arc::new(TlsAdmission::new())),
+                )
+            });
             let tasks = listeners
                 .iter()
                 .map(|(_, listener)| {
-                    let (shared, listener, stopped) =
-                        (Arc::clone(shared), Arc::clone(listener), stopped.clone());
+                    let (shared, listener, stopped, tls_admission) = (
+                        Arc::clone(shared),
+                        Arc::clone(listener),
+                        stopped.clone(),
+                        tls_admission.clone(),
+                    );
                     let name = format!("accept :{port}");
                     supervise_stoppable(name, LOOP_BUDGET, move |beat| {
-                        accept_on(
+                        accept_on_with_tls_admission(
                             Arc::clone(&shared),
                             Arc::clone(&listener),
                             port,
                             tls,
                             stopped.clone(),
                             beat,
+                            tls_admission.clone(),
                         )
                     })
                 })

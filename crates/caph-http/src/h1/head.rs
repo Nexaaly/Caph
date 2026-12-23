@@ -12,6 +12,8 @@
 //! a colon, conflicting Content-Length values, Transfer-Encoding with
 //! Content-Length, a non-final `chunked`, and Transfer-Encoding on HTTP/1.0.
 
+use std::num::NonZeroU32;
+
 use super::HeadError;
 
 /// Caps on untrusted input. Exceeding one maps to 414 or 431, never to a crash.
@@ -252,6 +254,11 @@ pub struct RequestHead {
     host: Option<Span>,
     expect_continue: bool,
     framing: Option<Framing>,
+    /// Byte length of the path prefix inside `target` when `target` was proven
+    /// during [`Self::parse`] to be a canonical ASCII origin-form target
+    /// matching [`crate::uri::split_canonical_origin`]. Always `>= 1` when
+    /// `Some` (canonical origin paths start with `/`).
+    canonical_path_len: Option<NonZeroU32>,
 }
 
 impl RequestHead {
@@ -270,6 +277,7 @@ impl RequestHead {
         self.host = None;
         self.expect_continue = false;
         self.framing = None;
+        self.canonical_path_len = None;
     }
 
     /// True when any internal storage vector holds a heap allocation.
@@ -361,9 +369,7 @@ impl RequestHead {
             return Err(HeadError::new(414, "request target too long"));
         }
         let target = &rest[..target_len];
-        if !all_target_vchar(target) {
-            return Err(HeadError::bad("invalid byte in request target"));
-        }
+        let canonical_path_len = validate_target_and_canonical_hint(target)?;
         let version = match &rest[target_len + 1..] {
             b"HTTP/1.1" => Version::Http11,
             b"HTTP/1.0" => Version::Http10,
@@ -380,6 +386,7 @@ impl RequestHead {
         self.method = Span::new(0, method_end);
         self.target = Span::new(method_end + 1, method_end + 1 + target_len);
         self.version = Some(version);
+        self.canonical_path_len = canonical_path_len;
 
         let mut host_count = 0;
         let mut host = None;
@@ -389,20 +396,24 @@ impl RequestHead {
             &mut self.fields,
             line_end + 2,
             limits,
-            &mut |fields, name, value| {
+            |fields, name, value| {
                 let name = name.get(&fields.buf);
-                if name.eq_ignore_ascii_case(b"host") {
-                    host_count += 1;
-                    host = Some(value);
-                    if !valid_host(value.get(&fields.buf)) {
-                        return Err(HeadError::bad("invalid Host header"));
+                match name.len() {
+                    4 if name.eq_ignore_ascii_case(b"host") => {
+                        host_count += 1;
+                        host = Some(value);
+                        if !valid_host(value.get(&fields.buf)) {
+                            return Err(HeadError::bad("invalid Host header"));
+                        }
                     }
-                } else if name.eq_ignore_ascii_case(b"expect") {
-                    if value.get(&fields.buf).eq_ignore_ascii_case(b"100-continue") {
-                        expect_continue = true;
-                    } else {
-                        expect_other = true;
+                    6 if name.eq_ignore_ascii_case(b"expect") => {
+                        if value.get(&fields.buf).eq_ignore_ascii_case(b"100-continue") {
+                            expect_continue = true;
+                        } else {
+                            expect_other = true;
+                        }
                     }
+                    _ => {}
                 }
                 Ok(())
             },
@@ -424,23 +435,26 @@ impl RequestHead {
         }
         // RFC 9112 section 3.2.2: when a request-target uses absolute-form
         // (`http://` or `https://`), validate its authority and fail closed if
-        // the `Host` header disagrees with it.
-        let target_bytes = self.target.get(&f.buf);
-        if let Some((scheme, after_scheme)) = split_http_scheme(target_bytes) {
-            let auth_end = after_scheme
-                .iter()
-                .position(|&b| b == b'/' || b == b'?')
-                .unwrap_or(after_scheme.len());
-            let authority = &after_scheme[..auth_end];
-            if !valid_host(authority) {
-                return Err(HeadError::bad("invalid absolute-URI authority"));
-            }
-            if let Some(host_span) = self.host {
-                let host_bytes = host_span.get(&f.buf);
-                if !same_authority(host_bytes, authority, Some(scheme)) {
-                    return Err(HeadError::bad(
-                        "Host header differs from absolute-URI authority",
-                    ));
+        // the `Host` header disagrees with it. Canonical origin-form targets
+        // always start with `/`, so they can never carry a scheme.
+        if self.canonical_path_len.is_none() {
+            let target_bytes = self.target.get(&f.buf);
+            if let Some((scheme, after_scheme)) = split_http_scheme(target_bytes) {
+                let auth_end = after_scheme
+                    .iter()
+                    .position(|&b| b == b'/' || b == b'?')
+                    .unwrap_or(after_scheme.len());
+                let authority = &after_scheme[..auth_end];
+                if !valid_host(authority) {
+                    return Err(HeadError::bad("invalid absolute-URI authority"));
+                }
+                if let Some(host_span) = self.host {
+                    let host_bytes = host_span.get(&f.buf);
+                    if !same_authority(host_bytes, authority, Some(scheme)) {
+                        return Err(HeadError::bad(
+                            "Host header differs from absolute-URI authority",
+                        ));
+                    }
                 }
             }
         }
@@ -479,6 +493,22 @@ impl RequestHead {
 
     pub fn target(&self) -> &[u8] {
         self.target.get(&self.fields.buf)
+    }
+
+    /// Returns `Some((path, query))` in O(1) without re-scanning when the
+    /// parsed target was proven during [`Self::parse`] to be a canonical ASCII
+    /// origin-form target matching [`crate::uri::split_canonical_origin`].
+    #[inline]
+    pub fn canonical_origin(&self) -> Option<(&[u8], &[u8])> {
+        let path_len = self.canonical_path_len?.get() as usize;
+        let raw = self.target();
+        let path = &raw[..path_len];
+        let query = if path_len < raw.len() {
+            &raw[path_len + 1..]
+        } else {
+            b""
+        };
+        Some((path, query))
     }
 
     pub fn version(&self) -> Version {
@@ -628,12 +658,7 @@ impl ResponseHead {
         }
         self.reason = Span::new(reason_start, line_end);
         self.version = Some(version);
-        parse_fields(
-            &mut self.fields,
-            line_end + 2,
-            limits,
-            &mut |_, _, _| Ok(()),
-        )?;
+        parse_fields(&mut self.fields, line_end + 2, limits, |_, _, _| Ok(()))?;
         Ok(Some(end))
     }
 
@@ -892,12 +917,15 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
 
 /// Parses header lines starting at `pos` until the terminating blank line,
 /// recording the fields every message shares and calling `extra` for each.
-fn parse_fields(
+fn parse_fields<F>(
     fields: &mut Fields,
     mut pos: usize,
     limits: &Limits,
-    extra: &mut dyn FnMut(&Fields, Span, Span) -> Result<(), HeadError>,
-) -> Result<(), HeadError> {
+    mut extra: F,
+) -> Result<(), HeadError>
+where
+    F: FnMut(&Fields, Span, Span) -> Result<(), HeadError>,
+{
     loop {
         let line_end = find_crlf(&fields.buf, pos).ok_or(HeadError::bad("unterminated header"))?;
         if line_end == pos {
@@ -943,74 +971,85 @@ fn parse_fields(
     }
 }
 
+#[inline]
 fn record_framing(fields: &mut Fields, name: Span, value: Span) -> Result<(), HeadError> {
     let name_bytes = name.get(&fields.buf);
-    let value_bytes = value.get(&fields.buf);
-    if name_bytes.eq_ignore_ascii_case(b"content-length") {
-        // RFC 9110 section 8.6: a list of identical values may be collapsed;
-        // anything else is invalid.
-        for item in value_bytes.split(|&b| b == b',') {
-            let length =
-                parse_decimal(trim_ows(item)).ok_or(HeadError::bad("invalid Content-Length"))?;
-            match fields.content_length {
-                Some(existing) if existing != length => {
-                    return Err(HeadError::bad("conflicting Content-Length"));
+    match name_bytes.len() {
+        7 if name_bytes.eq_ignore_ascii_case(b"upgrade") => {
+            fields.upgrade = Some(value);
+        }
+        10 if name_bytes.eq_ignore_ascii_case(b"connection") => {
+            let value_bytes = value.get(&fields.buf);
+            for token in value_bytes.split(|&b| b == b',') {
+                let token = trim_ows(token);
+                if token.is_empty() {
+                    continue;
                 }
-                _ => fields.content_length = Some(length),
+                if !all_tchar(token) {
+                    return Err(HeadError::bad("invalid Connection token"));
+                }
+                if token.eq_ignore_ascii_case(b"close") {
+                    fields.close = true;
+                } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                    fields.keep_alive = true;
+                } else if token.eq_ignore_ascii_case(b"upgrade") {
+                    fields.upgrade_token = true;
+                } else if !is_protected_header(token) {
+                    let offset = token.as_ptr() as usize - fields.buf.as_ptr() as usize;
+                    fields
+                        .connection_tokens
+                        .push(Span::new(offset, offset + token.len()));
+                }
             }
         }
-    } else if name_bytes.eq_ignore_ascii_case(b"transfer-encoding") {
-        fields.transfer_encoding = true;
-        for coding in value_bytes.split(|&b| b == b',') {
-            let coding = trim_ows(coding);
-            if coding.is_empty() {
-                continue;
-            }
-            if fields.chunked_final {
-                // RFC 9112 section 7.1: chunked is applied once and must be last.
-                return Err(HeadError::bad("coding after chunked"));
-            }
-            if coding.eq_ignore_ascii_case(b"chunked") {
-                fields.chunked_final = true;
-            } else if !all_tchar(coding) {
-                return Err(HeadError::bad("invalid transfer coding"));
-            } else {
-                // A coding we cannot decode (gzip, deflate, ...): see the 501
-                // in `RequestHead::parse` and the fallbacks in `ResponseHead::framing`.
-                fields.other_coding = true;
+        10 if name_bytes.eq_ignore_ascii_case(b"keep-alive") => {
+            let value_bytes = value.get(&fields.buf);
+            for param in value_bytes.split(|&b| b == b',') {
+                let param = trim_ows(param);
+                if param.len() > 8 && param[..8].eq_ignore_ascii_case(b"timeout=") {
+                    fields.keep_alive_timeout = parse_decimal(&param[8..]);
+                }
             }
         }
-    } else if name_bytes.eq_ignore_ascii_case(b"connection") {
-        for token in value_bytes.split(|&b| b == b',') {
-            let token = trim_ows(token);
-            if token.is_empty() {
-                continue;
-            }
-            if !all_tchar(token) {
-                return Err(HeadError::bad("invalid Connection token"));
-            }
-            if token.eq_ignore_ascii_case(b"close") {
-                fields.close = true;
-            } else if token.eq_ignore_ascii_case(b"keep-alive") {
-                fields.keep_alive = true;
-            } else if token.eq_ignore_ascii_case(b"upgrade") {
-                fields.upgrade_token = true;
-            } else if !is_protected_header(token) {
-                let offset = token.as_ptr() as usize - fields.buf.as_ptr() as usize;
-                fields
-                    .connection_tokens
-                    .push(Span::new(offset, offset + token.len()));
+        14 if name_bytes.eq_ignore_ascii_case(b"content-length") => {
+            // RFC 9110 section 8.6: a list of identical values may be collapsed;
+            // anything else is invalid.
+            let value_bytes = value.get(&fields.buf);
+            for item in value_bytes.split(|&b| b == b',') {
+                let length = parse_decimal(trim_ows(item))
+                    .ok_or(HeadError::bad("invalid Content-Length"))?;
+                match fields.content_length {
+                    Some(existing) if existing != length => {
+                        return Err(HeadError::bad("conflicting Content-Length"));
+                    }
+                    _ => fields.content_length = Some(length),
+                }
             }
         }
-    } else if name_bytes.eq_ignore_ascii_case(b"upgrade") {
-        fields.upgrade = Some(value);
-    } else if name_bytes.eq_ignore_ascii_case(b"keep-alive") {
-        for param in value_bytes.split(|&b| b == b',') {
-            let param = trim_ows(param);
-            if param.len() > 8 && param[..8].eq_ignore_ascii_case(b"timeout=") {
-                fields.keep_alive_timeout = parse_decimal(&param[8..]);
+        17 if name_bytes.eq_ignore_ascii_case(b"transfer-encoding") => {
+            fields.transfer_encoding = true;
+            let value_bytes = value.get(&fields.buf);
+            for coding in value_bytes.split(|&b| b == b',') {
+                let coding = trim_ows(coding);
+                if coding.is_empty() {
+                    continue;
+                }
+                if fields.chunked_final {
+                    // RFC 9112 section 7.1: chunked is applied once and must be last.
+                    return Err(HeadError::bad("coding after chunked"));
+                }
+                if coding.eq_ignore_ascii_case(b"chunked") {
+                    fields.chunked_final = true;
+                } else if !all_tchar(coding) {
+                    return Err(HeadError::bad("invalid transfer coding"));
+                } else {
+                    // A coding we cannot decode (gzip, deflate, ...): see the 501
+                    // in `RequestHead::parse` and the fallbacks in `ResponseHead::framing`.
+                    fields.other_coding = true;
+                }
             }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -1119,6 +1158,95 @@ pub fn all_field_vchar(bytes: &[u8]) -> bool {
         }
     }
     tail.iter().all(|&b| is_field_vchar(b))
+}
+
+const TARGET_BIT_VCHAR: u8 = 1;
+const TARGET_BIT_PCHAR: u8 = 2;
+const TARGET_BIT_QCHAR: u8 = 4;
+
+/// Single-table byte classifier for request-target validation and conservative
+/// canonical origin-form detection, derived directly from
+/// [`crate::uri::CANONICAL_PCHAR`] and [`crate::uri::CANONICAL_QUERY_BYTE`] so
+/// the byte tables can never drift.
+const TARGET_BYTE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        let mut bits = 0u8;
+        if matches!(c, 0x21..=0x7e) {
+            bits |= TARGET_BIT_VCHAR;
+        }
+        if crate::uri::CANONICAL_PCHAR[b] {
+            bits |= TARGET_BIT_PCHAR;
+        }
+        if crate::uri::CANONICAL_QUERY_BYTE[b] {
+            bits |= TARGET_BIT_QCHAR;
+        }
+        table[b] = bits;
+        b += 1;
+    }
+    table
+};
+
+#[cold]
+#[inline(never)]
+fn finish_non_canonical_target(rest: &[u8]) -> Result<Option<NonZeroU32>, HeadError> {
+    if all_target_vchar(rest) {
+        Ok(None)
+    } else {
+        Err(HeadError::bad("invalid byte in request target"))
+    }
+}
+
+/// Validates that every byte of `target` is a visible ASCII target byte
+/// (`0x21..=0x7e`) and, in the same pass, proves whether `target` is a
+/// canonical ASCII origin-form target (`path` or `path?query`) matching
+/// [`crate::uri::split_canonical_origin`]. Returns `Ok(Some(path_len))` ONLY
+/// when strictly canonical; any `//`, `/.`, `%`, `;`, `#`, `\`, or non-origin
+/// form returns `Ok(None)` without relaxing target byte validation.
+#[inline]
+fn validate_target_and_canonical_hint(target: &[u8]) -> Result<Option<NonZeroU32>, HeadError> {
+    if target.first() != Some(&b'/') {
+        return finish_non_canonical_target(target);
+    }
+    let mut prev_slash = true;
+    let mut i = 1usize;
+    while i < target.len() {
+        let b = target[i];
+        let cls = TARGET_BYTE_CLASS[b as usize];
+        if (cls & TARGET_BIT_VCHAR) == 0 {
+            return Err(HeadError::bad("invalid byte in request target"));
+        }
+        if (cls & TARGET_BIT_PCHAR) != 0 {
+            if b == b'.' && prev_slash {
+                return finish_non_canonical_target(&target[i + 1..]);
+            }
+            prev_slash = false;
+        } else if b == b'/' {
+            if prev_slash {
+                return finish_non_canonical_target(&target[i + 1..]);
+            }
+            prev_slash = true;
+        } else if b == b'?' {
+            let mut q = i + 1;
+            while q < target.len() {
+                let qcls = TARGET_BYTE_CLASS[target[q] as usize];
+                if (qcls & TARGET_BIT_VCHAR) == 0 {
+                    return Err(HeadError::bad("invalid byte in request target"));
+                }
+                if (qcls & TARGET_BIT_QCHAR) == 0 {
+                    return finish_non_canonical_target(&target[q + 1..]);
+                }
+                q += 1;
+            }
+            return Ok(u32::try_from(i).ok().and_then(NonZeroU32::new));
+        } else {
+            return finish_non_canonical_target(&target[i + 1..]);
+        }
+        i += 1;
+    }
+    Ok(u32::try_from(target.len()).ok().and_then(NonZeroU32::new))
 }
 
 /// SWAR word at a time validation that every byte is a visible ASCII character
@@ -1267,6 +1395,33 @@ mod tests {
         match request(text) {
             Err(e) => assert_eq!(e.status, status, "{text:?}: {}", e.reason),
             Ok(_) => panic!("accepted {text:?}"),
+        }
+    }
+
+    #[test]
+    fn target_byte_class_matches_uri_canonical_tables() {
+        for b in 0u8..=255 {
+            let cls = TARGET_BYTE_CLASS[b as usize];
+            assert_eq!(
+                (cls & TARGET_BIT_VCHAR) != 0,
+                (0x21..=0x7e).contains(&b),
+                "VCHAR mismatch for 0x{b:02x}"
+            );
+            assert_eq!(
+                (cls & TARGET_BIT_PCHAR) != 0,
+                crate::uri::CANONICAL_PCHAR[b as usize],
+                "PCHAR mismatch for 0x{b:02x}"
+            );
+            assert_eq!(
+                (cls & TARGET_BIT_PCHAR) != 0,
+                crate::uri::is_canonical_pchar(b),
+                "is_canonical_pchar mismatch for 0x{b:02x}"
+            );
+            assert_eq!(
+                (cls & TARGET_BIT_QCHAR) != 0,
+                crate::uri::CANONICAL_QUERY_BYTE[b as usize],
+                "QCHAR mismatch for 0x{b:02x}"
+            );
         }
     }
 
@@ -2323,6 +2478,107 @@ mod tests {
                     400,
                     "expected byte {b:#x} to be rejected with 400"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_origin_hint_matches_split_canonical_origin_with_zero_false_positives() {
+        let limits = Limits::default();
+
+        // 1. Verify default/reset RequestHead reports None.
+        let mut head = RequestHead::new();
+        assert_eq!(head.canonical_origin(), None);
+
+        // 2. Canonical and non-canonical target corpus, including all tricky
+        //    security vectors (`/..`, `/.`, `//`, `%2f`, `;`, `#`, controls).
+        let targets: &[&[u8]] = &[
+            b"/",
+            b"/?",
+            b"/baseline11?a=13&b=42",
+            b"/a/b/c",
+            b"/a/b.txt",
+            b"/a/b..",
+            b"/a/b?k=v&x=y/z;p?q",
+            b"/v1.2/users:list/@me~-_!$&'()*+,=",
+            // Non-canonical targets that MUST return None (zero false positives).
+            b"/.",
+            b"/..",
+            b"/a/.",
+            b"/a/..",
+            b"/a/.hidden",
+            b"/.well-known/acme-challenge/tok",
+            b"//",
+            b"/a//b",
+            b"/a/b//",
+            b"/%2f",
+            b"/a%2fb",
+            b"/a%20b",
+            b"/a;p=1",
+            b"/..;x/admin",
+            b"/a\\b",
+            b"/a#frag",
+            b"/a?k=v#frag",
+            b"/a?k=%20",
+            b"/a?k=[1]",
+            b"http://localhost/baseline11?a=1",
+            b"*",
+            b"localhost:8080",
+        ];
+
+        for &target in targets {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"GET ");
+            raw.extend_from_slice(target);
+            raw.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let parsed_len = head.parse(&raw, &limits).unwrap();
+            assert_eq!(parsed_len, Some(raw.len()));
+            assert_eq!(
+                head.canonical_origin(),
+                crate::uri::split_canonical_origin(target),
+                "canonical_origin mismatch for {:?}",
+                String::from_utf8_lossy(target)
+            );
+        }
+
+        head.reset();
+        assert_eq!(head.canonical_origin(), None);
+
+        // 3. Exhaustive single-byte check across all 256 byte values in both
+        //    path position (`/X`, `/a/X`, `/aX`) and query position (`/a?X`, `/a?k=X`).
+        for b in 0u8..=255 {
+            for pattern in [
+                vec![b'/', b],
+                vec![b'/', b'a', b'/', b],
+                vec![b'/', b'a', b],
+                vec![b'/', b'a', b'?', b],
+                vec![b'/', b'a', b'?', b'k', b'=', b],
+                vec![b'/', b'.', b],
+                vec![b'/', b'/', b],
+            ] {
+                let valid_vchar = pattern.iter().all(|&x| (0x21..=0x7e).contains(&x));
+                let res = validate_target_and_canonical_hint(&pattern);
+                if !valid_vchar {
+                    assert!(
+                        res.is_err(),
+                        "invalid target byte {b:#x} in {pattern:?} must fail"
+                    );
+                } else {
+                    let hint = res.unwrap().map(|n| {
+                        let n = n.get() as usize;
+                        let q = if n < pattern.len() {
+                            &pattern[n + 1..]
+                        } else {
+                            &[][..]
+                        };
+                        (&pattern[..n], q)
+                    });
+                    assert_eq!(
+                        hint,
+                        crate::uri::split_canonical_origin(&pattern),
+                        "hint mismatch for b={b:#x} pattern={pattern:?}"
+                    );
+                }
             }
         }
     }

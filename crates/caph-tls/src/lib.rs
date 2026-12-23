@@ -1,6 +1,6 @@
 //! TLS for Caph on rustls with aws-lc-rs.
 //!
-//! - [`stream`]: our async adapter (`TlsStream`, `accept`, `connect`).
+//! - [`stream`]: our async adapter (`TlsStream`, `accept`, `accept_with_prefix`, `connect`).
 //! - [`store`]: certificates by SNI name, swapped atomically on reload.
 //! - [`config`]: the shared server config, client configs, system roots.
 //! - [`files`]: checks for certificates from `tls` files before they are served.
@@ -15,4 +15,4 @@ pub mod stream;
 pub mod x509;
 
 pub use store::{CertStore, Certs};
-pub use stream::{ClientTls, ServerTls, TlsStream, accept, connect};
+pub use stream::{ClientTls, ServerTls, TlsStream, accept, accept_with_prefix, connect};

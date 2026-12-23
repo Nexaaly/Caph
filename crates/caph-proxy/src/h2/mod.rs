@@ -14,6 +14,7 @@
 //! finishes the streams it accepted.
 
 use std::{
+    any::Any,
     collections::HashMap,
     future::Future,
     io::IoSlice,
@@ -24,9 +25,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use caph_config::{HeaderAction, HeaderOp};
+use caph_config::{Handler, HeaderAction, HeaderOp, Http2AltSvc, Http2ContentLength};
 use caph_http::{
-    h2::{Config, Connection, ErrorCode, Event, server::FastH2Responder},
+    h2::{
+        Config, Connection, ErrorCode, Event,
+        server::{AdmissionHint, FastH2Responder, IndexedFieldPlan, OUTPUT_IOV_LIMIT},
+    },
     io::{Either, poll_read_buf, race, shutdown},
 };
 use caph_obs::trace::Trace;
@@ -36,13 +40,13 @@ use tokio::{
 };
 
 use crate::{
-    conn::Stream,
+    conn::{Stream, authority_port, host_without_port},
     downstream::{ConnInfo, Downstream, Protocol},
-    headers,
+    files, headers,
     module::{self, ModuleHeaders, ModuleRequest, PooledModuleScratch},
     mux::{Command, H2Payload, MuxStream, Shared},
     runtime::{Runtime, Shared as Server},
-    server::{ConnGuard, log_access, serve_request, try_fast_module, try_fast_static},
+    server::{ConnGuard, log_access, serve_request},
     slow::RateWatch,
 };
 
@@ -61,14 +65,42 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// Maximum time a slow-aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
 /// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
 const ABORT_FLUSH: Duration = Duration::from_millis(100);
+/// Per-connection `TCP_NOTSENT_LOWAT` applied ONLY to negotiated downstream
+/// HTTP/2 sockets (leaving listener default `32 KiB` unchanged for H1 slow
+/// reader defense) so multiplexed H2 streams sustain full 128 KiB TLS bursts.
+const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
+/// Bounded `rustls` write buffer limit on negotiated downstream HTTP/2 TLS
+/// streams (raising rustls's 64 KiB default to 128 KiB so one `writev` submits
+/// 8+ encrypted TLS records instead of 4).
+const H2_TLS_BUFFER_LIMIT: usize = 128 * 1024;
+/// Maximum distinct origins advertised via RFC 7838 `ALTSVC` frames on one H2
+/// connection.
+const MAX_ALTSVC_ORIGINS: usize = 16;
+/// Maximum authority length cached in [`RouteMemo`].
+const MAX_MEMO_AUTH: usize = 128;
+/// Maximum canonical path length cached in [`RouteMemo`].
+const MAX_MEMO_PATH: usize = 128;
+/// Direct-mapped slot count for connection-local static [`IndexedFieldPlan`] cache.
+const STATIC_PLAN_SLOTS: usize = 32;
 
 /// Serves HTTP/2 on an accepted connection (ALPN `h2`) until it closes.
-pub(crate) async fn serve<S: Stream>(
+pub(crate) async fn serve<S: Stream + 'static>(
     server: Arc<Server>,
-    io: S,
+    mut io: S,
     info: ConnInfo,
     conn_guard: ConnGuard,
 ) {
+    if let Some(fd) = io.raw_fd() {
+        let _ = caph_sys::set_tcp_notsent_lowat(fd, H2_TCP_NOTSENT_LOWAT);
+    }
+    if let Some(tls) =
+        (&mut io as &mut dyn Any).downcast_mut::<caph_tls::ServerTls<tokio::net::TcpStream>>()
+    {
+        tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
+        // Discard handshake bytes once here so subsequent `take_written_bytes()`
+        // calls preserve encrypted bytes flushed during `TlsStream::poll_read`.
+        let _ = tls.take_written_bytes();
+    }
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let runtime = server.current();
     let seen_gen = runtime.generation;
@@ -110,6 +142,11 @@ pub(crate) async fn serve<S: Stream>(
         runtime,
         seen_gen,
         alt_svc_hpack,
+        route_memo: RouteMemo::new(),
+        module_plan: None,
+        static_plans: None,
+        sent_altsvc_origins: Vec::new(),
+        pending_altsvc_origins: Vec::new(),
         shutdown_rx,
         shutting_down,
         _conn_guard: conn_guard,
@@ -131,6 +168,9 @@ pub(crate) async fn serve<S: Stream>(
         last_fast_activity: None,
         write_watch,
         write_stall_at: None,
+        was_socket_stalled: false,
+        stall_notsent: StallNotsent::Unavailable,
+        notsent_credited_bytes: 0,
         write_timer: None,
         abort_timer: None,
         aborted_slow: false,
@@ -146,8 +186,8 @@ pub(crate) async fn serve<S: Stream>(
         report_connection_failure(error, location, &driver.info.remote, driver.conn.trace());
     }
     // Streams still running learn that the connection is gone.
-    for shared in driver.streams.values() {
-        shared.reset(code(ErrorCode::Cancel));
+    for state in driver.streams.values() {
+        state.shared.reset(code(ErrorCode::Cancel));
     }
     driver.streams.clear();
     if driver.force_linger_abort {
@@ -172,6 +212,228 @@ pub(crate) async fn serve<S: Stream>(
     // `Drop` resets streams on panic and drops `_conn_guard` to decrement `server.connections`.
 }
 
+struct StreamState {
+    shared: Arc<Shared>,
+    is_head: bool,
+    authority: Box<[u8]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastRouteId {
+    Static { site: usize, route: usize },
+    Module { site: usize, route: usize },
+}
+
+/// Generation-tagged connection-local last-hit route and site memo.
+///
+/// Strictly verifies exact `generation`, `authority`, and `path` byte equality
+/// before reusing a resolved `(site, route)` index and NEVER caches response
+/// bytes, headers, or bodies.
+struct RouteMemo {
+    site_gen: u64,
+    site_auth_len: u8,
+    site_auth: [u8; MAX_MEMO_AUTH],
+    site_index: usize,
+    route_gen: u64,
+    route_auth_len: u8,
+    route_auth: [u8; MAX_MEMO_AUTH],
+    route_path_len: u8,
+    route_path: [u8; MAX_MEMO_PATH],
+    route_id: FastRouteId,
+}
+
+impl RouteMemo {
+    const fn new() -> Self {
+        Self {
+            site_gen: 0,
+            site_auth_len: 0,
+            site_auth: [0; MAX_MEMO_AUTH],
+            site_index: 0,
+            route_gen: 0,
+            route_auth_len: 0,
+            route_auth: [0; MAX_MEMO_AUTH],
+            route_path_len: 0,
+            route_path: [0; MAX_MEMO_PATH],
+            route_id: FastRouteId::Static { site: 0, route: 0 },
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.site_auth_len = 0;
+        self.route_auth_len = 0;
+        self.route_path_len = 0;
+    }
+
+    #[inline]
+    fn lookup_route(&self, generation: u64, authority: &[u8], path: &[u8]) -> Option<FastRouteId> {
+        if self.route_gen == generation
+            && self.route_auth_len != 0
+            && self.route_path_len != 0
+            && authority.len() == usize::from(self.route_auth_len)
+            && path.len() == usize::from(self.route_path_len)
+            && &self.route_auth[..usize::from(self.route_auth_len)] == authority
+            && &self.route_path[..usize::from(self.route_path_len)] == path
+        {
+            Some(self.route_id)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lookup_site(&self, generation: u64, authority: &[u8]) -> Option<usize> {
+        if self.site_gen == generation
+            && self.site_auth_len != 0
+            && authority.len() == usize::from(self.site_auth_len)
+            && &self.site_auth[..usize::from(self.site_auth_len)] == authority
+        {
+            Some(self.site_index)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn record_site(&mut self, generation: u64, authority: &[u8], site: usize) {
+        if !authority.is_empty() && authority.len() <= MAX_MEMO_AUTH {
+            self.site_gen = generation;
+            self.site_auth_len = authority.len() as u8;
+            self.site_auth[..authority.len()].copy_from_slice(authority);
+            self.site_index = site;
+        }
+    }
+
+    #[inline]
+    fn record_route(&mut self, generation: u64, authority: &[u8], path: &[u8], id: FastRouteId) {
+        if !authority.is_empty()
+            && authority.len() <= MAX_MEMO_AUTH
+            && !path.is_empty()
+            && path.len() <= MAX_MEMO_PATH
+        {
+            self.route_gen = generation;
+            self.route_auth_len = authority.len() as u8;
+            self.route_auth[..authority.len()].copy_from_slice(authority);
+            self.route_path_len = path.len() as u8;
+            self.route_path[..path.len()].copy_from_slice(path);
+            self.route_id = id;
+        }
+    }
+
+    #[inline]
+    fn resolve(
+        &mut self,
+        runtime: &Runtime,
+        info: &ConnInfo,
+        authority: &[u8],
+        path: &[u8],
+    ) -> Option<FastRouteId> {
+        if let Some(hit) = self.lookup_route(runtime.generation, authority, path) {
+            return Some(hit);
+        }
+        let site_index = match self.lookup_site(runtime.generation, authority) {
+            Some(idx) => idx,
+            None => {
+                let idx = resolve_fast_site_slow(runtime, info, authority)?;
+                self.record_site(runtime.generation, authority, idx);
+                idx
+            }
+        };
+        let site = &runtime.config.sites[site_index];
+        for (route_index, route) in site.routes.iter().enumerate() {
+            if !route.paths.matches(path) {
+                continue;
+            }
+            let id = match &route.handler {
+                Handler::Files(_) => FastRouteId::Static {
+                    site: site_index,
+                    route: route_index,
+                },
+                Handler::Module(_) => {
+                    if site.encode.is_some() || runtime.module(site_index, route_index).is_none() {
+                        return None;
+                    }
+                    FastRouteId::Module {
+                        site: site_index,
+                        route: route_index,
+                    }
+                }
+                Handler::Rewrite { .. }
+                | Handler::Proxy(_)
+                | Handler::Respond { .. }
+                | Handler::Redirect { .. } => return None,
+            };
+            self.record_route(runtime.generation, authority, path, id);
+            return Some(id);
+        }
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_fast_site_slow(runtime: &Runtime, info: &ConnInfo, raw_host: &[u8]) -> Option<usize> {
+    if raw_host.is_empty() {
+        return None;
+    }
+    let config = &runtime.config;
+    let trusted = config.global.trusts(info.peer);
+    if !trusted
+        && let Some(explicit_port) = authority_port(raw_host)
+        && explicit_port != info.port
+        && explicit_port != info.local_port
+    {
+        return None;
+    }
+    let host = host_without_port(raw_host);
+    let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
+    if info.tls {
+        let Some(sni) = info.sni.as_deref() else {
+            // Bail to slow path on no-SNI fallback connections so
+            // `prepare_request` enforces RFC 9110 section 7.4 against the
+            // negotiated leaf certificate.
+            return None;
+        };
+        if !sni.eq_ignore_ascii_case(&host) {
+            // Bail to slow path on SNI mismatch (including coalesced SAN certs)
+            // so the cert store lock stays off the hot path.
+            return None;
+        }
+    }
+    let site = &config.sites[site_index];
+    if !site.rate_limits.is_empty() || !headers::is_static_response_rules(&site.response_headers) {
+        return None;
+    }
+    Some(site_index)
+}
+
+#[derive(Clone, Copy)]
+struct ModulePlanSlot {
+    generation: u64,
+    site: usize,
+    status: u16,
+    content_type: Option<&'static [u8]>,
+    content_length: Option<usize>,
+    has_alt_svc_header: bool,
+    plan: IndexedFieldPlan,
+}
+
+#[derive(Clone, Copy)]
+struct StaticPlanSlot {
+    head_id: u64,
+    include_content_length: bool,
+    has_alt_svc_header: bool,
+    plan: Option<IndexedFieldPlan>,
+}
+
+impl StaticPlanSlot {
+    const EMPTY: Self = Self {
+        head_id: 0,
+        include_content_length: false,
+        has_alt_svc_header: false,
+        plan: None,
+    };
+}
+
 struct Driver<S> {
     server: Arc<Server>,
     /// Connection-cached config snapshot, refreshed only when `server.generation()` changes.
@@ -179,6 +441,17 @@ struct Driver<S> {
     seen_gen: u64,
     /// Per-connection pre-encoded stateless HPACK `alt-svc` field (empty when none).
     alt_svc_hpack: Box<[u8]>,
+    /// Connection-local generation-tagged route & site memo (never caches response bytes).
+    route_memo: RouteMemo,
+    /// Single-slot epoch-validated indexed HPACK replay plan for repeated module responses.
+    module_plan: Option<ModulePlanSlot>,
+    /// Lazily allocated 32-slot direct-mapped indexed HPACK replay plan table for static files.
+    static_plans: Option<Box<[StaticPlanSlot; STATIC_PLAN_SLOTS]>>,
+    /// Origins already advertised via RFC 7838 `ALTSVC` frames on this connection.
+    sent_altsvc_origins: Vec<Box<[u8]>>,
+    /// Bounded deduplicated slow path authoritative origins queued to emit
+    /// `ALTSVC` frames right after the batch's `HEADERS` and `DATA` flush.
+    pending_altsvc_origins: Vec<Box<[u8]>>,
     /// Lock-free shutdown observer checked via `has_changed()` on `poll_read`.
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     shutting_down: bool,
@@ -192,7 +465,7 @@ struct Driver<S> {
     buffered_input_ready: bool,
     commands: UnboundedReceiver<Command>,
     commands_tx: UnboundedSender<Command>,
-    streams: HashMap<u32, Arc<Shared>>,
+    streams: HashMap<u32, StreamState>,
     idle: Duration,
     read_header: Duration,
     /// Hard deadline for the HTTP/2 client preface + initial `SETTINGS` frame
@@ -212,6 +485,18 @@ struct Driver<S> {
     write_watch: RateWatch,
     /// When the current write or flow-control stall began.
     write_stall_at: Option<Instant>,
+    /// Whether the previous poll pass ended with transport backpressure
+    /// (`!out_empty || flush_pending`), so the pass that clears socket
+    /// backpressure into a flow-control stall still credits `wrote_bytes`.
+    was_socket_stalled: bool,
+    /// Cold-path Linux `SIOCOUTQNSD` kernel unsent queue state sampled only
+    /// when entering a stall or on first cold timer wakeup (never on partial
+    /// writes).
+    stall_notsent: StallNotsent,
+    /// Bytes already credited via `SIOCOUTQNSD` kernel drain during the current
+    /// stall that must be deducted when userspace refills the socket buffer,
+    /// keeping the `RateWatch` floor exact without double-crediting.
+    notsent_credited_bytes: usize,
     /// Bounds how long pending output may stall on an unreadable peer.
     write_timer: Option<Pin<Box<Sleep>>>,
     /// Short bounded flush window for `GOAWAY(ENHANCE_YOUR_CALM)` after a slow abort.
@@ -229,8 +514,8 @@ struct Driver<S> {
 
 impl<S> Drop for Driver<S> {
     fn drop(&mut self) {
-        for shared in self.streams.values() {
-            shared.reset(code(ErrorCode::Cancel));
+        for state in self.streams.values() {
+            state.shared.reset(code(ErrorCode::Cancel));
         }
     }
 }
@@ -376,6 +661,64 @@ impl<'a> Iterator for ModuleDynamicFields<'a> {
     }
 }
 
+#[inline]
+fn matches_altsvc_origin(origin: &[u8], tls: bool, authority: &[u8]) -> bool {
+    let scheme: &[u8] = if tls { b"https://" } else { b"http://" };
+    let Some(rest) = origin.strip_prefix(scheme) else {
+        return false;
+    };
+    let default_suffix: &[u8] = if tls { b":443" } else { b":80" };
+    let trimmed = authority
+        .strip_suffix(default_suffix)
+        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with(b":"))
+        .unwrap_or(authority);
+    rest.len() == trimmed.len() && rest.eq_ignore_ascii_case(trimmed)
+}
+
+#[cold]
+#[inline(never)]
+fn format_altsvc_origin(tls: bool, authority: &[u8]) -> Option<Box<[u8]>> {
+    if authority.is_empty() || authority.len() > usize::from(u16::MAX) - 8 {
+        return None;
+    }
+    let default_suffix: &[u8] = if tls { b":443" } else { b":80" };
+    let trimmed = authority
+        .strip_suffix(default_suffix)
+        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with(b":"))
+        .unwrap_or(authority);
+    let scheme: &[u8] = if tls { b"https://" } else { b"http://" };
+    let mut origin = Vec::with_capacity(scheme.len() + trimmed.len());
+    origin.extend_from_slice(scheme);
+    origin.extend(trimmed.iter().map(u8::to_ascii_lowercase));
+    (origin.len() <= usize::from(u16::MAX)).then(|| origin.into_boxed_slice())
+}
+
+#[inline]
+fn maybe_queue_altsvc_fast(
+    resp: &mut FastH2Responder<'_>,
+    info: &ConnInfo,
+    alt_svc_val: Option<&[u8]>,
+    authority: &[u8],
+    sent_origins: &mut Vec<Box<[u8]>>,
+) {
+    let Some(val) = alt_svc_val.filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if authority.is_empty()
+        || sent_origins.len() >= MAX_ALTSVC_ORIGINS
+        || sent_origins
+            .iter()
+            .any(|o| matches_altsvc_origin(o, info.tls, authority))
+    {
+        return;
+    }
+    if let Some(origin) = format_altsvc_origin(info.tls, authority)
+        && resp.send_altsvc(&origin, val)
+    {
+        sent_origins.push(origin);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn send_fast_module_panic_500(
@@ -383,6 +726,7 @@ fn send_fast_module_panic_500(
     head_only: bool,
     site_headers: &[HeaderOp],
     alt_svc_hpack: &[u8],
+    minimal_content_length: bool,
 ) {
     let err_body = b"500 Internal Server Error\n";
     let err_resp = module::ModuleResponse {
@@ -391,14 +735,9 @@ fn send_fast_module_panic_500(
         extra_headers: Vec::new(),
         body: Vec::new(),
     };
+    let cl = (!minimal_content_length || head_only).then_some(err_body.len());
     let mut err_hdr = Vec::with_capacity(64);
-    module::encode_h2_module_headers(
-        500,
-        &err_resp,
-        Some(err_body.len()),
-        site_headers,
-        &mut err_hdr,
-    );
+    module::encode_h2_module_headers(500, &err_resp, cl, site_headers, &mut err_hdr);
     let sent = if alt_svc_hpack.is_empty() {
         resp.send_preencoded_inline(&[&err_hdr], err_body)
     } else {
@@ -446,12 +785,113 @@ enum StallPoll {
     Close,
 }
 
-impl<S: Stream> Driver<S> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallNotsent {
+    /// Progress occurred while already stalled; sample `SIOCOUTQNSD` lazily on
+    /// the first half-wait timer wakeup only if the socket stalls again.
+    Unsampled,
+    /// Non-TCP stream, closing connection, or `SIOCOUTQNSD` unavailable/failed
+    /// (strictly distinct from a confirmed zero-byte kernel queue `Baseline(0)`).
+    Unavailable,
+    /// Confirmed Linux TCP `SIOCOUTQNSD` sample (including `Baseline(0)` when
+    /// the kernel unsent queue is confirmed empty).
+    Baseline(u32),
+}
+
+fn flush_output_tls(
+    cx: &mut Context<'_>,
+    conn: &mut Connection,
+    tls: &mut caph_tls::ServerTls<tokio::net::TcpStream>,
+    aborted_slow: bool,
+    force_linger_abort: &mut bool,
+) -> FlushOutcome {
+    // Preserve encrypted bytes flushed to the socket inside `TlsStream::poll_read`
+    // since the previous pass (handshake bytes were discarded once in `serve`).
+    let mut wrote_bytes = tls.take_written_bytes();
+    let mut flush_pending = false;
+
+    while conn.has_buffered_output() {
+        let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
+        let count = conn.fill_output_slices(&mut slices);
+        if count == 0 {
+            break;
+        }
+        let offered: usize = slices[..count].iter().map(|s| s.len()).sum();
+        let accepted = match tls.stage_write_vectored(&slices[..count]) {
+            Ok(n) => n,
+            Err(_) => {
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return FlushOutcome::Done;
+            }
+        };
+        if accepted > 0 {
+            conn.advance_output(accepted);
+        }
+        // Only flush TLS records mid-loop once rustls fills its 128 KiB buffer
+        // so each `writev` carries 8+ full TLS records instead of 1 to 4.
+        if accepted < offered {
+            match tls.poll_flush_tls_records(cx) {
+                Poll::Ready(Ok(())) => {
+                    let flushed = tls.take_written_bytes();
+                    wrote_bytes += flushed;
+                    if accepted == 0 && flushed == 0 {
+                        break;
+                    }
+                }
+                Poll::Ready(Err(_)) => {
+                    if aborted_slow {
+                        *force_linger_abort = true;
+                    }
+                    return FlushOutcome::Done;
+                }
+                Poll::Pending => {
+                    wrote_bytes += tls.take_written_bytes();
+                    flush_pending = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    let out_empty = !conn.has_buffered_output();
+    if !flush_pending && tls.wants_write() {
+        match tls.poll_flush_tls_records(cx) {
+            Poll::Ready(Ok(())) => {
+                wrote_bytes += tls.take_written_bytes();
+            }
+            Poll::Ready(Err(_)) => {
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return FlushOutcome::Done;
+            }
+            Poll::Pending => {
+                wrote_bytes += tls.take_written_bytes();
+                flush_pending = true;
+            }
+        }
+    }
+    if out_empty && !flush_pending && conn.is_finished() {
+        return FlushOutcome::Done;
+    }
+    FlushOutcome::Running {
+        wrote_bytes,
+        out_empty,
+        flush_pending,
+    }
+}
+
+impl<S: Stream + 'static> Driver<S> {
     #[cold]
     #[inline(never)]
     fn abort_slow_connection(&mut self, already_failed: bool) {
         self.aborted_slow = true;
         self.write_stall_at = None;
+        self.was_socket_stalled = false;
+        self.stall_notsent = StallNotsent::Unavailable;
+        self.notsent_credited_bytes = 0;
         self.write_timer = None;
         self.header_timer = None;
         self.header_deadline = None;
@@ -461,11 +901,113 @@ impl<S: Stream> Driver<S> {
         self.abort_timer = Some(Box::pin(tokio::time::sleep(ABORT_FLUSH)));
     }
 
+    #[inline]
+    fn query_notsent_bytes(&self) -> Option<u32> {
+        self.io
+            .raw_fd()
+            .and_then(|fd| caph_sys::tcp_notsent_bytes(fd).ok())
+    }
+
+    #[inline]
+    fn sample_stall_notsent(&self) -> StallNotsent {
+        match self.query_notsent_bytes() {
+            Some(n) => StallNotsent::Baseline(n),
+            None => StallNotsent::Unavailable,
+        }
+    }
+
+    #[inline]
+    fn stall_timer_wait(&self, wait: Duration) -> Duration {
+        if self.stall_notsent == StallNotsent::Unsampled
+            && !self.closing
+            && self.write_watch.is_enabled()
+            && self.io.raw_fd().is_some()
+            && wait >= Duration::from_millis(20)
+        {
+            wait / 2
+        } else {
+            wait
+        }
+    }
+
+    /// Exact byte-conservation accounting across `SIOCOUTQNSD` kernel drain
+    /// credit (`debt = notsent_credited_bytes`) and subsequent userspace writes:
+    ///
+    /// Maintains `credited - wire_tx == kernel_q + debt` across every refill:
+    /// - Fast path (`debt == 0`): zero syscalls, returns `progress_bytes`.
+    /// - Confirmed TCP baseline (`Baseline(q1)`, including `Baseline(0)`):
+    ///   samples `q2 = SIOCOUTQNSD`. If `q1 + debt >= q2`, credits exact wire
+    ///   bytes transmitted `(q1 + dw).saturating_sub(q2)` and sets
+    ///   `debt' = (q1 + debt) - q2` (keeping `Baseline(q2)` while `debt' > 0`).
+    ///   If `q1 + debt < q2`, pays off all remaining `debt` (`debt' = 0`) and
+    ///   credits `progress_bytes.saturating_sub(debt)`.
+    /// - Non-TCP/unavailable fallback: deducts `progress_bytes.min(debt)`.
+    fn take_net_progress(
+        &mut self,
+        progress_bytes: usize,
+        wrote_bytes: usize,
+        keep_stalled: bool,
+    ) -> usize {
+        if progress_bytes == 0 {
+            return 0;
+        }
+        if self.notsent_credited_bytes == 0 {
+            self.stall_notsent = if keep_stalled {
+                StallNotsent::Unsampled
+            } else {
+                StallNotsent::Unavailable
+            };
+            return progress_bytes;
+        }
+        if let StallNotsent::Baseline(q1) = self.stall_notsent
+            && let Some(q2) = self.query_notsent_bytes()
+        {
+            let q1_u = q1 as usize;
+            let q2_u = q2 as usize;
+            let debt = self.notsent_credited_bytes;
+            let dw = if wrote_bytes > 0 {
+                wrote_bytes
+            } else {
+                progress_bytes
+            };
+            if let Some(next_debt) = q1_u.saturating_add(debt).checked_sub(q2_u) {
+                let wire_tx = q1_u.saturating_add(dw).saturating_sub(q2_u);
+                self.notsent_credited_bytes = next_debt;
+                self.stall_notsent = if next_debt > 0 || (keep_stalled && q2 > 0) {
+                    StallNotsent::Baseline(q2)
+                } else if keep_stalled {
+                    StallNotsent::Unsampled
+                } else {
+                    StallNotsent::Unavailable
+                };
+                return wire_tx;
+            }
+            self.notsent_credited_bytes = 0;
+            self.stall_notsent = if keep_stalled {
+                StallNotsent::Baseline(q2)
+            } else {
+                StallNotsent::Unavailable
+            };
+            return progress_bytes.saturating_sub(debt);
+        }
+        let dedup = progress_bytes.min(self.notsent_credited_bytes);
+        self.notsent_credited_bytes -= dedup;
+        self.stall_notsent = if keep_stalled {
+            StallNotsent::Unsampled
+        } else {
+            StallNotsent::Unavailable
+        };
+        progress_bytes - dedup
+    }
+
     #[cold]
     #[inline(never)]
     fn refresh_runtime(&mut self) {
         self.runtime = self.server.current();
         self.seen_gen = self.runtime.generation;
+        self.route_memo.invalidate();
+        self.module_plan = None;
+        self.static_plans = None;
     }
 
     #[cold]
@@ -485,8 +1027,8 @@ impl<S: Stream> Driver<S> {
     fn poll_write_stall(
         &mut self,
         cx: &mut Context<'_>,
-        out_empty: bool,
-        flush_pending: bool,
+        socket_stalled: bool,
+        wrote_bytes: usize,
         progress_bytes: usize,
     ) -> StallPoll {
         // RFC 9113 section 6.9 / 10.5: bound stalls and 1-byte
@@ -498,16 +1040,22 @@ impl<S: Stream> Driver<S> {
             self.idle
         };
         if progress_bytes > 0 {
-            if let Some(started) = self.write_stall_at.take()
-                && !self.write_watch.charge(started.elapsed())
-            {
-                self.abort_slow_connection(false);
-                return StallPoll::Aborted;
+            let net_progress = self.take_net_progress(progress_bytes, wrote_bytes, true);
+            if let Some(started) = self.write_stall_at.take() {
+                if !self
+                    .write_watch
+                    .account_progress(started.elapsed(), net_progress)
+                {
+                    self.abort_slow_connection(false);
+                    return StallPoll::Aborted;
+                }
+            } else {
+                self.write_watch.credit_bytes(net_progress);
             }
-            self.write_watch.credit_bytes(progress_bytes);
             let wait = self.write_watch.next_wait(limit);
             self.write_stall_at = Some(Instant::now());
-            let next = tokio::time::Instant::now() + wait;
+            let arm_wait = self.stall_timer_wait(wait);
+            let next = tokio::time::Instant::now() + arm_wait;
             match self.write_timer.as_mut() {
                 Some(timer) => timer.as_mut().reset(next),
                 None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
@@ -515,16 +1063,91 @@ impl<S: Stream> Driver<S> {
         } else if self.write_stall_at.is_none() {
             let wait = self.write_watch.next_wait(limit);
             self.write_stall_at = Some(Instant::now());
-            self.write_timer = Some(Box::pin(tokio::time::sleep(wait)));
+            self.stall_notsent = if !self.closing && self.write_watch.is_enabled() {
+                self.sample_stall_notsent()
+            } else {
+                StallNotsent::Unavailable
+            };
+            let next = tokio::time::Instant::now() + wait;
+            match self.write_timer.as_mut() {
+                Some(timer) => timer.as_mut().reset(next),
+                None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
+            }
         }
-        if let Some(timer) = self.write_timer.as_mut()
-            && timer.as_mut().poll(cx).is_ready()
-        {
-            if let Some(started) = self.write_stall_at.take() {
+        let timer_ready = self
+            .write_timer
+            .as_mut()
+            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
+        if timer_ready {
+            let started = self.write_stall_at.take();
+            if !self.closing
+                && let Some(started) = started
+            {
+                match self.stall_notsent {
+                    StallNotsent::Unsampled => {
+                        if self.write_watch.charge(started.elapsed()) {
+                            self.stall_notsent = self.sample_stall_notsent();
+                            let wait = self.write_watch.next_wait(limit);
+                            if !wait.is_zero()
+                                && let Some(timer) = self.write_timer.as_mut()
+                            {
+                                let next = tokio::time::Instant::now() + wait;
+                                timer.as_mut().reset(next);
+                                if timer.as_mut().poll(cx).is_pending() {
+                                    self.write_stall_at = Some(Instant::now());
+                                    return StallPoll::Continue;
+                                }
+                            }
+                        }
+                        self.abort_slow_connection(false);
+                        return StallPoll::Aborted;
+                    }
+                    StallNotsent::Baseline(baseline) => {
+                        let now_notsent = self.query_notsent_bytes();
+                        self.stall_notsent = match now_notsent {
+                            Some(n) => StallNotsent::Baseline(n),
+                            None => StallNotsent::Unavailable,
+                        };
+                        let kernel_drained =
+                            now_notsent.map_or(0, |now| baseline.saturating_sub(now) as usize);
+                        if kernel_drained > 0 {
+                            self.notsent_credited_bytes =
+                                self.notsent_credited_bytes.saturating_add(kernel_drained);
+                            if self
+                                .write_watch
+                                .account_progress(started.elapsed(), kernel_drained)
+                            {
+                                let wait = self.write_watch.next_wait(limit);
+                                if !wait.is_zero()
+                                    && let Some(timer) = self.write_timer.as_mut()
+                                {
+                                    let next = tokio::time::Instant::now() + wait;
+                                    timer.as_mut().reset(next);
+                                    if timer.as_mut().poll(cx).is_pending() {
+                                        self.write_stall_at = Some(Instant::now());
+                                        return StallPoll::Continue;
+                                    }
+                                }
+                            }
+                            self.abort_slow_connection(false);
+                            return StallPoll::Aborted;
+                        }
+                        let _ = self.write_watch.charge(started.elapsed());
+                        self.abort_slow_connection(false);
+                        return StallPoll::Aborted;
+                    }
+                    StallNotsent::Unavailable => {
+                        let _ = self.write_watch.charge(started.elapsed());
+                        self.abort_slow_connection(false);
+                        return StallPoll::Aborted;
+                    }
+                }
+            }
+            if let Some(started) = started {
                 let _ = self.write_watch.charge(started.elapsed());
             }
             if self.closing {
-                if !out_empty || flush_pending {
+                if socket_stalled {
                     self.force_linger_abort = true;
                 }
                 return StallPoll::Close;
@@ -546,6 +1169,9 @@ impl<S: Stream> Driver<S> {
         self.eof = true;
         self.closing = true;
         self.write_stall_at = None;
+        self.was_socket_stalled = false;
+        self.stall_notsent = StallNotsent::Unavailable;
+        self.notsent_credited_bytes = 0;
         self.write_timer = None;
         self.partial_frame_started = None;
         self.header_timer = None;
@@ -554,8 +1180,9 @@ impl<S: Stream> Driver<S> {
         let incomplete: Vec<u32> = self
             .streams
             .iter()
-            .filter_map(|(&id, shared)| {
-                let ended = shared
+            .filter_map(|(&id, state)| {
+                let ended = state
+                    .shared
                     .inbound
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -564,8 +1191,8 @@ impl<S: Stream> Driver<S> {
             })
             .collect();
         for id in incomplete {
-            if let Some(shared) = self.streams.get(&id) {
-                shared.reset(code(ErrorCode::Cancel));
+            if let Some(state) = self.streams.get(&id) {
+                state.shared.reset(code(ErrorCode::Cancel));
             }
             self.conn.reset(id, ErrorCode::Cancel);
         }
@@ -586,6 +1213,9 @@ impl<S: Stream> Driver<S> {
         if !self.closing && !self.aborted_slow {
             self.closing = true;
             self.write_stall_at = None;
+            self.was_socket_stalled = false;
+            self.stall_notsent = StallNotsent::Unavailable;
+            self.notsent_credited_bytes = 0;
             self.write_timer = None;
             self.conn.shutdown_now();
             fired = true;
@@ -603,6 +1233,9 @@ impl<S: Stream> Driver<S> {
         if !self.closing && !self.aborted_slow {
             self.closing = true;
             self.write_stall_at = None;
+            self.was_socket_stalled = false;
+            self.stall_notsent = StallNotsent::Unavailable;
+            self.notsent_credited_bytes = 0;
             self.write_timer = None;
             self.conn.shutdown_now();
             fired = true;
@@ -633,13 +1266,25 @@ impl<S: Stream> Driver<S> {
     }
 
     /// Writes pending HTTP/2 output segments via vectored transport writes
-    /// (flushing multiple 16 KiB TLS records per syscall without copying shared
-    /// `Arc<[u8]>` bodies) and flushes buffered transport state when empty.
+    /// (aggregating up to 128 KiB of encrypted TLS records per `writev` syscall
+    /// on TLS streams without copying shared `Arc<[u8]>` bodies) and flushes
+    /// buffered transport state when empty.
     #[inline]
     fn flush_output(&mut self, cx: &mut Context<'_>) -> FlushOutcome {
+        if let Some(tls) = (&mut self.io as &mut dyn Any)
+            .downcast_mut::<caph_tls::ServerTls<tokio::net::TcpStream>>()
+        {
+            return flush_output_tls(
+                cx,
+                &mut self.conn,
+                tls,
+                self.aborted_slow,
+                &mut self.force_linger_abort,
+            );
+        }
         let mut wrote_bytes = 0usize;
         while self.conn.has_buffered_output() {
-            let mut slices = [IoSlice::new(&[]); 32];
+            let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
             let count = self.conn.fill_output_slices(&mut slices);
             if count == 0 {
                 break;
@@ -732,135 +1377,291 @@ impl<S: Stream> Driver<S> {
         let used = if fast_allowed {
             let runtime = &self.runtime;
             let info = &self.info;
-            let alt_svc_hpack = &self.alt_svc_hpack;
+            let http2_cfg = runtime.config.global.http2;
             let alt_svc_val = info
                 .alt_svc
                 .as_deref()
                 .map(|value| headers::trim_ows(value.as_bytes()));
+            let alt_svc_header = match http2_cfg.alt_svc {
+                Http2AltSvc::Header => alt_svc_val,
+                Http2AltSvc::Frame | Http2AltSvc::Off => None,
+            };
+            let alt_svc_hpack: &[u8] = if http2_cfg.alt_svc == Http2AltSvc::Header {
+                &self.alt_svc_hpack
+            } else {
+                &[]
+            };
+            let minimal_cl = http2_cfg.content_length == Http2ContentLength::Minimal;
+            let emit_altsvc_frame = http2_cfg.alt_svc == Http2AltSvc::Frame;
+            let route_memo = &mut self.route_memo;
+            let module_plan = &mut self.module_plan;
+            let static_plans = &mut self.static_plans;
+            let sent_altsvc_origins = &mut self.sent_altsvc_origins;
             let mut batch_date_epoch: Option<i64> = None;
             let mut batch_static_date: Option<([u8; 40], usize)> = None;
             let mut batch_scratch: Option<PooledModuleScratch> = None;
             self.conn
                 .recv_with_fast_path(&self.input, now, |req, resp| {
-                    if !req.has_query()
-                        && let Some(mut hit) = try_fast_static(
-                            runtime,
-                            info,
-                            req.raw_target,
-                            req.authority,
-                            req.method.is_head(),
-                            true,
-                            req.accept_encoding,
-                            now,
-                        )
-                    {
-                        let (date_buf, date_len) = *batch_static_date
-                            .get_or_insert_with(caph_http::hpack::http_date_hpack_field);
-                        let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
-                        let sent = if alt_svc_hpack.is_empty() {
-                            let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
-                            resp.send_preencoded(&blocks, body)
-                        } else {
-                            let blocks: [&[u8]; 3] =
-                                [hit.h2_head(), &date_buf[..date_len], alt_svc_hpack];
-                            resp.send_preencoded(&blocks, body)
-                        };
-                        if sent {
-                            fast_handled = true;
-                        }
-                        return;
-                    }
-                    let Some(matched) = try_fast_module(runtime, info, req.path, req.authority)
+                    let Some(route_id) = route_memo.resolve(runtime, info, req.authority, req.path)
                     else {
                         return;
                     };
-                    if (matched.module.needs_headers() && req.has_multi_cookie)
-                        || !resp.can_try_inline()
-                    {
-                        return;
-                    }
-                    let mod_req = ModuleRequest {
-                        method: req.method_bytes(),
-                        path: req.path,
-                        query: req.query,
-                        headers: ModuleHeaders::Fields {
-                            fields: req.fields,
-                            authority: req.authority,
-                        },
-                        body: &[],
-                        scheme: info.scheme(),
-                        port: info.port,
-                        remote: info.peer,
-                    };
-                    let ok = {
-                        let scratch_guard =
-                            batch_scratch.get_or_insert_with(PooledModuleScratch::take);
-                        scratch_guard.resp.reset();
-                        module::invoke_module(
-                            matched.module.as_ref(),
-                            &mod_req,
-                            &mut scratch_guard.resp,
-                            format_args!("h2 stream {} from {}", req.stream_id, info.remote),
-                            None,
-                        )
-                        .is_ok()
-                    };
-                    if !ok {
-                        if let Some(tainted) = batch_scratch.take() {
-                            tainted.discard();
+                    match route_id {
+                        FastRouteId::Static { site, route } => {
+                            if req.has_query() {
+                                return;
+                            }
+                            let site_cfg = &runtime.config.sites[site];
+                            let cache_key = files::FileCacheKey {
+                                instance: runtime.instance,
+                                generation: runtime.generation,
+                                site,
+                                route,
+                            };
+                            let Some(mut hit) = files::try_fast_static_hit(
+                                &files::FastStaticQuery {
+                                    key: cache_key,
+                                    path: req.path,
+                                    head_only: req.method.is_head(),
+                                    can_stream: true,
+                                    accept_encoding: req.accept_encoding,
+                                    encode: site_cfg.encode.as_ref(),
+                                    rules: &site_cfg.response_headers,
+                                },
+                                now,
+                            ) else {
+                                return;
+                            };
+                            let body = (!req.method.is_head()).then(|| hit.body.take()).flatten();
+                            let has_body = body.as_ref().is_some_and(|b| !b.is_empty());
+                            let include_cl = !minimal_cl || req.method.is_head() || !has_body;
+                            let date_epoch = *batch_date_epoch
+                                .get_or_insert_with(caph_http::hpack::unix_seconds_now);
+                            let head_id = hit.head_id();
+                            let has_alt_svc_hdr = alt_svc_header.is_some();
+                            let slot_idx = (head_id as usize) & (STATIC_PLAN_SLOTS - 1);
+
+                            let cached_plan = static_plans.as_ref().and_then(|plans| {
+                                let slot = &plans[slot_idx];
+                                (slot.head_id == head_id
+                                    && slot.include_content_length == include_cl
+                                    && slot.has_alt_svc_header == has_alt_svc_hdr)
+                                    .then_some(slot.plan)
+                                    .flatten()
+                                    .filter(|p| {
+                                        p.date_epoch() == Some(date_epoch) && resp.is_plan_valid(p)
+                                    })
+                            });
+
+                            let sent = if let Some(plan) = cached_plan {
+                                resp.send_indexed_plan_shared(&plan, body)
+                            } else if let Some(fields) = hit.h2_fields(include_cl, alt_svc_header) {
+                                let mut new_plan = None;
+                                let ok = resp.send_dynamic_shared_with_date_hint(
+                                    200,
+                                    fields,
+                                    Some(date_epoch),
+                                    AdmissionHint::StableRepresentation,
+                                    body,
+                                    &mut new_plan,
+                                );
+                                if ok && let Some(plan) = new_plan {
+                                    let plans = static_plans.get_or_insert_with(|| {
+                                        Box::new([StaticPlanSlot::EMPTY; STATIC_PLAN_SLOTS])
+                                    });
+                                    plans[slot_idx] = StaticPlanSlot {
+                                        head_id,
+                                        include_content_length: include_cl,
+                                        has_alt_svc_header: has_alt_svc_hdr,
+                                        plan: Some(plan),
+                                    };
+                                }
+                                ok
+                            } else {
+                                // Defensive stateless fallback (preserves RFC invariants).
+                                let (date_buf, date_len) = *batch_static_date
+                                    .get_or_insert_with(caph_http::hpack::http_date_hpack_field);
+                                if alt_svc_hpack.is_empty() {
+                                    let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
+                                    resp.send_preencoded(&blocks, body)
+                                } else {
+                                    let blocks: [&[u8]; 3] =
+                                        [hit.h2_head(), &date_buf[..date_len], alt_svc_hpack];
+                                    resp.send_preencoded(&blocks, body)
+                                }
+                            };
+                            if sent {
+                                if emit_altsvc_frame {
+                                    maybe_queue_altsvc_fast(
+                                        resp,
+                                        info,
+                                        alt_svc_val,
+                                        req.authority,
+                                        sent_altsvc_origins,
+                                    );
+                                }
+                                fast_handled = true;
+                            }
                         }
-                        send_fast_module_panic_500(
-                            resp,
-                            req.method.is_head(),
-                            matched.site_headers,
-                            alt_svc_hpack,
-                        );
-                        fast_handled = true;
-                        return;
+                        FastRouteId::Module { site, route } => {
+                            let Some(matched_mod) = runtime.module(site, route) else {
+                                return;
+                            };
+                            let site_headers = &runtime.config.sites[site].response_headers;
+                            if (matched_mod.needs_headers() && req.has_multi_cookie)
+                                || !resp.can_try_inline()
+                            {
+                                return;
+                            }
+                            let mod_req = ModuleRequest {
+                                method: req.method_bytes(),
+                                path: req.path,
+                                query: req.query,
+                                headers: ModuleHeaders::Fields {
+                                    fields: req.fields,
+                                    authority: req.authority,
+                                },
+                                body: &[],
+                                scheme: info.scheme(),
+                                port: info.port,
+                                remote: info.peer,
+                            };
+                            let ok = {
+                                let scratch_guard =
+                                    batch_scratch.get_or_insert_with(PooledModuleScratch::take);
+                                scratch_guard.resp.reset();
+                                module::invoke_module(
+                                    matched_mod.as_ref(),
+                                    &mod_req,
+                                    &mut scratch_guard.resp,
+                                    format_args!(
+                                        "h2 stream {} from {}",
+                                        req.stream_id, info.remote
+                                    ),
+                                    None,
+                                )
+                                .is_ok()
+                            };
+                            if !ok {
+                                if let Some(tainted) = batch_scratch.take() {
+                                    tainted.discard();
+                                }
+                                send_fast_module_panic_500(
+                                    resp,
+                                    req.method.is_head(),
+                                    site_headers,
+                                    alt_svc_hpack,
+                                    minimal_cl,
+                                );
+                                if emit_altsvc_frame {
+                                    maybe_queue_altsvc_fast(
+                                        resp,
+                                        info,
+                                        alt_svc_val,
+                                        req.authority,
+                                        sent_altsvc_origins,
+                                    );
+                                }
+                                fast_handled = true;
+                                return;
+                            }
+                            let date_epoch = *batch_date_epoch
+                                .get_or_insert_with(caph_http::hpack::unix_seconds_now);
+                            let mod_resp = &batch_scratch
+                                .as_ref()
+                                .expect("batch scratch initialized")
+                                .resp;
+                            let status = module::sanitize_status(mod_resp.status);
+                            // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
+                            let no_content_status = matches!(status, 204 | 304);
+                            let suppress_body = no_content_status || status == 205;
+                            let body: &[u8] = if suppress_body { &[] } else { &mod_resp.body };
+                            let omit_cl = minimal_cl
+                                && !req.method.is_head()
+                                && !body.is_empty()
+                                && status >= 200
+                                && !matches!(status, 204 | 205 | 206 | 304);
+                            let include_cl = !no_content_status && !omit_cl;
+                            let cl_key = include_cl.then_some(body.len());
+                            let has_alt_svc_hdr = alt_svc_header.is_some();
+                            let body_opt = (!body.is_empty()).then_some(body);
+
+                            let mut sent = false;
+                            if mod_resp.extra_headers.is_empty()
+                                && let Some(slot) = module_plan.as_ref()
+                                && slot.generation == runtime.generation
+                                && slot.site == site
+                                && slot.status == status
+                                && slot.content_type == mod_resp.content_type
+                                && slot.content_length == cl_key
+                                && slot.has_alt_svc_header == has_alt_svc_hdr
+                                && slot.plan.date_epoch() == Some(date_epoch)
+                                && resp.is_plan_valid(&slot.plan)
+                            {
+                                sent = resp.send_indexed_plan_inline(&slot.plan, body_opt);
+                            }
+
+                            if !sent {
+                                let mut cl_buf = [0u8; 20];
+                                let content_length =
+                                    include_cl.then(|| format_decimal(body.len(), &mut cl_buf));
+                                let (pass_ct, present) =
+                                    prepare_static_module_headers(mod_resp, site_headers);
+                                let fields = ModuleDynamicFields {
+                                    content_type: pass_ct,
+                                    content_length,
+                                    extra: &mod_resp.extra_headers,
+                                    extra_idx: 0,
+                                    site_headers,
+                                    site_idx: 0,
+                                    present,
+                                    alt_svc: alt_svc_header,
+                                };
+                                let mut next_plan = None;
+                                if resp.send_dynamic_headers_with_date_plan(
+                                    status,
+                                    fields.clone(),
+                                    Some(date_epoch),
+                                    body_opt,
+                                    &mut next_plan,
+                                ) {
+                                    if mod_resp.extra_headers.is_empty()
+                                        && let Some(plan) = next_plan
+                                    {
+                                        *module_plan = Some(ModulePlanSlot {
+                                            generation: runtime.generation,
+                                            site,
+                                            status,
+                                            content_type: mod_resp.content_type,
+                                            content_length: cl_key,
+                                            has_alt_svc_header: has_alt_svc_hdr,
+                                            plan,
+                                        });
+                                    }
+                                } else {
+                                    queue_fast_module_fallback(
+                                        resp,
+                                        req.method.is_head(),
+                                        status,
+                                        fields,
+                                        date_epoch,
+                                        body,
+                                    );
+                                }
+                            }
+                            if emit_altsvc_frame && status >= 200 && status != 400 && status != 421
+                            {
+                                maybe_queue_altsvc_fast(
+                                    resp,
+                                    info,
+                                    alt_svc_val,
+                                    req.authority,
+                                    sent_altsvc_origins,
+                                );
+                            }
+                            fast_handled = true;
+                        }
                     }
-                    let date_epoch =
-                        *batch_date_epoch.get_or_insert_with(caph_http::hpack::unix_seconds_now);
-                    let mod_resp = &batch_scratch
-                        .as_ref()
-                        .expect("batch scratch initialized")
-                        .resp;
-                    let status = module::sanitize_status(mod_resp.status);
-                    // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
-                    let no_content_status = matches!(status, 204 | 304);
-                    let suppress_body = no_content_status || status == 205;
-                    let body: &[u8] = if suppress_body { &[] } else { &mod_resp.body };
-                    let mut cl_buf = [0u8; 20];
-                    let content_length =
-                        (!no_content_status).then(|| format_decimal(body.len(), &mut cl_buf));
-                    let (pass_ct, present) =
-                        prepare_static_module_headers(mod_resp, matched.site_headers);
-                    let fields = ModuleDynamicFields {
-                        content_type: pass_ct,
-                        content_length,
-                        extra: &mod_resp.extra_headers,
-                        extra_idx: 0,
-                        site_headers: matched.site_headers,
-                        site_idx: 0,
-                        present,
-                        alt_svc: alt_svc_val,
-                    };
-                    let body_opt = (!body.is_empty()).then_some(body);
-                    if !resp.send_dynamic_headers_with_date(
-                        status,
-                        fields.clone(),
-                        Some(date_epoch),
-                        body_opt,
-                    ) {
-                        queue_fast_module_fallback(
-                            resp,
-                            req.method.is_head(),
-                            status,
-                            fields,
-                            date_epoch,
-                            body,
-                        );
-                    }
-                    fast_handled = true;
                 })
         } else {
             self.conn.recv(&self.input, now)
@@ -902,10 +1703,30 @@ impl<S: Stream> Driver<S> {
                 progress = true;
             }
             self.conn.flush_batched();
-            let direct_drained = self.conn.take_direct_drained();
-            if direct_drained > 0 {
-                progress = true;
+            if !self.pending_altsvc_origins.is_empty() {
+                if let Some(val) = self
+                    .info
+                    .alt_svc
+                    .as_deref()
+                    .map(|v| headers::trim_ows(v.as_bytes()))
+                    .filter(|v| !v.is_empty())
+                {
+                    for origin in self.pending_altsvc_origins.drain(..) {
+                        if self.sent_altsvc_origins.len() >= MAX_ALTSVC_ORIGINS {
+                            break;
+                        }
+                        if self.sent_altsvc_origins.iter().any(|o| o == &origin) {
+                            continue;
+                        }
+                        if self.conn.send_altsvc(&origin, val) {
+                            self.sent_altsvc_origins.push(origin);
+                        }
+                    }
+                } else {
+                    self.pending_altsvc_origins.clear();
+                }
             }
+            let direct_drained = self.conn.take_direct_drained();
             let mut drained_bytes = direct_drained;
             while let Some(event) = self.conn.poll_event() {
                 if let Event::Drained { bytes, .. } = event {
@@ -928,7 +1749,11 @@ impl<S: Stream> Driver<S> {
                     flush_pending,
                 } => (wrote_bytes, out_empty, flush_pending),
             };
-            if wrote_bytes > 0 {
+            // Only loop again after draining output when runnable streams still
+            // sit in `ready` and the socket did not park on `Poll::Pending`,
+            // eliminating the redundant trailing `EAGAIN` read iteration on hot
+            // bursts while keeping large multi-quantum streams flowing.
+            if wrote_bytes > 0 && out_empty && !flush_pending && self.conn.has_runnable_output() {
                 progress = true;
             }
             if self.aborted_slow {
@@ -937,34 +1762,44 @@ impl<S: Stream> Driver<S> {
                 }
             } else {
                 let pending_flow = self.conn.has_pending_output();
-                let stalled = !out_empty || flush_pending || pending_flow;
-                // Credit real stream flow-control drains when flow-controlled so
-                // PING ACKs cannot reset or top up the slow-read meter; when
-                // socket-backpressured (or paused under `OUTPUT_HIGH_WATER`
-                // hysteresis, where no new frames or PINGs are read and a
-                // peer's `WINDOW_UPDATE` waits behind the pause), credit bytes
-                // written to the transport.
-                let progress_bytes = if pending_flow && !read_paused {
-                    drained_bytes
-                } else {
-                    wrote_bytes
-                };
+                let socket_stalled = !out_empty || flush_pending;
+                let stalled = socket_stalled || pending_flow;
+                let was_socket_stalled = self.was_socket_stalled;
+                self.was_socket_stalled = socket_stalled;
+                // Credit real stream flow-control drains only on pure flow
+                // control stalls (`!socket_stalled && !was_socket_stalled && !read_paused`),
+                // so a blocked TLS/TCP socket cannot earn fake progress from
+                // peer `WINDOW_UPDATE`s, `PING` ACKs stay uncredited on pure
+                // flow-control stalls, AND the pass that clears socket
+                // backpressure into a flow-control stall still credits its
+                // real `wrote_bytes`.
+                let progress_bytes =
+                    if pending_flow && !socket_stalled && !was_socket_stalled && !read_paused {
+                        drained_bytes
+                    } else {
+                        wrote_bytes
+                    };
                 if !stalled {
-                    if let Some(started) = self.write_stall_at.take()
-                        && !self.write_watch.charge(started.elapsed())
-                    {
-                        self.abort_slow_connection(false);
-                        continue;
-                    }
-                    if progress_bytes > 0 {
-                        self.write_watch.credit_bytes(progress_bytes);
+                    let net_progress = self.take_net_progress(progress_bytes, wrote_bytes, false);
+                    if let Some(started) = self.write_stall_at.take() {
+                        if !self
+                            .write_watch
+                            .account_progress(started.elapsed(), net_progress)
+                        {
+                            self.abort_slow_connection(false);
+                            continue;
+                        }
+                    } else if net_progress > 0 {
+                        self.write_watch.credit_bytes(net_progress);
                     }
                     self.write_timer = None;
                     if self.conn.active_streams() == 0 {
                         self.write_watch.reset();
+                        self.notsent_credited_bytes = 0;
+                        self.stall_notsent = StallNotsent::Unavailable;
                     }
                 } else {
-                    match self.poll_write_stall(cx, out_empty, flush_pending, progress_bytes) {
+                    match self.poll_write_stall(cx, socket_stalled, wrote_bytes, progress_bytes) {
                         StallPoll::Continue => {}
                         StallPoll::Aborted => continue,
                         StallPoll::Close => return Poll::Ready(()),
@@ -1078,11 +1913,53 @@ impl<S: Stream> Driver<S> {
                 status,
                 fields,
                 end,
-            } => (
-                stream,
-                self.conn
-                    .send_response(id(stream), status, fields.iter(), end),
-            ),
+            } => {
+                if self.server.generation() != self.seen_gen {
+                    self.refresh_runtime();
+                }
+                let http2_cfg = self.runtime.config.global.http2;
+                let stream_id = id(stream);
+                let is_head = self.streams.get(&stream_id).is_some_and(|s| s.is_head);
+                let strip_content_length = http2_cfg.content_length == Http2ContentLength::Minimal
+                    && !end
+                    && !is_head
+                    && status >= 200
+                    && !matches!(status, 204 | 205 | 206 | 304)
+                    && !fields
+                        .iter()
+                        .any(|(name, value)| name == b"content-length" && value == b"0");
+                let accepted = if strip_content_length {
+                    let filtered = fields.iter().filter(|&(name, _)| name != b"content-length");
+                    self.conn.send_response(stream_id, status, filtered, end)
+                } else {
+                    self.conn
+                        .send_response(stream_id, status, fields.iter(), end)
+                };
+                if accepted
+                    && http2_cfg.alt_svc == Http2AltSvc::Frame
+                    && status >= 200
+                    && status != 400
+                    && status != 421
+                    && self.sent_altsvc_origins.len() + self.pending_altsvc_origins.len()
+                        < MAX_ALTSVC_ORIGINS
+                    && self
+                        .info
+                        .alt_svc
+                        .as_deref()
+                        .is_some_and(|v| !headers::trim_ows(v.as_bytes()).is_empty())
+                    && let Some(state) = self.streams.get(&stream_id)
+                    && !state.authority.is_empty()
+                    && !self
+                        .sent_altsvc_origins
+                        .iter()
+                        .chain(self.pending_altsvc_origins.iter())
+                        .any(|o| matches_altsvc_origin(o, self.info.tls, &state.authority))
+                    && let Some(origin) = format_altsvc_origin(self.info.tls, &state.authority)
+                {
+                    self.pending_altsvc_origins.push(origin);
+                }
+                (stream, accepted)
+            }
             Command::Interim {
                 stream,
                 status,
@@ -1100,8 +1977,8 @@ impl<S: Stream> Driver<S> {
                         self.conn.queue_data_shared(id(stream), bytes, start)
                     }
                 };
-                if !accepted && let Some(shared) = self.streams.get(&id(stream)) {
-                    shared.queued.fetch_sub(len, Ordering::AcqRel);
+                if !accepted && let Some(state) = self.streams.get(&id(stream)) {
+                    state.shared.queued.fetch_sub(len, Ordering::AcqRel);
                 }
                 (stream, accepted)
             }
@@ -1120,8 +1997,8 @@ impl<S: Stream> Driver<S> {
         };
         // The connection no longer takes output for this stream (reset, or
         // the connection failed): let the handler know instead of hanging.
-        if !accepted && let Some(shared) = self.streams.get(&id(stream)) {
-            shared.reset(code(ErrorCode::Cancel));
+        if !accepted && let Some(state) = self.streams.get(&id(stream)) {
+            state.shared.reset(code(ErrorCode::Cancel));
         }
     }
 
@@ -1132,14 +2009,32 @@ impl<S: Stream> Driver<S> {
                 request,
                 end_stream,
             } => {
+                if self.server.generation() != self.seen_gen {
+                    self.refresh_runtime();
+                }
+                let http2_cfg = self.runtime.config.global.http2;
+                let is_head = request.head.method() == b"HEAD";
+                let authority: Box<[u8]> =
+                    if http2_cfg.alt_svc == Http2AltSvc::Frame && self.info.alt_svc.is_some() {
+                        request.head.host().unwrap_or(&[]).into()
+                    } else {
+                        Box::default()
+                    };
                 let shared = Arc::new(Shared::default());
                 shared
                     .inbound
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .ended = end_stream;
-                self.streams.insert(stream, Arc::clone(&shared));
-                let h2_stream = MuxStream::new(
+                self.streams.insert(
+                    stream,
+                    StreamState {
+                        shared: Arc::clone(&shared),
+                        is_head,
+                        authority,
+                    },
+                );
+                let mut h2_stream = MuxStream::new(
                     Protocol::Http2,
                     u64::from(stream),
                     request.head,
@@ -1148,40 +2043,46 @@ impl<S: Stream> Driver<S> {
                     shared,
                     self.commands_tx.clone(),
                 );
+                h2_stream.set_auto_alt_svc(http2_cfg.alt_svc == Http2AltSvc::Header);
                 tokio::spawn(run_stream(Arc::clone(&self.server), h2_stream));
             }
             Event::Data { stream, data } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    shared
+                if let Some(state) = self.streams.get(&stream) {
+                    state
+                        .shared
                         .inbound
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .chunks
                         .push_back(data);
-                    shared.inbound_ready.notify_one();
+                    state.shared.inbound_ready.notify_one();
                 }
             }
             Event::End { stream, trailers } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    let mut inbound = shared.inbound.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(state) = self.streams.get(&stream) {
+                    let mut inbound = state
+                        .shared
+                        .inbound
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
                     inbound.ended = true;
                     inbound.trailers = trailers;
                     drop(inbound);
-                    shared.inbound_ready.notify_one();
+                    state.shared.inbound_ready.notify_one();
                 }
             }
             Event::Reset {
                 stream,
                 code: error,
             } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    shared.reset(code(error));
+                if let Some(state) = self.streams.get(&stream) {
+                    state.shared.reset(code(error));
                 }
             }
             Event::Drained { stream, bytes } => {
-                if let Some(shared) = self.streams.get(&stream) {
-                    shared.queued.fetch_sub(bytes, Ordering::AcqRel);
-                    shared.drained.notify_one();
+                if let Some(state) = self.streams.get(&stream) {
+                    state.shared.queued.fetch_sub(bytes, Ordering::AcqRel);
+                    state.shared.drained.notify_one();
                 }
             }
             Event::GoAway { code } => self.dispatch_goaway(code),
@@ -1194,6 +2095,9 @@ impl<S: Stream> Driver<S> {
 pub(crate) async fn run_stream(server: Arc<Server>, stream: MuxStream) {
     run_stream_with(stream, |mut stream| async move {
         let runtime = server.current();
+        if stream.protocol() == Protocol::Http2 {
+            stream.set_auto_alt_svc(runtime.config.global.http2.alt_svc == Http2AltSvc::Header);
+        }
         let started = std::time::Instant::now();
         if let Ok(outcome) = serve_request(&server, &runtime, &mut stream).await {
             log_access(&stream, &runtime, &outcome, started);
@@ -2348,7 +3252,10 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("empty.txt"), b"").unwrap();
 
-            let big_csp = "default-src 'self'; ".repeat(64);
+            // Exceed HPACK's 2 KiB dynamic-table single-entry cap so each response
+            // stays > 2 KiB on the wire and genuinely exercises OUTPUT_HIGH_WATER
+            // backpressure and buffered_input_ready resume under dynamic static HPACK.
+            let big_csp = "default-src 'self'; ".repeat(110);
             let big_csp = big_csp.trim();
             let caphfile = format!(
                 "{{\n  access_log off\n  timeouts {{\n    idle 5s\n  }}\n}}\n\
@@ -2718,7 +3625,10 @@ mod tests {
             std::fs::write(dir.join("empty.txt"), b"").unwrap();
             std::fs::write(dir.join("slow.bin"), &slow_body).unwrap();
 
-            let big_csp = "default-src 'self'; ".repeat(64);
+            // Exceed HPACK's 2 KiB dynamic-table single-entry cap so each response
+            // stays > 2 KiB on the wire and genuinely exercises OUTPUT_HIGH_WATER
+            // backpressure and buffered_input_ready resume under dynamic static HPACK.
+            let big_csp = "default-src 'self'; ".repeat(110);
             let big_csp = big_csp.trim();
             // 200ms grace/idle with `minBodyRate 8KiB/s`: draining 256 KiB -> 128 KiB
             // at ~300 KiB/s (12 KiB every 40ms) takes ~440ms (>2x grace). Crediting
@@ -3112,6 +4022,1412 @@ mod tests {
                 .await
                 .expect("driver exits cleanly on EOF")
                 .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn route_memo_indexed_plan_and_altsvc_frame_minimal_cl_unit() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        use crate::module::{Module, ModuleRegistry, ModuleResponse};
+
+        struct Baseline2Mod;
+        impl Module for Baseline2Mod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                if req.query == b"code=205" {
+                    resp.set_status(205);
+                    return;
+                }
+                if req.query == b"empty=1" {
+                    resp.set_status(200);
+                    resp.set_content_type(b"text/plain");
+                    return;
+                }
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"2");
+            }
+        }
+
+        fn encode_req(enc: &mut Encoder, stream: u32, method: &[u8], path: &[u8]) -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], method),
+                    (b":scheme", b"https"),
+                    (b":authority", b"gold.test"),
+                    (b":path", path),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let caphfile = "{\n  access_log off\n  http2 {\n    altSvc frame\n    contentLength minimal\n  }\n  timeouts {\n    idle 2s\n  }\n}\n\
+                 http://gold.test:8080 {\n  \
+                   module /baseline2 b2\n  \
+                   respond /slow \"hello-slow\"\n\
+                 }\n";
+            let mut reg = ModuleRegistry::new();
+            reg.register("b2", Arc::new(Baseline2Mod));
+            let server = Server::new_with_modules(
+                caph_config::load_str("Caphfile", caphfile, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+
+            let (io, peer) = mock_stream(None);
+            let mut info = ConnInfo::new(
+                "127.0.0.1:12360".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            info.alt_svc = Some("h3=\":8080\"; ma=86400".into());
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            let mut ordered_events: Vec<(u8, u32)> = Vec::new();
+            let mut altsvc_payloads: Vec<Vec<u8>> = Vec::new();
+            type RespMap = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, usize, bool)>;
+            let mut responses: RespMap = BTreeMap::new();
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         ordered: &mut Vec<(u8, u32)>,
+                         altsvcs: &mut Vec<Vec<u8>>,
+                         responses: &mut RespMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    ordered.push((hdr.kind, hdr.stream));
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.0 = list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                            entry.2 += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.3 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            entry.2 += end;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.3 = true;
+                            }
+                        }
+                        frame::ALTSVC => {
+                            assert_eq!(hdr.stream, 0);
+                            altsvcs.push(payload.to_vec());
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let mut batch = PREFACE.to_vec();
+            frame::settings(&mut batch, &[]);
+            for i in 0..8u32 {
+                batch.extend_from_slice(&encode_req(&mut enc, 1 + i * 2, b"GET", b"/baseline2"));
+            }
+            // HEAD, 205, empty GET, and slow-path `respond` in the same connection.
+            batch.extend_from_slice(&encode_req(&mut enc, 17, b"HEAD", b"/baseline2"));
+            batch.extend_from_slice(&encode_req(&mut enc, 19, b"GET", b"/baseline2?code=205"));
+            batch.extend_from_slice(&encode_req(&mut enc, 21, b"GET", b"/baseline2?empty=1"));
+            batch.extend_from_slice(&encode_req(&mut enc, 23, b"GET", b"/slow"));
+            peer.push_input(&batch);
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(
+                    &peer,
+                    &mut cursor,
+                    &mut dec,
+                    &mut ordered_events,
+                    &mut altsvc_payloads,
+                    &mut responses,
+                );
+                if [1u32, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23]
+                    .iter()
+                    .all(|s| responses.get(s).is_some_and(|e| e.3))
+                {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Stream 1 HEADERS + DATA arrive strictly BEFORE stream 0 ALTSVC, emitted ONCE.
+            let pos_s1_hdr = ordered_events
+                .iter()
+                .position(|&(k, s)| k == frame::HEADERS && s == 1)
+                .expect("stream 1 HEADERS");
+            let pos_s1_data = ordered_events
+                .iter()
+                .position(|&(k, s)| k == frame::DATA && s == 1)
+                .expect("stream 1 DATA");
+            let pos_altsvc = ordered_events
+                .iter()
+                .position(|&(k, s)| k == frame::ALTSVC && s == 0)
+                .expect("stream 0 ALTSVC");
+            assert!(pos_s1_hdr < pos_s1_data);
+            assert!(pos_s1_data < pos_altsvc);
+            assert_eq!(altsvc_payloads.len(), 1, "ALTSVC emitted once per origin");
+            let origin_len =
+                u16::from_be_bytes([altsvc_payloads[0][0], altsvc_payloads[0][1]]) as usize;
+            assert_eq!(&altsvc_payloads[0][2..2 + origin_len], b"http://gold.test");
+            assert_eq!(
+                &altsvc_payloads[0][2 + origin_len..],
+                b"h3=\":8080\"; ma=86400"
+            );
+
+            // Steady-state baseline2 is 22 B/req (no content-length, no alt-svc header).
+            assert_eq!(responses[&15].2, 22);
+            assert!(!responses[&15].0.iter().any(|(n, _)| n == b"content-length"));
+            assert!(!responses[&15].0.iter().any(|(n, _)| n == b"alt-svc"));
+            assert_eq!(responses[&15].1, b"2");
+
+            // HEAD, 205, and 0-byte GET MUST still carry content-length!
+            assert!(
+                responses[&17]
+                    .0
+                    .iter()
+                    .any(|(n, v)| n == b"content-length" && v == b"1")
+            );
+            assert!(
+                responses[&19]
+                    .0
+                    .iter()
+                    .any(|(n, v)| n == b"content-length" && v == b"0")
+            );
+            assert!(
+                responses[&21]
+                    .0
+                    .iter()
+                    .any(|(n, v)| n == b"content-length" && v == b"0")
+            );
+            // Slow-path `respond` obeys minimal content-length + frame alt-svc too.
+            assert_eq!(responses[&23].1, b"hello-slow");
+            assert!(!responses[&23].0.iter().any(|(n, _)| n == b"content-length"));
+            assert!(!responses[&23].0.iter().any(|(n, _)| n == b"alt-svc"));
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly on EOF")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn blocked_write_socket_does_not_credit_fake_rate_watch_progress_on_window_updates() {
+        block_on(async {
+            // 200ms idle / 300ms bodyIdle (150ms grace) with 4 KiB/s minBodyRate.
+            // A blocked write socket receiving 6 KiB WINDOW_UPDATEs every 40ms
+            // drains `stream.pending` into `conn.out` while writing 0 bytes to
+            // the socket. `RateWatch` MUST NOT credit `drained_bytes` while
+            // `!out_empty || flush_pending`, so the driver aborts promptly!
+            let body = "s".repeat(192 * 1024);
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 200ms\n    bodyIdle 300ms\n    minBodyRate 4KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  respond \"{body}\"\n}}\n"
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12361".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 16 * 1024)]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            // Wait until stream 1 flushes its initial 16 KiB and parks on flow control.
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if peer.written().len() >= 16 * 1024 {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Now completely block the transport write socket (`wrote_bytes == 0`)
+            // while feeding 6 KiB WINDOW_UPDATEs every 35ms (which would stretch
+            // the stall past >1.2s if `drained_bytes` were falsely credited).
+            peer.set_write_budget(Some(0));
+            let wu_peer = peer.clone();
+            let feeder = tokio::spawn(async move {
+                let mut wu = Vec::new();
+                frame::window_update(&mut wu, 0, 6 * 1024);
+                frame::window_update(&mut wu, 1, 6 * 1024);
+                loop {
+                    wu_peer.push_input(&wu);
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                }
+            });
+
+            let started = Instant::now();
+            tokio::time::timeout(Duration::from_millis(750), driver)
+                .await
+                .expect("blocked write socket must abort promptly despite peer WINDOW_UPDATEs")
+                .unwrap();
+            feeder.abort();
+            assert!(
+                started.elapsed() < Duration::from_millis(750),
+                "abort took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn siocoutqnsd_credits_steady_slow_h2_download_and_aborts_zero_byte_slow_read() {
+        async fn read_into(sock: &mut tokio::net::TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(buf);
+                match Pin::new(&mut *sock).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-siocoutqnsd-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let body: Vec<u8> = (0..512 * 1024usize)
+                .map(|i| ((i.wrapping_mul(31) + 7) % 251) as u8)
+                .collect();
+            std::fs::write(dir.join("big.bin"), &body).unwrap();
+
+            // `bodyIdle 800ms` -> `RateWatch` grace = `400ms`, `minBodyRate 4KiB/s`.
+            // With `H2_TCP_NOTSENT_LOWAT = 64 KiB`, draining 32 KiB (to wake EPOLLOUT)
+            // at ~22 KiB/s takes ~1.5s (~3.7x grace). Querying `SIOCOUTQNSD` before
+            // aborting keeps this steady slow client alive while a 0 B/s peer
+            // still aborts right after the 400ms grace.
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 3s\n    bodyIdle 800ms\n    minBodyRate 4KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // Connect with a 4 KiB SO_RCVBUF so the server fills
+            // `TCP_NOTSENT_LOWAT = 64 KiB` immediately and every 4 KiB client
+            // read drains `SIOCOUTQNSD` cleanly while `EPOLLOUT` stays quiet
+            // until 32 KiB drains.
+            let spawn_client = || {
+                tokio::spawn(async move {
+                    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                    sock.set_recv_buffer_size(4 * 1024).unwrap();
+                    sock.connect(addr).await.unwrap()
+                })
+            };
+
+            let mut req_wire = PREFACE.to_vec();
+            frame::settings(&mut req_wire, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut req_wire, 0, 4 << 20);
+            req_wire.extend_from_slice(&get_request_frame(1, "/big.bin"));
+
+            // 1. Steady slow client (~22 KiB/s > 4 KiB/s) survives past 3.5x grace
+            //    (1.44s) under `TCP_NOTSENT_LOWAT = 64 KiB` and receives every byte.
+            let client_task = spawn_client();
+            let (server_slow, peer_addr) = listener.accept().await.unwrap();
+            let mut client_slow = client_task.await.unwrap();
+            let info_slow = ConnInfo::new(peer_addr, 8080, false, None);
+            let guard_slow = ConnGuard::new(Arc::clone(&server));
+            let driver_slow = tokio::spawn(serve(
+                Arc::clone(&server),
+                server_slow,
+                info_slow,
+                guard_slow,
+            ));
+
+            caph_http::io::write_all(&mut client_slow, &req_wire)
+                .await
+                .unwrap();
+            // Let server fill client SO_RCVBUF + kernel TCP_NOTSENT_LOWAT queue.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            let mut received = Vec::with_capacity(body.len() + 8192);
+            let mut chunk = vec![0u8; 4 * 1024];
+            // Steadily read 4 KiB every 180ms (~22 KiB/s) for 1.44s (>3.5x 400ms grace).
+            for _ in 0..8 {
+                let n = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    read_into(&mut client_slow, &mut chunk),
+                )
+                .await
+                .expect("slow honest client read timed out")
+                .expect("slow honest client must not be reset");
+                assert!(
+                    n > 0,
+                    "slow honest client hit unexpected EOF before completion"
+                );
+                received.extend_from_slice(&chunk[..n]);
+                tokio::time::sleep(Duration::from_millis(180)).await;
+            }
+            // Drain the remainder at full speed and confirm the entire 512 KiB file
+            // arrived intact without GOAWAY.
+            let mut rx_buf = vec![0u8; 32 * 1024];
+            let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut saw_end = false;
+            let mut saw_goaway = false;
+            let mut parsed_body = Vec::with_capacity(body.len());
+            let mut parse_cursor = 0usize;
+            while !saw_end {
+                while received.len() - parse_cursor >= frame::HEADER_LEN {
+                    let hdr = frame::FrameHeader::parse(
+                        received[parse_cursor..parse_cursor + frame::HEADER_LEN]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let end = parse_cursor + frame::HEADER_LEN + hdr.length as usize;
+                    if end > received.len() {
+                        break;
+                    }
+                    let payload = &received[parse_cursor + frame::HEADER_LEN..end];
+                    parse_cursor = end;
+                    match hdr.kind {
+                        frame::DATA if hdr.stream == 1 => {
+                            parsed_body.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                saw_end = true;
+                            }
+                        }
+                        frame::GOAWAY => saw_goaway = true,
+                        _ => {}
+                    }
+                }
+                if saw_end {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "timed out draining slow honest H2 download: got {} / {} bytes",
+                    parsed_body.len(),
+                    body.len()
+                );
+                let n = read_into(&mut client_slow, &mut rx_buf).await.unwrap();
+                assert!(
+                    n > 0,
+                    "unexpected EOF with {} / {} bytes",
+                    parsed_body.len(),
+                    body.len()
+                );
+                received.extend_from_slice(&rx_buf[..n]);
+            }
+            assert!(!saw_goaway, "steady slow H2 client must not receive GOAWAY");
+            assert_eq!(parsed_body, body);
+            drop(client_slow);
+            tokio::time::timeout(Duration::from_secs(2), driver_slow)
+                .await
+                .expect("slow honest driver exits cleanly")
+                .unwrap();
+
+            // 2. 0 B/s Slow Read attacker fills the queue and reads nothing:
+            //    `SIOCOUTQNSD` reports 0 drained bytes and driver aborts promptly!
+            let client_zero_task = spawn_client();
+            let (server_zero, peer_addr2) = listener.accept().await.unwrap();
+            let mut client_zero = client_zero_task.await.unwrap();
+            let info_zero = ConnInfo::new(peer_addr2, 8080, false, None);
+            let guard_zero = ConnGuard::new(Arc::clone(&server));
+            let driver_zero = tokio::spawn(serve(
+                Arc::clone(&server),
+                server_zero,
+                info_zero,
+                guard_zero,
+            ));
+
+            caph_http::io::write_all(&mut client_zero, &req_wire)
+                .await
+                .unwrap();
+            let started = Instant::now();
+            tokio::time::timeout(Duration::from_millis(1800), driver_zero)
+                .await
+                .expect("0 B/s Slow Read attacker must abort on schedule")
+                .unwrap();
+            assert!(
+                started.elapsed() < Duration::from_millis(1800),
+                "0 B/s abort took {:?}",
+                started.elapsed()
+            );
+            drop(client_zero);
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn flush_output_tls_preserves_encrypted_bytes_flushed_during_poll_read() {
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        };
+
+        block_on(async {
+            let issued = caph_tls::selfsigned::generate(
+                &["tls-read-flush.test"],
+                Duration::from_secs(3600),
+                &[],
+            )
+            .unwrap();
+            let cert_chain = vec![CertificateDer::from(issued.cert_der.clone())];
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8));
+            let mut server_cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, key)
+                .unwrap();
+            server_cfg.alpn_protocols = vec![b"h2".to_vec()];
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+            let client_cfg = caph_tls::config::client_config(roots, &[b"h2"]).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client_task = tokio::spawn(async move {
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                caph_tls::stream::connect(
+                    tcp,
+                    client_cfg,
+                    ServerName::try_from("tls-read-flush.test".to_owned()).unwrap(),
+                )
+                .await
+                .unwrap()
+            });
+            let (server_tcp, _) = listener.accept().await.unwrap();
+            let mut server_tls = caph_tls::accept(server_tcp, Arc::new(server_cfg))
+                .await
+                .unwrap();
+            let _client_tls = client_task.await.unwrap();
+
+            // Discard handshake bytes once, matching `h2::serve`.
+            server_tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
+            let _ = server_tls.take_written_bytes();
+
+            // Stage plaintext into rustls without flushing yet, then poll read
+            // so `TlsStream::poll_read` flushes the encrypted records.
+            let staged = server_tls
+                .stage_write_vectored(&[IoSlice::new(&[b'T'; 1024])])
+                .unwrap();
+            assert_eq!(staged, 1024);
+            assert!(server_tls.wants_write());
+
+            let mut read_scratch = Vec::with_capacity(64);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let _ = poll_read_buf(Pin::new(&mut server_tls), &mut cx, &mut read_scratch);
+            assert!(
+                !server_tls.wants_write(),
+                "TlsStream::poll_read must have flushed staged TLS records"
+            );
+
+            // Next `flush_output_tls` pass must preserve those flushed bytes in
+            // `wrote_bytes` for `RateWatch` accounting rather than discarding them.
+            let mut conn = Connection::new(Config::default());
+            let mut force_linger = false;
+            match flush_output_tls(
+                &mut cx,
+                &mut conn,
+                &mut server_tls,
+                false,
+                &mut force_linger,
+            ) {
+                FlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty,
+                    flush_pending,
+                } => {
+                    assert!(
+                        wrote_bytes >= 1024,
+                        "expected >= 1024 encrypted bytes preserved from poll_read flush, got {wrote_bytes}"
+                    );
+                    assert!(out_empty);
+                    assert!(!flush_pending);
+                }
+                FlushOutcome::Done => panic!("expected FlushOutcome::Running"),
+            }
+        });
+    }
+
+    #[test]
+    fn slow_path_multi_origin_batch_emits_distinct_altsvc_frames_once_each() {
+        block_on(async {
+            let caphfile = "{\n  access_log off\n  http2 {\n    altSvc frame\n    contentLength minimal\n  }\n  timeouts {\n    idle 2s\n  }\n}\n\
+                 http://origin-a.test:8080 {\n  respond /a \"A\"\n}\n\
+                 http://origin-b.test:8080 {\n  respond /b \"B\"\n}\n";
+            let server =
+                Server::new(caph_config::load_str("Caphfile", caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let mut info = ConnInfo::new(
+                "127.0.0.1:12362".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            info.alt_svc = Some("h3=\":8080\"; ma=86400".into());
+
+            // Drive `Driver` directly so responses for two distinct origins + a
+            // duplicate arrive in the EXACT same `commands.poll_recv` batch!
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let shutdown_rx = server.shutdown_signal();
+            let mut driver = Driver {
+                server: Arc::clone(&server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx,
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::with_capacity(32 * 1024),
+                buffered_input_ready: false,
+                commands,
+                commands_tx: commands_tx.clone(),
+                streams: HashMap::new(),
+                idle: Duration::from_secs(2),
+                read_header: Duration::from_secs(5),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(2))),
+                last_fast_activity: None,
+                write_watch: RateWatch::disabled(),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Unavailable,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+
+            let mut enc = Encoder::new();
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            for &(sid, auth, path) in &[
+                (1u32, &b"origin-a.test"[..], &b"/a"[..]),
+                (3, b"origin-b.test", b"/b"),
+                (5, b"origin-a.test", b"/a"),
+            ] {
+                let mut block = Vec::new();
+                enc.encode(
+                    [
+                        (&b":method"[..], &b"GET"[..]),
+                        (b":scheme", b"http"),
+                        (b":authority", auth),
+                        (b":path", path),
+                    ]
+                    .into_iter(),
+                    &mut block,
+                );
+                frame::headers(&mut init, sid, &block, true, 16_384);
+            }
+            assert_eq!(driver.conn.recv(&init, Instant::now()), init.len());
+            while let Some(ev) = driver.conn.poll_event() {
+                if let Event::Request {
+                    stream, request, ..
+                } = ev
+                {
+                    driver.streams.insert(
+                        stream,
+                        StreamState {
+                            shared: Arc::new(Shared::default()),
+                            is_head: false,
+                            authority: request.head.host().unwrap_or(&[]).into(),
+                        },
+                    );
+                }
+            }
+
+            // Enqueue all three slow-path responses together BEFORE polling `driver`
+            // so `poll_recv` processes them in one single batch.
+            for sid in [1u64, 3, 5] {
+                commands_tx
+                    .send(Command::Response {
+                        stream: sid,
+                        status: 200,
+                        fields: crate::mux::PackedFields::new(),
+                        end: true,
+                    })
+                    .unwrap();
+                commands_tx.send(Command::Done { stream: sid }).unwrap();
+            }
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let _ = driver.poll(&mut cx);
+
+            let frames = parse_frames(&peer.written());
+            let mut origins: Vec<String> = Vec::new();
+            for (kind, _, stream, payload) in &frames {
+                if *kind == frame::ALTSVC {
+                    assert_eq!(*stream, 0);
+                    let olen = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+                    origins.push(String::from_utf8_lossy(&payload[2..2 + olen]).into_owned());
+                    assert_eq!(&payload[2 + olen..], b"h3=\":8080\"; ma=86400");
+                }
+            }
+            assert_eq!(
+                origins,
+                vec!["http://origin-a.test", "http://origin-b.test"],
+                "single command batch with multiple distinct origins must emit ALTSVC once per origin"
+            );
+        });
+    }
+
+    #[test]
+    fn operator_alt_svc_header_matches_across_cold_miss_and_warm_fast_path_under_frame_and_off() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-altsvc-parity-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("item.txt"), b"ALT_SVC_PARITY").unwrap();
+
+            for (mode, expect_altsvc_frame) in [("frame", true), ("off", false)] {
+                let caphfile = format!(
+                    "{{\n  access_log off\n  http2 {{\n    altSvc {mode}\n  }}\n  timeouts {{\n    idle 2s\n  }}\n}}\n\
+                     http://custom.test:8080 {{\n  \
+                       header Alt-Svc \"h3=\\\":9443\\\"; ma=60\"\n  \
+                       files {}\n\
+                     }}\n\
+                     http://plain.test:8080 {{\n  \
+                       files {}\n\
+                     }}\n",
+                    dir.display(),
+                    dir.display(),
+                );
+                let server =
+                    Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                        .unwrap();
+                let (io, peer) = mock_stream(None);
+                let mut info = ConnInfo::new(
+                    "127.0.0.1:12363".parse::<SocketAddr>().unwrap(),
+                    8080,
+                    false,
+                    None,
+                );
+                info.alt_svc = Some("h3=\":8080\"; ma=86400".into());
+                let guard = ConnGuard::new(Arc::clone(&server));
+                let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+                let mut enc = Encoder::new();
+                let mut dec = Decoder::new(4096);
+                let mut cursor = 0usize;
+                let mut altsvc_count = 0usize;
+                type Map = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, bool)>;
+                let mut responses: Map = BTreeMap::new();
+
+                let make_req = |enc: &mut Encoder, sid: u32, auth: &[u8], path: &[u8]| {
+                    let mut block = Vec::new();
+                    enc.encode(
+                        [
+                            (&b":method"[..], &b"GET"[..]),
+                            (b":scheme", b"http"),
+                            (b":authority", auth),
+                            (b":path", path),
+                        ]
+                        .into_iter(),
+                        &mut block,
+                    );
+                    let mut wire = Vec::new();
+                    frame::headers(&mut wire, sid, &block, true, 16_384);
+                    wire
+                };
+
+                let drain = |peer: &MockHandle,
+                             cursor: &mut usize,
+                             dec: &mut Decoder,
+                             altsvc_count: &mut usize,
+                             responses: &mut Map| {
+                    let written = peer.written();
+                    let mut rest = &written[*cursor..];
+                    while rest.len() >= frame::HEADER_LEN {
+                        let hdr = frame::FrameHeader::parse(
+                            rest[..frame::HEADER_LEN].try_into().unwrap(),
+                        );
+                        let end = frame::HEADER_LEN + hdr.length as usize;
+                        if end > rest.len() {
+                            break;
+                        }
+                        let payload = &rest[frame::HEADER_LEN..end];
+                        *cursor += end;
+                        rest = &rest[end..];
+                        match hdr.kind {
+                            frame::HEADERS => {
+                                let mut list = FieldList::default();
+                                dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                                let entry = responses.entry(hdr.stream).or_default();
+                                entry.0 =
+                                    list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                                if hdr.has(frame::END_STREAM) {
+                                    entry.2 = true;
+                                }
+                            }
+                            frame::DATA => {
+                                let entry = responses.entry(hdr.stream).or_default();
+                                entry.1.extend_from_slice(payload);
+                                if hdr.has(frame::END_STREAM) {
+                                    entry.2 = true;
+                                }
+                            }
+                            frame::ALTSVC => *altsvc_count += 1,
+                            _ => {}
+                        }
+                    }
+                };
+
+                // Send cold miss on stream 1 (`custom.test`) and wait for it to warm cache.
+                let mut init = PREFACE.to_vec();
+                frame::settings(&mut init, &[]);
+                init.extend_from_slice(&make_req(&mut enc, 1, b"custom.test", b"/item.txt"));
+                init.extend_from_slice(&make_req(&mut enc, 3, b"plain.test", b"/item.txt"));
+                peer.push_input(&init);
+                let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    drain(
+                        &peer,
+                        &mut cursor,
+                        &mut dec,
+                        &mut altsvc_count,
+                        &mut responses,
+                    );
+                    if responses.get(&1).is_some_and(|e| e.2)
+                        && responses.get(&3).is_some_and(|e| e.2)
+                    {
+                        break;
+                    }
+                    assert!(tokio::time::Instant::now() < dl);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                // Now send warm fast-path hits on streams 5 (`custom.test`) and 7 (`plain.test`).
+                let mut warm = make_req(&mut enc, 5, b"custom.test", b"/item.txt");
+                warm.extend_from_slice(&make_req(&mut enc, 7, b"plain.test", b"/item.txt"));
+                peer.push_input(&warm);
+                let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    drain(
+                        &peer,
+                        &mut cursor,
+                        &mut dec,
+                        &mut altsvc_count,
+                        &mut responses,
+                    );
+                    if responses.get(&5).is_some_and(|e| e.2)
+                        && responses.get(&7).is_some_and(|e| e.2)
+                    {
+                        break;
+                    }
+                    assert!(tokio::time::Instant::now() < dl);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+
+                let alt_svcs = |sid: u32| -> Vec<Vec<u8>> {
+                    responses[&sid]
+                        .0
+                        .iter()
+                        .filter(|(n, _)| n == b"alt-svc")
+                        .map(|(_, v)| v.clone())
+                        .collect()
+                };
+
+                // Operator configured `Alt-Svc` MUST appear identically on cold miss (1)
+                // and warm fast hit (5), with Caph's automatic `info.alt_svc` omitted.
+                assert_eq!(
+                    alt_svcs(1),
+                    vec![b"h3=\":9443\"; ma=60".to_vec()],
+                    "mode={mode}: cold miss must keep operator Alt-Svc"
+                );
+                assert_eq!(
+                    alt_svcs(5),
+                    vec![b"h3=\":9443\"; ma=60".to_vec()],
+                    "mode={mode}: warm fast hit must match cold miss Alt-Svc"
+                );
+
+                // Site without operator `Alt-Svc` omits automatic `info.alt_svc` on
+                // both cold miss (3) and warm fast hit (7).
+                assert!(
+                    alt_svcs(3).is_empty(),
+                    "mode={mode}: cold miss must suppress automatic info.alt_svc"
+                );
+                assert!(
+                    alt_svcs(7).is_empty(),
+                    "mode={mode}: warm hit must suppress automatic info.alt_svc"
+                );
+
+                if expect_altsvc_frame {
+                    assert_eq!(
+                        altsvc_count, 2,
+                        "expected 2 ALTSVC frames for 2 distinct origins"
+                    );
+                } else {
+                    assert_eq!(altsvc_count, 0, "altSvc off must emit zero ALTSVC frames");
+                }
+
+                peer.close_input();
+                tokio::time::timeout(Duration::from_secs(2), driver)
+                    .await
+                    .expect("driver exits cleanly on EOF")
+                    .unwrap();
+                assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn socket_drain_into_flow_control_stall_credits_wrote_bytes_while_pings_stay_uncredited() {
+        block_on(async {
+            // `bodyIdle 300ms` -> `RateWatch` grace = `150ms`, `minBodyRate 4KiB/s`.
+            // 1. Socket-stalled connection flushes its buffered 32 KiB into
+            //    an H2 flow-control stall (`out_empty == true`, `pending_flow == true`,
+            //    `!read_paused`): `was_socket_stalled` MUST credit `wrote_bytes`
+            //    and reset the grace window so the client survives past `220ms`
+            //    and completes all 192 KiB.
+            let body = "m".repeat(192 * 1024);
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 2s\n    bodyIdle 300ms\n    minBodyRate 4KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  respond \"{body}\"\n}}\n"
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12364".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            // Cap initial socket write budget at 32 KiB while the stream has a
+            // 64 KiB H2 window so `conn.out` buffers ~32 KiB (`socket_stalled == true`,
+            // `pending_flow == true`, `!read_paused` since 32 KiB < OUTPUT_HIGH_WATER).
+            peer.set_write_budget(Some(32 * 1024));
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 64 * 1024)]);
+            init.extend_from_slice(&get_request_frame(1, "/"));
+            peer.push_input(&init);
+
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while peer.written().len() < 32 * 1024 {
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Wait 110ms (near the 150ms grace) while socket-stalled.
+            tokio::time::sleep(Duration::from_millis(110)).await;
+            assert!(!driver.is_finished());
+
+            // Unblock socket write budget so the remaining ~32 KiB drains empty
+            // (`out_empty == true`, `flush_pending == false`) directly into a
+            // flow-control stall (`pending_flow == true`, `!read_paused`).
+            peer.set_write_budget(None);
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while peer.written().len() < 64 * 1024 {
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Wait another 100ms (total 210ms > 150ms initial grace!): ONLY if
+            // the 32 KiB drain credited `wrote_bytes` does the connection stay
+            // alive past 210ms.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !driver.is_finished(),
+                "clearing socket backpressure into flow-control stall must credit wrote_bytes"
+            );
+
+            // Grant remaining window and verify the full 192 KiB arrives with no GOAWAY.
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, 256 * 1024);
+            frame::window_update(&mut wu, 1, 256 * 1024);
+            peer.push_input(&wu);
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            let (data_len, saw_goaway) = loop {
+                let mut data_len = 0usize;
+                let mut saw_end = false;
+                let mut saw_goaway = false;
+                for (kind, flags, stream, payload) in parse_frames(&peer.written()) {
+                    match kind {
+                        frame::DATA if stream == 1 => {
+                            data_len += payload.len();
+                            if flags & frame::END_STREAM != 0 {
+                                saw_end = true;
+                            }
+                        }
+                        frame::GOAWAY => saw_goaway = true,
+                        _ => {}
+                    }
+                }
+                if saw_end {
+                    break (data_len, saw_goaway);
+                }
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert!(!saw_goaway);
+            assert_eq!(data_len, 192 * 1024);
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // 2. Pure flow-control stall (`was_socket_stalled == false`):
+            //    flooding PING frames MUST still earn zero credit and abort.
+            let (io2, peer2) = mock_stream(None);
+            let info2 = ConnInfo::new(
+                "127.0.0.1:12365".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            peer2.push_input(&init);
+            let guard2 = ConnGuard::new(Arc::clone(&server));
+            let driver2 = tokio::spawn(serve(Arc::clone(&server), io2, info2, guard2));
+            let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+            while peer2.written().len() < 64 * 1024 {
+                assert!(tokio::time::Instant::now() < dl);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let ping_peer = peer2.clone();
+            let pinger = tokio::spawn(async move {
+                let mut ping = Vec::new();
+                frame::ping(&mut ping, *b"12345678", false);
+                loop {
+                    ping_peer.push_input(&ping);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let started = Instant::now();
+            tokio::time::timeout(Duration::from_millis(600), driver2)
+                .await
+                .expect("PING flood during pure flow-control stall must still abort promptly")
+                .unwrap();
+            pinger.abort();
+            assert!(started.elapsed() < Duration::from_millis(600));
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn late_epollout_progress_and_notsent_dedup_preserve_exact_rate_watch_floor() {
+        block_on(async {
+            let server = Server::new(
+                caph_config::load_str(
+                    "Caphfile",
+                    "{\n  access_log off\n}\nhttp://app.test:8080 {\n  respond \"ok\"\n}\n",
+                    &|_| None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let (io, _peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12366".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let shutdown_rx = server.shutdown_signal();
+            let mut driver = Driver {
+                server: Arc::clone(&server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx,
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::new(),
+                buffered_input_ready: false,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                idle: Duration::from_secs(60),
+                read_header: Duration::from_secs(10),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                last_fast_activity: None,
+                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                write_stall_at: Some(Instant::now() - Duration::from_millis(6_100)),
+                was_socket_stalled: true,
+                stall_notsent: StallNotsent::Unavailable,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+
+            // L3: Late EPOLLOUT wakeup past 6.0s grace (6.1s) writing 32 KiB
+            // MUST be credited rather than falsely aborted.
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(
+                driver.poll_write_stall(&mut cx, true, 32 * 1024, 32 * 1024),
+                StallPoll::Continue
+            ));
+            assert!(!driver.aborted_slow);
+
+            // L4: Previously credited SIOCOUTQNSD bytes (`18 KiB`) on a mock
+            // stream (no raw fd) fall back to deducting `18 KiB` from `32 KiB`.
+            driver.notsent_credited_bytes = 18 * 1024;
+            let net = driver.take_net_progress(32 * 1024, 32 * 1024, true);
+            assert_eq!(net, 14 * 1024);
+            assert_eq!(driver.notsent_credited_bytes, 0);
+            assert_eq!(driver.stall_notsent, StallNotsent::Unsampled);
+
+            // M1 conservation law on a real loopback TCP socket: after draining
+            // 32 KiB to confirmed `Baseline(0)` (`debt = 32 KiB`), repeated
+            // small 4 KiB refills that transmit straight into the peer's
+            // receive buffer (`q2 == 0`) earn full 4 KiB wire credit every time
+            // instead of starving `RateWatch` across 10.7s of 3 KiB/s reads.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (srv_tcp, _) = listener.accept().await.unwrap();
+            let (commands_tx2, commands2) = mpsc::unbounded_channel();
+            let runtime2 = server.current();
+            let seen_gen2 = runtime2.generation;
+            let mut tcp_driver = Driver {
+                server: Arc::clone(&server),
+                runtime: runtime2,
+                seen_gen: seen_gen2,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx: server.shutdown_signal(),
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(ConnInfo::new(addr, addr.port(), false, None)),
+                io: srv_tcp,
+                conn: Connection::new(Config::default()),
+                input: Vec::new(),
+                buffered_input_ready: false,
+                commands: commands2,
+                commands_tx: commands_tx2,
+                streams: HashMap::new(),
+                idle: Duration::from_secs(60),
+                read_header: Duration::from_secs(10),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                last_fast_activity: None,
+                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Baseline(0),
+                notsent_credited_bytes: 32 * 1024,
+                write_timer: None,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+            // On idle loopback TCP, SIOCOUTQNSD is 0: each 4 KiB refill earns
+            // full 4 KiB wire credit and preserves `Baseline(0)` + `debt = 32 KiB`.
+            for _ in 0..10 {
+                let credit = tcp_driver.take_net_progress(4 * 1024, 4 * 1024, true);
+                assert_eq!(credit, 4 * 1024);
+                assert_eq!(tcp_driver.stall_notsent, StallNotsent::Baseline(0));
+                assert_eq!(tcp_driver.notsent_credited_bytes, 32 * 1024);
+                assert!(
+                    tcp_driver
+                        .write_watch
+                        .account_progress(Duration::from_millis(1300), credit),
+                    "steady 3 KiB/s refills after draining to Baseline(0) must never starve RateWatch"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn default_64k_h2_window_3kib_client_survives_past_10s_while_zero_byte_aborts_at_6s() {
+        async fn read_into(sock: &mut tokio::net::TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(buf);
+                match Pin::new(&mut *sock).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await
+        }
+
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-h2-64k-3kib-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let body: Vec<u8> = (0..128 * 1024usize)
+                .map(|i| ((i.wrapping_mul(29) + 11) % 251) as u8)
+                .collect();
+            std::fs::write(dir.join("default.bin"), &body).unwrap();
+
+            // Production defaults: `bodyIdle 60s` (`6s` grace), `minBodyRate 1KiB/s`,
+            // and default `65,535 B` H2 initial stream & connection flow-control windows.
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 60s\n    bodyIdle 60s\n    minBodyRate 1KiB/s\n  }}\n}}\n\
+                 http://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let mut req_wire = PREFACE.to_vec();
+            frame::settings(&mut req_wire, &[]);
+            req_wire.extend_from_slice(&get_request_frame(1, "/default.bin"));
+
+            // Connect both clients concurrently so the 11s honest 3 KiB/s client
+            // and the 6s 0 B/s Slow Read attacker run in parallel.
+            let connect_small_rcvbuf = || {
+                tokio::spawn(async move {
+                    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                    sock.set_recv_buffer_size(4 * 1024).unwrap();
+                    sock.connect(addr).await.unwrap()
+                })
+            };
+
+            let c_slow_task = connect_small_rcvbuf();
+            let (srv_slow, peer_slow) = listener.accept().await.unwrap();
+            let mut client_slow = c_slow_task.await.unwrap();
+            let driver_slow = tokio::spawn(serve(
+                Arc::clone(&server),
+                srv_slow,
+                ConnInfo::new(peer_slow, 8080, false, None),
+                ConnGuard::new(Arc::clone(&server)),
+            ));
+
+            let c_zero_task = connect_small_rcvbuf();
+            let (srv_zero, peer_zero) = listener.accept().await.unwrap();
+            let mut client_zero = c_zero_task.await.unwrap();
+            let driver_zero = tokio::spawn(serve(
+                Arc::clone(&server),
+                srv_zero,
+                ConnInfo::new(peer_zero, 8080, false, None),
+                ConnGuard::new(Arc::clone(&server)),
+            ));
+
+            caph_http::io::write_all(&mut client_slow, &req_wire)
+                .await
+                .unwrap();
+            caph_http::io::write_all(&mut client_zero, &req_wire)
+                .await
+                .unwrap();
+
+            let zero_check = tokio::spawn(async move {
+                let t0 = Instant::now();
+                tokio::time::timeout(Duration::from_millis(8_500), driver_zero)
+                    .await
+                    .expect("0 B/s Slow Read attacker must abort promptly at ~6s")
+                    .unwrap();
+                let elapsed = t0.elapsed();
+                drop(client_zero);
+                elapsed
+            });
+
+            // Steady 3 KiB/s client on default 64 KiB H2 window: read 1536 B
+            // every 500ms for 10.5s (21 ticks = 32,256 B > 10s, without sending
+            // any WINDOW_UPDATE until past 10s!), proving `SIOCOUTQNSD` credits
+            // `pending_flow` stalls cleanly while `out_empty == true`.
+            let t_slow = Instant::now();
+            let mut received = Vec::with_capacity(body.len() + 4096);
+            let mut chunk = vec![0u8; 1536];
+            for tick in 0..21 {
+                let n = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    read_into(&mut client_slow, &mut chunk),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("3 KiB/s client timed out on tick {tick}"))
+                .unwrap_or_else(|e| panic!("3 KiB/s client reset on tick {tick}: {e}"));
+                assert!(
+                    n > 0,
+                    "3 KiB/s client hit unexpected EOF on tick {tick} after {:?}",
+                    t_slow.elapsed()
+                );
+                received.extend_from_slice(&chunk[..n]);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert!(
+                t_slow.elapsed() >= Duration::from_secs(10),
+                "expected 3 KiB/s slow phase to span > 10s, elapsed {:?}",
+                t_slow.elapsed()
+            );
+
+            // Now send WINDOW_UPDATEs and drain the entire 128 KiB file intact.
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, 256 * 1024);
+            frame::window_update(&mut wu, 1, 256 * 1024);
+            caph_http::io::write_all(&mut client_slow, &wu)
+                .await
+                .unwrap();
+
+            let mut rx_buf = vec![0u8; 32 * 1024];
+            let dl = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut parsed_body = Vec::with_capacity(body.len());
+            let mut parse_cursor = 0usize;
+            let mut saw_end = false;
+            let mut saw_goaway = false;
+            while !saw_end {
+                while received.len() - parse_cursor >= frame::HEADER_LEN {
+                    let hdr = frame::FrameHeader::parse(
+                        received[parse_cursor..parse_cursor + frame::HEADER_LEN]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let end = parse_cursor + frame::HEADER_LEN + hdr.length as usize;
+                    if end > received.len() {
+                        break;
+                    }
+                    let payload = &received[parse_cursor + frame::HEADER_LEN..end];
+                    parse_cursor = end;
+                    match hdr.kind {
+                        frame::DATA if hdr.stream == 1 => {
+                            parsed_body.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                saw_end = true;
+                            }
+                        }
+                        frame::GOAWAY => saw_goaway = true,
+                        _ => {}
+                    }
+                }
+                if saw_end {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < dl,
+                    "timed out draining 128 KiB body: got {} / {} bytes",
+                    parsed_body.len(),
+                    body.len()
+                );
+                let n = read_into(&mut client_slow, &mut rx_buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF with {} bytes", parsed_body.len());
+                received.extend_from_slice(&rx_buf[..n]);
+            }
+            assert!(
+                !saw_goaway,
+                "steady 3 KiB/s client on default 64 KiB H2 window must not receive GOAWAY"
+            );
+            assert_eq!(parsed_body, body);
+            drop(client_slow);
+            tokio::time::timeout(Duration::from_secs(2), driver_slow)
+                .await
+                .expect("honest 3 KiB/s driver exits cleanly")
+                .unwrap();
+
+            let zero_elapsed = zero_check.await.unwrap();
+            assert!(
+                zero_elapsed >= Duration::from_millis(5_500)
+                    && zero_elapsed < Duration::from_millis(8_000),
+                "0 B/s Slow Read attacker should abort right around 6s, took {zero_elapsed:?}"
+            );
             assert_eq!(server.connections.load(Ordering::Relaxed), 0);
             let _ = std::fs::remove_dir_all(&dir);
         });

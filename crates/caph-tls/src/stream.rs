@@ -36,6 +36,9 @@ pub struct TlsStream<IO, C> {
     /// The peer sent close_notify: our own may fail to arrive, harmlessly.
     peer_closed: bool,
     close_sent: bool,
+    /// Exact encrypted bytes accepted by the underlying transport `io` since
+    /// the last [`TlsStream::take_written_bytes`] call.
+    written_to_io: usize,
 }
 
 pub type ServerTls<IO> = TlsStream<IO, ServerConnection>;
@@ -48,6 +51,21 @@ pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<ServerTls<IO>> {
     let conn = ServerConnection::new(config).map_err(io::Error::other)?;
     TlsStream::handshake(io, conn).await
+}
+
+/// Completes a server handshake on `io` after feeding `prefix` (bytes already
+/// read from `io`, such as a Stage 1 `ClientHello`) into `rustls` before
+/// polling `io` for the rest of the handshake.
+///
+/// Returns the exact same [`ServerTls<IO>`] stream type as [`accept`] with
+/// zero wrapper overhead on established connections.
+pub async fn accept_with_prefix<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+    prefix: &[u8],
+    config: Arc<ServerConfig>,
+) -> io::Result<ServerTls<IO>> {
+    let conn = ServerConnection::new(config).map_err(io::Error::other)?;
+    TlsStream::handshake_with_prefix(io, conn, prefix).await
 }
 
 /// Why a server handshake failed, as a stable anomaly signature: the kind
@@ -116,22 +134,44 @@ where
     SD: SideData + 'static,
 {
     async fn handshake(io: IO, conn: C) -> io::Result<Self> {
+        Self::handshake_with_prefix(io, conn, &[]).await
+    }
+
+    async fn handshake_with_prefix(io: IO, conn: C, mut prefix: &[u8]) -> io::Result<Self> {
         let mut stream = TlsStream {
             io,
             conn,
             read_eof: false,
             peer_closed: false,
             close_sent: false,
+            written_to_io: 0,
         };
-        poll_fn(|cx| stream.poll_handshake(cx)).await?;
+        poll_fn(|cx| stream.poll_handshake_with_prefix(cx, &mut prefix)).await?;
         Ok(stream)
     }
 
-    fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_handshake_with_prefix(
+        &mut self,
+        cx: &mut Context<'_>,
+        prefix: &mut &[u8],
+    ) -> Poll<io::Result<()>> {
         loop {
             ready!(self.poll_flush_tls(cx))?;
             if !self.conn.is_handshaking() {
                 return Poll::Ready(Ok(()));
+            }
+            if !prefix.is_empty() {
+                let mut cursor = io::Cursor::new(&**prefix);
+                let n = self.conn.read_tls(&mut cursor)?;
+                *prefix = &prefix[n..];
+                if n == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "rustls stopped accepting prefixed TLS handshake bytes",
+                    )));
+                }
+                self.process_packets_or_flush(cx)?;
+                continue;
             }
             if self.read_eof {
                 return Poll::Ready(Err(io::Error::new(
@@ -152,6 +192,44 @@ where
         &self.io
     }
 
+    /// Sets rustls's internal outgoing plaintext and ciphertext buffer limit
+    /// (default 64 KiB). Raising this to 128 KiB on negotiated HTTP/2 streams
+    /// lets a single `writev` submit 8 full 16 KiB TLS records instead of 4.
+    pub fn set_buffer_limit(&mut self, limit: Option<usize>) {
+        self.conn.set_buffer_limit(limit);
+    }
+
+    /// True when rustls holds encrypted TLS records waiting to be written to
+    /// the underlying transport.
+    #[inline]
+    pub fn wants_write(&self) -> bool {
+        self.conn.wants_write()
+    }
+
+    /// Encrypts plaintext from `bufs` into rustls's bounded send buffer without
+    /// immediately issuing a transport write, allowing a bounded write pass to
+    /// aggregate multiple slice batches up to the configured buffer limit
+    /// before flushing once via [`TlsStream::poll_flush_tls_records`] or
+    /// [`AsyncWrite::poll_flush`].
+    pub fn stage_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.conn.writer().write_vectored(bufs)
+    }
+
+    /// Flushes all pending encrypted TLS records from rustls to the underlying
+    /// transport, recording real socket bytes written for
+    /// [`TlsStream::take_written_bytes`].
+    pub fn poll_flush_tls_records(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_flush_tls(cx)
+    }
+
+    /// Returns and resets the exact number of encrypted bytes accepted by the
+    /// underlying transport since the previous call. Never counts plaintext
+    /// merely buffered inside rustls when the socket is blocked.
+    #[inline]
+    pub fn take_written_bytes(&mut self) -> usize {
+        std::mem::take(&mut self.written_to_io)
+    }
+
     /// Queues a TLS 1.3 KeyUpdate (RFC 8446 section 4.6.3): fresh traffic
     /// keys for a long-lived connection. It goes out with the next write or
     /// flush.
@@ -167,12 +245,33 @@ where
                 cx,
             }) {
                 Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Ok(_) => {}
+                Ok(n) => {
+                    self.written_to_io = self.written_to_io.saturating_add(n);
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
         Poll::Ready(Ok(()))
+    }
+
+    fn process_packets_or_flush(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        match self.conn.process_new_packets() {
+            Ok(state) => {
+                // RFC 8446 section 6.1: record close_notify as soon as rustls
+                // processes it, even if a caller reads the exact remaining
+                // plaintext without issuing an extra EOF read afterwards.
+                if state.peer_has_closed() {
+                    self.peer_closed = true;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // rustls queued an alert explaining the failure; try to send it.
+                let _ = self.poll_flush_tls(cx);
+                Err(io::Error::new(io::ErrorKind::InvalidData, e))
+            }
+        }
     }
 
     /// Reads one batch of TLS records and processes them.
@@ -186,21 +285,7 @@ where
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Poll::Pending,
             Err(e) => return Poll::Ready(Err(e)),
         }
-        match self.conn.process_new_packets() {
-            Ok(state) => {
-                // RFC 8446 section 6.1: record close_notify as soon as rustls
-                // processes it, even if a caller reads the exact remaining
-                // plaintext without issuing an extra EOF read afterwards.
-                if state.peer_has_closed() {
-                    self.peer_closed = true;
-                }
-            }
-            Err(e) => {
-                // rustls queued an alert explaining the failure; try to send it.
-                let _ = self.poll_flush_tls(cx);
-                return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
-            }
-        }
+        self.process_packets_or_flush(cx)?;
         Poll::Ready(Ok(()))
     }
 }
@@ -809,6 +894,214 @@ mod tests {
             };
             let ((), got) = join(writer, reader).await;
             assert_eq!(got, payload);
+        });
+    }
+
+    #[test]
+    fn buffer_limit_128k_and_bounded_write_aggregation_flush_in_one_writev() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let server_writes = Arc::clone(&server_io.writes);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            server_tls.set_buffer_limit(Some(128 * 1024));
+            let _ = server_tls.take_written_bytes();
+            server_writes.store(0, Ordering::Relaxed);
+
+            let chunk_a: Vec<u8> = (0..60 * 1024usize).map(|i| (i * 7 % 251) as u8).collect();
+            let chunk_b: Vec<u8> = (0..60 * 1024usize).map(|i| (i * 13 % 251) as u8).collect();
+
+            // Stage two separate vectored batches up to 120 KiB before flushing.
+            let n1 = server_tls
+                .stage_write_vectored(&[
+                    IoSlice::new(&chunk_a[..30 * 1024]),
+                    IoSlice::new(&chunk_a[30 * 1024..]),
+                ])
+                .unwrap();
+            assert_eq!(n1, 60 * 1024);
+            let n2 = server_tls
+                .stage_write_vectored(&[
+                    IoSlice::new(&chunk_b[..30 * 1024]),
+                    IoSlice::new(&chunk_b[30 * 1024..]),
+                ])
+                .unwrap();
+            assert_eq!(n2, 60 * 1024);
+            assert!(server_tls.wants_write());
+            assert_eq!(server_writes.load(Ordering::Relaxed), 0);
+            assert_eq!(server_tls.take_written_bytes(), 0);
+
+            // One flush delivers all 8 encrypted TLS records (~120 KiB) in ONE writev.
+            poll_fn(|cx| server_tls.poll_flush_tls_records(cx))
+                .await
+                .unwrap();
+            assert!(!server_tls.wants_write());
+            assert_eq!(
+                server_writes.load(Ordering::Relaxed),
+                1,
+                "120 KiB across 8 TLS records must flush in one vectored write"
+            );
+            let written = server_tls.take_written_bytes();
+            assert!(
+                written > 120 * 1024,
+                "real encrypted bytes written must exceed plaintext length, got {written}"
+            );
+            assert_eq!(server_tls.take_written_bytes(), 0);
+
+            let mut expected = Vec::with_capacity(120 * 1024);
+            expected.extend_from_slice(&chunk_a);
+            expected.extend_from_slice(&chunk_b);
+            let mut got = Vec::with_capacity(120 * 1024);
+            while got.len() < expected.len() {
+                assert!(read_buf(&mut client_tls, &mut got).await.unwrap() > 0);
+            }
+            assert_eq!(got, expected);
+        });
+    }
+
+    #[test]
+    fn real_socket_write_progress_never_fakes_progress_when_socket_blocked() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let tx_half = Arc::clone(&server_io.tx);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            server_tls.set_buffer_limit(Some(128 * 1024));
+            let _ = server_tls.take_written_bytes();
+
+            // Block the underlying transport completely (0-byte headroom).
+            tx_half.lock().unwrap().limit = Some(0);
+            let payload: Vec<u8> = (0..100 * 1024usize).map(|i| (i * 19 % 251) as u8).collect();
+            let accepted = server_tls
+                .stage_write_vectored(&[IoSlice::new(&payload)])
+                .unwrap();
+            assert_eq!(accepted, payload.len());
+            assert!(server_tls.wants_write());
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                server_tls.poll_flush_tls_records(&mut cx),
+                Poll::Pending
+            ));
+            // CRITICAL: rustls buffered 100 KiB, but the socket wrote 0 bytes.
+            assert_eq!(
+                server_tls.take_written_bytes(),
+                0,
+                "blocked socket must report 0 written bytes to RateWatch"
+            );
+
+            // Allow exactly 4096 bytes of additional socket headroom -> must report exact 4096 bytes.
+            {
+                let mut tx = tx_half.lock().unwrap();
+                tx.limit = Some(tx.buf.len() + 4096);
+            }
+            assert!(matches!(
+                server_tls.poll_flush_tls_records(&mut cx),
+                Poll::Pending
+            ));
+            assert_eq!(server_tls.take_written_bytes(), 4096);
+
+            // Unblock transport completely -> drains remaining bytes and round-trips bit-exact.
+            tx_half.lock().unwrap().limit = None;
+            poll_fn(|cx| server_tls.poll_flush_tls_records(cx))
+                .await
+                .unwrap();
+            let rest = server_tls.take_written_bytes();
+            assert!(rest + 4096 > payload.len());
+
+            let mut got = Vec::with_capacity(payload.len());
+            while got.len() < payload.len() {
+                assert!(read_buf(&mut client_tls, &mut got).await.unwrap() > 0);
+            }
+            assert_eq!(got, payload);
+        });
+    }
+
+    #[test]
+    fn accept_with_prefix_completes_handshake_and_fast_fails_invalid_prefix() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+
+            // 1. Pre-read the complete ClientHello from `server_io`, then pass
+            //    it to `accept_with_prefix` and verify a full TLS round trip.
+            let (mut server_io, client_io) = mem_pair(None);
+            let client_task = tokio::spawn({
+                let client_cfg = Arc::clone(&client_cfg);
+                async move {
+                    let mut tls = connect(
+                        client_io,
+                        client_cfg,
+                        ServerName::try_from("unit.test").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    write_all(&mut tls, b"hello-prefix").await.unwrap();
+                    let mut reply = Vec::new();
+                    while reply.len() < 2 {
+                        assert!(read_buf(&mut tls, &mut reply).await.unwrap() > 0);
+                    }
+                    reply
+                }
+            });
+
+            let mut prefix = Vec::new();
+            while prefix.len() < 5 {
+                assert!(read_buf(&mut server_io, &mut prefix).await.unwrap() > 0);
+            }
+            assert_eq!(prefix[0], 0x16);
+            let rec_len = u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
+            while prefix.len() < 5 + rec_len {
+                assert!(read_buf(&mut server_io, &mut prefix).await.unwrap() > 0);
+            }
+
+            let mut server_tls = accept_with_prefix(server_io, &prefix, Arc::clone(&server_cfg))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while got.len() < b"hello-prefix".len() {
+                assert!(read_buf(&mut server_tls, &mut got).await.unwrap() > 0);
+            }
+            assert_eq!(got, b"hello-prefix");
+            write_all(&mut server_tls, b"ok").await.unwrap();
+            flush(&mut server_tls).await.unwrap();
+            assert_eq!(client_task.await.unwrap(), b"ok");
+
+            // 2. Non-0x16 prefix (plain HTTP) and zero-length handshake record
+            //    both fail fast without ever polling `server_io` for reads.
+            for bad_prefix in [
+                b"GET / HTTP/1.1\r\nHost: unit.test\r\n\r\n".as_slice(),
+                &[0x16, 0x03, 0x01, 0x00, 0x00],
+            ] {
+                let (bad_server_io, _bad_client_io) = mem_pair(None);
+                let reads = Arc::clone(&bad_server_io.reads);
+                let err = accept_with_prefix(bad_server_io, bad_prefix, Arc::clone(&server_cfg))
+                    .await
+                    .err()
+                    .expect("invalid prefix must fail immediately");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    0,
+                    "invalid prefix must fast-fail without reading from transport"
+                );
+            }
         });
     }
 }

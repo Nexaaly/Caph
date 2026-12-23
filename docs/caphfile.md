@@ -781,6 +781,10 @@ unset variable without a default is an error.
         shutdownGrace 30s                      # shutdown drain time
         minBodyRate 1KiB/s            # minimum sustained client body rate (64B/s to 100MiB/s, or off)
     }
+    http2 {
+        altSvc header                 # header (default), frame (RFC 7838 ALTSVC on stream 0), or off
+        contentLength always          # always (default) or minimal (omit redundant length on DATA responses)
+    }
 }
 ```
 
@@ -812,6 +816,23 @@ the QUIC handshake proves the client's address, so forged Initial packets
 cannot use up someone else's share; a connection over it is closed with
 `H3_EXCESSIVE_LOAD`. Load tests from a single machine need
 `maxConnectionsPerClient off`.
+
+Each worker thread also bounds unfinished TLS handshakes in two stages at `256`
+pending sockets (waiting for a complete `ClientHello` record) and `128` active
+`rustls` handshakes. Both permits release as soon as the handshake finishes, so
+established HTTPS connections hold zero TLS admission permits. When one worker
+fills its pending limit, it forwards new TLS accepts to peer workers with free
+capacity before pausing accepts. When `maxConnectionsPerClient` is enabled,
+each IPv4 address or IPv6 `/64` is further limited per worker to `64` pending
+TLS handshakes while calm (`32` once local pending occupancy reaches half
+capacity, where incomplete `ClientHello` waits also tighten to `2s`) and `16`
+concurrent active handshakes so one client or NAT burst cannot stall handshakes
+for other clients. Peers in `trustedProxies` and configurations with
+`maxConnectionsPerClient off` bypass these per client TLS shares while keeping
+the per worker `256` pending and `128` active caps. Large offices or carrier
+NAT gateways that routinely open more than `64` simultaneous TLS handshakes per
+worker from one address can raise concurrency by adding their proxy to
+`trustedProxies` or setting `maxConnectionsPerClient off`.
 
 ### Slow attack protection
 
@@ -978,6 +999,7 @@ using both `compress` and `encode` in one site is a duplicate setting.
 | `maxConnections`, `maxConnectionsPerClient` | `max_connections`, `max_connections_per_ip` |
 | `httpPort`, `httpsPort`, `trustedProxies` | `http_port`, `https_port`, `trusted_proxies` |
 | `readHeader`, `bodyIdle`, `shutdownGrace`, `minBodyRate` | `read_header`, `body_idle`, `grace`, `min_body_rate` |
+| `altSvc`, `contentLength` inside `http2` | `alt_svc`, `content_length` |
 | `responseHeader`, `keepAlive` in proxy timeouts | `response_header`, `keepalive` |
 | `tlsServerName`, `tlsCa` | `tls_server_name`, `tls_ca` |
 | `minimumSize`, `maxEntrySize` | `minimum_length`, `max_entry` |

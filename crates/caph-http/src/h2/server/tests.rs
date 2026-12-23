@@ -2843,15 +2843,20 @@ fn credit_aware_non_poisoning_scheduler_and_batched_drained_prevent_starvation()
     );
     client.output();
 
-    // 3. Flushing stream 1 via `flush_batched()` services a 16 KiB quantum,
-    // resets the head-age counter, replenishes bypass credit, and aggregates
-    // drained bytes WITHOUT emitting per-stream Event::Drained!
+    // 3. Flushing solo runnable stream 1 via `flush_batched()` uses the
+    // work-conserving single-stream flush budget, draining the full available
+    // 65,535-byte peer stream window in ONE pass, moving stream 1 into
+    // `blocked`, resetting head-age, replenishing bypass credit, and
+    // aggregating drained bytes WITHOUT emitting per-stream Event::Drained!
     client.conn.flush_batched();
     assert!(
         client.events().is_empty(),
         "flush_batched must NOT emit Event::Drained for app_done=true streams"
     );
-    assert_eq!(client.conn.take_direct_drained(), 16 * 1024);
+    assert_eq!(client.conn.take_direct_drained(), 65_535);
+    assert_eq!(client.conn.active_streams(), 1);
+    assert!(!client.conn.has_runnable_output());
+    assert!(client.conn.has_pending_output());
     client.output();
 
     // Small inline response is immediately allowed again after stream 1 was serviced!
@@ -2870,15 +2875,10 @@ fn credit_aware_non_poisoning_scheduler_and_batched_drained_prevent_starvation()
     client.output();
     next_sid += 2;
 
-    // 4. Drain stream 1 until its 65,535-byte stream window hits 0 (stream-blocked).
-    // Once stream-blocked, stream 1 leaves `ready` completely, so unlimited small
-    // inline responses run unpoisoned while stream 1 waits on WINDOW_UPDATE!
-    for _ in 0..8 {
-        client.conn.flush_batched();
-        client.output();
-    }
-    let drained_before_block = client.conn.take_direct_drained();
-    assert_eq!(drained_before_block, 65_535 - 16 * 1024);
+    // 4. While stream 1 is window-blocked (in `blocked`, NOT `ready`), unlimited
+    // small inline responses run unpoisoned while stream 1 waits on WINDOW_UPDATE!
+    client.conn.flush_batched();
+    assert_eq!(client.conn.take_direct_drained(), 0);
     assert_eq!(client.conn.active_streams(), 1);
     assert!(client.events().is_empty());
 
@@ -3107,4 +3107,228 @@ fn recv_with_fast_path_clears_batch_trace_on_normal_error_and_panic() {
         err_rendered.contains("+  345.000ms tx GOAWAY"),
         "error GOAWAY trace should reuse batch_now:\n{err_rendered}"
     );
+}
+
+#[test]
+fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_solo_flush() {
+    let mut client = Client::new();
+    // Large windows so solo-stream and multi-stream scheduling can be measured directly.
+    client.frame(
+        frame::SETTINGS,
+        0,
+        0,
+        &[0, 4, 0, 4, 0, 0], // INITIAL_WINDOW_SIZE = 256 KiB
+    );
+    client.frame(frame::WINDOW_UPDATE, 0, 0, &(1u32 << 20).to_be_bytes());
+    client.output();
+
+    // 1. Solo large stream (67,294 B, matching vendor.js.br) queued via slow path
+    // drains completely in ONE flush_batched() call!
+    client.get(1);
+    client.events();
+    let vendor: Arc<[u8]> = Arc::from(vec![b'V'; 67_294]);
+    assert!(client.conn.send_response(1, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_data_shared(1, Arc::clone(&vendor), 0));
+    assert!(client.conn.queue_end(1, std::iter::empty()));
+    assert!(client.conn.has_runnable_output());
+    client.conn.flush_batched();
+    let frames = client.output();
+    let data_bytes: usize = frames
+        .iter()
+        .filter(|f| f.header.kind == frame::DATA && f.header.stream == 1)
+        .map(|f| f.payload.len())
+        .sum();
+    assert_eq!(
+        data_bytes, 67_294,
+        "solo runnable stream must drain full 67,294 B in one work-conserving flush"
+    );
+    assert!(frames.last().unwrap().header.has(frame::END_STREAM));
+    client.conn.app_done(1);
+    assert_eq!(client.conn.active_streams(), 0);
+
+    // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round-robin fairness!
+    client.get(3);
+    client.get(5);
+    client.events();
+    assert!(client.conn.send_response(3, 200, std::iter::empty(), false));
+    assert!(client.conn.send_response(5, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_data(3, vec![b'A'; 48 * 1024]));
+    assert!(client.conn.queue_end(3, std::iter::empty()));
+    assert!(client.conn.queue_data(5, vec![b'B'; 48 * 1024]));
+    assert!(client.conn.queue_end(5, std::iter::empty()));
+    client.output();
+
+    client.conn.flush();
+    let frames = client.output();
+    let s3_bytes: usize = frames
+        .iter()
+        .filter(|f| f.header.kind == frame::DATA && f.header.stream == 3)
+        .map(|f| f.payload.len())
+        .sum();
+    let s5_bytes: usize = frames
+        .iter()
+        .filter(|f| f.header.kind == frame::DATA && f.header.stream == 5)
+        .map(|f| f.payload.len())
+        .sum();
+    assert_eq!(
+        s3_bytes,
+        16 * 1024,
+        "multi-stream turn capped at 16 KiB QUANTUM"
+    );
+    assert_eq!(
+        s5_bytes,
+        16 * 1024,
+        "multi-stream turn capped at 16 KiB QUANTUM"
+    );
+    // Finish streams 3 and 5 before testing isolated blocked-queue boundedness.
+    for _ in 0..4 {
+        client.conn.flush();
+        client.output();
+    }
+    client.conn.app_done(3);
+    client.conn.app_done(5);
+    assert_eq!(client.conn.active_streams(), 0);
+
+    // 3. Repeated per-stream window exhaustion + WINDOW_UPDATE keeps `blocked` bounded.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 100]); // stream window = 100
+    client.get(7);
+    client.events();
+    assert!(client.conn.send_response(7, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_data(7, vec![b'Z'; 2_000]));
+    assert!(client.conn.queue_end(7, std::iter::empty()));
+    for _ in 0..20 {
+        client.conn.flush();
+        client.output();
+        client.frame(frame::WINDOW_UPDATE, 0, 7, &100u32.to_be_bytes());
+    }
+    client.conn.flush();
+    client.output();
+    assert!(
+        client.conn.blocked.len() <= 1,
+        "blocked queue must never accumulate duplicates across per-stream WINDOW_UPDATE cycles"
+    );
+    client.conn.app_done(7);
+}
+
+#[test]
+fn indexed_field_plan_replay_and_altsvc_frame_respect_rfc_and_epochs() {
+    use super::fast::{AdmissionHint, IndexedFieldPlan};
+
+    let mut client = Client::new();
+    client.output();
+    let mut dec = Decoder::new(4096);
+    let epoch = 1_766_467_200i64;
+    let fields: [(&[u8], &[u8]); 1] = [(b"content-type", b"text/plain")];
+
+    let mut captured: Option<IndexedFieldPlan> = None;
+    let mut sid = 1u32;
+    for _ in 0..6 {
+        let block = client.block(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "plan.test"),
+            (":path", "/baseline2"),
+        ]);
+        let mut wire = Vec::new();
+        frame::write_header(
+            &mut wire,
+            block.len(),
+            frame::HEADERS,
+            frame::END_HEADERS | frame::END_STREAM,
+            sid,
+        );
+        wire.extend_from_slice(&block);
+        client
+            .conn
+            .recv_with_fast_path(&wire, client.now, |_req, resp| {
+                let ok = if let Some(plan) = captured.as_ref()
+                    && plan.date_epoch() == Some(epoch)
+                    && resp.send_indexed_plan_inline(plan, Some(b"2"))
+                {
+                    true
+                } else {
+                    let mut next_plan = None;
+                    let sent = resp.send_dynamic_headers_with_date_plan(
+                        200,
+                        fields.iter().copied(),
+                        Some(epoch),
+                        Some(b"2"),
+                        &mut next_plan,
+                    );
+                    if next_plan.is_some() {
+                        captured = next_plan;
+                    }
+                    sent
+                };
+                assert!(ok);
+                if sid == 1 {
+                    assert!(resp.send_altsvc(b"https://plan.test", b"h3=\":443\"; ma=86400"));
+                }
+            });
+        let frames = client.output();
+        assert_eq!(frames[0].header.kind, frame::HEADERS);
+        let mut list = FieldList::default();
+        dec.decode(&frames[0].payload, 64 * 1024, &mut list)
+            .unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(frames[1].header.kind, frame::DATA);
+        assert_eq!(frames[1].payload, b"2");
+        if sid == 1 {
+            // Stream 1 HEADERS + DATA arrive strictly BEFORE stream 0 ALTSVC!
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[2].header.kind, frame::ALTSVC);
+            assert_eq!(frames[2].header.stream, 0);
+        } else if captured.is_some() && sid >= 9 {
+            // Steady-state 22 B/req: 9+3 HEADERS + 9+1 DATA!
+            let total_wire: usize = frames.iter().map(|f| 9 + f.payload.len()).sum();
+            assert_eq!(total_wire, 22);
+        }
+        sid += 2;
+    }
+
+    let plan = captured.expect("must capture indexed plan");
+    // SETTINGS_HEADER_TABLE_SIZE=0 immediately invalidates the plan.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 1, 0, 0, 0, 0]);
+    client.output();
+    let block = client.block(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "plan.test"),
+        (":path", "/static.js"),
+    ]);
+    let mut wire = Vec::new();
+    frame::write_header(
+        &mut wire,
+        block.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        sid,
+    );
+    wire.extend_from_slice(&block);
+    let body: Arc<[u8]> = Arc::from(&b"console.log(1);"[..]);
+    client
+        .conn
+        .recv_with_fast_path(&wire, client.now, |_req, resp| {
+            assert!(!resp.send_indexed_plan_inline(&plan, Some(b"2")));
+            assert!(!resp.send_indexed_plan_shared(&plan, Some(Arc::clone(&body))));
+            let mut new_plan = None;
+            assert!(resp.send_dynamic_shared_with_date_hint(
+                200,
+                fields.iter().copied(),
+                Some(epoch),
+                AdmissionHint::StableRepresentation,
+                Some(Arc::clone(&body)),
+                &mut new_plan,
+            ));
+            assert!(
+                new_plan.is_none(),
+                "HEADER_TABLE_SIZE=0 must not produce indexed plan for non-static fields"
+            );
+        });
+    let frames = client.output();
+    let mut list = FieldList::default();
+    dec.decode(&frames[0].payload, 64 * 1024, &mut list)
+        .unwrap();
+    assert_eq!(list.len(), 3);
+    assert!(dec.table().is_empty());
 }

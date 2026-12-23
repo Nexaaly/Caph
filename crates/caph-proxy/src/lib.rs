@@ -5,6 +5,7 @@
 //! - [`module`]: in-process Rust request handler modules (`module`).
 //! - [`server`]: accept loops, the per-connection keep-alive loop, routing.
 //! - [`admission`]: caps on open client connections, in total and per client.
+//! - [`tls_admission`]: per-worker two-stage admission control for TLS handshakes.
 //! - [`ratelimit`]: per-visitor HTTP request rate limiting (`rateLimit`).
 //! - [`slow`]: zero-allocation sustained body rate watch (`RateWatch`) and slow-attack defense.
 //! - [`forward`]: the `proxy` handler (upstream exchange, pooling).
@@ -63,6 +64,7 @@ pub mod server;
 pub mod slow;
 pub mod splice;
 pub mod supervise;
+pub mod tls_admission;
 pub mod upconn;
 pub mod upstream;
 pub mod websocket;

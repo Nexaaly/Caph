@@ -42,6 +42,8 @@ pub struct Global {
     pub http_port: u16,
     pub https_port: u16,
     pub timeouts: ServerTimeouts,
+    /// HTTP/2 response metadata policies (`http2 { ... }`).
+    pub http2: Http2Config,
     /// Peers whose `X-Forwarded-*` headers we extend instead of overwriting.
     pub trusted_proxies: Vec<Cidr>,
     /// One JSON line per finished request (independent of the log level).
@@ -193,6 +195,39 @@ impl Default for ServerTimeouts {
             min_body_rate: Some(DEFAULT_MIN_BODY_RATE),
         }
     }
+}
+
+/// How HTTP/2 advertises HTTP/3 (`Alt-Svc`) to clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Http2AltSvc {
+    /// Emit `alt-svc` response header on every HTTP/2 response (default).
+    #[default]
+    Header,
+    /// Emit one RFC 7838 section 4 HTTP/2 `ALTSVC` frame (`0x0a`) on stream 0
+    /// per authoritative origin instead of repeating `alt-svc` headers.
+    Frame,
+    /// Omit `Alt-Svc` advertisements on HTTP/2 connections.
+    Off,
+}
+
+/// How HTTP/2 emits `content-length` on responses delimited by `DATA(END_STREAM)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Http2ContentLength {
+    /// Emit `content-length` whenever known (default).
+    #[default]
+    Always,
+    /// Omit redundant `content-length` on ordinary HTTP/2 `DATA(END_STREAM)`
+    /// responses (RFC 9113 section 8.1.1 / RFC 9110 section 8.6), while
+    /// preserving `content-length` on `HEAD`, `205`, `206`, and whenever a
+    /// response has no `DATA(END_STREAM)` body framing.
+    Minimal,
+}
+
+/// Global HTTP/2 metadata policy block (`http2 { ... }`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Http2Config {
+    pub alt_svc: Http2AltSvc,
+    pub content_length: Http2ContentLength,
 }
 
 #[derive(Debug)]

@@ -50,7 +50,7 @@ use crate::{
     runtime::{Runtime, Shared},
     slow::RateWatch,
     supervise::{BACKOFF, LOOP_BUDGET, TICK},
-    workers::{ActiveConnGuard, WorkerCmd, WorkerListenerSpec},
+    workers::{WorkerCmd, WorkerListenerSpec},
 };
 
 /// Bounds graceful close and error-rejection writes so a stalled peer cannot
@@ -216,6 +216,7 @@ struct WorkerListener {
     paused_until: Option<tokio::time::Instant>,
     crash_attempt: usize,
     started_at: Instant,
+    stop_rx: watch::Receiver<bool>,
     stop_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
     shutdown_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
@@ -228,9 +229,10 @@ impl WorkerListener {
         let name = format!("accept :{} w{worker_index}", spec.port);
         let task = tasks::register(name, LOOP_BUDGET);
         let beat = task.heartbeat();
-        let mut stop_rx = spec.stop;
+        let stop_rx = spec.stop;
+        let mut stop_fut_rx = stop_rx.clone();
         let mut shutdown_rx = spec.shared.shutdown_signal();
-        let stop_fut = Box::pin(async move { until_set(&mut stop_rx).await });
+        let stop_fut = Box::pin(async move { until_set(&mut stop_fut_rx).await });
         let shutdown_fut = Box::pin(async move { until_set(&mut shutdown_rx).await });
         WorkerListener {
             id: spec.id,
@@ -247,6 +249,7 @@ impl WorkerListener {
             paused_until: None,
             crash_attempt: 0,
             started_at: Instant::now(),
+            stop_rx,
             stop_fut,
             shutdown_fut,
         }
@@ -273,6 +276,50 @@ impl WorkerListener {
             None,
         );
         self.paused_until = Some(tokio::time::Instant::now() + wait);
+    }
+}
+
+fn register_worker_listener_with(
+    worker_index: usize,
+    port: u16,
+    ready: oneshot::Sender<()>,
+    listeners: &mut Vec<WorkerListener>,
+    build: impl FnOnce() -> WorkerListener,
+) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+        Ok(entry) => {
+            listeners.push(entry);
+            let _ = ready.send(());
+        }
+        Err(payload) => {
+            let message = panic_payload_message(payload);
+            caph_obs::trace::anomaly(
+                caph_obs::trace::Blame::Ours,
+                &format!("task crashed: accept :{port} w{worker_index}"),
+                &message,
+                None,
+            );
+        }
+    }
+}
+
+fn poll_listener_stop_or_shutdown(
+    entry: &mut WorkerListener,
+    cx: &mut std::task::Context<'_>,
+) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        entry.stop_fut.as_mut().poll(cx).is_ready()
+            || entry.shutdown_fut.as_mut().poll(cx).is_ready()
+    })) {
+        Ok(done) => done,
+        Err(payload) => {
+            entry.record_crash(payload);
+            let mut stop_rx = entry.stop_rx.clone();
+            let mut shutdown_rx = entry.shared.shutdown_signal();
+            entry.stop_fut = Box::pin(async move { until_set(&mut stop_rx).await });
+            entry.shutdown_fut = Box::pin(async move { until_set(&mut shutdown_rx).await });
+            false
+        }
     }
 }
 
@@ -306,12 +353,18 @@ pub(crate) async fn run_worker_accept_root(
             loop {
                 match cmd_rx.poll_recv(cx) {
                     Poll::Ready(Some(WorkerCmd::AddListener { spec, ready })) => {
-                        let entry = WorkerListener::new(worker_index, spec);
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            entry.beat.beat();
-                        }));
-                        listeners.push(entry);
-                        let _ = ready.send(());
+                        let port = spec.port;
+                        register_worker_listener_with(
+                            worker_index,
+                            port,
+                            ready,
+                            &mut listeners,
+                            || {
+                                let entry = WorkerListener::new(worker_index, spec);
+                                entry.beat.beat();
+                                entry
+                            },
+                        );
                     }
                     Poll::Ready(Some(WorkerCmd::RemoveListener { id, done })) => {
                         if let Some(pos) = listeners.iter().position(|l| l.id == id) {
@@ -337,9 +390,7 @@ pub(crate) async fn run_worker_accept_root(
         // Remove any listener whose stop or shutdown signal resolved.
         let mut idx = 0;
         while idx < listeners.len() {
-            let done = listeners[idx].stop_fut.as_mut().poll(cx).is_ready()
-                || listeners[idx].shutdown_fut.as_mut().poll(cx).is_ready();
-            if done {
+            if poll_listener_stop_or_shutdown(&mut listeners[idx], cx) {
                 let removed = listeners.remove(idx);
                 removed.stop_task();
             } else {
@@ -798,7 +849,6 @@ async fn serve_plain_active(
     local_port: u16,
     resumed: Option<Resumed>,
 ) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
-    let _active = ActiveConnGuard::enter();
     let (parked_until, buf) = match resumed {
         Some(resumed) => (Some(resumed.parked_until), resumed.buf),
         None => (None, RecvBuf::default()),
@@ -808,6 +858,11 @@ async fn serve_plain_active(
         ConnInfo::new(peer, port, false, None).with_local_port(local_port),
     );
     client.buf = buf;
+    // Plain connections park into `crate::idle` (dropping this future and
+    // `client`) once quiet; while live in `serve_plain_active` they represent
+    // active non-parked plain load (released before WebSocket tunneling or
+    // shutdown-drain idle waits).
+    client.enter_active();
     let limits = Limits::default();
     let mut runtime = shared.current();
     let mut shutdown_rx = shared.shutdown_signal();
@@ -832,6 +887,7 @@ async fn serve_plain_active(
     // (zero extra `Option<Instant>` in the generator frame).
     const MAX_BATCH_REUSE: u8 = 16;
     let mut batch_count: u8 = 0;
+    let mut static_now_stale = false;
     let park = loop {
         if runtime.generation != shared.generation() {
             runtime = shared.current();
@@ -846,11 +902,13 @@ async fn serve_plain_active(
                 Some(head) => (head, true),
                 None => {
                     batch_count = 0;
+                    static_now_stale = false;
                     (client.read_head(&timeouts, &limits).await, false)
                 }
             }
         } else if served {
             batch_count = 0;
+            static_now_stale = false;
             let (_, quiet) =
                 idle_deadline.expect("a served keep-alive response has an idle deadline");
             let quiet = match quiet {
@@ -863,11 +921,13 @@ async fn serve_plain_active(
             )
         } else if let Some(at) = parked_until {
             batch_count = 0;
+            static_now_stale = false;
             // A resumed socket's idle clock started at its last response;
             // waking it (possibly for nothing) must not restart it.
             (client.read_head_until(&timeouts, &limits, at).await, false)
         } else {
             batch_count = 0;
+            static_now_stale = false;
             // Brand-new silent connection before its first request: bound the
             // wait by `read_header` (10s default) rather than `idle` (60s) so
             // silent Slowloris sockets release their task and slot promptly.
@@ -884,6 +944,7 @@ async fn serve_plain_active(
             // promised keep-alive. Honor its next request (RFC 9112 9.6)
             // until its idle deadline, not a fresh idle timeout. Check
             // shutdown only at a quiet transition, not each request.
+            client.leave_active();
             let (idle_at, _) = idle_deadline.expect("a quiet wait follows a keep-alive response");
             client.read_head_until(&timeouts, &limits, idle_at).await
         } else {
@@ -899,14 +960,17 @@ async fn serve_plain_active(
             }
             HeadRead::Closed => break None,
             HeadRead::Timeout => {
+                client.leave_active();
                 Box::pin(handle_head_timeout(&mut client, SHUTDOWN_TIMEOUT)).await;
                 break None;
             }
             HeadRead::Invalid(e) => {
+                client.leave_active();
                 Box::pin(handle_invalid_head(&mut client, e, SHUTDOWN_TIMEOUT)).await;
                 break None;
             }
         }
+        client.enter_active();
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
@@ -918,10 +982,11 @@ async fn serve_plain_active(
             }
             _ => {
                 batch_count = 1;
+                static_now_stale = false;
                 Instant::now()
             }
         };
-        let gap = if from_buf {
+        let gap = if from_buf && served {
             Some(Duration::ZERO)
         } else {
             completed.map(|at| started.saturating_duration_since(at))
@@ -934,15 +999,21 @@ async fn serve_plain_active(
         }
         let shed_keep_alive = crate::workers::should_shed_keep_alive();
         let fast = {
-            let mut req_now = Some(started);
-            try_h1_fast(
+            let mut req_now = (!static_now_stale).then_some(started);
+            let dispatch = try_h1_fast(
                 shutting_down,
                 shed_keep_alive,
                 &runtime,
                 &client,
                 &mut last_host,
                 &mut req_now,
-            )
+            );
+            if static_now_stale && let Some(fresh) = req_now {
+                completed = Some(fresh);
+                batch_count = 1;
+                static_now_stale = false;
+            }
+            dispatch
         };
         let keep_alive = match fast {
             Some(H1FastDispatch::Static {
@@ -950,7 +1021,7 @@ async fn serve_plain_active(
                 head_only,
                 keep_alive,
             }) => {
-                if send_h1_fast_static(
+                let Ok(bytes_out) = send_h1_fast_static(
                     &mut client,
                     &hit,
                     &[],
@@ -959,16 +1030,20 @@ async fn serve_plain_active(
                     timeouts.body_idle,
                 )
                 .await
-                .is_err()
-                {
+                else {
                     break None;
+                };
+                if bytes_out > 0 || client.last_write_yielded() {
+                    batch_count = 0;
+                    static_now_stale = true;
                 }
                 keep_alive
             }
             Some(H1FastDispatch::Module(fast_mod)) => {
                 match serve_h1_fast_module(&mut client, fast_mod, &[], &timeouts).await {
                     Ok((keep_alive, async_body)) => {
-                        if async_body {
+                        static_now_stale = true;
+                        if async_body || client.last_write_yielded() {
                             batch_count = 0;
                         }
                         keep_alive
@@ -978,6 +1053,7 @@ async fn serve_plain_active(
             }
             None => {
                 batch_count = 0;
+                static_now_stale = false;
                 let outcome = match serve_request_boxed(shared, &runtime, &mut client).await {
                     Ok(outcome) => outcome,
                     Err(_) => break None,
@@ -996,6 +1072,7 @@ async fn serve_plain_active(
         // completion (never restart it when the socket enters epoll).
         if client.buf.is_empty() {
             batch_count = 0;
+            static_now_stale = false;
             let now = Instant::now();
             completed = Some(now);
             let window = timeouts
@@ -1166,7 +1243,6 @@ async fn serve_connection_with_shutdown<S: Stream>(
     _conn: ConnGuard,
     shutdown_limit: Duration,
 ) {
-    let _active = ActiveConnGuard::enter();
     let mut info = ConnInfo::new(peer, port, tls, sni)
         .with_local_port(local_port)
         .with_leaf_cert_der(leaf_cert_der);
@@ -1193,6 +1269,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
     let mut batch_now: Option<Instant> = None;
     let mut batch_count: u8 = 0;
     loop {
+        client.leave_active();
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
@@ -1231,6 +1308,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 break;
             }
         }
+        client.enter_active();
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
@@ -1261,7 +1339,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 if batch_now.is_some() {
                     batch_count = if prev_batch { batch_count + 1 } else { 1 };
                 }
-                if send_h1_fast_static(
+                let Ok(bytes_out) = send_h1_fast_static(
                     &mut client,
                     &hit,
                     &alt_svc_h1,
@@ -1270,21 +1348,20 @@ async fn serve_connection_with_shutdown<S: Stream>(
                     timeouts.body_idle,
                 )
                 .await
-                .is_err()
-                {
+                else {
                     break;
+                };
+                if bytes_out > 0 || client.last_write_yielded() {
+                    batch_now = None;
+                    batch_count = 0;
                 }
                 keep_alive
             }
             Some(H1FastDispatch::Module(fast_mod)) => {
+                batch_now = None;
+                batch_count = 0;
                 match serve_h1_fast_module(&mut client, fast_mod, &alt_svc_h1, &timeouts).await {
-                    Ok((keep_alive, async_body)) => {
-                        if async_body {
-                            batch_now = None;
-                            batch_count = 0;
-                        }
-                        keep_alive
-                    }
+                    Ok((keep_alive, _async_body)) => keep_alive,
                     Err(_) => break,
                 }
             }
@@ -1303,6 +1380,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 outcome.keep_alive
             }
         };
+        client.leave_active();
         served = true;
         if client.buf.is_empty() {
             batch_now = None;
@@ -1316,6 +1394,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
             break;
         }
     }
+    client.leave_active();
     finish_connection_stream(&mut client, shutdown_limit).await;
 }
 
@@ -3530,18 +3609,13 @@ async fn respond_local<D: Downstream>(
     })
 }
 
-/// Writes one access-log line for a finished request.
-#[cold]
-#[inline(never)]
-pub fn log_access<D: Downstream>(
+fn with_access_record<D: Downstream, R>(
     client: &D,
     runtime: &Runtime,
     outcome: &Outcome,
     started: Instant,
-) {
-    if !runtime.config.global.access_log || !caph_obs::log::access_enabled() {
-        return;
-    }
+    f: impl FnOnce(&caph_obs::log::Access<'_>) -> R,
+) -> R {
     let abs_authority =
         with_parsed_target(client.head().target(), |t| t.authority.map(str::to_owned))
             .ok()
@@ -3565,7 +3639,7 @@ pub fn log_access<D: Downstream>(
     };
     let target = String::from_utf8_lossy(client.head().target());
     let path = caph_obs::log::redact_query(&target);
-    caph_obs::log::access(&caph_obs::log::Access {
+    let record = caph_obs::log::Access {
         remote: &client.info().remote,
         method: client.head().method(),
         host: &host,
@@ -3578,7 +3652,23 @@ pub fn log_access<D: Downstream>(
         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         site,
         upstream: outcome.upstream.as_deref(),
-    });
+    };
+    f(&record)
+}
+
+/// Writes one access-log line for a finished request.
+#[cold]
+#[inline(never)]
+pub fn log_access<D: Downstream>(
+    client: &D,
+    runtime: &Runtime,
+    outcome: &Outcome,
+    started: Instant,
+) {
+    if !runtime.config.global.access_log || !caph_obs::log::access_enabled() {
+        return;
+    }
+    with_access_record(client, runtime, outcome, started, caph_obs::log::access);
 }
 
 #[cfg(test)]
@@ -4672,6 +4762,826 @@ mod tests {
 
             let _ = stop.send(true);
             server.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn websocket_tunnel_preserves_access_log_fields_and_releases_active_load() {
+        use std::time::Instant;
+
+        use caph_http::{
+            h1::{Limits, RequestHead, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+        };
+
+        use super::{serve_request, with_access_record};
+        use crate::{
+            conn::Client,
+            downstream::{ConnInfo, Downstream},
+            websocket,
+            workers::{Workers, active_conns},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Mock WebSocket upstream: completes 101 handshake, echoes "ping" -> "pong",
+            // then stays open until `close_rx` fires so we can inspect active load mid-tunnel.
+            let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up_listener.local_addr().unwrap();
+            let (close_tx, close_rx) = oneshot::channel::<()>();
+            let up_task = tokio::spawn(async move {
+                let (mut up, _) = up_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut req = RequestHead::new();
+                let consumed = loop {
+                    if let Some(n) = req.parse(&buf, &Limits::default()).unwrap() {
+                        break n;
+                    }
+                    let n = read_buf(&mut up, &mut buf).await.unwrap();
+                    assert!(n > 0);
+                };
+                buf.drain(..consumed);
+                let key = req.header(b"sec-websocket-key").expect("ws key").to_vec();
+                let accept = websocket::accept_for(&key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                write_all(&mut up, resp.as_bytes()).await.unwrap();
+                while buf.len() < 4 {
+                    let n = read_buf(&mut up, &mut buf).await.unwrap();
+                    assert!(n > 0);
+                }
+                assert_eq!(&buf[..4], b"ping");
+                write_all(&mut up, b"pong").await.unwrap();
+                let _ = close_rx.await;
+            });
+
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                &format!(
+                    "{{\n  access_log on\n}}\nhttp://ws.test:8080 {{\n  proxy {up_addr}\n}}\n"
+                ),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(cfg).unwrap();
+            let workers = Workers::start(1).unwrap();
+            let handle = workers.handles().next().unwrap().clone();
+
+            let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            let mut client_tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            let (server_tcp, peer) = proxy_listener.accept().await.unwrap();
+            let std_server_tcp = server_tcp.into_std().unwrap();
+            std_server_tcp.set_nonblocking(true).unwrap();
+
+            let (done_tx, done_rx) = oneshot::channel();
+            let worker_shared = Arc::clone(&shared);
+            handle.spawn(async move {
+                let server_tcp = TcpStream::from_std(std_server_tcp).unwrap();
+                let mut client = Client::new(server_tcp, ConnInfo::new(peer, 8080, false, None));
+
+                // Grow RequestHead with an earlier oversized request so compact() must shrink it.
+                let pad = "a".repeat(16 * 1024);
+                let big = format!("GET /warm HTTP/1.1\r\nHost: ws.test\r\nX-Pad: {pad}\r\n\r\n");
+                client
+                    .head
+                    .parse(big.as_bytes(), &Limits::default())
+                    .unwrap();
+                let big_cap = client.head.capacities().0;
+                assert!(big_cap >= 16 * 1024);
+
+                let timeouts = worker_shared.current().config.global.timeouts;
+                assert!(matches!(
+                    client.read_head(&timeouts, &Limits::default()).await,
+                    crate::conn::HeadRead::Ready
+                ));
+                client.enter_active();
+                let runtime = worker_shared.current();
+                let started = Instant::now();
+                let outcome = serve_request(&worker_shared, &runtime, &mut client)
+                    .await
+                    .unwrap();
+                let after_cap = client.head().capacities().0;
+                let fields = with_access_record(&client, &runtime, &outcome, started, |rec| {
+                    (
+                        rec.method.to_vec(),
+                        rec.host.to_owned(),
+                        rec.site.to_owned(),
+                        rec.path.to_owned(),
+                        rec.user_agent.map(str::to_owned),
+                        rec.referer.map(str::to_owned),
+                        rec.status,
+                        rec.bytes_out,
+                    )
+                });
+                let _ = done_tx.send((big_cap, after_cap, fields));
+            });
+
+            // Send WebSocket upgrade request with User-Agent, Referer, and query secret.
+            let ws_req = concat!(
+                "GET /ws/room?token=secret HTTP/1.1\r\n",
+                "Host: ws.test\r\n",
+                "User-Agent: CaphWS/2.0\r\n",
+                "Referer: https://client.example/chat?private=1\r\n",
+                "Connection: Upgrade\r\n",
+                "Upgrade: websocket\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "\r\n"
+            );
+            write_all(&mut client_tcp, ws_req.as_bytes()).await.unwrap();
+
+            let mut reply = Vec::new();
+            let split = loop {
+                if let Some(pos) = reply.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let n = read_buf(&mut client_tcp, &mut reply).await.unwrap();
+                assert!(n > 0);
+            };
+            let mut resp_head = ResponseHead::new();
+            resp_head.parse(&reply[..split], &Limits::default()).unwrap();
+            assert_eq!(resp_head.status(), 101);
+            reply.drain(..split);
+
+            write_all(&mut client_tcp, b"ping").await.unwrap();
+            while reply.len() < 4 {
+                let n = read_buf(&mut client_tcp, &mut reply).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(&reply[..4], b"pong");
+
+            // While the WebSocket tunnel is live and open, worker active load MUST be 0.
+            let (probe_tx, probe_rx) = oneshot::channel();
+            handle.spawn(async move {
+                let _ = probe_tx.send(active_conns());
+            });
+            assert_eq!(
+                probe_rx.await.unwrap(),
+                0,
+                "open WebSocket tunnel must not count as active worker load"
+            );
+
+            // Close the tunnel and assert post-close access log fields remain intact.
+            let _ = close_tx.send(());
+            drop(client_tcp);
+            up_task.await.unwrap();
+
+            let (big_cap, after_cap, fields) = done_rx.await.unwrap();
+            assert!(
+                after_cap < 4096 && after_cap < big_cap,
+                "Client::tunnel must compact RequestHead capacity ({big_cap} -> {after_cap})"
+            );
+            assert_eq!(fields.0, b"GET");
+            assert_eq!(fields.1, "ws.test");
+            assert_eq!(fields.2, "http://ws.test:8080");
+            assert_eq!(fields.3, "/ws/room?token=\u{2026}");
+            assert_eq!(fields.4.as_deref(), Some("CaphWS/2.0"));
+            assert_eq!(fields.5.as_deref(), Some("https://client.example"));
+            assert_eq!(fields.6, 101);
+            assert!(fields.7 >= 4);
+        });
+    }
+
+    #[test]
+    fn idle_tls_connections_do_not_increment_active_load_while_inflight_requests_do() {
+        use caph_codec::base64::pem;
+        use caph_http::io::{read_buf, write_all};
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, ServerName},
+        };
+        use tokio::{
+            net::{TcpListener, TcpStream},
+            sync::oneshot,
+        };
+
+        use crate::{
+            listeners::Listeners,
+            workers::{Workers, active_conns},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Upstream that pauses on /slow until released so we can observe active_conns == 1.
+            let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let up_addr = up_listener.local_addr().unwrap();
+            let (seen_tx, seen_rx) = oneshot::channel::<()>();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let up_task = tokio::spawn(async move {
+                let (mut up, _) = up_listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = read_buf(&mut up, &mut buf).await.unwrap();
+                    assert!(n > 0);
+                }
+                let _ = seen_tx.send(());
+                let _ = release_rx.await;
+                write_all(
+                    &mut up,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                )
+                .await
+                .unwrap();
+            });
+
+            // Self-signed cert for real TLS HTTP/1.1 connections through `handshake_then_serve`.
+            let dir = std::env::temp_dir().join(format!(
+                "caph-server-m3-tls-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let issued =
+                caph_tls::selfsigned::generate(&["localhost"], Duration::from_secs(3600), &[])
+                    .unwrap();
+            std::fs::write(dir.join("cert.pem"), pem("CERTIFICATE", &issued.cert_der)).unwrap();
+            std::fs::write(dir.join("key.pem"), pem("PRIVATE KEY", &issued.key_pkcs8)).unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+            let tls_client_cfg =
+                caph_tls::config::client_config(roots, &[b"http/1.1"]).unwrap();
+
+            let tls_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let http_redirect_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                &format!(
+                    "{{\n  access_log off\n  http_port {http_redirect_port}\n  max_connections_per_ip off\n}}\n\
+                     https://localhost:{tls_port} {{\n  \
+                       tls {}/cert.pem {}/key.pem\n  \
+                       proxy /slow {up_addr}\n  \
+                       respond /ok \"ok\"\n\
+                     }}\n",
+                    dir.display(),
+                    dir.display()
+                ),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(cfg).unwrap();
+            let workers = Arc::new(Workers::start(1).unwrap());
+            let handle = workers.handles().next().unwrap().clone();
+            let mut listeners = Listeners::with_workers(Arc::clone(&workers));
+            listeners.reconcile(&shared).await.unwrap();
+
+            let probe_active = |handle: &tokio::runtime::Handle| {
+                let handle = handle.clone();
+                async move {
+                    let (tx, rx) = oneshot::channel();
+                    handle.spawn(async move {
+                        let _ = tx.send(active_conns());
+                    });
+                    rx.await.unwrap()
+                }
+            };
+
+            // Open 4 real TLS HTTP/1.1 connections on the single worker.
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let tcp = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+                let tls = caph_tls::connect(
+                    tcp,
+                    Arc::clone(&tls_client_cfg),
+                    ServerName::try_from("localhost").unwrap(),
+                )
+                .await
+                .unwrap();
+                clients.push(tls);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 4);
+
+            // 1. Pre-request idle TLS connections must NOT count as active load.
+            assert_eq!(
+                probe_active(&handle).await,
+                0,
+                "pre-request idle TLS connections must report 0 active load"
+            );
+
+            // 2. Serve one keep-alive request on every TLS connection and let them sit idle.
+            for c in &mut clients {
+                write_all(c, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut reply = Vec::new();
+                while !reply.ends_with(b"\r\n\r\nok") {
+                    let n = read_buf(c, &mut reply).await.unwrap();
+                    assert!(n > 0);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                probe_active(&handle).await,
+                0,
+                "idle keep-alive TLS connections waiting in read_head must report 0 active load"
+            );
+
+            // 3. An in-flight active TLS request MUST increment active_conns to 1.
+            write_all(
+                &mut clients[0],
+                b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            seen_rx.await.unwrap();
+            assert_eq!(
+                probe_active(&handle).await,
+                1,
+                "in-flight TLS request must increment active load count to 1"
+            );
+
+            // 4. Once the response completes, active_conns drops right back to 0.
+            let _ = release_tx.send(());
+            let mut reply = Vec::new();
+            while !reply.ends_with(b"\r\n\r\nslow") {
+                let n = read_buf(&mut clients[0], &mut reply).await.unwrap();
+                assert!(n > 0);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(
+                probe_active(&handle).await,
+                0,
+                "completed keep-alive TLS request must release active load count back to 0"
+            );
+
+            drop(clients);
+            listeners.stop_all();
+            up_task.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn cold_resumed_plain_connection_preserves_elapsed_gap_and_stays_cold() {
+        use std::time::Instant;
+
+        use caph_http::{
+            buf::RecvBuf,
+            io::{read_buf, write_all},
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        use super::{Resumed, serve_plain_active};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+            let idle = shared.current().config.global.timeouts.idle;
+            assert!(idle >= Duration::from_secs(30));
+
+            let run_resumed = |elapsed_idle: Duration, preloaded: &'static [u8]| {
+                let shared = Arc::clone(&shared);
+                async move {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    let mut client = TcpStream::connect(addr).await.unwrap();
+                    let (server, peer) = listener.accept().await.unwrap();
+
+                    let mut buf = RecvBuf::default();
+                    let mut src = preloaded;
+                    buf.read_from(&mut src).await.unwrap();
+                    assert!(src.is_empty());
+
+                    // Mirror cold resume: `parked_until = completed + idle`, so
+                    // `completed = now - elapsed_idle` => `parked_until = now + (idle - elapsed_idle)`.
+                    let parked_until = Instant::now() + (idle - elapsed_idle);
+                    let resumed = Resumed {
+                        parked_until,
+                        cold: true,
+                        buf,
+                    };
+
+                    let expected_responses = preloaded
+                        .windows(4)
+                        .filter(|w| *w == b"\r\n\r\n")
+                        .count();
+                    let reader = tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        let mut seen = 0usize;
+                        while seen < expected_responses {
+                            let n = read_buf(&mut client, &mut data).await.unwrap();
+                            assert!(n > 0);
+                            seen = data.windows(6).filter(|w| *w == b"\r\n\r\nok").count();
+                        }
+                        // Keep the client socket open and quiet so `serve_plain_active` parks.
+                        client
+                    });
+
+                    let (_stream, park, aborted_slow) =
+                        serve_plain_active(&shared, server, peer, 8080, 8080, Some(resumed)).await;
+                    let _keep_open = reader.await.unwrap();
+                    assert!(!aborted_slow);
+                    park
+                }
+            };
+
+            // 1. Slow poller (10s >= WARM_FOR 5s) cold-resumed with pre-read bytes
+            //    must preserve its 10s gap and park COLD (`warm == false`).
+            let park_slow = run_resumed(
+                Duration::from_secs(10),
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(
+                matches!(park_slow, Some((_, false))),
+                "10s cold-resumed poller must stay cold, got {park_slow:?}"
+            );
+
+            // 2. Faster poller (2s < WARM_FOR 5s) cold-resumed with pre-read bytes
+            //    preserves its 2s gap and parks WARM (`warm == true`).
+            let park_warm = run_resumed(
+                Duration::from_secs(2),
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(
+                matches!(park_warm, Some((_, true))),
+                "2s cold-resumed poller must promote to warm, got {park_warm:?}"
+            );
+
+            // 3. Cold-resumed socket carrying TWO pipelined requests sets `gap = 0`
+            //    on the second (`served == true && from_buf`) request and parks WARM.
+            let park_pipelined = run_resumed(
+                Duration::from_secs(10),
+                b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await;
+            assert!(
+                matches!(park_pipelined, Some((_, true))),
+                "pipelined burst after cold resume must park warm, got {park_pipelined:?}"
+            );
+
+            // Ensure write_all import stays used if needed by keeping compiler quiet.
+            let _ = write_all::<TcpStream>;
+        });
+    }
+
+    #[test]
+    fn pipelined_static_fast_path_refreshes_now_past_max_stale_age() {
+        use std::time::Instant;
+
+        use tokio::time::Sleep;
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        /// Stream that feeds a single preloaded pipelined request buffer and
+        /// delays the very first write across an async yield (`Poll::Pending`)
+        /// past `MAX_STALE_AGE` (2s) before completing cleanly.
+        struct DelayedFirstWriteStream {
+            incoming: Vec<u8>,
+            written: Vec<u8>,
+            delay: Option<Pin<Box<Sleep>>>,
+            delay_dur: Duration,
+            delayed_once: bool,
+        }
+        impl ReadReady for DelayedFirstWriteStream {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncRead for DelayedFirstWriteStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.incoming.is_empty() {
+                    let n = self.incoming.len().min(buf.remaining());
+                    buf.put_slice(&self.incoming[..n]);
+                    self.incoming.drain(..n);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for DelayedFirstWriteStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.delayed_once {
+                    let dur = self.delay_dur;
+                    let sleep = self
+                        .delay
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(dur)));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    self.delay = None;
+                    self.delayed_once = true;
+                }
+                self.written.extend_from_slice(bytes);
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Stream for DelayedFirstWriteStream {}
+
+        struct SleepModule(Duration);
+        impl Module for SleepModule {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                std::thread::sleep(self.0);
+                resp.set_status(200);
+                resp.body_mut().extend_from_slice(b"slept");
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-server-l6-stale-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("app.txt"), b"v1").unwrap();
+            std::fs::write(dir.join("app2.txt"), b"v1").unwrap();
+
+            let mut reg = ModuleRegistry::new();
+            reg.register("sleep_mod", Arc::new(SleepModule(Duration::from_millis(2150))));
+
+            let cfg = format!(
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  module /sleep sleep_mod\n  files {}\n}}\n",
+                dir.display()
+            );
+            let shared = Shared::new_with_modules(
+                caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+            let peer = "127.0.0.1:4321".parse().unwrap();
+
+            // 1. Warm cache for `app.txt` (`v1`) on this thread.
+            let warm_stream = DelayedFirstWriteStream {
+                incoming: b"GET /app.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                written: Vec::new(),
+                delay: None,
+                delay_dur: Duration::ZERO,
+                delayed_once: true,
+            };
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                warm_stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+
+            // Overwrite `app.txt` on disk (`v2-updated`).
+            std::fs::write(dir.join("app.txt"), b"v2-updated").unwrap();
+
+            // 2. Pipeline `HEAD /app.txt` (0 body bytes, stalls 2.15s via async yield)
+            //    + `GET /app.txt` in one buffer. The second request MUST refresh
+            //    `Instant::now()`, see `> MAX_STALE_AGE` (2s), and serve `v2-updated`.
+            let pipeline = concat!(
+                "HEAD /app.txt HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /app.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+            );
+            let shared_written = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            struct CaptureStream {
+                inner: DelayedFirstWriteStream,
+                out: Arc<std::sync::Mutex<Vec<u8>>>,
+            }
+            impl ReadReady for CaptureStream {
+                fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    self.inner.poll_read_ready(cx)
+                }
+            }
+            impl AsyncRead for CaptureStream {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+            impl AsyncWrite for CaptureStream {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    bytes: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    let res = Pin::new(&mut self.inner).poll_write(cx, bytes);
+                    if let Poll::Ready(Ok(n)) = res {
+                        self.out.lock().unwrap().extend_from_slice(&bytes[..n]);
+                    }
+                    res
+                }
+                fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+            impl Stream for CaptureStream {}
+
+            let stream = CaptureStream {
+                inner: DelayedFirstWriteStream {
+                    incoming: pipeline.as_bytes().to_vec(),
+                    written: Vec::new(),
+                    delay: None,
+                    delay_dur: Duration::from_millis(2150),
+                    delayed_once: false,
+                },
+                out: Arc::clone(&shared_written),
+            };
+            let t0 = Instant::now();
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            assert!(t0.elapsed() >= Duration::from_secs(2));
+            let wire = shared_written.lock().unwrap().clone();
+            let text = String::from_utf8_lossy(&wire);
+            assert!(
+                text.contains("date: "),
+                "first HEAD response should hit fast path: {text}"
+            );
+            assert!(
+                text.ends_with("v2-updated"),
+                "second pipelined GET must refresh Instant past MAX_STALE_AGE and serve fresh disk body, got: {text}"
+            );
+
+            // 3. Also test `serve_plain_active`: warm `app2.txt`, overwrite on disk,
+            //    pipeline synchronous 2.15s `Module` + `GET /app2.txt` in one TCP write.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut c_warm = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s_warm, p_warm) = listener.accept().await.unwrap();
+            let warm_task = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    super::serve_plain_active(&shared, s_warm, p_warm, 8080, 8080, None).await;
+                }
+            });
+            caph_http::io::write_all(
+                &mut c_warm,
+                b"GET /app2.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut warm_resp = Vec::new();
+            while caph_http::io::read_buf(&mut c_warm, &mut warm_resp).await.unwrap() > 0 {}
+            warm_task.await.unwrap();
+            assert!(warm_resp.ends_with(b"v1"));
+
+            std::fs::write(dir.join("app2.txt"), b"v2-updated").unwrap();
+
+            let mut c_pipe = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (s_pipe, p_pipe) = listener.accept().await.unwrap();
+            let pipe_task = tokio::spawn({
+                let shared = Arc::clone(&shared);
+                async move {
+                    super::serve_plain_active(&shared, s_pipe, p_pipe, 8080, 8080, None).await;
+                }
+            });
+            let plain_pipe = concat!(
+                "GET /sleep HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /app2.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+            );
+            caph_http::io::write_all(&mut c_pipe, plain_pipe.as_bytes())
+                .await
+                .unwrap();
+            let mut pipe_resp = Vec::new();
+            while caph_http::io::read_buf(&mut c_pipe, &mut pipe_resp).await.unwrap() > 0 {}
+            pipe_task.await.unwrap();
+            let pipe_text = String::from_utf8_lossy(&pipe_resp);
+            assert!(pipe_text.contains("slept"), "{pipe_text}");
+            assert!(
+                pipe_text.ends_with("v2-updated"),
+                "plain pipelined static hit after slow module must refresh Instant and serve fresh disk body, got: {pipe_text}"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn worker_listener_registration_and_signal_polls_catch_panics() {
+        use std::task::Waker;
+
+        use tokio::{
+            net::TcpListener,
+            sync::{oneshot, watch},
+        };
+
+        use super::{
+            WorkerListener, poll_listener_stop_or_shutdown, register_worker_listener_with,
+        };
+        use crate::workers::WorkerListenerSpec;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let shared = test_shared();
+
+            // 1. A panic inside `WorkerListener::new` is caught, does not push
+            //    a broken listener, and drops `ready` without sending so
+            //    `Listeners::start` closes the dead worker's socket.
+            let mut listeners = Vec::new();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            register_worker_listener_with(0, 8080, ready_tx, &mut listeners, || {
+                panic!("simulated WorkerListener::new panic");
+            });
+            assert!(listeners.is_empty());
+            assert!(
+                ready_rx.await.is_err(),
+                "panicking registration must drop ready sender without acking"
+            );
+
+            // 2. A panic while polling `stop_fut` / `shutdown_fut` is caught,
+            //    records crash backoff, replaces the broken future cleanly, and
+            //    still honors a subsequent `stop` signal.
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let mut entry = WorkerListener::new(
+                0,
+                WorkerListenerSpec {
+                    id: 1,
+                    shared: Arc::clone(&shared),
+                    listener,
+                    port: 8080,
+                    tls: false,
+                    stop: stop_rx,
+                },
+            );
+            entry.stop_fut = Box::pin(std::future::poll_fn(|_| {
+                panic!("simulated stop_fut poll panic")
+            }));
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                !poll_listener_stop_or_shutdown(&mut entry, &mut cx),
+                "panicking signal poll must be caught without unwinding"
+            );
+            assert!(
+                entry.paused_until.is_some(),
+                "caught signal poll panic must arm crash backoff"
+            );
+            assert_eq!(entry.crash_attempt, 1);
+
+            // Polling again uses the freshly reconstructed futures (no panic).
+            assert!(!poll_listener_stop_or_shutdown(&mut entry, &mut cx));
+
+            // Signaling `stop` resolves the replacement future cleanly.
+            stop_tx.send_replace(true);
+            assert!(
+                poll_listener_stop_or_shutdown(&mut entry, &mut cx),
+                "rebuilt stop_fut must observe stop signal"
+            );
+            entry.stop_task();
         });
     }
 }

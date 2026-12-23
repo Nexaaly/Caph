@@ -34,6 +34,10 @@ use crate::{
 /// Monotonic identifier for worker-root TCP listener registrations so multiple
 /// `Listeners` instances sharing one `Arc<Workers>` never collide.
 static NEXT_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+/// Shared bound when waiting on workers to acknowledge listener add or remove
+/// commands so a stalled synchronous module cannot freeze config reload or
+/// shutdown and upgrade control loops.
+const WORKER_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Binds `[::]:port` accepting both IPv4 and IPv6.
 pub fn bind(port: u16) -> io::Result<TcpListener> {
@@ -125,8 +129,11 @@ enum ActiveTcp {
 /// and reactors on the same port.
 struct Active {
     tls: bool,
-    /// One per worker, or one without workers.
-    listeners: Vec<Arc<TcpListener>>,
+    /// `(worker_index, listener)` pairs (`worker_index == 0` without workers).
+    /// Keeping the explicit worker index ensures dropping a dead worker's
+    /// socket never shifts sibling sockets onto the wrong worker on mode
+    /// switch or handover export.
+    listeners: Vec<(usize, Arc<TcpListener>)>,
     stop: watch::Sender<bool>,
     tcp: ActiveTcp,
     quic: Vec<Supervised>,
@@ -344,7 +351,7 @@ impl Listeners {
                 // `stop`) so a rapid remove-and-readd reload never races its
                 // own TCP probe bind for `EADDRINUSE`.
                 drop(active.listeners);
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + WORKER_CMD_TIMEOUT;
                 stop_tcp(self.workers.as_deref(), active.tcp, deadline).await;
             }
         }
@@ -373,7 +380,7 @@ impl Listeners {
                     // is served in the old mode and UDP is free before any TLS
                     // return.
                     active.stop.send_replace(true);
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let deadline = Instant::now() + WORKER_CMD_TIMEOUT;
                     if !active.quic.is_empty() {
                         shared.set_alt_svc(port, None);
                         for quic in active.quic {
@@ -387,7 +394,10 @@ impl Listeners {
                 None => prepared
                     .bound
                     .remove(&port)
-                    .expect("prepared binds new ports"),
+                    .expect("prepared binds new ports")
+                    .into_iter()
+                    .enumerate()
+                    .collect(),
             };
             if tls {
                 self.stop_draining_udp(port).await;
@@ -576,7 +586,14 @@ impl Listeners {
         // No conversion or new-port bind remains that could fail after an
         // inherited accept loop begins serving requests.
         for (port, tls, sockets, udp_sockets) in prepared {
-            self.start(shared, port, tls, sockets, udp_sockets).await;
+            self.start(
+                shared,
+                port,
+                tls,
+                sockets.into_iter().enumerate().collect(),
+                udp_sockets,
+            )
+            .await;
         }
         Ok(())
     }
@@ -586,7 +603,7 @@ impl Listeners {
     pub fn socket_fds(&self) -> Vec<ExportedSocket> {
         let mut fds = Vec::new();
         for (&port, active) in &self.active {
-            for (index, listener) in active.listeners.iter().enumerate() {
+            for &(index, ref listener) in &active.listeners {
                 fds.push(ExportedSocket {
                     port,
                     kind: ExportedKind::Tcp(index),
@@ -790,8 +807,28 @@ impl Listeners {
         shared: &Arc<Shared>,
         port: u16,
         tls: bool,
-        listeners: Vec<Arc<TcpListener>>,
+        listeners: Vec<(usize, Arc<TcpListener>)>,
         inherited_udp: Option<InheritedUdp>,
+    ) {
+        self.start_with_timeout(
+            shared,
+            port,
+            tls,
+            listeners,
+            inherited_udp,
+            WORKER_CMD_TIMEOUT,
+        )
+        .await;
+    }
+
+    async fn start_with_timeout(
+        &mut self,
+        shared: &Arc<Shared>,
+        port: u16,
+        tls: bool,
+        listeners: Vec<(usize, Arc<TcpListener>)>,
+        inherited_udp: Option<InheritedUdp>,
+        ready_timeout: Duration,
     ) {
         caph_obs::info!(
             "listening on port {port}{}",
@@ -804,39 +841,75 @@ impl Listeners {
         } else {
             (Vec::new(), Vec::new(), false)
         };
-        let tcp = if let Some(workers) = self.workers.as_deref() {
-            let mut entries = Vec::with_capacity(listeners.len());
-            let mut ready_rxs = Vec::with_capacity(listeners.len());
-            for (i, listener) in listeners.iter().enumerate() {
+        let (kept_listeners, tcp) = if let Some(workers) = self.workers.as_deref() {
+            let mut pending = Vec::with_capacity(listeners.len());
+            for (worker_idx, listener) in listeners {
                 let id = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
                 let (ready_tx, ready_rx) = oneshot::channel();
                 let spec = WorkerListenerSpec {
                     id,
                     shared: Arc::clone(shared),
-                    listener: Arc::clone(listener),
+                    listener: Arc::clone(&listener),
                     port,
                     tls,
                     stop: stopped.clone(),
                 };
                 if workers.send_cmd(
-                    i,
+                    worker_idx,
                     WorkerCmd::AddListener {
                         spec,
                         ready: ready_tx,
                     },
                 ) {
-                    entries.push((i, id));
-                    ready_rxs.push(ready_rx);
+                    pending.push((worker_idx, id, listener, ready_rx));
+                } else {
+                    caph_obs::warn!(
+                        "worker {worker_idx} unavailable while adding listener on port {port}; closing listener socket"
+                    );
                 }
             }
-            for rx in ready_rxs {
-                let _ = rx.await;
+            let deadline = Instant::now() + ready_timeout;
+            let mut entries = Vec::with_capacity(pending.len());
+            let mut kept = Vec::with_capacity(pending.len());
+            for (worker_idx, id, listener, mut ready_rx) in pending {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let ack = if remaining.is_zero() {
+                    match ready_rx.try_recv() {
+                        Ok(()) => Ok(Ok(())),
+                        Err(oneshot::error::TryRecvError::Closed) => Ok(Err(())),
+                        Err(oneshot::error::TryRecvError::Empty) => Err(()),
+                    }
+                } else {
+                    match tokio::time::timeout(remaining, ready_rx).await {
+                        Ok(Ok(())) => Ok(Ok(())),
+                        Ok(Err(_)) => Ok(Err(())),
+                        Err(_) => Err(()),
+                    }
+                };
+                match ack {
+                    Ok(Ok(())) => {
+                        entries.push((worker_idx, id));
+                        kept.push((worker_idx, listener));
+                    }
+                    Ok(Err(())) => {
+                        caph_obs::warn!(
+                            "worker {worker_idx} dropped listener ready channel on port {port}; closing listener socket"
+                        );
+                    }
+                    Err(()) => {
+                        caph_obs::warn!(
+                            "timed out waiting for worker {worker_idx} to start listener on port {port}; continuing"
+                        );
+                        entries.push((worker_idx, id));
+                        kept.push((worker_idx, listener));
+                    }
+                }
             }
-            ActiveTcp::Workers(entries)
+            (kept, ActiveTcp::Workers(entries))
         } else {
             let tasks = listeners
                 .iter()
-                .map(|listener| {
+                .map(|(_, listener)| {
                     let (shared, listener, stopped) =
                         (Arc::clone(shared), Arc::clone(listener), stopped.clone());
                     let name = format!("accept :{port}");
@@ -852,13 +925,13 @@ impl Listeners {
                     })
                 })
                 .collect();
-            ActiveTcp::Supervised(tasks)
+            (listeners, ActiveTcp::Supervised(tasks))
         };
         self.active.insert(
             port,
             Active {
                 tls,
-                listeners,
+                listeners: kept_listeners,
                 stop,
                 tcp,
                 quic,
@@ -1092,6 +1165,245 @@ mod tests {
                 dropped.load(Ordering::SeqCst),
                 "timed-out await_stop must have finished dropping the inner task before returning"
             );
+        });
+    }
+
+    #[test]
+    fn start_cleans_up_dead_worker_listeners_and_bounds_stalled_worker_wait() {
+        use tokio::{net::TcpListener, sync::mpsc};
+
+        use super::{ActiveTcp, ExportedKind};
+        use crate::workers::{WorkerCmd, Workers};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx0, mut rx0) = mpsc::unbounded_channel::<WorkerCmd>();
+            let (tx1, rx1) = mpsc::unbounded_channel::<WorkerCmd>();
+            let (tx2, mut rx2) = mpsc::unbounded_channel::<WorkerCmd>();
+            let (tx3, mut rx3) = mpsc::unbounded_channel::<WorkerCmd>();
+            // Worker 1 is already dead before `send_cmd`.
+            drop(rx1);
+
+            // Worker 0 acks ready and retains its spec; Worker 2 drops spec and
+            // ready without acking (simulating crash during registration);
+            // Worker 3 holds the command without acking (simulating a stalled
+            // synchronous module).
+            let w0 = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Some(cmd) = rx0.recv().await {
+                    if let WorkerCmd::AddListener { spec, ready } = cmd {
+                        held.push(spec);
+                        let _ = ready.send(());
+                    }
+                }
+            });
+            let w2 = tokio::spawn(async move {
+                if let Some(WorkerCmd::AddListener { spec, ready }) = rx2.recv().await {
+                    drop(spec);
+                    drop(ready);
+                }
+            });
+            let w3 = tokio::spawn(async move {
+                let mut held = Vec::new();
+                if let Some(cmd) = rx3.recv().await {
+                    held.push(cmd);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+
+            let workers = Arc::new(Workers::with_test_cmd_channels(
+                tokio::runtime::Handle::current(),
+                vec![tx0, tx1, tx2, tx3],
+            ));
+            let config = caph_config::load_str(
+                "Caphfile",
+                "http://localhost:8080 {\n  respond \"ok\"\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new(config).unwrap();
+
+            let l0 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let l1 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let l2 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let l3 = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+
+            let mut listeners = Listeners::with_workers(workers);
+            let t0 = Instant::now();
+            listeners
+                .start_with_timeout(
+                    &shared,
+                    8080,
+                    false,
+                    vec![
+                        (0, Arc::clone(&l0)),
+                        (1, Arc::clone(&l1)),
+                        (2, Arc::clone(&l2)),
+                        (3, Arc::clone(&l3)),
+                    ],
+                    None,
+                    Duration::from_millis(80),
+                )
+                .await;
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(70) && elapsed < Duration::from_secs(1),
+                "expected bounded ~80ms start timeout, got {elapsed:?}"
+            );
+
+            // Dead worker 1 (send_cmd failed) and crashed worker 2 (ready dropped)
+            // must not retain `TcpListener` clones in `Active.listeners`.
+            assert_eq!(
+                Arc::strong_count(&l1),
+                1,
+                "failed send_cmd must release dead worker listener immediately"
+            );
+            assert_eq!(
+                Arc::strong_count(&l2),
+                1,
+                "dropped ready ack must release dead worker listener immediately"
+            );
+            assert!(
+                Arc::strong_count(&l0) >= 2,
+                "healthy worker 0 listener remains active"
+            );
+            assert!(
+                Arc::strong_count(&l3) >= 2,
+                "stalled worker 3 listener stays tracked for future stop/reload"
+            );
+
+            let exported_tcp: Vec<usize> = listeners
+                .socket_fds()
+                .into_iter()
+                .filter_map(|s| match s.kind {
+                    ExportedKind::Tcp(idx) => Some(idx),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                exported_tcp,
+                vec![0, 3],
+                "exported sockets must preserve exact worker indices without dead sockets"
+            );
+            let active = listeners.active.get(&8080).expect("port active");
+            let ActiveTcp::Workers(entries) = &active.tcp else {
+                panic!("expected worker tcp entries");
+            };
+            let entry_workers: Vec<usize> = entries.iter().map(|&(w, _)| w).collect();
+            assert_eq!(entry_workers, vec![0, 3]);
+
+            listeners.stop_all();
+            w0.abort();
+            w2.abort();
+            w3.abort();
+        });
+    }
+
+    #[test]
+    fn reload_does_not_hang_when_a_worker_is_stalled_in_a_synchronous_module() {
+        use std::sync::mpsc;
+
+        use caph_http::io::write_all;
+
+        use crate::{
+            module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse},
+            workers::Workers,
+        };
+
+        struct BlockingModule {
+            entered: mpsc::Sender<()>,
+            release: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl Module for BlockingModule {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                let _ = self.entered.send(());
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+                resp.set_status(200);
+                resp.body_mut().extend_from_slice(b"released");
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut reg = ModuleRegistry::new();
+        reg.register(
+            "blocker",
+            Arc::new(BlockingModule {
+                entered: entered_tx,
+                release: std::sync::Mutex::new(Some(release_rx)),
+            }),
+        );
+
+        let port1 = StdListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let port2 = StdListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cfg1 = caph_config::load_str(
+            "Caphfile",
+            &format!(
+                "{{\n  access_log off\n}}\nhttp://localhost:{port1} {{\n  module /block blocker\n}}\n"
+            ),
+            &|_| None,
+        )
+        .unwrap();
+        let cfg2 = caph_config::load_str(
+            "Caphfile",
+            &format!(
+                "{{\n  access_log off\n}}\nhttp://localhost:{port1} {{\n  module /block blocker\n}}\nhttp://localhost:{port2} {{\n  respond \"new\"\n}}\n"
+            ),
+            &|_| None,
+        )
+        .unwrap();
+
+        let shared = Shared::new_with_modules(cfg1, reg).unwrap();
+        let workers = Arc::new(Workers::start(2).unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut listeners = Listeners::with_workers(Arc::clone(&workers));
+            listeners.reconcile(&shared).await.unwrap();
+
+            // Block one worker inside the synchronous `Module::handle`.
+            let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port1))
+                .await
+                .unwrap();
+            write_all(
+                &mut client,
+                b"GET /block HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("blocking module must enter");
+
+            // Adding a new port via `reload` calls `Listeners::start` and must
+            // complete within the shared 2s worker ready timeout instead of
+            // hanging behind the stalled module.
+            let t0 = Instant::now();
+            listeners.reload(&shared, cfg2).await.unwrap();
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(1800) && elapsed < Duration::from_secs(4),
+                "reload must time out after ~2s when a worker is stalled, got {elapsed:?}"
+            );
+
+            let _ = release_tx.send(());
+            drop(client);
+            listeners.stop_all();
         });
     }
 }

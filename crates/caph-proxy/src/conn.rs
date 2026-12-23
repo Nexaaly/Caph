@@ -27,6 +27,7 @@ use crate::{
         RateWatch, flush_watched_with_sleep, is_slow_write_error,
         write_all_vectored_watched_with_sleep, write_all_watched_with_sleep,
     },
+    workers::ActiveConnGuard,
 };
 
 /// Anything a connection can run over: plain TCP or TLS.
@@ -135,6 +136,13 @@ pub struct Client<S> {
     /// True when the last parsed head exceeded `HEAD_MAX_RETAIN_BYTES`, so
     /// the next idle boundary releases its oversized `RequestHead` buffer.
     oversized_head: bool,
+    /// Per-worker active load guard held only during active request processing
+    /// (or active plain burst windows) and released before idle TLS waits,
+    /// connection shutdown, and long-lived WebSocket tunnels.
+    active_conn: Option<ActiveConnGuard>,
+    /// True when the most recent `send_static_head_and_body` call crossed at
+    /// least one `Poll::Pending` async yield while writing.
+    last_write_yielded: bool,
 }
 
 pub enum HeadRead {
@@ -196,9 +204,14 @@ async fn poll_once<F: std::future::Future>(future: F) -> Option<F::Output> {
 }
 
 /// Awaits `future`, arming a `tokio::time::Sleep` only if the first poll
-/// returns `Poll::Pending`. Fast `Poll::Ready` writes incur zero clock reads
-/// and zero timer allocations while stalled writes stay bounded by `limit`.
-async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io::Result<F::Output> {
+/// returns `Poll::Pending` (recording `*yielded = true`). Fast `Poll::Ready`
+/// writes incur zero clock reads and zero timer allocations while stalled
+/// writes stay bounded by `limit`.
+async fn lazy_timeout<F: std::future::Future>(
+    limit: Duration,
+    yielded: &mut bool,
+    future: F,
+) -> io::Result<F::Output> {
     use std::{
         future::{Future, poll_fn},
         task::Poll,
@@ -210,6 +223,7 @@ async fn lazy_timeout<F: std::future::Future>(limit: Duration, future: F) -> io:
         if let Poll::Ready(value) = future.as_mut().poll(cx) {
             return Poll::Ready(Ok(value));
         }
+        *yielded = true;
         if limit.is_zero() {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")));
         }
@@ -315,7 +329,32 @@ impl<S: Stream> Client<S> {
             aborted_slow: false,
             closed: false,
             oversized_head: false,
+            active_conn: None,
+            last_write_yielded: false,
         }
+    }
+
+    /// True when the last [`Self::send_static_head_and_body`] crossed at least
+    /// one `Poll::Pending` async yield while writing.
+    #[inline]
+    pub(crate) fn last_write_yielded(&self) -> bool {
+        self.last_write_yielded
+    }
+
+    /// Marks this connection as actively carrying HTTP/1.1 load on the current
+    /// worker thread. Idempotent while already active.
+    #[inline]
+    pub(crate) fn enter_active(&mut self) {
+        if self.active_conn.is_none() {
+            self.active_conn = Some(ActiveConnGuard::enter());
+        }
+    }
+
+    /// Releases per-worker active load accounting before idle waits, stream
+    /// shutdown, or WebSocket tunneling. Idempotent when already inactive.
+    #[inline]
+    pub(crate) fn leave_active(&mut self) {
+        self.active_conn = None;
     }
 
     /// Arms a fresh per-response sustained write rate watch from `timeouts`.
@@ -502,6 +541,7 @@ impl<S: Stream> Client<S> {
         self.head_pending = false;
         self.framing_out = H1Framing::None;
         self.out.clear();
+        self.last_write_yielded = false;
 
         let payload = if head_only { &[][..] } else { body };
         let step = if chunk_size == 0 {
@@ -568,7 +608,8 @@ impl<S: Stream> Client<S> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;
         let sleep = &mut self.stall_sleep;
-        lazy_timeout(idle, async {
+        let yielded = &mut self.last_write_yielded;
+        lazy_timeout(idle, yielded, async {
             write_all_vectored_watched_with_sleep(stream, parts, watch, idle, sleep).await?;
             if S::NEEDS_FLUSH {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
@@ -582,7 +623,8 @@ impl<S: Stream> Client<S> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;
         let sleep = &mut self.stall_sleep;
-        lazy_timeout(idle, async {
+        let yielded = &mut self.last_write_yielded;
+        lazy_timeout(idle, yielded, async {
             write_all_watched_with_sleep(stream, chunk, watch, idle, sleep).await?;
             if S::NEEDS_FLUSH {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
@@ -602,7 +644,8 @@ impl<S: Stream> Client<S> {
         let stream = &mut self.stream;
         let watch = &mut self.write_watch;
         let sleep = &mut self.stall_sleep;
-        lazy_timeout(idle, async {
+        let yielded = &mut self.last_write_yielded;
+        lazy_timeout(idle, yielded, async {
             write_all_vectored_watched_with_sleep(stream, head_slices, watch, idle, sleep).await?;
             if !first_body.is_empty() {
                 write_all_watched_with_sleep(stream, first_body, watch, idle, sleep).await?;
@@ -1208,6 +1251,10 @@ impl<S: Stream> Downstream for Client<S> {
         early_from_upstream: Vec<u8>,
         idle: Duration,
     ) -> std::io::Result<Option<u64>> {
+        // Long-lived WebSocket tunnels are not active HTTP request load; drop
+        // any worker active-load guard before flushing or tunneling so idle
+        // WebSockets never trigger false keep-alive shedding or congestion shifts.
+        self.leave_active();
         let timed = |res: Result<std::io::Result<()>, tokio::time::error::Elapsed>| {
             res.unwrap_or_else(|_| {
                 Err(std::io::Error::new(
@@ -1233,12 +1280,13 @@ impl<S: Stream> Downstream for Client<S> {
         drop(early_from_upstream);
         let early_client = self.buf.take_all();
         // Release per-request buffers before entering a long-lived tunnel so
-        // idle WebSocket connections do not pin unused header storage.
+        // idle WebSocket connections do not pin unused header storage, while
+        // preserving parsed head spans for post-close access logging.
         self.buf.release();
         self.body_chunk = None;
         self.out = Vec::new();
         self.stall_sleep = None;
-        self.head.shrink_to(0);
+        self.head.compact();
         self.oversized_head = false;
         if !early_client.is_empty() {
             timed(

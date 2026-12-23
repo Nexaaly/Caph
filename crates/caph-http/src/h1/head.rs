@@ -192,6 +192,12 @@ impl Fields {
             || self.connection_tokens.capacity() > 0
     }
 
+    fn compact(&mut self) {
+        self.buf.shrink_to_fit();
+        self.headers.shrink_to_fit();
+        self.connection_tokens.shrink_to_fit();
+    }
+
     fn shrink_to(
         &mut self,
         max_buf_bytes: usize,
@@ -294,6 +300,16 @@ impl RequestHead {
         self.reset();
         self.fields
             .shrink_to(max_buf_bytes, max_headers, max_connection_tokens);
+    }
+
+    /// Releases unused excess capacity in `buf`, `headers`, and
+    /// `connection_tokens` without clearing parsed spans or header fields.
+    ///
+    /// Useful before entering long lived tunnels (such as WebSockets) where no
+    /// further HTTP request heads will be parsed on this connection, while
+    /// post close access logging still reads method, target, host, and headers.
+    pub fn compact(&mut self) {
+        self.fields.compact();
     }
 
     /// Retained capacities of `(buf, headers, connection_tokens)`.
@@ -1936,6 +1952,82 @@ mod tests {
         assert_eq!(head.capacities(), (0, 0, 0));
         assert_eq!(head.parse(small, &limits).unwrap(), Some(small.len()));
         assert_eq!(head.target(), b"/ok");
+    }
+
+    #[test]
+    fn request_head_compact_preserves_parsed_fields_and_trims_excess_capacity() {
+        let limits = Limits::default();
+        let mut head = RequestHead::new();
+
+        // Compacting an empty head is a safe no-op.
+        head.compact();
+        assert_eq!(head.capacities(), (0, 0, 0));
+
+        // Grow buf, headers, and connection_tokens with a large request first.
+        let mut big = String::from("GET /large HTTP/1.1\r\nHost: example.com\r\n");
+        let tokens: Vec<String> = (0..24).map(|i| format!("X-Tok-{i}")).collect();
+        big.push_str(&format!("Connection: {}\r\n", tokens.join(", ")));
+        let big_val = "v".repeat(200);
+        for i in 0..80 {
+            big.push_str(&format!("X-H-{i}: {big_val}\r\n"));
+        }
+        big.push_str("\r\n");
+        assert_eq!(
+            head.parse(big.as_bytes(), &limits).unwrap(),
+            Some(big.len())
+        );
+        let (big_buf_cap, big_hdr_cap, big_tok_cap) = head.capacities();
+        assert!(big_buf_cap > 16 * 1024);
+        assert!(big_hdr_cap > 64);
+        assert!(big_tok_cap > 16);
+
+        // Parse a small WebSocket upgrade request into the same reused RequestHead.
+        let ws = concat!(
+            "GET /ws/chat?token=secret HTTP/1.1\r\n",
+            "Host: ws.example.com:8443\r\n",
+            "User-Agent: CaphAgent/1.0\r\n",
+            "Referer: https://app.example.com/room/7\r\n",
+            "Connection: Upgrade, X-Custom-Hop\r\n",
+            "Upgrade: websocket\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "\r\n"
+        );
+        assert_eq!(head.parse(ws.as_bytes(), &limits).unwrap(), Some(ws.len()));
+        assert_eq!(
+            head.capacities(),
+            (big_buf_cap, big_hdr_cap, big_tok_cap),
+            "reused buffers retain excess capacity prior to compact"
+        );
+
+        // Compact trims excess capacity without clearing any parsed spans.
+        head.compact();
+        let (buf_cap, hdr_cap, tok_cap) = head.capacities();
+        assert!(
+            buf_cap >= ws.len() && buf_cap < big_buf_cap,
+            "expected compacted buf capacity below {big_buf_cap}, got {buf_cap}"
+        );
+        assert!(
+            hdr_cap < big_hdr_cap && hdr_cap >= 7,
+            "expected compacted headers capacity below {big_hdr_cap}, got {hdr_cap}"
+        );
+        assert!(
+            tok_cap < big_tok_cap && tok_cap >= 1,
+            "expected compacted connection_tokens capacity below {big_tok_cap}, got {tok_cap}"
+        );
+
+        assert_eq!(head.method(), b"GET");
+        assert_eq!(head.target(), b"/ws/chat?token=secret");
+        assert_eq!(head.version(), Version::Http11);
+        assert_eq!(head.host(), Some(&b"ws.example.com:8443"[..]));
+        assert_eq!(head.header(b"user-agent"), Some(&b"CaphAgent/1.0"[..]));
+        assert_eq!(
+            head.header(b"referer"),
+            Some(&b"https://app.example.com/room/7"[..])
+        );
+        assert_eq!(head.upgrade(), Some(&b"websocket"[..]));
+        assert!(head.is_hop_by_hop(b"upgrade"));
+        assert!(head.is_hop_by_hop(b"x-custom-hop"));
     }
 
     // Scalar reference implementations for exhaustive SWAR differential tests.

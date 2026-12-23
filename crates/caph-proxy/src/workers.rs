@@ -49,24 +49,25 @@ pub fn current() -> Option<usize> {
     INDEX.with(Cell::get)
 }
 
-/// Active non-parked HTTP/1.1 connection tasks currently running on this
-/// worker thread (`0` outside a worker thread).
+/// Active HTTP/1.1 load currently running on this worker thread (`0` outside a
+/// worker thread): non-parked active plain connections and in-flight TLS
+/// requests, excluding idle TLS keep-alive waits and open WebSocket tunnels.
 #[inline]
 pub(crate) fn active_conns() -> usize {
     ACTIVE_CONNS.with(Cell::get)
 }
 
-/// Whether this worker's active non-parked connection count currently exceeds
-/// its keep-alive shedding watermark.
+/// Whether this worker's active HTTP/1.1 load currently exceeds its keep-alive
+/// shedding watermark.
 #[inline]
 pub(crate) fn should_shed_keep_alive() -> bool {
     ACTIVE_CONNS.with(Cell::get) > SHED_WATERMARK.with(Cell::get)
 }
 
-/// RAII guard tracking one active (non-parked) HTTP/1.1 connection task on the
-/// current `current_thread` worker runtime. Dropping it when the connection
-/// closes or parks into [`crate::idle`] immediately decrements the worker's
-/// active count.
+/// RAII guard tracking one active HTTP/1.1 request or active plain burst task
+/// on the current `current_thread` worker runtime. Dropping it before idle TLS
+/// waits, before entering a WebSocket tunnel, or when a plain connection closes
+/// or parks into [`crate::idle`] immediately decrements the worker's active count.
 pub(crate) struct ActiveConnGuard(bool);
 
 impl ActiveConnGuard {
@@ -198,6 +199,27 @@ impl Workers {
         self.workers
             .get(index)
             .is_some_and(|w| w.cmd.send(cmd).is_ok())
+    }
+
+    /// Constructs a synthetic worker set backed by caller-owned command
+    /// channels so listener startup failure and timeout paths can be tested
+    /// deterministically without spawning extra threads.
+    #[cfg(test)]
+    pub(crate) fn with_test_cmd_channels(
+        handle: Handle,
+        cmds: Vec<mpsc::UnboundedSender<WorkerCmd>>,
+    ) -> Workers {
+        Workers {
+            workers: cmds
+                .into_iter()
+                .map(|cmd| Worker {
+                    handle: handle.clone(),
+                    cmd,
+                    stop: None,
+                    thread: None,
+                })
+                .collect(),
+        }
     }
 }
 

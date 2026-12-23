@@ -20,11 +20,12 @@ mod stateless;
 #[rustfmt::skip]
 mod tables;
 
-use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+use std::cell::RefCell;
 
 pub use stateless::{
-    STATELESS_PREFIX, encode_stateless_field, encode_stateless_response_section,
-    encode_stateless_status, http_date_qpack_field,
+    STATELESS_PREFIX, StaticMatch, encode_stateless_content_length, encode_stateless_content_type,
+    encode_stateless_field, encode_stateless_response_section, encode_stateless_status,
+    http_date_qpack_field, lookup_static, lookup_static_name,
 };
 pub use tables::STATIC;
 
@@ -230,38 +231,22 @@ fn static_entry(index: u64) -> Result<(&'static [u8], &'static [u8]), QpackError
     Ok((name.as_bytes(), value.as_bytes()))
 }
 
-pub(super) type StaticIndex = HashMap<&'static [u8], (usize, Vec<(&'static [u8], usize)>)>;
-
-pub(super) fn static_index() -> &'static StaticIndex {
-    static INDEX: OnceLock<StaticIndex> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let mut map = StaticIndex::new();
-        for (i, (name, value)) in STATIC.iter().enumerate() {
-            let entry = map.entry(name.as_bytes()).or_insert((i, Vec::new()));
-            entry.1.push((value.as_bytes(), i));
-        }
-        map
-    })
-}
-
 /// Encodes a field section (section 4.5) with static references and
 /// literals only. Names must already be lowercase.
 pub fn encode<'f>(fields: impl IntoIterator<Item = (&'f [u8], &'f [u8])>, out: &mut Vec<u8>) {
     // Required Insert Count 0, Base 0.
     out.extend_from_slice(&STATELESS_PREFIX);
     for (name, value) in fields {
-        match static_index().get(name) {
-            Some((first, values)) => match values.iter().find(|(v, _)| *v == value) {
-                // Section 4.5.2 with T=1.
-                Some(&(_, index)) => encode_int(out, 0xc0, 6, index as u64),
-                // Section 4.5.4 with N=0, T=1.
-                None => {
-                    encode_int(out, 0x50, 4, *first as u64);
-                    encode_str(out, 0, 7, value);
-                }
-            },
+        match lookup_static(name, value) {
+            // Section 4.5.2 with T=1.
+            StaticMatch::Exact(index) => encode_int(out, 0xc0, 6, u64::from(index)),
+            // Section 4.5.4 with N=0, T=1.
+            StaticMatch::Name(first) => {
+                encode_int(out, 0x50, 4, u64::from(first));
+                encode_str(out, 0, 7, value);
+            }
             // Section 4.5.6 with N=0.
-            None => {
+            StaticMatch::None => {
                 encode_str(out, 0x20, 3, name);
                 encode_str(out, 0, 7, value);
             }

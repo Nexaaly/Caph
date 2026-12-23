@@ -78,6 +78,10 @@ struct Client {
 
 impl Client {
     fn new(config: Arc<rustls::ClientConfig>) -> Client {
+        Client::new_with_version(config, Version::V1)
+    }
+
+    fn new_with_version(config: Arc<rustls::ClientConfig>, tls_version: Version) -> Client {
         let scid = cid::generate();
         let dcid = ConnectionId::new(&cid::random::<12>()).unwrap();
         let mut params = Vec::new();
@@ -92,7 +96,7 @@ impl Client {
         }
         .encode(&mut params);
         let name = ServerName::try_from("quic.test").unwrap();
-        let tls = tls_quic::ClientConnection::new(config, Version::V1, name, params).unwrap();
+        let tls = tls_quic::ClientConnection::new(config, tls_version, name, params).unwrap();
         let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
             .tls13()
             .and_then(|s| s.quic_suite())
@@ -1966,4 +1970,583 @@ fn pmtu_probe_accounting_on_emsgsize_migration_ack_and_threshold_loss() {
             "packet-threshold lost PMTU probe must not reduce cwnd"
         );
     }
+}
+
+/// Seals a single QUIC v1 client Initial packet carrying one CRYPTO frame at
+/// `offset` with `crypto_data`, padded to `MIN_DATAGRAM_SIZE`.
+fn seal_client_initial_crypto(
+    dcid: &ConnectionId,
+    scid: &ConnectionId,
+    pn: u64,
+    offset: u64,
+    crypto_data: &[u8],
+) -> Vec<u8> {
+    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .and_then(|s| s.quic_suite())
+        .unwrap();
+    let keys = suite.keys(dcid.as_slice(), rustls::Side::Client, Version::V1);
+    let mut buf = Vec::new();
+    let (length_at, pn_at) = packet::write_long_header(&mut buf, Kind::Initial, dcid, scid, pn, 2);
+    let header_end = buf.len();
+    frame::write_crypto(&mut buf, offset, crypto_data);
+    let target = MIN_DATAGRAM_SIZE - TAG_LEN;
+    if buf.len() < target {
+        buf.resize(target, 0);
+    }
+    let length = buf.len() - pn_at + TAG_LEN;
+    packet::patch_length(&mut buf, length_at, length);
+    crypto::seal(
+        &mut buf,
+        0,
+        pn_at,
+        header_end,
+        pn,
+        &*keys.local.packet,
+        &*keys.local.header,
+    );
+    buf
+}
+
+/// Inspects every outbound server datagram after a handshake rejection and
+/// asserts that only Initial `CONNECTION_CLOSE` (`0x1c`, `frame_type == 0`,
+/// `error == expected_error`) was emitted with no ServerHello or Handshake packet.
+fn assert_initial_only_close(
+    server: &mut Connection,
+    dcid: &ConnectionId,
+    now: Instant,
+    expected_error: u64,
+) {
+    assert_eq!(
+        server.ending(),
+        &super::Ending::Local(super::Close {
+            application: false,
+            error: expected_error,
+            frame_type: 0,
+            reason: match server.ending() {
+                super::Ending::Local(c) => c.reason.clone(),
+                _ => Vec::new(),
+            },
+        })
+    );
+    let suite = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .and_then(|s| s.quic_suite())
+        .unwrap();
+    let keys = suite.keys(dcid.as_slice(), rustls::Side::Client, Version::V1);
+    let mut saw_close = false;
+    let mut buf = Vec::new();
+    while server.poll_transmit(now, &mut buf).is_some() {
+        let mut offset = 0;
+        while offset < buf.len() {
+            let pkt = &mut buf[offset..];
+            let Parsed::Packet(header) = packet::parse(pkt, cid::LOCAL_CID_LEN).unwrap() else {
+                panic!("expected QUIC packet");
+            };
+            assert_eq!(
+                header.kind,
+                Kind::Initial,
+                "must emit only Initial packets, never Handshake or 1-RTT"
+            );
+            let end = header.end;
+            let pn_offset = header.pn_offset;
+            let slice = &mut pkt[..end];
+            let unmasked = crypto::unmask(slice, pn_offset, None, &*keys.remote.header).unwrap();
+            let len = crypto::open(slice, &unmasked, &*keys.remote.packet).unwrap();
+            let payload = &slice[unmasked.header_end..unmasked.header_end + len];
+            let mut r = Reader::new(payload);
+            while !r.is_empty() {
+                match frame::parse(&mut r).unwrap() {
+                    Frame::ConnectionClose {
+                        application,
+                        error,
+                        frame_type,
+                        ..
+                    } => {
+                        assert!(!application);
+                        assert_eq!(error, expected_error);
+                        assert_eq!(frame_type, 0);
+                        saw_close = true;
+                    }
+                    Frame::Crypto { .. } => panic!("unexpected ServerHello CRYPTO frame"),
+                    Frame::Padding | Frame::Ack(_) => {}
+                    other => panic!("unexpected frame in close packet: {other:?}"),
+                }
+            }
+            offset += end;
+        }
+    }
+    assert!(saw_close, "server must transmit Initial CONNECTION_CLOSE");
+}
+
+/// Locates the `extensions` length offset and extension entries inside a full
+/// TLS `ClientHello` handshake message (4-byte header + body).
+fn client_hello_extensions_offset(ch: &[u8]) -> usize {
+    assert_eq!(ch[0], 0x01);
+    let mut pos = 4 + 2 + 32; // header + legacy_version + random
+    let sid_len = usize::from(ch[pos]);
+    pos += 1 + sid_len;
+    let cs_len = usize::from(u16::from_be_bytes([ch[pos], ch[pos + 1]]));
+    pos += 2 + cs_len;
+    let cm_len = usize::from(ch[pos]);
+    pos += 1 + cm_len;
+    pos
+}
+
+/// Replaces extension type `from_ext` with `to_ext` in a TLS `ClientHello`
+/// handshake message; returns how many entries were patched.
+fn patch_client_hello_ext_type(ch: &mut [u8], from_ext: u16, to_ext: u16) -> usize {
+    let ext_len_off = client_hello_extensions_offset(ch);
+    let ext_total = usize::from(u16::from_be_bytes([ch[ext_len_off], ch[ext_len_off + 1]]));
+    let mut pos = ext_len_off + 2;
+    let end = pos + ext_total;
+    assert_eq!(end, ch.len());
+    let mut patched = 0;
+    while pos < end {
+        let ty = u16::from_be_bytes([ch[pos], ch[pos + 1]]);
+        let len = usize::from(u16::from_be_bytes([ch[pos + 2], ch[pos + 3]]));
+        if ty == from_ext {
+            ch[pos..pos + 2].copy_from_slice(&to_ext.to_be_bytes());
+            patched += 1;
+        }
+        pos += 4 + len;
+    }
+    patched
+}
+
+/// Appends an extra TLS extension `(ext_type, payload)` to a TLS `ClientHello`
+/// handshake message, updating both the 3-byte handshake length and 2-byte
+/// extensions length.
+fn append_client_hello_ext(ch: &mut Vec<u8>, ext_type: u16, payload: &[u8]) {
+    let ext_len_off = client_hello_extensions_offset(ch);
+    let added = 4 + payload.len();
+    let old_body = ((usize::from(ch[1])) << 16) | ((usize::from(ch[2])) << 8) | usize::from(ch[3]);
+    let new_body = old_body + added;
+    ch[1] = ((new_body >> 16) & 0xff) as u8;
+    ch[2] = ((new_body >> 8) & 0xff) as u8;
+    ch[3] = (new_body & 0xff) as u8;
+
+    let old_ext = usize::from(u16::from_be_bytes([ch[ext_len_off], ch[ext_len_off + 1]]));
+    let new_ext = (old_ext + added) as u16;
+    ch[ext_len_off..ext_len_off + 2].copy_from_slice(&new_ext.to_be_bytes());
+
+    ch.extend_from_slice(&ext_type.to_be_bytes());
+    ch.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    ch.extend_from_slice(payload);
+}
+
+#[test]
+fn draft_0xffa5_only_client_hello_closes_with_missing_extension_0x016d() {
+    // Test 1 from #316: real rustls `Version::V1Draft` PQ multi-packet ClientHello
+    // carrying only draft `0xffa5` over QUIC v1 Initial keys must close with
+    // `0x016d` (CRYPTO_ERROR + MissingExtension, frame_type = 0) and emit only
+    // Initial CONNECTION_CLOSE with no ServerHello or Handshake packet.
+    let (server_config, client_config) = configs();
+    let mut client = Client::new_with_version(client_config, Version::V1Draft);
+    assert!(
+        client.client_hello.len() > MIN_DATAGRAM_SIZE,
+        "PQ ClientHello spans multiple Initial packets"
+    );
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let local = cid::generate();
+    let mut server =
+        Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    assert_initial_only_close(&mut server, &client.dcid, now, 0x016d);
+}
+
+#[test]
+fn split_header_and_out_of_order_initial_crypto_fragments_validate_v1_and_reject_draft() {
+    // Test 2 from #316: split TLS handshake header (1 byte + remainder) and
+    // out-of-order Initial CRYPTO fragments for both Version::V1 (succeeds)
+    // and Version::V1Draft (closes 0x016d).
+    for (version, expect_ok) in [(Version::V1, true), (Version::V1Draft, false)] {
+        let (server_config, client_config) = configs();
+        let client = Client::new_with_version(client_config, version);
+        let ch = client.client_hello.clone();
+        assert!(ch.len() > 200);
+
+        let now = Instant::now();
+        let remote: SocketAddr = CLIENT.parse().unwrap();
+        let local = cid::generate();
+        let mut server =
+            Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+
+        // Split into 4 pieces delivered out of order:
+        // [0..1] (1-byte partial header), [1..4] (rest of 4-byte header),
+        // [4..mid], [mid..end] — deliver [mid..end] first, then [0..1],
+        // then [4..mid], and finally [1..4] to complete reassembly.
+        let mid = ch.len() / 2;
+        let chunks: &[(u64, &[u8])] = &[
+            (mid as u64, &ch[mid..]),
+            (0, &ch[..1]),
+            (4, &ch[4..mid]),
+            (1, &ch[1..4]),
+        ];
+        for (pn, &(offset, slice)) in chunks.iter().enumerate() {
+            // Break large slices into <= 1000 B Initial packets if needed.
+            let mut sub_off = 0;
+            let mut sub_pn = (pn as u64) * 8;
+            while sub_off < slice.len() {
+                let end = (sub_off + 900).min(slice.len());
+                let mut pkt = seal_client_initial_crypto(
+                    &client.dcid,
+                    &client.scid,
+                    sub_pn,
+                    offset + sub_off as u64,
+                    &slice[sub_off..end],
+                );
+                server.handle_datagram(remote, &mut pkt, now);
+                sub_off = end;
+                sub_pn += 1;
+            }
+        }
+
+        if expect_ok {
+            assert!(
+                !server.is_closing(),
+                "valid V1 ClientHello split across out-of-order fragments must succeed"
+            );
+            assert_eq!(
+                server.initial_client_hello,
+                super::InitialClientHello::Valid
+            );
+            assert!(server.peer_params.is_some());
+            assert_eq!(server.read_space, crate::recovery::Space::Handshake);
+        } else {
+            assert_initial_only_close(&mut server, &client.dcid, now, 0x016d);
+        }
+    }
+}
+
+#[test]
+fn draft_0xffa5_with_mismatched_alpn_preserves_0x0178_alert_precedence() {
+    // Test 3 from #316: `Version::V1Draft` ClientHello offering ALPN `h2` must
+    // still fail in rustls with `no_application_protocol` (`0x0178`), proving
+    // RFC alert precedence runs before the `0x0039` check.
+    let store = Arc::new(CertStore::new());
+    let issued = selfsigned::generate(&["quic.test"], Duration::from_secs(3600), &[]).unwrap();
+    let cert = CertificateDer::from(issued.cert_der.clone());
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let key = certified_key(
+        vec![cert],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8)),
+    )
+    .unwrap();
+    let mut certs = Certs::default();
+    certs.insert("quic.test", key);
+    store.replace_files(certs);
+    let server_tls = config::server_config(store, &[b"h3"]).unwrap();
+    let client_tls = config::client_config(roots, &[b"h2"]).unwrap();
+
+    let mut client = Client::new_with_version(client_tls, Version::V1Draft);
+    let now = Instant::now();
+    let remote: SocketAddr = CLIENT.parse().unwrap();
+    let local = cid::generate();
+    let mut server = Connection::new(
+        Arc::new(Config::new(server_tls)),
+        remote,
+        client.dcid,
+        client.scid,
+        local,
+        now,
+    )
+    .unwrap();
+
+    while let Some(mut d) = client.datagram() {
+        server.handle_datagram(remote, &mut d, now);
+    }
+    assert_initial_only_close(&mut server, &client.dcid, now, 0x0178);
+}
+
+#[test]
+fn both_extensions_succeed_hrr_drop_closes_0x016d_and_passthrough_non_client_hello_alerts() {
+    // Test 4a from #316: ClientHello carrying BOTH `0x0039` and `0xffa5` succeeds.
+    {
+        let (server_config, client_config) = configs();
+        let client = Client::new_with_version(client_config, Version::V1);
+        let mut ch = client.client_hello.clone();
+        let mut draft_params = Vec::new();
+        TransportParams {
+            initial_source_connection_id: Some(client.scid),
+            ..TransportParams::default()
+        }
+        .encode(&mut draft_params);
+        append_client_hello_ext(&mut ch, 0xffa5, &draft_params);
+
+        let now = Instant::now();
+        let remote: SocketAddr = CLIENT.parse().unwrap();
+        let local = cid::generate();
+        let mut server =
+            Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+
+        let mut off = 0usize;
+        let mut pn = 0u64;
+        while off < ch.len() {
+            let end = (off + 900).min(ch.len());
+            let mut pkt = seal_client_initial_crypto(
+                &client.dcid,
+                &client.scid,
+                pn,
+                off as u64,
+                &ch[off..end],
+            );
+            server.handle_datagram(remote, &mut pkt, now);
+            off = end;
+            pn += 1;
+        }
+        assert!(
+            !server.is_closing(),
+            "ClientHello carrying both 0x0039 and 0xffa5 must succeed"
+        );
+        assert_eq!(
+            server.initial_client_hello,
+            super::InitialClientHello::Valid
+        );
+        assert!(server.peer_params.is_some());
+        assert_eq!(server.read_space, crate::recovery::Space::Handshake);
+    }
+
+    // Test 4b from #316: HelloRetryRequest (HRR) resets `InitialClientHello`
+    // back to `Awaiting`; valid CH2 with `0x0039` completes handshake, while
+    // CH2 dropping `0x0039` to `0xffa5` closes with `0x016d`.
+    {
+        let issued = selfsigned::generate(&["quic.test"], Duration::from_secs(3600), &[]).unwrap();
+        let cert = CertificateDer::from(issued.cert_der.clone());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+
+        let mut server_provider = rustls::crypto::aws_lc_rs::default_provider();
+        server_provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8)),
+            )
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let server_cfg = Arc::new(Config::new(Arc::new(server_tls)));
+
+        let mut client_provider = rustls::crypto::aws_lc_rs::default_provider();
+        client_provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        ];
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        client_tls.resumption = rustls::client::Resumption::disabled();
+        let client_cfg = Arc::new(client_tls);
+
+        for drop_v1_on_ch2 in [false, true] {
+            let mut client = Client::new_with_version(Arc::clone(&client_cfg), Version::V1);
+            let initial_dcid = client.dcid;
+            let now = Instant::now();
+            let remote: SocketAddr = CLIENT.parse().unwrap();
+            let local = cid::generate();
+            let mut server = Connection::new(
+                Arc::clone(&server_cfg),
+                remote,
+                initial_dcid,
+                client.scid,
+                local,
+                now,
+            )
+            .unwrap();
+
+            // Flight 1: ClientHello #1 (X25519 share, valid 0x0039) -> server sends HRR.
+            while let Some(mut d) = client.datagram() {
+                server.handle_datagram(remote, &mut d, now);
+            }
+            assert!(!server.is_closing());
+            assert_eq!(
+                server.read_space,
+                crate::recovery::Space::Initial,
+                "HRR keeps read_space at Initial"
+            );
+            assert!(server.peer_params.is_none());
+            assert_eq!(
+                server.initial_client_hello,
+                super::InitialClientHello::Awaiting,
+                "HRR must reset InitialClientHello to Awaiting for CH2"
+            );
+
+            // Deliver server HRR to client so client generates CH2 in `crypto_out[0]`.
+            let mut buf = Vec::new();
+            let mut hrr_sent = 0;
+            while server.poll_transmit(now, &mut buf).is_some() {
+                client.receive(buf.clone());
+                hrr_sent += 1;
+            }
+            assert!(hrr_sent >= 1);
+            assert!(
+                !client.crypto_out[0].is_empty(),
+                "client must produce CH2 after HRR"
+            );
+
+            if drop_v1_on_ch2 {
+                let patched =
+                    patch_client_hello_ext_type(&mut client.crypto_out[0], 0x0039, 0xffa5);
+                assert_eq!(patched, 1, "CH2 must contain exactly one 0x0039 extension");
+                while let Some(mut d) = client.datagram() {
+                    server.handle_datagram(remote, &mut d, now);
+                }
+                assert_initial_only_close(&mut server, &initial_dcid, now, 0x016d);
+            } else {
+                // Positive HRR control: unmodified CH2 completes handshake cleanly.
+                for _ in 0..8 {
+                    while let Some(mut d) = client.datagram() {
+                        server.handle_datagram(remote, &mut d, now);
+                    }
+                    while server.poll_transmit(now, &mut buf).is_some() {
+                        client.receive(buf.clone());
+                    }
+                    if server.is_established() {
+                        break;
+                    }
+                }
+                assert!(
+                    server.is_established(),
+                    "valid CH2 after HRR must reach State::Established"
+                );
+            }
+        }
+    }
+
+    // Test 4c from #316: fragmented non-ClientHello handshake message in Initial
+    // switches to `Passthrough` and triggers TLS `unexpected_message` (`0x010a`).
+    {
+        let (server_config, client_config) = configs();
+        let client = Client::new_with_version(client_config, Version::V1);
+        let now = Instant::now();
+        let remote: SocketAddr = CLIENT.parse().unwrap();
+        let local = cid::generate();
+        let mut server =
+            Connection::new(server_config, remote, client.dcid, client.scid, local, now).unwrap();
+
+        // TLS Handshake `Finished` (msg_type = 0x14, body_len = 32) split across two packets.
+        let mut finished = vec![0x14, 0x00, 0x00, 0x20];
+        finished.extend_from_slice(&[0xaa; 32]);
+        let mut p0 = seal_client_initial_crypto(&client.dcid, &client.scid, 0, 0, &finished[..12]);
+        server.handle_datagram(remote, &mut p0, now);
+        assert_eq!(
+            server.initial_client_hello,
+            super::InitialClientHello::Passthrough
+        );
+        let mut p1 = seal_client_initial_crypto(&client.dcid, &client.scid, 1, 12, &finished[12..]);
+        server.handle_datagram(remote, &mut p1, now);
+        // AlertDescription::UnexpectedMessage = 10 = 0x0a -> CRYPTO_ERROR 0x010a.
+        assert_initial_only_close(&mut server, &client.dcid, now, 0x010a);
+    }
+}
+
+#[test]
+fn client_hello_extension_scanner_validates_structure_and_extensions() {
+    // Test 5 from #316: direct unit tests for `client_hello_has_v1_transport_params`.
+    use super::recv::client_hello_has_v1_transport_params;
+
+    fn build_ch_body(sid: &[u8], cs: &[u8], cm: &[u8], exts: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(sid.len() as u8);
+        body.extend_from_slice(sid);
+        body.extend_from_slice(&(cs.len() as u16).to_be_bytes());
+        body.extend_from_slice(cs);
+        body.push(cm.len() as u8);
+        body.extend_from_slice(cm);
+        let mut ext_bytes = Vec::new();
+        for &(ty, data) in exts {
+            ext_bytes.extend_from_slice(&ty.to_be_bytes());
+            ext_bytes.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            ext_bytes.extend_from_slice(data);
+        }
+        body.extend_from_slice(&(ext_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext_bytes);
+        body
+    }
+
+    // 1. 0x0039 only -> true.
+    let v1_only = build_ch_body(&[], &[0x13, 0x01], &[0x00], &[(0x0039, &[1, 2, 3])]);
+    assert!(client_hello_has_v1_transport_params(&v1_only));
+
+    // 2. 0xffa5 only -> false.
+    let draft_only = build_ch_body(&[], &[0x13, 0x01], &[0x00], &[(0xffa5, &[1, 2, 3])]);
+    assert!(!client_hello_has_v1_transport_params(&draft_only));
+
+    // 3. Both 0x0039 and 0xffa5 (in either order) -> true.
+    let both_a = build_ch_body(
+        &[0x22; 32],
+        &[0x13, 0x01, 0x13, 0x02],
+        &[0x00],
+        &[(0x0039, b"v1"), (0xffa5, b"draft")],
+    );
+    let both_b = build_ch_body(
+        &[0x22; 32],
+        &[0x13, 0x01],
+        &[0x00],
+        &[(0xffa5, b"draft"), (0x0039, b"v1")],
+    );
+    assert!(client_hello_has_v1_transport_params(&both_a));
+    assert!(client_hello_has_v1_transport_params(&both_b));
+
+    // 4. Neither (other extensions or empty extensions) -> false.
+    let neither = build_ch_body(
+        &[],
+        &[0x13, 0x01],
+        &[0x00],
+        &[(0x0000, b"sni"), (0x0010, b"h3")],
+    );
+    let empty_exts = build_ch_body(&[], &[0x13, 0x01], &[0x00], &[]);
+    assert!(!client_hello_has_v1_transport_params(&neither));
+    assert!(!client_hello_has_v1_transport_params(&empty_exts));
+
+    // 5. Truncated at EVERY prefix length -> false.
+    for cut in 0..v1_only.len() {
+        assert!(
+            !client_hello_has_v1_transport_params(&v1_only[..cut]),
+            "truncated at {cut} must return false"
+        );
+    }
+
+    // 6. Trailing bytes after extensions -> false.
+    let mut with_trailing = v1_only.clone();
+    with_trailing.push(0x00);
+    assert!(!client_hello_has_v1_transport_params(&with_trailing));
+
+    // 7. 0x0039 present followed by truncated tail extension -> false (no early exit).
+    let mut truncated_tail = build_ch_body(
+        &[],
+        &[0x13, 0x01],
+        &[0x00],
+        &[(0x0039, b"ok"), (0x0010, b"1234")],
+    );
+    // Drop the last byte of the second extension and shrink outer ext_total by 1
+    // so `ext_end == body.len()`, leaving the second extension's inner length invalid.
+    truncated_tail.pop();
+    let ext_off = 2 + 32 + 1 + 2 + 2 + 1 + 1;
+    let old_ext_len = u16::from_be_bytes([truncated_tail[ext_off], truncated_tail[ext_off + 1]]);
+    truncated_tail[ext_off..ext_off + 2].copy_from_slice(&(old_ext_len - 1).to_be_bytes());
+    assert!(!client_hello_has_v1_transport_params(&truncated_tail));
+
+    // 8. Invalid field bounds: sid_len > 32, odd/empty cipher_suites, empty compression_methods.
+    let bad_sid = build_ch_body(&[0; 33], &[0x13, 0x01], &[0x00], &[(0x0039, b"")]);
+    let bad_cs_empty = build_ch_body(&[], &[], &[0x00], &[(0x0039, b"")]);
+    let bad_cs_odd = build_ch_body(&[], &[0x13, 0x01, 0x02], &[0x00], &[(0x0039, b"")]);
+    let bad_cm_empty = build_ch_body(&[], &[0x13, 0x01], &[], &[(0x0039, b"")]);
+    assert!(!client_hello_has_v1_transport_params(&bad_sid));
+    assert!(!client_hello_has_v1_transport_params(&bad_cs_empty));
+    assert!(!client_hello_has_v1_transport_params(&bad_cs_odd));
+    assert!(!client_hello_has_v1_transport_params(&bad_cm_empty));
 }

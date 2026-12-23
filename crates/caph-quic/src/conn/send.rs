@@ -10,7 +10,10 @@
 //! 14.1). The last packet of a datagram stays unsealed until the datagram
 //! is complete, so that padding can go inside it.
 
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 
 use super::{Connection, MIN_DATAGRAM_SIZE, PMTU_MAX_PROBES, PmtuState, State};
 use crate::{
@@ -117,6 +120,9 @@ impl Connection {
         }
         let segment_size = pkt1_len;
         let mut segments: usize = 1;
+        let (window, srtt) = (self.recovery.cc.window(), self.recovery.rtt.smoothed);
+        let mut pacer_refilled = false;
+        let mut paced_segs_remaining = 0u64;
         while segments < max_segs && max_bytes - out.len() >= segment_size {
             if self
                 .path_response
@@ -124,7 +130,15 @@ impl Connection {
             {
                 break;
             }
-            let Some(seg_len) = self.poll_gso_segment(now, &mut out, segment_size) else {
+            let Some(seg_len) = self.poll_gso_segment(
+                now,
+                &mut out,
+                segment_size,
+                window,
+                srtt,
+                &mut pacer_refilled,
+                &mut paced_segs_remaining,
+            ) else {
                 break;
             };
             segments += 1;
@@ -141,11 +155,16 @@ impl Connection {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poll_gso_segment(
         &mut self,
         now: Instant,
         buf: &mut impl WriteBuf,
         segment_size: usize,
+        window: u64,
+        srtt: Duration,
+        pacer_refilled: &mut bool,
+        paced_segs_remaining: &mut u64,
     ) -> Option<usize> {
         if let Some(keys) = &mut self.one_rtt {
             if keys.exhausted() {
@@ -157,21 +176,33 @@ impl Connection {
         }
         let probing = self.spaces[Space::Data.index()].probes > 0;
         let window_open = self.recovery.cc.available() >= segment_size as u64;
-        let wants_data = self.wants_elicit_data();
+        let wants_data = self.wants_elicit_data_in_data_space();
         let paced = if !probing && window_open && wants_data {
-            let (window, srtt) = (self.recovery.cc.window(), self.recovery.rtt.smoothed);
-            match self
-                .recovery
-                .pacer
-                .delay(segment_size as u64, window, srtt, now)
-            {
-                Some(at) => {
-                    self.pacing_until = Some(at);
-                    true
-                }
-                None => {
-                    self.pacing_until = None;
-                    false
+            if !*pacer_refilled {
+                *pacer_refilled = true;
+                *paced_segs_remaining =
+                    self.recovery
+                        .pacer
+                        .burst_allowance(segment_size as u64, window, srtt, now);
+            }
+            if *paced_segs_remaining > 0 {
+                self.pacing_until = None;
+                false
+            } else {
+                match self.recovery.pacer.delay_without_refill(
+                    segment_size as u64,
+                    window,
+                    srtt,
+                    now,
+                ) {
+                    Some(at) => {
+                        self.pacing_until = Some(at);
+                        true
+                    }
+                    None => {
+                        self.pacing_until = None;
+                        false
+                    }
                 }
             }
         } else {
@@ -186,9 +217,17 @@ impl Connection {
         }
         let seg_start = buf.len();
         let packet = self.build(Space::Data, buf, seg_start + segment_size, may_elicit, now)?;
+        let in_flight = packet.eliciting || packet.padded;
         self.seal(packet, buf, now);
         let seg_len = buf.len() - seg_start;
         debug_assert!(seg_len > 0 && seg_len <= segment_size);
+        if in_flight && *pacer_refilled && seg_len == segment_size {
+            *paced_segs_remaining = paced_segs_remaining.saturating_sub(1);
+            debug_assert_eq!(
+                *paced_segs_remaining,
+                self.recovery.pacer.tokens() / (segment_size as u64)
+            );
+        }
         self.stats.bytes_sent += seg_len as u64;
         Some(seg_len)
     }
@@ -409,6 +448,20 @@ impl Connection {
             Space::Data => self.handshake_complete && self.one_rtt.is_some(),
             _ => self.spaces[space.index()].keys.is_some(),
         }
+    }
+
+    #[inline]
+    fn wants_elicit_data_in_data_space(&self) -> bool {
+        let s = &self.spaces[Space::Data.index()];
+        !s.discarded
+            && self.has_keys(Space::Data)
+            && (s.has_crypto()
+                || self.handshake_done_pending
+                || self.path_response.is_some()
+                || self.path_challenge_pending
+                || !self.retire_pending.is_empty()
+                || self.issued.iter().any(|i| i.announce)
+                || self.streams.wants_to_send())
     }
 
     fn wants_elicit_data(&self) -> bool {

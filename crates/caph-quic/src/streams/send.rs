@@ -10,6 +10,15 @@ use crate::{buf::WriteBuf, ranges::RangeSet, varint};
 /// allocating a `Vec<u8>`.
 const INLINE_CAP: usize = 30;
 
+/// Maximum owned bytes stored inline inside a single-write [`SendStream`]
+/// buffer without allocating a `Vec<u8>` (covers small HTTP/3 responses such
+/// as HEADERS + DATA frames up to 128 bytes).
+pub const INLINE_SEND_CAP: usize = 128;
+
+/// Maximum owned prefix bytes stored inline alongside a zero-copy `Arc<[u8]>`
+/// body in [`SendStream::write_shared`] without allocating a `Vec<u8>`.
+const INLINE_SHARED_PREFIX_CAP: usize = 128;
+
 /// Why [`SendStream::write_shared`] (or [`crate::streams::Streams::write_shared`] /
 /// [`crate::conn::Connection::write_shared`]) could not queue data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +98,13 @@ impl Segment {
     fn from_shared(data: Arc<[u8]>) -> Segment {
         Segment {
             start: 0,
+            data: SegmentData::Shared(data),
+        }
+    }
+
+    fn from_shared_at(data: Arc<[u8]>, start: usize) -> Segment {
+        Segment {
+            start,
             data: SegmentData::Shared(data),
         }
     }
@@ -241,9 +257,8 @@ impl SegmentDeque {
         }
     }
 
-    fn clear(&mut self) {
-        self.inline = [None, None];
-        self.overflow.clear();
+    fn is_empty(&self) -> bool {
+        self.inline[0].is_none()
     }
 
     fn iter(&self) -> impl Iterator<Item = &Segment> {
@@ -251,11 +266,262 @@ impl SegmentDeque {
     }
 }
 
+/// Outbound stream payload storage avoiding heap allocations for both small
+/// owned responses (up to [`INLINE_SEND_CAP`] = 128 bytes) and single-shot
+/// `write_shared(prefix, body, fin)` static responses (prefix up to
+/// [`INLINE_SHARED_PREFIX_CAP`] = 128 bytes + zero-copy `Arc<[u8]>`).
+#[derive(Debug, Default)]
+enum SendBuf {
+    #[default]
+    Empty,
+    Inline {
+        buf: [u8; INLINE_SEND_CAP],
+        start: u8,
+        end: u8,
+    },
+    InlineShared {
+        prefix: [u8; INLINE_SHARED_PREFIX_CAP],
+        prefix_start: u8,
+        prefix_end: u8,
+        body: Arc<[u8]>,
+        body_start: usize,
+    },
+    Segments(SegmentDeque),
+}
+
+impl SendBuf {
+    fn is_inline(&self) -> bool {
+        !matches!(self, SendBuf::Segments(_))
+    }
+
+    fn promote_to_segments(&mut self) -> &mut SegmentDeque {
+        if !matches!(self, SendBuf::Segments(_)) {
+            let prev = std::mem::take(self);
+            let mut dq = SegmentDeque::default();
+            match prev {
+                SendBuf::Empty => {}
+                SendBuf::Inline { buf, start, end } => {
+                    let s = usize::from(start);
+                    let e = usize::from(end);
+                    if s < e {
+                        dq.push_owned(&buf[s..e]);
+                    }
+                }
+                SendBuf::InlineShared {
+                    prefix,
+                    prefix_start,
+                    prefix_end,
+                    body,
+                    body_start,
+                } => {
+                    let ps = usize::from(prefix_start);
+                    let pe = usize::from(prefix_end);
+                    if ps < pe {
+                        dq.push_owned(&prefix[ps..pe]);
+                    }
+                    if body_start < body.len() {
+                        dq.push_back(Segment::from_shared_at(body, body_start));
+                    }
+                }
+                SendBuf::Segments(_) => unreachable!(),
+            }
+            *self = SendBuf::Segments(dq);
+        }
+        match self {
+            SendBuf::Segments(dq) => dq,
+            _ => unreachable!(),
+        }
+    }
+
+    fn push_owned(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        match self {
+            SendBuf::Empty => {
+                if data.len() <= INLINE_SEND_CAP {
+                    let mut buf = [0u8; INLINE_SEND_CAP];
+                    buf[..data.len()].copy_from_slice(data);
+                    *self = SendBuf::Inline {
+                        buf,
+                        start: 0,
+                        end: data.len() as u8,
+                    };
+                } else {
+                    let mut dq = SegmentDeque::default();
+                    dq.push_back(Segment {
+                        start: 0,
+                        data: SegmentData::Owned(data.to_vec()),
+                    });
+                    *self = SendBuf::Segments(dq);
+                }
+            }
+            SendBuf::Inline { buf, start, end } => {
+                let s = usize::from(*start);
+                let e = usize::from(*end);
+                if e + data.len() <= INLINE_SEND_CAP {
+                    buf[e..e + data.len()].copy_from_slice(data);
+                    *end = (e + data.len()) as u8;
+                    return;
+                }
+                let live = e - s;
+                if s > 0 && live + data.len() <= INLINE_SEND_CAP {
+                    buf.copy_within(s..e, 0);
+                    buf[live..live + data.len()].copy_from_slice(data);
+                    *start = 0;
+                    *end = (live + data.len()) as u8;
+                    return;
+                }
+                let mut vec = Vec::with_capacity(live + data.len());
+                vec.extend_from_slice(&buf[s..e]);
+                vec.extend_from_slice(data);
+                let mut dq = SegmentDeque::default();
+                dq.push_back(Segment {
+                    start: 0,
+                    data: SegmentData::Owned(vec),
+                });
+                *self = SendBuf::Segments(dq);
+            }
+            SendBuf::InlineShared { .. } => {
+                self.promote_to_segments().push_owned(data);
+            }
+            SendBuf::Segments(dq) => dq.push_owned(data),
+        }
+    }
+
+    fn push_shared(&mut self, prefix: &[u8], body: Arc<[u8]>) {
+        if body.is_empty() {
+            self.push_owned(prefix);
+            return;
+        }
+        if matches!(self, SendBuf::Empty) && prefix.len() <= INLINE_SHARED_PREFIX_CAP {
+            let mut buf = [0u8; INLINE_SHARED_PREFIX_CAP];
+            buf[..prefix.len()].copy_from_slice(prefix);
+            *self = SendBuf::InlineShared {
+                prefix: buf,
+                prefix_start: 0,
+                prefix_end: prefix.len() as u8,
+                body,
+                body_start: 0,
+            };
+            return;
+        }
+        let dq = self.promote_to_segments();
+        dq.push_owned(prefix);
+        dq.push_shared(body);
+    }
+
+    fn copy_to(&self, skip: usize, len: usize, out: &mut impl WriteBuf) {
+        if len == 0 {
+            return;
+        }
+        match self {
+            SendBuf::Empty => debug_assert_eq!(len, 0, "copy from empty send buffer"),
+            SendBuf::Inline { buf, start, end } => {
+                let slice = &buf[usize::from(*start)..usize::from(*end)];
+                out.extend_from_slice(&slice[skip..skip + len]);
+            }
+            SendBuf::InlineShared {
+                prefix,
+                prefix_start,
+                prefix_end,
+                body,
+                body_start,
+            } => {
+                let p = &prefix[usize::from(*prefix_start)..usize::from(*prefix_end)];
+                let b = &body[*body_start..];
+                if skip < p.len() {
+                    let p_avail = &p[skip..];
+                    let take = p_avail.len().min(len);
+                    out.extend_from_slice(&p_avail[..take]);
+                    let rem = len - take;
+                    if rem > 0 {
+                        out.extend_from_slice(&b[..rem]);
+                    }
+                } else {
+                    let b_skip = skip - p.len();
+                    out.extend_from_slice(&b[b_skip..b_skip + len]);
+                }
+            }
+            SendBuf::Segments(dq) => {
+                let mut skip = skip;
+                let mut remaining = len;
+                for seg in dq.iter() {
+                    let slice = seg.as_slice();
+                    if skip >= slice.len() {
+                        skip -= slice.len();
+                        continue;
+                    }
+                    let avail = &slice[skip..];
+                    let take = avail.len().min(remaining);
+                    out.extend_from_slice(&avail[..take]);
+                    remaining -= take;
+                    skip = 0;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                debug_assert_eq!(remaining, 0, "chunk within buffered range");
+            }
+        }
+    }
+
+    fn drain_front(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        match self {
+            SendBuf::Empty => panic!("drain within buffered length"),
+            SendBuf::Inline { start, end, .. } => {
+                let new_start = usize::from(*start) + n;
+                let e = usize::from(*end);
+                debug_assert!(new_start <= e);
+                if new_start >= e {
+                    *self = SendBuf::Empty;
+                } else {
+                    *start = new_start as u8;
+                }
+            }
+            SendBuf::InlineShared {
+                prefix_start,
+                prefix_end,
+                body,
+                body_start,
+                ..
+            } => {
+                let ps = usize::from(*prefix_start);
+                let pe = usize::from(*prefix_end);
+                let p_len = pe - ps;
+                if n < p_len {
+                    *prefix_start = (ps + n) as u8;
+                } else {
+                    *prefix_start = *prefix_end;
+                    *body_start += n - p_len;
+                    debug_assert!(*body_start <= body.len());
+                    if *body_start >= body.len() {
+                        *self = SendBuf::Empty;
+                    }
+                }
+            }
+            SendBuf::Segments(dq) => {
+                dq.drain_front(n);
+                if dq.is_empty() {
+                    *self = SendBuf::Empty;
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = SendBuf::Empty;
+    }
+}
+
 #[derive(Debug)]
 pub struct SendStream {
     /// Offsets `base..base + buffered`: written and not yet acknowledged from
-    /// the front, stored as inline/owned segments and zero-copy `Arc<[u8]>`.
-    segments: SegmentDeque,
+    /// the front, stored inline for small responses or zero-copy `Arc<[u8]>`.
+    buf: SendBuf,
     buffered: usize,
     base: u64,
     /// The lowest offset never sent.
@@ -278,7 +544,7 @@ pub struct SendStream {
 impl SendStream {
     pub fn new(max_data: u64) -> SendStream {
         SendStream {
-            segments: SegmentDeque::default(),
+            buf: SendBuf::Empty,
             buffered: 0,
             base: 0,
             next: 0,
@@ -303,8 +569,21 @@ impl SendStream {
         self.buffered
     }
 
+    /// Whether outbound payload storage is currently heap-allocation-free
+    /// (`Empty`, `Inline` up to [`INLINE_SEND_CAP`], or `InlineShared`).
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        self.buf.is_inline()
+    }
+
     pub fn is_finished(&self) -> bool {
         self.fin || self.reset.is_some()
+    }
+
+    /// Whether this send stream has been reset (abandoned).
+    #[inline]
+    pub fn is_reset(&self) -> bool {
+        self.reset.is_some()
     }
 
     pub fn write(&mut self, data: &[u8]) {
@@ -313,7 +592,7 @@ impl SendStream {
             .buffered
             .checked_add(data.len())
             .expect("send stream buffered length overflow");
-        self.segments.push_owned(data);
+        self.buf.push_owned(data);
         self.buffered = new_buffered;
     }
 
@@ -343,8 +622,7 @@ impl SendStream {
         if new_end > varint::MAX {
             return Err(WriteError::OffsetLimit);
         }
-        self.segments.push_owned(prefix);
-        self.segments.push_shared(body);
+        self.buf.push_shared(prefix, body);
         self.buffered = new_buffered;
         if fin {
             self.fin = true;
@@ -367,7 +645,7 @@ impl SendStream {
             sent: false,
             acked: false,
         });
-        self.segments.clear();
+        self.buf.clear();
         self.buffered = 0;
         self.retransmit = RangeSet::new();
     }
@@ -446,24 +724,8 @@ impl SendStream {
         if chunk.len == 0 {
             return;
         }
-        let mut skip = (chunk.offset - self.base) as usize;
-        let mut remaining = chunk.len;
-        for seg in self.segments.iter() {
-            let slice = seg.as_slice();
-            if skip >= slice.len() {
-                skip -= slice.len();
-                continue;
-            }
-            let avail = &slice[skip..];
-            let take = avail.len().min(remaining);
-            out.extend_from_slice(&avail[..take]);
-            remaining -= take;
-            skip = 0;
-            if remaining == 0 {
-                break;
-            }
-        }
-        debug_assert_eq!(remaining, 0, "chunk within buffered range");
+        let skip = (chunk.offset - self.base) as usize;
+        self.buf.copy_to(skip, chunk.len, out);
     }
 
     pub fn on_acked(&mut self, offset: u64, len: u64, fin: bool) {
@@ -479,7 +741,7 @@ impl SendStream {
             && first.start == self.base
         {
             let n = (first.end - self.base) as usize;
-            self.segments.drain_front(n);
+            self.buf.drain_front(n);
             self.buffered -= n;
             self.base = first.end;
             self.acked.remove_below(self.base);
@@ -818,5 +1080,93 @@ mod tests {
             s.write_shared(b"after-reset", Arc::clone(&body), false),
             Err(WriteError::Finished)
         );
+    }
+
+    #[test]
+    fn inline_storage_handles_small_h3_responses_up_to_128_bytes_without_spilling() {
+        for len in [1usize, 30, 31, 48, 96, INLINE_SEND_CAP] {
+            let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(13)).collect();
+            let mut s = SendStream::new(4096);
+            s.write(&payload);
+            s.finish();
+            assert!(
+                s.is_inline(),
+                "single write of {len} bytes must stay inline"
+            );
+            let (c, got) = send(&mut s, 4096, 4096);
+            assert_eq!(c.len, len);
+            assert!(c.fin);
+            assert_eq!(got, payload);
+            // Retransmission from inline storage after loss.
+            s.on_lost(0, len as u64, true);
+            let (rc, rgot) = send(&mut s, 4096, 0);
+            assert_eq!(rc, c);
+            assert_eq!(rgot, payload);
+            s.on_acked(0, len as u64, true);
+            assert!(s.is_done());
+            assert!(s.is_inline());
+        }
+
+        // Compaction within inline storage after partial front ACK + second write.
+        let mut s = SendStream::new(4096);
+        s.write(&[0xaa; 90]);
+        assert!(s.is_inline());
+        let (c0, _) = send(&mut s, 90, 4096);
+        assert_eq!(c0.len, 90);
+        s.on_acked(0, 60, false);
+        assert!(s.is_inline());
+        s.write(&[0xbb; 90]); // 30 live + 90 new = 120 <= 128 -> compacts inline!
+        assert!(
+            s.is_inline(),
+            "compacted live+new <= 128 B must remain inline"
+        );
+        let (_, got1) = send(&mut s, 4096, 4096);
+        assert_eq!(got1, [0xbb; 90]);
+        // Spilling past 128 B promotes cleanly to SegmentDeque preserving all bytes.
+        s.write(&[0xcc; 40]); // 120 + 40 = 160 > 128 -> spills
+        assert!(!s.is_inline());
+        s.finish();
+        let (c2, got2) = send(&mut s, 4096, 4096);
+        assert!(c2.fin);
+        assert_eq!(got2, [0xcc; 40]);
+        s.on_acked(60, 160, true);
+        assert!(s.is_done());
+        assert!(s.is_inline(), "empty buffer returns to Empty");
+    }
+
+    #[test]
+    fn inline_shared_stores_prefix_up_to_128_bytes_with_zero_vec_allocation() {
+        let prefix: Vec<u8> = (0..112u8).collect();
+        let body: Arc<[u8]> =
+            Arc::from((0..2000usize).map(|i| (i & 0xff) as u8).collect::<Vec<_>>());
+        let mut s = SendStream::new(10_000);
+        s.write_shared(&prefix, Arc::clone(&body), true).unwrap();
+        assert!(
+            s.is_inline(),
+            "write_shared with <= 128 B prefix must use InlineShared"
+        );
+        assert_eq!(Arc::strong_count(&body), 2);
+
+        // Split across prefix-only, straddling prefix+body, and body-only chunks.
+        let (c0, d0) = send(&mut s, 60, 10_000);
+        assert_eq!(d0, &prefix[..60]);
+        let (c1, d1) = send(&mut s, 100, 10_000);
+        assert_eq!(&d1[..52], &prefix[60..112]);
+        assert_eq!(&d1[52..], &body[..48]);
+
+        // Partially ACK prefix + start of body, then lose and retransmit remainder.
+        s.on_acked(c0.offset, c0.len as u64, false);
+        assert!(s.is_inline());
+        assert_eq!(Arc::strong_count(&body), 2);
+        s.on_acked(c1.offset, c1.len as u64, false);
+        assert!(s.is_inline());
+        assert_eq!(Arc::strong_count(&body), 2);
+
+        let (c2, d2) = send(&mut s, 10_000, 10_000);
+        assert!(c2.fin);
+        assert_eq!(d2, &body[48..]);
+        s.on_acked(c2.offset, c2.len as u64, true);
+        assert!(s.is_done());
+        assert_eq!(Arc::strong_count(&body), 1);
     }
 }

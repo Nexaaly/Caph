@@ -111,6 +111,19 @@ pub enum ReadChunk {
     Blocked,
 }
 
+/// Zero-copy view of contiguous unread bytes in a [`RecvStream`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeekChunk<'a> {
+    /// Contiguous bytes borrowed directly from the reassembly buffer; `fin` is
+    /// true iff consuming all of `data` reaches the stream's final size (or
+    /// `data` is empty for a bare 0-byte FIN).
+    Data { data: &'a [u8], fin: bool },
+    /// The peer reset the stream with this application error code (not yet consumed).
+    Reset(u64),
+    /// Nothing readable yet (or FIN / reset already delivered).
+    Blocked,
+}
+
 #[derive(Debug)]
 pub struct RecvStream {
     data: Reassembly,
@@ -262,6 +275,55 @@ impl RecvStream {
             ReadChunk::Data { len, fin }
         } else {
             ReadChunk::Blocked
+        }
+    }
+
+    /// Borrows the contiguous readable bytes directly from the reassembly
+    /// buffer without copying.
+    #[inline]
+    pub fn peek(&self) -> &[u8] {
+        if self.reset.is_some() || self.stopped {
+            return &[];
+        }
+        self.data.peek()
+    }
+
+    /// Borrows the contiguous readable bytes together with `fin` / `Reset`
+    /// state without copying into an intermediate buffer. Follow with
+    /// [`RecvStream::consume`] (for `Data`) or [`RecvStream::take_reset`]
+    /// (for `Reset`).
+    #[inline]
+    pub fn peek_chunk(&self) -> PeekChunk<'_> {
+        if let Some(error) = self.reset {
+            if self.reset_read {
+                return PeekChunk::Blocked;
+            }
+            return PeekChunk::Reset(error);
+        }
+        let data = self.data.peek();
+        let end_after = self.data.read_offset() + data.len() as u64;
+        let fin = !self.fin_read && self.final_size == Some(end_after);
+        if !data.is_empty() || fin {
+            PeekChunk::Data { data, fin }
+        } else {
+            PeekChunk::Blocked
+        }
+    }
+
+    /// Marks `n` previously peeked bytes consumed and records FIN delivery
+    /// once consumption reaches `final_size` (including `n == 0` for a bare
+    /// 0-byte FIN).
+    #[inline]
+    pub fn consume(&mut self, n: usize) {
+        if self.reset.is_some() || self.stopped {
+            return;
+        }
+        let n = n.min(self.data.readable());
+        if n > 0 {
+            self.data.consume(n);
+        }
+        if !self.fin_read && self.final_size == Some(self.data.read_offset()) {
+            self.fin_read = true;
         }
     }
 
@@ -470,5 +532,79 @@ mod tests {
         assert!(!s.is_readable());
         let mut out = [0u8; 8];
         assert_eq!(s.read_chunk(&mut out), ReadChunk::Blocked);
+    }
+
+    #[test]
+    fn peek_and_consume_zero_copy_handles_partial_fin_bare_fin_and_reset() {
+        // Out-of-order reassembly then partial + final zero-copy peek/consume.
+        let mut s = RecvStream::new(100);
+        s.on_data(5, b"world", true).unwrap();
+        assert_eq!(s.peek(), b"");
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
+
+        s.on_data(0, b"hello", false).unwrap();
+        assert_eq!(s.peek(), b"helloworld");
+        assert_eq!(
+            s.peek_chunk(),
+            PeekChunk::Data {
+                data: b"helloworld",
+                fin: true
+            }
+        );
+
+        // Partial consume: FIN must not be delivered until all 10 bytes consumed.
+        s.consume(4);
+        assert_eq!(s.consumed(), 4);
+        assert!(!s.is_done());
+        assert_eq!(
+            s.peek_chunk(),
+            PeekChunk::Data {
+                data: b"oworld",
+                fin: true
+            }
+        );
+
+        // Final consume reaches final_size -> marks FIN delivered & stream done.
+        s.consume(6);
+        assert_eq!(s.consumed(), 10);
+        assert!(s.is_done());
+        assert!(!s.is_readable());
+        assert_eq!(s.peek(), b"");
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
+
+        // Bare 0-byte FIN after earlier data.
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"abc", false).unwrap();
+        assert_eq!(
+            s.peek_chunk(),
+            PeekChunk::Data {
+                data: b"abc",
+                fin: false
+            }
+        );
+        s.consume(3);
+        assert!(!s.is_done());
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
+        s.on_data(3, b"", true).unwrap();
+        assert_eq!(
+            s.peek_chunk(),
+            PeekChunk::Data {
+                data: b"",
+                fin: true
+            }
+        );
+        s.consume(0);
+        assert!(s.is_done());
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
+
+        // Peer RESET_STREAM surfaces via peek_chunk until consumed via take_reset.
+        let mut s = RecvStream::new(100);
+        s.on_data(0, b"queued", false).unwrap();
+        s.on_reset(0x10c, 6).unwrap();
+        assert_eq!(s.peek(), b"");
+        assert_eq!(s.peek_chunk(), PeekChunk::Reset(0x10c));
+        assert_eq!(s.take_reset(), Some(0x10c));
+        assert_eq!(s.peek_chunk(), PeekChunk::Blocked);
+        assert!(s.is_done());
     }
 }

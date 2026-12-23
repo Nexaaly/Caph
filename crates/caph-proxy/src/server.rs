@@ -51,7 +51,10 @@ use crate::{
     slow::RateWatch,
     supervise::{BACKOFF, LOOP_BUDGET, TICK},
     tls_admission::{TLS_ACCEPT_QUANTUM, TlsAdmission, TlsPendingGate, TlsPendingPermit},
-    workers::{WorkerCmd, WorkerListenerSpec},
+    workers::{
+        HandedOffConn, WorkerBalance, WorkerCmd, WorkerConnGuard, WorkerListenerSpec,
+        advance_probe_cursor,
+    },
 };
 
 /// Bounds graceful close and error-rejection writes so a stalled peer cannot
@@ -67,21 +70,32 @@ const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(100);
 /// Healthy runtime window after which a worker accept loop resets crash backoff.
 const ACCEPT_CRASH_STABLE: Duration = Duration::from_secs(10 * 60);
 
-/// RAII counter for `Shared::connections`: increments on accept/spawn (closing
-/// the accept-to-TLS-handshake drain window) and decrements on drop, including
-/// on task unwind or parked-registry teardown.
-pub(crate) struct ConnGuard(Arc<Shared>);
+/// RAII counter for `Shared::connections` and optional per worker load slot:
+/// increments on accept/spawn (closing the accept to TLS handshake drain
+/// window) and decrements on drop, including on task unwind or parked registry
+/// teardown.
+pub(crate) struct ConnGuard {
+    shared: Arc<Shared>,
+    _worker: Option<WorkerConnGuard>,
+}
 
 impl ConnGuard {
     pub(crate) fn new(shared: Arc<Shared>) -> ConnGuard {
+        Self::with_worker(shared, None)
+    }
+
+    pub(crate) fn with_worker(shared: Arc<Shared>, worker: Option<WorkerConnGuard>) -> ConnGuard {
         shared.connections.fetch_add(1, Ordering::Relaxed);
-        ConnGuard(shared)
+        ConnGuard {
+            shared,
+            _worker: worker,
+        }
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+        self.shared.connections.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -138,29 +152,12 @@ fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
         .unwrap_or_else(|| "(non-string panic payload)".to_owned())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn admit_and_spawn(
-    shared: &Arc<Shared>,
-    runtime: &mut Arc<Runtime>,
-    stream: tokio::net::TcpStream,
-    peer: SocketAddr,
-    port: u16,
-    local_port: u16,
-    tls: Option<(Arc<TlsAdmission>, TlsPendingPermit)>,
+#[inline]
+fn apply_accepted_socket_opts(
+    stream: &tokio::net::TcpStream,
     nodelay: &mut InheritedOpt,
     user_timeout_inherited: bool,
 ) {
-    if runtime.generation != shared.generation() {
-        *runtime = shared.current();
-    }
-    let global = &runtime.config.global;
-    let caps = shared.admission.caps(global);
-    let Ok(admitted) = shared
-        .admission
-        .admit(peer.ip(), caps, global.trusts(peer.ip()))
-    else {
-        return; // dropping `stream` closes it unread and drops any `TlsPendingPermit`
-    };
     match *nodelay {
         InheritedOpt::Inherited => {}
         InheritedOpt::Fallback => {
@@ -179,12 +176,269 @@ fn admit_and_spawn(
         let _ =
             caph_sys::set_tcp_user_timeout(stream.as_raw_fd(), caph_sys::DEFAULT_TCP_USER_TIMEOUT);
     }
+}
+
+/// Result of attempting admission time one hop handoff for a freshly accepted
+/// TCP socket.
+enum HandoffOutcome {
+    HandedOff,
+    ServeLocal {
+        stream: tokio::net::TcpStream,
+        local_tls_permit: Option<TlsPendingPermit>,
+    },
+    Dropped,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_handoff_accepted(
+    balance: &WorkerBalance,
+    worker_index: usize,
+    probe_cursor: &mut usize,
+    shared: &Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    is_tls: bool,
+    local_tls_permit: Option<TlsPendingPermit>,
+    nodelay: &mut InheritedOpt,
+    user_timeout_inherited: bool,
+) -> HandoffOutcome {
+    let Some(target_idx) = balance.select_handoff_target(worker_index, *probe_cursor, is_tls)
+    else {
+        return HandoffOutcome::ServeLocal {
+            stream,
+            local_tls_permit,
+        };
+    };
+    advance_probe_cursor(probe_cursor, balance.len());
+    let target = balance.slot(target_idx);
+
+    // Reserve target Stage 1 TLS permit before deregistering or sending so
+    // target never exceeds its `TLS_PENDING_MAX` cap.
+    let target_tls_permit = if is_tls {
+        let Some(permit) = target.tls_admission().try_acquire_pending() else {
+            return HandoffOutcome::ServeLocal {
+                stream,
+                local_tls_permit,
+            };
+        };
+        Some(permit)
+    } else {
+        None
+    };
+
+    // Apply inheritable socket options on the fd before deregistering from the
+    // source reactor (zero syscalls on Linux once inherited).
+    apply_accepted_socket_opts(&stream, nodelay, user_timeout_inherited);
+
+    // Reserve target load slot before sending so concurrent accepts observe
+    // the updated load immediately and converge uniformly across workers.
+    let target_guard = target.acquire_conn();
+
+    // Cleanly deregister from the source worker's epoll reactor before moving
+    // the raw nonblocking socket to the target worker's runtime.
+    let Ok(std_stream) = stream.into_std() else {
+        return HandoffOutcome::Dropped;
+    };
+
+    let msg = HandedOffConn {
+        shared: Arc::clone(shared),
+        stream: std_stream,
+        peer,
+        port,
+        local_port,
+        is_tls,
+        accepted_at: Instant::now(),
+        worker_guard: target_guard,
+        tls_permit: target_tls_permit,
+    };
+
+    match target.try_send(msg) {
+        Ok(()) => {
+            drop(local_tls_permit);
+            HandoffOutcome::HandedOff
+        }
+        Err(err) => {
+            let HandedOffConn {
+                stream: std_stream,
+                worker_guard,
+                tls_permit,
+                ..
+            } = err.into_inner();
+            drop(worker_guard);
+            drop(tls_permit);
+            match tokio::net::TcpStream::from_std(std_stream) {
+                Ok(stream) => HandoffOutcome::ServeLocal {
+                    stream,
+                    local_tls_permit,
+                },
+                Err(_) => HandoffOutcome::Dropped,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) enum TestHandoffResult {
+    HandedOff,
+    ServeLocal {
+        stream: tokio::net::TcpStream,
+        local_tls_permit: Option<TlsPendingPermit>,
+    },
+    Dropped,
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn test_try_handoff_accepted(
+    balance: &WorkerBalance,
+    worker_index: usize,
+    probe_cursor: &mut usize,
+    shared: &Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    is_tls: bool,
+    local_tls_permit: Option<TlsPendingPermit>,
+) -> TestHandoffResult {
+    let mut nodelay = InheritedOpt::Inherited;
+    match try_handoff_accepted(
+        balance,
+        worker_index,
+        probe_cursor,
+        shared,
+        stream,
+        peer,
+        port,
+        local_port,
+        is_tls,
+        local_tls_permit,
+        &mut nodelay,
+        true,
+    ) {
+        HandoffOutcome::HandedOff => TestHandoffResult::HandedOff,
+        HandoffOutcome::ServeLocal {
+            stream,
+            local_tls_permit,
+        } => TestHandoffResult::ServeLocal {
+            stream,
+            local_tls_permit,
+        },
+        HandoffOutcome::Dropped => TestHandoffResult::Dropped,
+    }
+}
+
+/// Spawns a handed off connection directly on the target worker runtime
+/// without ever re forwarding (strictly one hop maximum).
+fn spawn_handed_off(conn: HandedOffConn, tls_admission: &Arc<TlsAdmission>) {
+    let HandedOffConn {
+        shared,
+        stream,
+        peer,
+        port,
+        local_port,
+        is_tls,
+        accepted_at,
+        worker_guard,
+        tls_permit,
+    } = conn;
+    if shared.is_shutting_down() {
+        return;
+    }
+    let tls_ctx = if is_tls {
+        let Some(permit) = tls_permit else {
+            return;
+        };
+        Some((Arc::clone(tls_admission), permit, accepted_at))
+    } else {
+        None
+    };
+    let Ok(stream) = tokio::net::TcpStream::from_std(stream) else {
+        return;
+    };
+    let mut runtime = shared.current();
+    let mut nodelay = InheritedOpt::Inherited;
+    admit_and_spawn(
+        &shared,
+        &mut runtime,
+        stream,
+        peer,
+        port,
+        local_port,
+        tls_ctx,
+        Some(worker_guard),
+        &mut nodelay,
+        true,
+    );
+}
+
+/// Drains handed off TCP connections up to `total_limit` (stopping if
+/// `tls_accepted` reaches `TLS_ACCEPT_QUANTUM`) and returns `true` if draining
+/// stopped on a budget cap rather than observing `Poll::Pending` or closure.
+fn drain_handoff_rx(
+    cx: &mut std::task::Context<'_>,
+    handoff_rx: &mut mpsc::Receiver<HandedOffConn>,
+    handoff_open: &mut bool,
+    tls_admission: &Arc<TlsAdmission>,
+    accepted_total: &mut usize,
+    tls_accepted: &mut usize,
+    total_limit: usize,
+) -> bool {
+    while *accepted_total < total_limit {
+        if *tls_accepted >= TLS_ACCEPT_QUANTUM {
+            return true;
+        }
+        match handoff_rx.poll_recv(cx) {
+            Poll::Ready(Some(conn)) => {
+                let is_tls = conn.is_tls;
+                spawn_handed_off(conn, tls_admission);
+                *accepted_total += 1;
+                if is_tls {
+                    *tls_accepted += 1;
+                }
+            }
+            Poll::Ready(None) => {
+                *handoff_open = false;
+                return false;
+            }
+            Poll::Pending => return false,
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_and_spawn(
+    shared: &Arc<Shared>,
+    runtime: &mut Arc<Runtime>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    tls: Option<(Arc<TlsAdmission>, TlsPendingPermit, Instant)>,
+    worker_guard: Option<WorkerConnGuard>,
+    nodelay: &mut InheritedOpt,
+    user_timeout_inherited: bool,
+) {
+    if runtime.generation != shared.generation() {
+        *runtime = shared.current();
+    }
+    let global = &runtime.config.global;
+    let caps = shared.admission.caps(global);
+    let Ok(admitted) = shared
+        .admission
+        .admit(peer.ip(), caps, global.trusts(peer.ip()))
+    else {
+        return; // dropping `stream` closes it unread and drops any `WorkerConnGuard` + `TlsPendingPermit`
+    };
+    apply_accepted_socket_opts(&stream, nodelay, user_timeout_inherited);
     let shared = Arc::clone(shared);
-    let conn = ConnGuard::new(Arc::clone(&shared));
+    let conn = ConnGuard::with_worker(Arc::clone(&shared), worker_guard);
     // Both guards live across handshake, active serving, and idle parking so
-    // neither admission nor shutdown drain leaks.
-    if let Some((tls_admission, pending_permit)) = tls {
-        let accepted_at = Instant::now();
+    // neither admission, worker load accounting, nor shutdown drain leaks.
+    if let Some((tls_admission, pending_permit, accepted_at)) = tls {
         tokio::spawn(async move {
             let _admitted = admitted;
             handshake_then_serve(
@@ -374,20 +628,26 @@ pub(crate) async fn run_worker_accept_root(
     worker_index: usize,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     stopped: oneshot::Receiver<()>,
-    tls_admission: Arc<TlsAdmission>,
+    balance: Arc<WorkerBalance>,
+    mut handoff_rx: mpsc::Receiver<HandedOffConn>,
 ) {
     let mut stopped = std::pin::pin!(stopped);
     let mut timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     let mut armed: Option<tokio::time::Instant> = None;
     let mut next_beat = tokio::time::Instant::now() + TICK;
     let mut listeners: Vec<WorkerListener> = Vec::new();
-    let mut tls_gate = TlsPendingGate::new(tls_admission);
+    let self_slot = Arc::clone(balance.slot(worker_index));
+    let mut tls_gate = TlsPendingGate::new(Arc::clone(self_slot.tls_admission()));
     let mut rr_cursor = 0usize;
+    let mut probe_cursor = 1usize;
     let mut cmd_open = true;
+    let mut handoff_open = true;
 
     std::future::poll_fn(|cx| {
         if stopped.as_mut().poll(cx).is_ready() {
             tls_gate.clear();
+            handoff_rx.close();
+            while handoff_rx.try_recv().is_ok() {}
             for entry in listeners.drain(..) {
                 entry.stop_task();
             }
@@ -462,11 +722,30 @@ pub(crate) async fn run_worker_accept_root(
         }
 
         let mut more_ready = false;
+        let mut accepted_total = 0usize;
+        let mut tls_accepted = 0usize;
+        let mut handoff_more = false;
         let len = listeners.len();
+
+        if handoff_open {
+            let phase1_limit = if len == 0 {
+                ACCEPT_BATCH
+            } else {
+                ACCEPT_BATCH / 2
+            };
+            handoff_more = drain_handoff_rx(
+                cx,
+                &mut handoff_rx,
+                &mut handoff_open,
+                tls_gate.admission(),
+                &mut accepted_total,
+                &mut tls_accepted,
+                phase1_limit,
+            );
+        }
+
         if len > 0 {
             let start = rr_cursor % len;
-            let mut accepted_total = 0usize;
-            let mut tls_accepted = 0usize;
             let mut tls_saturated = false;
             let mut tls_quantum_hit = false;
             let mut transient_budget_hit = false;
@@ -515,19 +794,47 @@ pub(crate) async fn run_worker_accept_root(
                         };
                         match entry.listener.poll_accept(cx) {
                             Poll::Ready(Ok((stream, peer))) => {
-                                let tls_ctx = pending_permit
-                                    .map(|permit| (Arc::clone(tls_gate.admission()), permit));
-                                admit_and_spawn(
+                                match try_handoff_accepted(
+                                    &balance,
+                                    worker_index,
+                                    &mut probe_cursor,
                                     &entry.shared,
-                                    &mut entry.runtime,
                                     stream,
                                     peer,
                                     entry.port,
                                     entry.local_port,
-                                    tls_ctx,
+                                    entry.tls,
+                                    pending_permit,
                                     &mut entry.nodelay,
                                     entry.user_timeout_inherited,
-                                );
+                                ) {
+                                    HandoffOutcome::HandedOff | HandoffOutcome::Dropped => {}
+                                    HandoffOutcome::ServeLocal {
+                                        stream,
+                                        local_tls_permit,
+                                    } => {
+                                        let tls_ctx = local_tls_permit.map(|permit| {
+                                            (
+                                                Arc::clone(tls_gate.admission()),
+                                                permit,
+                                                Instant::now(),
+                                            )
+                                        });
+                                        let worker_guard = self_slot.acquire_conn();
+                                        admit_and_spawn(
+                                            &entry.shared,
+                                            &mut entry.runtime,
+                                            stream,
+                                            peer,
+                                            entry.port,
+                                            entry.local_port,
+                                            tls_ctx,
+                                            Some(worker_guard),
+                                            &mut entry.nodelay,
+                                            entry.user_timeout_inherited,
+                                        );
+                                    }
+                                }
                                 accepted_entry += 1;
                                 accepted_total += 1;
                                 if entry.tls {
@@ -590,6 +897,26 @@ pub(crate) async fn run_worker_accept_root(
             }
         } else {
             armed = None;
+        }
+
+        if handoff_open
+            && handoff_more
+            && accepted_total < ACCEPT_BATCH
+            && tls_accepted < TLS_ACCEPT_QUANTUM
+        {
+            handoff_more = drain_handoff_rx(
+                cx,
+                &mut handoff_rx,
+                &mut handoff_open,
+                tls_gate.admission(),
+                &mut accepted_total,
+                &mut tls_accepted,
+                ACCEPT_BATCH,
+            );
+        }
+
+        if handoff_more || accepted_total >= ACCEPT_BATCH {
+            more_ready = true;
         }
 
         if more_ready {
@@ -711,7 +1038,7 @@ pub(crate) async fn accept_on_with_tls_admission(
                     Poll::Ready(Ok((stream, peer))) => {
                         let tls_ctx = match (tls_gate.as_ref(), pending_permit) {
                             (Some(gate), Some(permit)) => {
-                                Some((Arc::clone(gate.admission()), permit))
+                                Some((Arc::clone(gate.admission()), permit, Instant::now()))
                             }
                             _ => None,
                         };
@@ -723,6 +1050,7 @@ pub(crate) async fn accept_on_with_tls_admission(
                             port,
                             local_port,
                             tls_ctx,
+                            None,
                             &mut nodelay,
                             user_timeout_inherited,
                         );

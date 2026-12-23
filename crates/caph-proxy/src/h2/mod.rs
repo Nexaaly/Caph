@@ -169,7 +169,7 @@ pub(crate) async fn serve<S: Stream + 'static>(
         write_watch,
         write_stall_at: None,
         was_socket_stalled: false,
-        stall_notsent: StallNotsent::Empty,
+        stall_notsent: StallNotsent::Unavailable,
         notsent_credited_bytes: 0,
         write_timer: None,
         abort_timer: None,
@@ -790,9 +790,11 @@ enum StallNotsent {
     /// Progress occurred while already stalled; sample `SIOCOUTQNSD` lazily on
     /// the first half-wait timer wakeup only if the socket stalls again.
     Unsampled,
-    /// Sampled and confirmed zero unsent kernel bytes (or non-TCP / non-Linux).
-    Empty,
-    /// Sampled nonzero kernel unsent queue (`SIOCOUTQNSD`) baseline.
+    /// Non-TCP stream, closing connection, or `SIOCOUTQNSD` unavailable/failed
+    /// (strictly distinct from a confirmed zero-byte kernel queue `Baseline(0)`).
+    Unavailable,
+    /// Confirmed Linux TCP `SIOCOUTQNSD` sample (including `Baseline(0)` when
+    /// the kernel unsent queue is confirmed empty).
     Baseline(u32),
 }
 
@@ -888,7 +890,7 @@ impl<S: Stream + 'static> Driver<S> {
         self.aborted_slow = true;
         self.write_stall_at = None;
         self.was_socket_stalled = false;
-        self.stall_notsent = StallNotsent::Empty;
+        self.stall_notsent = StallNotsent::Unavailable;
         self.notsent_credited_bytes = 0;
         self.write_timer = None;
         self.header_timer = None;
@@ -909,8 +911,8 @@ impl<S: Stream + 'static> Driver<S> {
     #[inline]
     fn sample_stall_notsent(&self) -> StallNotsent {
         match self.query_notsent_bytes() {
-            Some(n) if n > 0 => StallNotsent::Baseline(n),
-            _ => StallNotsent::Empty,
+            Some(n) => StallNotsent::Baseline(n),
+            None => StallNotsent::Unavailable,
         }
     }
 
@@ -928,10 +930,18 @@ impl<S: Stream + 'static> Driver<S> {
         }
     }
 
-    /// Deducts bytes previously credited via `SIOCOUTQNSD` kernel drain from
-    /// userspace refill progress to avoid double-crediting, while preserving
-    /// kernel drain that occurred since `Baseline(q1)` when a late
-    /// `WINDOW_UPDATE` refills fewer bytes than `notsent_credited_bytes`.
+    /// Exact byte-conservation accounting across `SIOCOUTQNSD` kernel drain
+    /// credit (`debt = notsent_credited_bytes`) and subsequent userspace writes:
+    ///
+    /// Maintains `credited - wire_tx == kernel_q + debt` across every refill:
+    /// - Fast path (`debt == 0`): zero syscalls, returns `progress_bytes`.
+    /// - Confirmed TCP baseline (`Baseline(q1)`, including `Baseline(0)`):
+    ///   samples `q2 = SIOCOUTQNSD`. If `q1 + debt >= q2`, credits exact wire
+    ///   bytes transmitted `(q1 + dw).saturating_sub(q2)` and sets
+    ///   `debt' = (q1 + debt) - q2` (keeping `Baseline(q2)` while `debt' > 0`).
+    ///   If `q1 + debt < q2`, pays off all remaining `debt` (`debt' = 0`) and
+    ///   credits `progress_bytes.saturating_sub(debt)`.
+    /// - Non-TCP/unavailable fallback: deducts `progress_bytes.min(debt)`.
     fn take_net_progress(
         &mut self,
         progress_bytes: usize,
@@ -941,32 +951,53 @@ impl<S: Stream + 'static> Driver<S> {
         if progress_bytes == 0 {
             return 0;
         }
-        let dedup = progress_bytes.min(self.notsent_credited_bytes);
-        self.notsent_credited_bytes -= dedup;
-        let net = progress_bytes - dedup;
-        if dedup > 0
-            && net == 0
-            && let StallNotsent::Baseline(q1) = self.stall_notsent
+        if self.notsent_credited_bytes == 0 {
+            self.stall_notsent = if keep_stalled {
+                StallNotsent::Unsampled
+            } else {
+                StallNotsent::Unavailable
+            };
+            return progress_bytes;
+        }
+        if let StallNotsent::Baseline(q1) = self.stall_notsent
             && let Some(q2) = self.query_notsent_bytes()
         {
-            let kernel_drained = (q1 as usize)
-                .saturating_add(wrote_bytes)
-                .saturating_sub(q2 as usize);
-            self.notsent_credited_bytes =
-                self.notsent_credited_bytes.saturating_add(kernel_drained);
-            self.stall_notsent = if keep_stalled && q2 > 0 {
+            let q1_u = q1 as usize;
+            let q2_u = q2 as usize;
+            let debt = self.notsent_credited_bytes;
+            let dw = if wrote_bytes > 0 {
+                wrote_bytes
+            } else {
+                progress_bytes
+            };
+            if let Some(next_debt) = q1_u.saturating_add(debt).checked_sub(q2_u) {
+                let wire_tx = q1_u.saturating_add(dw).saturating_sub(q2_u);
+                self.notsent_credited_bytes = next_debt;
+                self.stall_notsent = if next_debt > 0 || (keep_stalled && q2 > 0) {
+                    StallNotsent::Baseline(q2)
+                } else if keep_stalled {
+                    StallNotsent::Unsampled
+                } else {
+                    StallNotsent::Unavailable
+                };
+                return wire_tx;
+            }
+            self.notsent_credited_bytes = 0;
+            self.stall_notsent = if keep_stalled {
                 StallNotsent::Baseline(q2)
             } else {
-                StallNotsent::Empty
+                StallNotsent::Unavailable
             };
-            return kernel_drained;
+            return progress_bytes.saturating_sub(debt);
         }
+        let dedup = progress_bytes.min(self.notsent_credited_bytes);
+        self.notsent_credited_bytes -= dedup;
         self.stall_notsent = if keep_stalled {
             StallNotsent::Unsampled
         } else {
-            StallNotsent::Empty
+            StallNotsent::Unavailable
         };
-        net
+        progress_bytes - dedup
     }
 
     #[cold]
@@ -1035,7 +1066,7 @@ impl<S: Stream + 'static> Driver<S> {
             self.stall_notsent = if !self.closing && self.write_watch.is_enabled() {
                 self.sample_stall_notsent()
             } else {
-                StallNotsent::Empty
+                StallNotsent::Unavailable
             };
             let next = tokio::time::Instant::now() + wait;
             match self.write_timer.as_mut() {
@@ -1074,8 +1105,8 @@ impl<S: Stream + 'static> Driver<S> {
                     StallNotsent::Baseline(baseline) => {
                         let now_notsent = self.query_notsent_bytes();
                         self.stall_notsent = match now_notsent {
-                            Some(n) if n > 0 => StallNotsent::Baseline(n),
-                            _ => StallNotsent::Empty,
+                            Some(n) => StallNotsent::Baseline(n),
+                            None => StallNotsent::Unavailable,
                         };
                         let kernel_drained =
                             now_notsent.map_or(0, |now| baseline.saturating_sub(now) as usize);
@@ -1105,7 +1136,7 @@ impl<S: Stream + 'static> Driver<S> {
                         self.abort_slow_connection(false);
                         return StallPoll::Aborted;
                     }
-                    StallNotsent::Empty => {
+                    StallNotsent::Unavailable => {
                         let _ = self.write_watch.charge(started.elapsed());
                         self.abort_slow_connection(false);
                         return StallPoll::Aborted;
@@ -1139,7 +1170,7 @@ impl<S: Stream + 'static> Driver<S> {
         self.closing = true;
         self.write_stall_at = None;
         self.was_socket_stalled = false;
-        self.stall_notsent = StallNotsent::Empty;
+        self.stall_notsent = StallNotsent::Unavailable;
         self.notsent_credited_bytes = 0;
         self.write_timer = None;
         self.partial_frame_started = None;
@@ -1183,7 +1214,7 @@ impl<S: Stream + 'static> Driver<S> {
             self.closing = true;
             self.write_stall_at = None;
             self.was_socket_stalled = false;
-            self.stall_notsent = StallNotsent::Empty;
+            self.stall_notsent = StallNotsent::Unavailable;
             self.notsent_credited_bytes = 0;
             self.write_timer = None;
             self.conn.shutdown_now();
@@ -1203,7 +1234,7 @@ impl<S: Stream + 'static> Driver<S> {
             self.closing = true;
             self.write_stall_at = None;
             self.was_socket_stalled = false;
-            self.stall_notsent = StallNotsent::Empty;
+            self.stall_notsent = StallNotsent::Unavailable;
             self.notsent_credited_bytes = 0;
             self.write_timer = None;
             self.conn.shutdown_now();
@@ -1765,6 +1796,7 @@ impl<S: Stream + 'static> Driver<S> {
                     if self.conn.active_streams() == 0 {
                         self.write_watch.reset();
                         self.notsent_credited_bytes = 0;
+                        self.stall_notsent = StallNotsent::Unavailable;
                     }
                 } else {
                     match self.poll_write_stall(cx, socket_stalled, wrote_bytes, progress_bytes) {
@@ -4623,7 +4655,7 @@ mod tests {
                 write_watch: RateWatch::disabled(),
                 write_stall_at: None,
                 was_socket_stalled: false,
-                stall_notsent: StallNotsent::Empty,
+                stall_notsent: StallNotsent::Unavailable,
                 notsent_credited_bytes: 0,
                 write_timer: None,
                 abort_timer: None,
@@ -5107,7 +5139,7 @@ mod tests {
                 write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
                 write_stall_at: Some(Instant::now() - Duration::from_millis(6_100)),
                 was_socket_stalled: true,
-                stall_notsent: StallNotsent::Empty,
+                stall_notsent: StallNotsent::Unavailable,
                 notsent_credited_bytes: 0,
                 write_timer: None,
                 abort_timer: None,
@@ -5130,14 +5162,84 @@ mod tests {
             ));
             assert!(!driver.aborted_slow);
 
-            // L4: Previously credited SIOCOUTQNSD bytes (`18 KiB`) are deducted
-            // when userspace refills `32 KiB`, crediting only the net `14 KiB`
-            // (zero double credit).
+            // L4: Previously credited SIOCOUTQNSD bytes (`18 KiB`) on a mock
+            // stream (no raw fd) fall back to deducting `18 KiB` from `32 KiB`.
             driver.notsent_credited_bytes = 18 * 1024;
             let net = driver.take_net_progress(32 * 1024, 32 * 1024, true);
             assert_eq!(net, 14 * 1024);
             assert_eq!(driver.notsent_credited_bytes, 0);
             assert_eq!(driver.stall_notsent, StallNotsent::Unsampled);
+
+            // M1 conservation law on a real loopback TCP socket: after draining
+            // 32 KiB to confirmed `Baseline(0)` (`debt = 32 KiB`), repeated
+            // small 4 KiB refills that transmit straight into the peer's
+            // receive buffer (`q2 == 0`) earn full 4 KiB wire credit every time
+            // instead of starving `RateWatch` across 10.7s of 3 KiB/s reads.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _peer_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (srv_tcp, _) = listener.accept().await.unwrap();
+            let (commands_tx2, commands2) = mpsc::unbounded_channel();
+            let runtime2 = server.current();
+            let seen_gen2 = runtime2.generation;
+            let mut tcp_driver = Driver {
+                server: Arc::clone(&server),
+                runtime: runtime2,
+                seen_gen: seen_gen2,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx: server.shutdown_signal(),
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(ConnInfo::new(addr, addr.port(), false, None)),
+                io: srv_tcp,
+                conn: Connection::new(Config::default()),
+                input: Vec::new(),
+                buffered_input_ready: false,
+                commands: commands2,
+                commands_tx: commands_tx2,
+                streams: HashMap::new(),
+                idle: Duration::from_secs(60),
+                read_header: Duration::from_secs(10),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                last_fast_activity: None,
+                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Baseline(0),
+                notsent_credited_bytes: 32 * 1024,
+                write_timer: None,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+            // On idle loopback TCP, SIOCOUTQNSD is 0: each 4 KiB refill earns
+            // full 4 KiB wire credit and preserves `Baseline(0)` + `debt = 32 KiB`.
+            for _ in 0..10 {
+                let credit = tcp_driver.take_net_progress(4 * 1024, 4 * 1024, true);
+                assert_eq!(credit, 4 * 1024);
+                assert_eq!(tcp_driver.stall_notsent, StallNotsent::Baseline(0));
+                assert_eq!(tcp_driver.notsent_credited_bytes, 32 * 1024);
+                assert!(
+                    tcp_driver
+                        .write_watch
+                        .account_progress(Duration::from_millis(1300), credit),
+                    "steady 3 KiB/s refills after draining to Baseline(0) must never starve RateWatch"
+                );
+            }
         });
     }
 

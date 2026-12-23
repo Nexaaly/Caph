@@ -31,7 +31,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     runtime::Handle,
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
 };
 
 use crate::{
@@ -244,13 +244,33 @@ pub(crate) struct PeerTlsReservation<'a> {
 /// (zero per request cost).
 pub(crate) struct WorkerBalance {
     slots: Box<[Arc<WorkerSlot>]>,
+    /// Wakes paused accept roots when any worker transitions from zero free
+    /// TLS pending permits or zero free handoff channel slots back to nonzero
+    /// availability.
+    peer_tls_notify: Arc<Notify>,
 }
 
 impl WorkerBalance {
     pub(crate) fn new(slots: Vec<Arc<WorkerSlot>>) -> Self {
+        let peer_tls_notify = Arc::new(Notify::new());
+        for slot in &slots {
+            slot.tls_admission
+                .attach_peer_notify(Arc::clone(&peer_tls_notify));
+        }
         Self {
             slots: slots.into_boxed_slice(),
+            peer_tls_notify,
         }
+    }
+
+    #[inline]
+    pub(crate) fn peer_tls_notify(&self) -> &Arc<Notify> {
+        &self.peer_tls_notify
+    }
+
+    #[inline]
+    pub(crate) fn notify_peer_tls_capacity(&self) {
+        self.peer_tls_notify.notify_waiters();
     }
 
     #[inline]
@@ -2300,13 +2320,20 @@ mod tests {
             .expect("plain HTTP must stay unstarved when all workers are TLS saturated");
             assert!(plain_body == "0" || plain_body == "1");
 
-            // Release worker 0 permits -> paused TLS client wakes immediately and succeeds.
-            drop((held0_a, held0_b, held1_a, held1_b));
-            let woke_body = tokio::time::timeout(Duration::from_secs(2), paused_tls)
+            // Release ONLY worker 1 permits while keeping worker 0 completely
+            // saturated (`held0_a`, `held0_b` still held!) -> worker 0's paused
+            // accept root MUST wake immediately via `peer_tls_notify` (well
+            // under TICK = 5s) and forward `paused_tls` to worker 1!
+            drop((held1_a, held1_b));
+            let woke_body = tokio::time::timeout(Duration::from_secs(1), paused_tls)
                 .await
-                .expect("paused TLS client must wake cleanly once permits release")
+                .expect("paused TLS client must wake promptly when peer worker 1 frees permits while worker 0 stays full")
                 .unwrap();
-            assert!(woke_body == "0" || woke_body == "1");
+            assert_eq!(
+                woke_body, "1",
+                "woken paused TLS client must be served by peer worker 1 while worker 0 remains saturated"
+            );
+            drop((held0_a, held0_b));
 
             assert!(
                 wait_until(Duration::from_secs(2), || {

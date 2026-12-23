@@ -24,7 +24,7 @@ use std::{
     net::IpAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -32,7 +32,7 @@ use std::{
 };
 
 use caph_obs::trace::{Blame, anomaly};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::admission::Client;
 
@@ -335,11 +335,26 @@ impl Drop for TlsClientHandshakeGuard {
 
 /// Linear RAII permit representing one accepted, unfinished TLS connection in
 /// Stage 1 (`pending`). Dropping it releases both the worker semaphore permit
-/// and any bound per-client Stage 1 count immediately.
+/// and any bound per-client Stage 1 count immediately, and notifies paused
+/// peer accept loops when this worker's pending pool transitions from `0` to
+/// nonzero availability.
 #[derive(Debug)]
 pub struct TlsPendingPermit {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    pending_sem: Arc<Semaphore>,
+    peer_notify: Arc<OnceLock<Arc<Notify>>>,
     client_guard: Option<ClientPendingGuard>,
+}
+
+impl Drop for TlsPendingPermit {
+    #[inline]
+    fn drop(&mut self) {
+        let was_empty = self.pending_sem.available_permits() == 0;
+        drop(self.permit.take());
+        if was_empty && let Some(notify) = self.peer_notify.get() {
+            notify.notify_waiters();
+        }
+    }
 }
 
 impl TlsPendingPermit {
@@ -371,6 +386,10 @@ pub struct TlsAdmission {
     /// Milliseconds since `clients.epoch` when local pending occupancy last
     /// reached `>= pending_limit / 2` (`0` if pressure has never occurred).
     last_pressure_ms: AtomicU64,
+    /// Optional shared notify attached by `WorkerBalance` to wake paused peer
+    /// worker accept roots when this worker recovers from 0 available pending
+    /// permits.
+    peer_notify: Arc<OnceLock<Arc<Notify>>>,
 }
 
 impl fmt::Debug for TlsAdmission {
@@ -408,7 +427,14 @@ impl TlsAdmission {
             handshake_limit: handshakes,
             clients: Arc::new(ClientQuotaState::new()),
             last_pressure_ms: AtomicU64::new(0),
+            peer_notify: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Attaches the worker-pool peer capacity notifier once during pool setup.
+    #[inline]
+    pub(crate) fn attach_peer_notify(&self, notify: Arc<Notify>) {
+        let _ = self.peer_notify.set(notify);
     }
 
     /// Configured Stage 1 (`pending`) capacity.
@@ -525,8 +551,10 @@ impl TlsAdmission {
         Arc::clone(&self.pending)
             .try_acquire_owned()
             .ok()
-            .map(|_permit| TlsPendingPermit {
-                _permit,
+            .map(|permit| TlsPendingPermit {
+                permit: Some(permit),
+                pending_sem: Arc::clone(&self.pending),
+                peer_notify: Arc::clone(&self.peer_notify),
                 client_guard: None,
             })
     }
@@ -666,12 +694,16 @@ impl TlsAdmission {
         &self,
     ) -> impl Future<Output = Option<TlsPendingPermit>> + Send + 'static {
         let sem = Arc::clone(&self.pending);
+        let peer_notify = Arc::clone(&self.peer_notify);
         async move {
-            sem.acquire_owned()
+            Arc::clone(&sem)
+                .acquire_owned()
                 .await
                 .ok()
-                .map(|_permit| TlsPendingPermit {
-                    _permit,
+                .map(|permit| TlsPendingPermit {
+                    permit: Some(permit),
+                    pending_sem: sem,
+                    peer_notify,
                     client_guard: None,
                 })
         }

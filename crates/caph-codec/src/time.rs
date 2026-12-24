@@ -71,15 +71,27 @@ pub fn unix_from_civil(c: &Civil) -> i64 {
     days * 86_400 + i64::from(c.hour) * 3600 + i64::from(c.minute) * 60 + i64::from(c.second)
 }
 
+/// Minimum Unix epoch timestamp representable as a 4-digit-year IMF-fixdate
+/// (`Sat, 01 Jan 0000 00:00:00 GMT`).
+const HTTP_DATE_MIN_UNIX: i64 = -62_167_219_200;
+/// Maximum Unix epoch timestamp representable as a 4-digit-year IMF-fixdate
+/// (`Fri, 31 Dec 9999 23:59:59 GMT`).
+const HTTP_DATE_MAX_UNIX: i64 = 253_402_300_799;
+
 /// Formats `seconds` (Unix epoch) as an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`)
 /// into a 29-byte ASCII buffer with no heap allocation.
 ///
-/// Only valid for 4-digit years (`0000..=9999`), which covers all real HTTP timestamps.
+/// Supported 4-digit proleptic Gregorian range is
+/// `-62_167_219_200..=253_402_300_799` (`0000-01-01T00:00:00Z` through
+/// `9999-12-31T23:59:59Z`). Timestamps outside this range are clamped before
+/// calendar conversion so the emitted weekday and date remain calendar
+/// consistent.
 pub fn http_date_bytes(seconds: i64) -> [u8; 29] {
+    let seconds = seconds.clamp(HTTP_DATE_MIN_UNIX, HTTP_DATE_MAX_UNIX);
     let c = civil_from_unix(seconds);
     let weekday = DAY_NAMES[seconds.div_euclid(86_400).rem_euclid(7) as usize].as_bytes();
     let month = MONTH_NAMES[c.month as usize - 1].as_bytes();
-    let year = c.year.clamp(0, 9999) as u32;
+    let year = c.year as u32;
     let mut out = *b"Thu, 01 Jan 1970 00:00:00 GMT";
     out[0..3].copy_from_slice(weekday);
     out[5] = b'0' + (c.day / 10) as u8;
@@ -125,7 +137,9 @@ fn refresh_http_date(cache: &mut CachedHttpDate, seconds: i64) {
 /// syscall and zero heap allocation (when `out` has capacity).
 ///
 /// Keyed by exact equality on `epoch_secs`, so both forward second rollovers
-/// and backward clock adjustments refresh immediately.
+/// and backward clock adjustments refresh immediately. Values outside
+/// `-62_167_219_200..=253_402_300_799` clamp to that 4-digit year range before
+/// calendar conversion.
 #[inline]
 pub fn append_http_date_header_line_for_epoch(epoch_secs: i64, out: &mut Vec<u8>) {
     CACHED_HTTP_DATE.with(|cell| {
@@ -140,6 +154,9 @@ pub fn append_http_date_header_line_for_epoch(epoch_secs: i64, out: &mut Vec<u8>
 /// Formats `epoch_secs` (Unix epoch seconds) as a preformatted HTTP/1.1 `date`
 /// header line (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes) using the
 /// thread-local 1-second cache with zero `SystemTime::now()` syscall.
+///
+/// Values outside `-62_167_219_200..=253_402_300_799` clamp to that 4-digit
+/// year range before calendar conversion.
 #[inline]
 pub fn http_date_header_line_for_epoch(epoch_secs: i64) -> [u8; 37] {
     CACHED_HTTP_DATE.with(|cell| {
@@ -605,5 +622,55 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn http_date_bytes_clamps_out_of_range_epochs_consistently() {
+        const MIN_DATE: &[u8; 29] = b"Sat, 01 Jan 0000 00:00:00 GMT";
+        const MAX_DATE: &[u8; 29] = b"Fri, 31 Dec 9999 23:59:59 GMT";
+
+        // Verify the boundary constants match exact proleptic Gregorian endpoints.
+        assert_eq!(
+            unix_from_civil(&Civil {
+                year: 0,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            }),
+            HTTP_DATE_MIN_UNIX
+        );
+        assert_eq!(
+            unix_from_civil(&Civil {
+                year: 9999,
+                month: 12,
+                day: 31,
+                hour: 23,
+                minute: 59,
+                second: 59,
+            }),
+            HTTP_DATE_MAX_UNIX
+        );
+
+        assert_eq!(&http_date_bytes(i64::MIN), MIN_DATE);
+        assert_eq!(&http_date_bytes(-62_167_219_201), MIN_DATE);
+        assert_eq!(&http_date_bytes(-62_167_219_200), MIN_DATE);
+        assert_eq!(&http_date_bytes(253_402_300_799), MAX_DATE);
+        assert_eq!(&http_date_bytes(253_402_300_800), MAX_DATE);
+        assert_eq!(&http_date_bytes(i64::MAX), MAX_DATE);
+
+        assert_eq!(
+            &http_date_header_line_for_epoch(i64::MIN),
+            b"date: Sat, 01 Jan 0000 00:00:00 GMT\r\n"
+        );
+        assert_eq!(
+            &http_date_header_line_for_epoch(253_402_300_800),
+            b"date: Fri, 31 Dec 9999 23:59:59 GMT\r\n"
+        );
+        assert_eq!(
+            &http_date_header_line_for_epoch(i64::MAX),
+            b"date: Fri, 31 Dec 9999 23:59:59 GMT\r\n"
+        );
     }
 }

@@ -582,7 +582,11 @@ pub(crate) struct SyncTurnCtx<'a> {
 pub(crate) enum SyncTurnOutcome {
     /// Request parsed, executed, formatted, and written completely on the wire.
     /// Caller MUST consume `consumed` bytes from the RX buffer.
-    Complete { consumed: usize, keep_alive: bool },
+    Complete {
+        consumed: usize,
+        keep_alive: bool,
+        ran_module: bool,
+    },
     /// Pre-execution bailout requiring owned async I/O to complete the request
     /// head or body (incomplete head, incomplete body, or `400`/`413` body
     /// error). ZERO side effects ran and `try_fast_static_hit` was not claimed.
@@ -633,6 +637,7 @@ pub(crate) enum SyncTurnOutcome {
         consumed: usize,
         runtime: Arc<Runtime>,
         site_index: usize,
+        head_only: bool,
         keep_alive: bool,
     },
     /// RFC 9112 request head violation (`400`/`414`/`431`). Caller sends the
@@ -826,6 +831,7 @@ fn write_wire_nonblocking(
     wire: &[u8],
     consumed: usize,
     keep_alive: bool,
+    ran_module: bool,
     mut try_write: impl FnMut(&[u8]) -> io::Result<usize>,
 ) -> SyncTurnOutcome {
     loop {
@@ -834,6 +840,7 @@ fn write_wire_nonblocking(
                 return SyncTurnOutcome::Complete {
                     consumed,
                     keep_alive,
+                    ran_module,
                 };
             }
             Ok(0) => {
@@ -943,6 +950,7 @@ pub(crate) fn run_sync_h1_turn(
                 let Some(module) = ctx.runtime.module(site_index, route_index) else {
                     return SyncTurnOutcome::NeedSlowRequest;
                 };
+                let head_only = head.method() == b"HEAD";
                 let framing = head.framing();
                 let bodyful = match framing {
                     Framing::None | Framing::Length(0) => false,
@@ -956,6 +964,7 @@ pub(crate) fn run_sync_h1_turn(
                                 consumed: head_consumed,
                                 runtime: Arc::clone(ctx.runtime),
                                 site_index,
+                                head_only,
                                 keep_alive: false,
                             };
                         };
@@ -979,6 +988,7 @@ pub(crate) fn run_sync_h1_turn(
                             consumed: head_consumed,
                             runtime: Arc::clone(ctx.runtime),
                             site_index,
+                            head_only,
                             keep_alive: false,
                         };
                     };
@@ -1014,9 +1024,8 @@ pub(crate) fn run_sync_h1_turn(
                 };
                 let total_consumed = head_consumed + body_consumed;
                 let keep_alive = head.keep_alive() && !ctx.shed_keep_alive;
-                let head_only = head.method() == b"HEAD";
 
-                let Ok(needs_headers) = module::invoke_needs_headers(
+                let Ok(accepts_empty_headers) = module::invoke_accepts_empty_headers(
                     module.as_ref(),
                     format_args!("h1 sync from {}", ctx.peer),
                     None,
@@ -1026,6 +1035,7 @@ pub(crate) fn run_sync_h1_turn(
                         consumed: total_consumed,
                         runtime: Arc::clone(ctx.runtime),
                         site_index,
+                        head_only,
                         keep_alive: false,
                     };
                 };
@@ -1037,11 +1047,11 @@ pub(crate) fn run_sync_h1_turn(
                     } else {
                         b""
                     };
-                    let headers = if needs_headers {
+                    let headers = if accepts_empty_headers {
+                        ModuleHeaders::Empty
+                    } else {
                         work.owned_head.copy_from_borrowed(&head);
                         ModuleHeaders::Head(&work.owned_head)
-                    } else {
-                        ModuleHeaders::Empty
                     };
                     let req = ModuleRequest {
                         method: head.method(),
@@ -1061,7 +1071,7 @@ pub(crate) fn run_sync_h1_turn(
                         None,
                     )
                 };
-                if needs_headers {
+                if !accepts_empty_headers {
                     work.trim_owned_head();
                 }
 
@@ -1072,6 +1082,7 @@ pub(crate) fn run_sync_h1_turn(
                         consumed: total_consumed,
                         runtime: Arc::clone(ctx.runtime),
                         site_index,
+                        head_only,
                         keep_alive,
                     };
                 }
@@ -1123,6 +1134,7 @@ pub(crate) fn run_sync_h1_turn(
                         &work.module.wire,
                         total_consumed,
                         keep_alive,
+                        true,
                         try_write,
                     );
                 }
@@ -1231,6 +1243,7 @@ pub(crate) fn run_sync_h1_turn(
                         &work.module.wire,
                         head_consumed,
                         keep_alive,
+                        false,
                         try_write,
                     );
                 }
@@ -1400,7 +1413,8 @@ mod tests {
             out,
             SyncTurnOutcome::Complete {
                 consumed,
-                keep_alive: true
+                keep_alive: true,
+                ran_module: true,
             } if consumed == get_req.len()
         ));
         assert_eq!(
@@ -1419,7 +1433,8 @@ mod tests {
             out,
             SyncTurnOutcome::Complete {
                 consumed,
-                keep_alive: true
+                keep_alive: true,
+                ran_module: true,
             } if consumed == post_cl.len()
         ));
         assert!(sent.ends_with(b"\r\n\r\nPOST:/echo:hello"));
@@ -1436,7 +1451,8 @@ mod tests {
             out,
             SyncTurnOutcome::Complete {
                 consumed,
-                keep_alive: true
+                keep_alive: true,
+                ran_module: true,
             } if consumed == post_chunked.len() - 4
         ));
         assert!(sent.ends_with(b"\r\n\r\nPOST:/echo:world"));
@@ -1453,7 +1469,8 @@ mod tests {
             out,
             SyncTurnOutcome::Complete {
                 consumed,
-                keep_alive: true
+                keep_alive: true,
+                ran_module: true,
             } if consumed == post_multi.len()
         ));
         assert!(sent.ends_with(b"\r\n\r\nPOST:/echo:abcde"));
@@ -1589,10 +1606,27 @@ mod tests {
                 consumed,
                 runtime: ref panicked_rt,
                 site_index: 0,
-                keep_alive: true
+                head_only: false,
+                keep_alive: true,
             } if consumed == panic_req.len() && Arc::ptr_eq(panicked_rt, &runtime)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(work.module.is_clean(), "tainted scratch must be replaced");
+
+        // 3b. HEAD module panic sets head_only: true so continuation suppresses 500 body.
+        let panic_head_req = b"HEAD /boom HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let out = run_sync_h1_turn(panic_head_req, &mut work, &ctx, &mut host, |_| Ok(0));
+        assert!(matches!(
+            out,
+            SyncTurnOutcome::ModulePanicked {
+                consumed,
+                runtime: ref panicked_rt,
+                site_index: 0,
+                head_only: true,
+                keep_alive: true,
+            } if consumed == panic_head_req.len() && Arc::ptr_eq(panicked_rt, &runtime)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
         assert!(work.module.is_clean(), "tainted scratch must be replaced");
 
         // 4. Large module body (> 1 KiB) returns PreparedResponse and runs ONCE.
@@ -1628,7 +1662,7 @@ mod tests {
         let bad_req = b"GET / HTTP/1.1\r\nBad Header: x\r\nHost: localhost\r\n\r\n";
         let out = run_sync_h1_turn(bad_req, &mut work, &ctx, &mut host, |_| Ok(0));
         assert!(matches!(out, SyncTurnOutcome::ProtocolError(e) if e.status == 400));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -1716,13 +1750,17 @@ mod tests {
     }
 
     #[test]
-    fn h1_turn_respects_needs_headers_and_populates_module_headers_head() {
+    fn h1_turn_respects_accepts_empty_headers_and_preserves_needs_headers_contract() {
         struct InspectHeadersModule {
             want_headers: bool,
+            opt_in_empty: bool,
         }
         impl Module for InspectHeadersModule {
             fn needs_headers(&self) -> bool {
                 self.want_headers
+            }
+            fn accepts_empty_headers(&self) -> bool {
+                self.opt_in_empty
             }
             fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
                 resp.set_status(200);
@@ -1742,18 +1780,29 @@ mod tests {
 
         let mut reg = ModuleRegistry::new();
         reg.register(
-            "no_hdr",
+            "opt_empty",
             Arc::new(InspectHeadersModule {
                 want_headers: false,
+                opt_in_empty: true,
+            }),
+        );
+        reg.register(
+            "no_hdr_default",
+            Arc::new(InspectHeadersModule {
+                want_headers: false,
+                opt_in_empty: false,
             }),
         );
         reg.register(
             "with_hdr",
-            Arc::new(InspectHeadersModule { want_headers: true }),
+            Arc::new(InspectHeadersModule {
+                want_headers: true,
+                opt_in_empty: false,
+            }),
         );
         let cfg = caph_config::load_str(
             "Caphfile",
-            "{\n  access_log off\n}\nhttp://localhost:8080 {\n  module /no no_hdr\n  module /yes with_hdr\n}\n",
+            "{\n  access_log off\n}\nhttp://localhost:8080 {\n  module /empty opt_empty\n  module /no no_hdr_default\n  module /yes with_hdr\n}\n",
             &|_| None,
         )
         .unwrap();
@@ -1764,10 +1813,10 @@ mod tests {
         let mut work = TurnWork::new();
         let mut host = FastHostCache::empty();
 
-        // 1. needs_headers() == false receives ModuleHeaders::Empty with zero RequestHead alloc.
-        let req_no = b"GET /no HTTP/1.1\r\nHost: localhost\r\nX-Probe: alpha\r\n\r\n";
+        // 1. Explicit accepts_empty_headers() == true receives ModuleHeaders::Empty with zero RequestHead alloc.
+        let req_empty = b"GET /empty HTTP/1.1\r\nHost: localhost\r\nX-Probe: alpha\r\n\r\n";
         let mut sent = Vec::new();
-        let out = run_sync_h1_turn(req_no, &mut work, &ctx, &mut host, |b| {
+        let out = run_sync_h1_turn(req_empty, &mut work, &ctx, &mut host, |b| {
             sent.extend_from_slice(b);
             Ok(b.len())
         });
@@ -1775,8 +1824,9 @@ mod tests {
             out,
             SyncTurnOutcome::Complete {
                 consumed,
-                keep_alive: true
-            } if consumed == req_no.len()
+                keep_alive: true,
+                ran_module: true,
+            } if consumed == req_empty.len()
         ));
         assert!(
             sent.ends_with(b"\r\n\r\nEmpty:none:0"),
@@ -1785,11 +1835,31 @@ mod tests {
         );
         assert!(
             !work.owned_head.has_capacity(),
-            "needs_headers() == false must not allocate owned_head"
+            "accepts_empty_headers() == true must not allocate owned_head"
         );
 
-        // 2. needs_headers() == true populates work.owned_head via copy_from_borrowed
-        //    and passes ModuleHeaders::Head with full headers.
+        // 2. needs_headers() == false with default accepts_empty_headers() == false STILL receives ModuleHeaders::Head.
+        let req_no = b"GET /no HTTP/1.1\r\nHost: localhost\r\nX-Probe: alpha\r\n\r\n";
+        sent.clear();
+        let out = run_sync_h1_turn(req_no, &mut work, &ctx, &mut host, |b| {
+            sent.extend_from_slice(b);
+            Ok(b.len())
+        });
+        assert!(matches!(
+            out,
+            SyncTurnOutcome::Complete {
+                consumed,
+                keep_alive: true,
+                ran_module: true,
+            } if consumed == req_no.len()
+        ));
+        assert!(
+            sent.ends_with(b"\r\n\r\nHead:alpha:2"),
+            "needs_headers() == false must still receive Head when accepts_empty_headers() is default false: {:?}",
+            String::from_utf8_lossy(&sent)
+        );
+
+        // 3. Default module populates work.owned_head via copy_from_borrowed and passes ModuleHeaders::Head.
         let req_yes =
             b"GET /yes HTTP/1.1\r\nHost: localhost\r\nX-Probe: beta\r\nX-Extra: 1\r\n\r\n";
         sent.clear();
@@ -1801,7 +1871,8 @@ mod tests {
             out,
             SyncTurnOutcome::Complete {
                 consumed,
-                keep_alive: true
+                keep_alive: true,
+                ran_module: true,
             } if consumed == req_yes.len()
         ));
         assert!(
@@ -1812,7 +1883,7 @@ mod tests {
     }
 
     #[test]
-    fn h1_turn_catches_panics_in_accepts_body_max_body_bytes_and_needs_headers() {
+    fn h1_turn_catches_panics_in_accepts_body_max_body_bytes_and_accepts_empty_headers() {
         struct PanicAcceptsBody;
         impl Module for PanicAcceptsBody {
             fn accepts_body(&self) -> bool {
@@ -1832,10 +1903,10 @@ mod tests {
             fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
         }
 
-        struct PanicNeedsHeaders;
-        impl Module for PanicNeedsHeaders {
-            fn needs_headers(&self) -> bool {
-                panic!("boom-needs-headers");
+        struct PanicAcceptsEmptyHeaders;
+        impl Module for PanicAcceptsEmptyHeaders {
+            fn accepts_empty_headers(&self) -> bool {
+                panic!("boom-accepts-empty-headers");
             }
             fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
         }
@@ -1843,7 +1914,7 @@ mod tests {
         let mut reg = ModuleRegistry::new();
         reg.register("p_accepts", Arc::new(PanicAcceptsBody));
         reg.register("p_max", Arc::new(PanicMaxBodyBytes));
-        reg.register("p_hdrs", Arc::new(PanicNeedsHeaders));
+        reg.register("p_hdrs", Arc::new(PanicAcceptsEmptyHeaders));
         let cfg = caph_config::load_str(
             "Caphfile",
             "{\n  access_log off\n}\nhttp://localhost:8080 {\n  module /pa p_accepts\n  module /pm p_max\n  module /ph p_hdrs\n}\n",
@@ -1864,6 +1935,20 @@ mod tests {
             SyncTurnOutcome::ModulePanicked {
                 runtime: ref rt,
                 site_index: 0,
+                head_only: false,
+                keep_alive: false,
+                ..
+            } if Arc::ptr_eq(rt, &runtime)
+        ));
+
+        let head_pa = b"HEAD /pa HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+        let out = run_sync_h1_turn(head_pa, &mut work, &ctx, &mut host, |_| Ok(0));
+        assert!(matches!(
+            out,
+            SyncTurnOutcome::ModulePanicked {
+                runtime: ref rt,
+                site_index: 0,
+                head_only: true,
                 keep_alive: false,
                 ..
             } if Arc::ptr_eq(rt, &runtime)
@@ -1876,6 +1961,20 @@ mod tests {
             SyncTurnOutcome::ModulePanicked {
                 runtime: ref rt,
                 site_index: 0,
+                head_only: false,
+                keep_alive: false,
+                ..
+            } if Arc::ptr_eq(rt, &runtime)
+        ));
+
+        let head_pm = b"HEAD /pm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+        let out = run_sync_h1_turn(head_pm, &mut work, &ctx, &mut host, |_| Ok(0));
+        assert!(matches!(
+            out,
+            SyncTurnOutcome::ModulePanicked {
+                runtime: ref rt,
+                site_index: 0,
+                head_only: true,
                 keep_alive: false,
                 ..
             } if Arc::ptr_eq(rt, &runtime)
@@ -1889,8 +1988,22 @@ mod tests {
                 consumed,
                 runtime: ref rt,
                 site_index: 0,
+                head_only: false,
                 keep_alive: false,
             } if consumed == get_ph.len() && Arc::ptr_eq(rt, &runtime)
+        ));
+
+        let head_ph = b"HEAD /ph HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let out = run_sync_h1_turn(head_ph, &mut work, &ctx, &mut host, |_| Ok(0));
+        assert!(matches!(
+            out,
+            SyncTurnOutcome::ModulePanicked {
+                consumed,
+                runtime: ref rt,
+                site_index: 0,
+                head_only: true,
+                keep_alive: false,
+            } if consumed == head_ph.len() && Arc::ptr_eq(rt, &runtime)
         ));
     }
 }

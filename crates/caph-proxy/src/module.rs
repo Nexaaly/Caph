@@ -52,8 +52,8 @@ pub enum ModuleHeaders<'a> {
     },
     /// Borrowed from an explicit slice of `(name, value)` pairs.
     Slice(&'a [(&'a [u8], &'a [u8])]),
-    /// Empty header view (for tests, synthetic requests, or HTTP/1.1 fast-path
-    /// modules that opt out via [`Module::needs_headers`] returning `false`).
+    /// Empty header view (for tests, synthetic requests, or HTTP/1.1 modules
+    /// that explicitly opt in via [`Module::accepts_empty_headers`] returning `true`).
     #[default]
     Empty,
 }
@@ -257,16 +257,22 @@ pub trait Module: Send + Sync + 'static {
 
     /// Whether this module inspects `req.headers`. Defaults to `true`.
     ///
-    /// When `true`, HTTP/1.1 supplies `ModuleHeaders::Head`, and HTTP/2 and
-    /// HTTP/3 supply `ModuleHeaders::Fields` on their inline fast paths
-    /// (falling through for multi-cookie HTTP/2 or HTTP/3 requests so `cookie`
-    /// lines are joined with `"; "` per RFC 9113 section 8.2.3). Returning
-    /// `false` lets Caph pass `ModuleHeaders::Empty` on the synchronous
-    /// HTTP/1.1 fast path (avoiding copying headers into a `RequestHead`) and
-    /// keeps even multi-cookie HTTP/2 and HTTP/3 requests on the inline fast
-    /// path.
+    /// HTTP/1.1, HTTP/2, and HTTP/3 all supply zero copy incoming headers
+    /// directly on their inline fast paths (`ModuleHeaders::Head` on HTTP/1.1
+    /// and `ModuleHeaders::Fields` on HTTP/2 and HTTP/3). When `true`, requests
+    /// carrying multiple `cookie` fields over HTTP/2 or HTTP/3 fall through to
+    /// the normal path so `cookie` lines are joined with `"; "` per RFC 9113
+    /// section 8.2.3. Returning `false` keeps even multi cookie requests on
+    /// the inline fast path.
     fn needs_headers(&self) -> bool {
         true
+    }
+
+    /// Returns `true` if this module never reads `req.headers` and explicitly
+    /// opts in to receiving `ModuleHeaders::Empty` on HTTP/1.1 paths.
+    /// Defaults to `false` so existing modules always receive `ModuleHeaders::Head`.
+    fn accepts_empty_headers(&self) -> bool {
+        false
     }
 
     /// Handles one request, writing status, optional headers, and body into `resp`.
@@ -767,6 +773,7 @@ pub(crate) fn invoke_max_body_bytes(
 
 /// Invokes [`Module::needs_headers`] inside `catch_unwind` so a panicking
 /// metadata method never unwinds across a reactor or worker root.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn invoke_needs_headers(
     module: &dyn Module,
@@ -774,6 +781,25 @@ pub(crate) fn invoke_needs_headers(
     trace: Option<&caph_obs::trace::Trace>,
 ) -> Result<bool, ()> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| module.needs_headers())) {
+        Ok(v) => Ok(v),
+        Err(payload) => {
+            record_module_panic(payload, context, trace);
+            Err(())
+        }
+    }
+}
+
+/// Invokes [`Module::accepts_empty_headers`] inside `catch_unwind` so a
+/// panicking metadata method never unwinds across a reactor or worker root.
+#[inline]
+pub(crate) fn invoke_accepts_empty_headers(
+    module: &dyn Module,
+    context: fmt::Arguments<'_>,
+    trace: Option<&caph_obs::trace::Trace>,
+) -> Result<bool, ()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        module.accepts_empty_headers()
+    })) {
         Ok(v) => Ok(v),
         Err(payload) => {
             record_module_panic(payload, context, trace);
@@ -937,12 +963,21 @@ mod tests {
             p.bytes = 0;
         });
 
-        // Default `needs_headers` is safe (`true`).
+        // Default `needs_headers` is `true` and default `accepts_empty_headers` is `false`.
         struct DefaultMod;
         impl Module for DefaultMod {
             fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
         }
         assert!(DefaultMod.needs_headers());
+        assert!(!DefaultMod.accepts_empty_headers());
+        assert_eq!(
+            invoke_needs_headers(&DefaultMod, format_args!("unit test"), None),
+            Ok(true)
+        );
+        assert_eq!(
+            invoke_accepts_empty_headers(&DefaultMod, format_args!("unit test"), None),
+            Ok(false)
+        );
 
         // `discard()` drops the scratch without returning it to the pool.
         let mut tainted = PooledModuleScratch::take();

@@ -46,7 +46,7 @@ pub enum SyncWriteAttempt {
 pub(crate) fn try_write_tcp_once(tcp: &tokio::net::TcpStream, wire: &[u8]) -> SyncWriteAttempt {
     let fd = tcp.as_raw_fd();
     loop {
-        match crate::h1_reactor::send_nonblocking(fd, wire) {
+        match caph_sys::send_nonblocking(fd, wire) {
             Ok(n) if n == wire.len() => return SyncWriteAttempt::Complete,
             Ok(0) => return SyncWriteAttempt::Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => return SyncWriteAttempt::Partial(n),

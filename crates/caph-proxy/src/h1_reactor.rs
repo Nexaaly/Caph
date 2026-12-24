@@ -25,7 +25,6 @@
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    ffi::{c_int, c_void},
     future::Future,
     io,
     net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4},
@@ -62,12 +61,16 @@ const MAX_EPOLL_EVENTS: usize = 128;
 /// Maximum HTTP/1.1 requests executed per `poll_drive` wake before yielding to
 /// `accept`, TLS, H2, and H3 tasks on the same worker.
 const MAX_REQUESTS_PER_DRIVE: usize = 64;
+/// Maximum HTTP/1.1 requests drained from Step 1 (`deferred`) per `poll_drive`
+/// so deep deferred pipelines always leave budget for Step 2 newly ready epoll
+/// sockets.
+const MAX_DEFERRED_PER_DRIVE: usize = 32;
 /// Maximum consecutive buffered pipelined requests served for a single slot
 /// before yielding to the next ready slot (pipeline fairness cap).
 pub(crate) const MAX_PIPELINE_PER_SLOT: usize = 8;
 /// Maximum wall time spent in one `poll_drive` batch before yielding.
 const MAX_DRIVE_WALL_TIME: Duration = Duration::from_micros(120);
-/// Check wall time every N requests inside a drive batch (amortizes clock read).
+/// Check wall time every N non-module requests/escalations inside a drive batch.
 const WALL_CHECK_STRIDE: usize = 8;
 /// Maximum consecutive non-EINTR epoll errors retried immediately before
 /// backing off to a timer tick.
@@ -75,80 +78,6 @@ const MAX_CONSECUTIVE_EPOLL_ERRS: u8 = 4;
 /// Timer backoff delay (ms) after persistent non-EINTR epoll errors so the
 /// reactor neither stalls permanently nor busy-spins.
 const EPOLL_ERR_BACKOFF_MS: u64 = 10;
-
-// Linux ABI constants (verified on x86_64 and aarch64 Linux).
-const EPOLL_CTL_ADD: c_int = 1;
-const EPOLLIN: u32 = 0x0000_0001;
-const EPOLLRDHUP: u32 = 0x0000_2000;
-const MSG_DONTWAIT: c_int = 0x40;
-const MSG_NOSIGNAL: c_int = 0x4000;
-
-/// Linux `struct epoll_event` matching `caph_sys::EpollEvent` exactly.
-#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
-#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
-#[derive(Clone, Copy)]
-struct RawEpollEvent {
-    events: u32,
-    data: u64,
-}
-
-const _: () = assert!(std::mem::size_of::<RawEpollEvent>() == std::mem::size_of::<EpollEvent>());
-
-unsafe extern "C" {
-    fn epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *const c_void) -> c_int;
-    fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
-}
-
-/// Registers `fd` in `epoll` with level-triggered persistent
-/// `EPOLLIN | EPOLLRDHUP` (NO `EPOLLOUT`, NO `EPOLLONESHOT`).
-#[inline]
-fn add_persistent_in_rdhup(epoll: &Epoll, fd: RawFd, token: u64) -> io::Result<()> {
-    let event = RawEpollEvent {
-        events: EPOLLIN | EPOLLRDHUP,
-        data: token,
-    };
-    // SAFETY: `epoll.as_raw_fd()` is a live owned epoll descriptor, `fd` is a
-    // live socket descriptor owned by the caller's `TcpStream`, and `event`
-    // points to an initialized Linux `struct epoll_event` with matching ABI
-    // layout (asserted above against `caph_sys::EpollEvent`).
-    let rc = unsafe {
-        epoll_ctl(
-            epoll.as_raw_fd(),
-            EPOLL_CTL_ADD,
-            fd,
-            (&event as *const RawEpollEvent).cast(),
-        )
-    };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// Non-blocking socket write with `MSG_NOSIGNAL | MSG_DONTWAIT` so writing to
-/// a closed peer yields `EPIPE` instead of `SIGPIPE` and freshly registered
-/// `TcpStream::from_std` sockets write synchronously without waiting for an
-/// initial Tokio `EPOLLOUT` readiness tick.
-#[inline]
-pub(crate) fn send_nonblocking(fd: RawFd, data: &[u8]) -> io::Result<usize> {
-    // SAFETY: `fd` is a live socket owned by the active slot's `TcpStream`,
-    // and `data.as_ptr()` is valid for `data.len()` readable bytes for the
-    // duration of the synchronous `send(2)` call.
-    let n = unsafe {
-        send(
-            fd,
-            data.as_ptr().cast(),
-            data.len(),
-            MSG_DONTWAIT | MSG_NOSIGNAL,
-        )
-    };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
-}
 
 /// Non-blocking socket read into `buf`'s spare capacity via `caph_sys::recv_spare`,
 /// retrying only `EINTR`.
@@ -194,6 +123,23 @@ impl BatchClock {
             now,
             now_ms,
             epoch_secs: unix_seconds_now(),
+        }
+    }
+
+    /// Refreshes monotonic and wall clock fields from `fresh` whenever wall
+    /// time was hit or elapsed time advanced by at least 1 ms since capture.
+    #[inline]
+    fn refresh_if_stale(&mut self, epoch: Instant, fresh: Instant, force: bool) {
+        if force || fresh.saturating_duration_since(self.now) >= Duration::from_millis(1) {
+            let new_ms = fresh
+                .saturating_duration_since(epoch)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            self.now = fresh;
+            if new_ms != self.now_ms {
+                self.now_ms = new_ms;
+                self.epoch_secs = unix_seconds_now();
+            }
         }
     }
 }
@@ -342,7 +288,7 @@ fn escalate_shutting_down_conn(
     local_port: u16,
     admitted: Admitted,
     conn: ConnGuard,
-    idle_at: Instant,
+    mut timing: crate::server::ReactorEscalatedTiming,
     cold: bool,
     mut leftover: RecvBuf,
 ) {
@@ -350,7 +296,8 @@ fn escalate_shutting_down_conn(
     // socket buffer, escalate to Tokio so RFC 9112 section 9.6 serves that
     // final request with `Connection: close`. Otherwise close silently
     // (matching `idle.rs` graceful shutdown drain).
-    let mut has_data = !leftover.is_empty();
+    let had_leftover = !leftover.is_empty();
+    let mut has_data = had_leftover;
     if !has_data {
         let fd = stream.as_raw_fd();
         match leftover.read_with(|buf| recv_spare_retry_eintr(fd, buf)) {
@@ -358,9 +305,10 @@ fn escalate_shutting_down_conn(
             _ => {}
         }
     }
+    timing.from_pipeline = had_leftover;
     if has_data && let Ok(tcp) = TcpStream::from_std(stream) {
         crate::server::spawn_reactor_escalated_slow(
-            shared, tcp, peer, port, local_port, admitted, conn, idle_at, cold, leftover, false,
+            shared, tcp, peer, port, local_port, admitted, conn, timing, cold, leftover, false,
         );
     }
 }
@@ -573,6 +521,11 @@ pub(crate) struct PlainH1Reactor {
     max_slots: usize,
     max_drive_wall_time: Duration,
     epoll_err_streak: u8,
+    epoll_retry_at_ms: Option<u64>,
+    #[cfg(test)]
+    epoll_wait_calls: usize,
+    #[cfg(test)]
+    inject_epoll_err: bool,
 }
 
 #[cfg(test)]
@@ -646,6 +599,11 @@ impl PlainH1Reactor {
             max_slots,
             max_drive_wall_time: MAX_DRIVE_WALL_TIME,
             epoll_err_streak: 0,
+            epoll_retry_at_ms: None,
+            #[cfg(test)]
+            epoll_wait_calls: 0,
+            #[cfg(test)]
+            inject_epoll_err: false,
         })
     }
 
@@ -713,6 +671,13 @@ impl PlainH1Reactor {
     fn enroll_one(&mut self, promoted: PromotedConn) -> Option<(u32, u32)> {
         if promoted.shared.is_shutting_down() {
             self.ingress.borrow_mut().capacity_remaining += 1;
+            let timing = crate::server::ReactorEscalatedTiming {
+                idle_at: promoted.idle_deadline,
+                quiet_at: promoted.quiet_deadline,
+                completed_at: promoted.completed_at,
+                rhythm: promoted.rhythm,
+                from_pipeline: !promoted.leftover.is_empty(),
+            };
             escalate_shutting_down_conn(
                 promoted.stream,
                 promoted.shared,
@@ -721,7 +686,7 @@ impl PlainH1Reactor {
                 promoted.local_port,
                 promoted.admitted,
                 promoted.conn,
-                promoted.idle_deadline,
+                timing,
                 promoted.cold,
                 promoted.leftover,
             );
@@ -743,7 +708,7 @@ impl PlainH1Reactor {
         let generation = self.alloc_gen();
         let fd = promoted.stream.as_raw_fd();
         let token = encode_token(idx, generation);
-        if let Err(e) = add_persistent_in_rdhup(self.epoll_fd.get_ref(), fd, token) {
+        if let Err(e) = self.epoll_fd.get_ref().add_persistent_in_rdhup(fd, token) {
             caph_obs::warn!("h1 reactor epoll_ctl ADD failed: {e}");
             self.free_list.push(idx);
             self.ingress.borrow_mut().capacity_remaining += 1;
@@ -881,6 +846,8 @@ impl PlainH1Reactor {
         self.shareds.clear();
         self.deferred.clear();
         self.earliest_deadline_ms = u64::MAX;
+        self.epoll_err_streak = 0;
+        self.epoll_retry_at_ms = None;
     }
 
     fn refresh_shareds(&mut self, cx: &mut Context<'_>) -> bool {
@@ -931,7 +898,18 @@ impl PlainH1Reactor {
                 leftover,
             } = sidecar;
             drop(active_conn);
-            let idle_at = deadline_after(self.epoch, Duration::from_millis(slot.idle_deadline_ms));
+            let timing = crate::server::ReactorEscalatedTiming {
+                idle_at: deadline_after(self.epoch, Duration::from_millis(slot.idle_deadline_ms)),
+                quiet_at: deadline_after(self.epoch, Duration::from_millis(slot.quiet_deadline_ms)),
+                completed_at: deadline_after(
+                    self.epoch,
+                    Duration::from_millis(slot.last_completed_ms),
+                ),
+                rhythm: slot
+                    .has_rhythm()
+                    .then(|| Duration::from_millis(u64::from(slot.last_gap_ms))),
+                from_pipeline: !leftover.is_empty(),
+            };
             escalate_shutting_down_conn(
                 stream,
                 shared,
@@ -940,7 +918,7 @@ impl PlainH1Reactor {
                 slot.local_port,
                 admitted,
                 conn,
-                idle_at,
+                timing,
                 slot.is_cold(),
                 leftover,
             );
@@ -1023,19 +1001,63 @@ impl PlainH1Reactor {
         self.earliest_deadline_ms = earliest;
     }
 
+    #[inline]
+    fn record_wall_progress(
+        &self,
+        drive_start: Instant,
+        clock: &mut BatchClock,
+        wall_hit: &mut bool,
+        checks_done: &mut usize,
+        force_check: bool,
+    ) {
+        if force_check {
+            *checks_done = 0;
+            let now = Instant::now();
+            let hit = now.saturating_duration_since(drive_start) >= self.max_drive_wall_time;
+            if hit {
+                *wall_hit = true;
+            }
+            clock.refresh_if_stale(self.epoch, now, hit);
+        } else {
+            *checks_done += 1;
+            if *checks_done >= WALL_CHECK_STRIDE {
+                *checks_done = 0;
+                let now = Instant::now();
+                let hit = now.saturating_duration_since(drive_start) >= self.max_drive_wall_time;
+                if hit {
+                    *wall_hit = true;
+                }
+                clock.refresh_if_stale(self.epoch, now, hit);
+            }
+        }
+    }
+
     /// Runs [`Self::service_slot`] inside `catch_unwind` so an unexpected panic
     /// isolates to the single affected connection slot and never kills the
     /// worker thread.
+    #[allow(clippy::too_many_arguments)]
     fn service_slot_guarded(
         &mut self,
         idx: u32,
         generation: u32,
         from_epoll: bool,
-        clock: BatchClock,
+        drive_start: Instant,
+        clock: &mut BatchClock,
         budget_remaining: &mut usize,
+        wall_hit: &mut bool,
+        checks_done: &mut usize,
     ) -> bool {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.service_slot(idx, generation, from_epoll, clock, budget_remaining)
+            self.service_slot(
+                idx,
+                generation,
+                from_epoll,
+                drive_start,
+                clock,
+                budget_remaining,
+                wall_hit,
+                checks_done,
+            )
         })) {
             Ok(deferred) => deferred,
             Err(payload) => {
@@ -1062,20 +1084,26 @@ impl PlainH1Reactor {
                     let (_slot, sidecar) = self.remove_slot(idx);
                     drop(sidecar);
                 }
+                self.record_wall_progress(drive_start, clock, wall_hit, checks_done, true);
                 false
             }
         }
     }
 
-    /// Services one ready slot up to `MAX_PIPELINE_PER_SLOT` and `budget_remaining`.
-    /// Returns `true` when additional buffered work was deferred for fairness.
+    /// Services one ready slot up to `MAX_PIPELINE_PER_SLOT`, `budget_remaining`,
+    /// and `self.max_drive_wall_time`. Returns `true` when additional buffered
+    /// work was deferred for fairness or wall time limits.
+    #[allow(clippy::too_many_arguments)]
     fn service_slot(
         &mut self,
         idx: u32,
         generation: u32,
         from_epoll: bool,
-        clock: BatchClock,
+        drive_start: Instant,
+        clock: &mut BatchClock,
         budget_remaining: &mut usize,
+        wall_hit: &mut bool,
+        checks_done: &mut usize,
     ) -> bool {
         let slot_idx = idx as usize;
         let Some(slot) = self.hot.get(slot_idx) else {
@@ -1103,6 +1131,7 @@ impl PlainH1Reactor {
             }
             self.hot[slot_idx].flags &= !FLAG_HAS_LEFTOVER;
         }
+        let preexisting_len = self.scratch.rx.len();
 
         if from_epoll && !peer_eof && self.scratch.rx.len() < TURN_RX_CAP {
             let spare = self.scratch.rx.capacity() - self.scratch.rx.len();
@@ -1147,12 +1176,12 @@ impl PlainH1Reactor {
         let mut slot_reqs = 0usize;
         let mut served_any = false;
         let mut deferred = false;
-        let mut from_pipeline = false;
 
         while pos < self.scratch.rx.len() {
-            if slot_reqs >= MAX_PIPELINE_PER_SLOT || *budget_remaining == 0 {
-                // Fairness yield: stash unread pipelined bytes on cold sidecar
-                // and schedule resume on next drive batch, preserving peer EOF.
+            if slot_reqs >= MAX_PIPELINE_PER_SLOT || *budget_remaining == 0 || *wall_hit {
+                // Fairness or wall time yield: stash unread pipelined bytes on
+                // cold sidecar and schedule resume on next drive batch,
+                // preserving peer EOF.
                 let tail = &self.scratch.rx[pos..];
                 let sidecar = self.cold[slot_idx]
                     .as_mut()
@@ -1170,6 +1199,7 @@ impl PlainH1Reactor {
                 break;
             }
 
+            let from_pipeline = served_any || pos < preexisting_len;
             let slot = &mut self.hot[slot_idx];
             let shared_idx = usize::from(slot.shared_idx);
             let runtime = self.shareds[shared_idx]
@@ -1200,18 +1230,27 @@ impl PlainH1Reactor {
                 &mut self.scratch.work,
                 &ctx,
                 &mut slot.host,
-                |wire| send_nonblocking(fd, wire),
+                |wire| caph_sys::send_nonblocking(fd, wire),
             );
 
             match outcome {
                 SyncTurnOutcome::Complete {
                     consumed,
                     keep_alive,
+                    ran_module,
                 } => {
+                    self.record_wall_progress(
+                        drive_start,
+                        clock,
+                        wall_hit,
+                        checks_done,
+                        ran_module,
+                    );
                     pos += consumed;
                     slot_reqs += 1;
                     *budget_remaining -= 1;
                     served_any = true;
+                    let slot = &mut self.hot[slot_idx];
                     let gap_ms = if from_pipeline {
                         0u32
                     } else {
@@ -1223,7 +1262,6 @@ impl PlainH1Reactor {
                     slot.last_gap_ms = gap_ms;
                     slot.flags |= FLAG_HAS_RHYTHM;
                     slot.last_completed_ms = clock.now_ms;
-                    from_pipeline = true;
 
                     if !keep_alive || (peer_eof && pos == self.scratch.rx.len()) {
                         let (_removed, sidecar) = self.remove_slot(idx);
@@ -1233,15 +1271,30 @@ impl PlainH1Reactor {
                     }
                 }
                 SyncTurnOutcome::NeedOwnedInput | SyncTurnOutcome::NeedSlowRequest => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, false);
                     let skip_fast_once = matches!(outcome, SyncTurnOutcome::NeedSlowRequest);
                     let remaining = Self::build_leftover_buf(&self.scratch.rx[pos..]);
                     let (removed, sidecar) = self.remove_slot(idx);
                     drop(sidecar.active_conn);
                     if let Ok(tcp) = TcpStream::from_std(sidecar.stream) {
-                        let idle_at = deadline_after(
-                            self.epoch,
-                            Duration::from_millis(removed.idle_deadline_ms),
-                        );
+                        let timing = crate::server::ReactorEscalatedTiming {
+                            idle_at: deadline_after(
+                                self.epoch,
+                                Duration::from_millis(removed.idle_deadline_ms),
+                            ),
+                            quiet_at: deadline_after(
+                                self.epoch,
+                                Duration::from_millis(removed.quiet_deadline_ms),
+                            ),
+                            completed_at: deadline_after(
+                                self.epoch,
+                                Duration::from_millis(removed.last_completed_ms),
+                            ),
+                            rhythm: removed
+                                .has_rhythm()
+                                .then(|| Duration::from_millis(u64::from(removed.last_gap_ms))),
+                            from_pipeline,
+                        };
                         crate::server::spawn_reactor_escalated_slow(
                             sidecar.shared,
                             tcp,
@@ -1250,7 +1303,7 @@ impl PlainH1Reactor {
                             removed.local_port,
                             sidecar.admitted,
                             sidecar.conn,
-                            idle_at,
+                            timing,
                             removed.is_cold(),
                             remaining,
                             skip_fast_once,
@@ -1264,6 +1317,7 @@ impl PlainH1Reactor {
                     suffix,
                     keep_alive,
                 } => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, true);
                     pos += consumed;
                     *budget_remaining = budget_remaining.saturating_sub(1);
                     let has_more_buffered = pos < self.scratch.rx.len();
@@ -1308,6 +1362,7 @@ impl PlainH1Reactor {
                     head_only,
                     keep_alive,
                 } => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, true);
                     pos += consumed;
                     *budget_remaining = budget_remaining.saturating_sub(1);
                     let has_more_buffered = pos < self.scratch.rx.len();
@@ -1352,6 +1407,7 @@ impl PlainH1Reactor {
                     head_only,
                     keep_alive,
                 } => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, false);
                     pos += consumed;
                     *budget_remaining = budget_remaining.saturating_sub(1);
                     let has_more_buffered = pos < self.scratch.rx.len();
@@ -1393,8 +1449,10 @@ impl PlainH1Reactor {
                     consumed,
                     runtime,
                     site_index,
+                    head_only,
                     keep_alive,
                 } => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, true);
                     pos += consumed;
                     *budget_remaining = budget_remaining.saturating_sub(1);
                     let has_more_buffered = pos < self.scratch.rx.len();
@@ -1424,6 +1482,7 @@ impl PlainH1Reactor {
                             sidecar.conn,
                             runtime,
                             site_index,
+                            head_only,
                             continue_keep_alive,
                             remaining,
                             removed.is_cold(),
@@ -1433,6 +1492,7 @@ impl PlainH1Reactor {
                     return false;
                 }
                 SyncTurnOutcome::ProtocolError(err) => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, false);
                     let (removed, sidecar) = self.remove_slot(idx);
                     drop(sidecar.active_conn);
                     if let Ok(tcp) = TcpStream::from_std(sidecar.stream) {
@@ -1450,6 +1510,7 @@ impl PlainH1Reactor {
                     return false;
                 }
                 SyncTurnOutcome::WriteError => {
+                    self.record_wall_progress(drive_start, clock, wall_hit, checks_done, false);
                     let (_removed, sidecar) = self.remove_slot(idx);
                     drop(sidecar);
                     return false;
@@ -1530,7 +1591,8 @@ impl PlainH1Reactor {
             return false;
         }
 
-        let clock = BatchClock::capture(self.epoch);
+        let mut clock = BatchClock::capture(self.epoch);
+        let drive_start = clock.now;
         if self.refresh_shareds(cx) {
             self.drain_shutting_down_shareds();
             if self.live_count == 0 {
@@ -1545,125 +1607,160 @@ impl PlainH1Reactor {
         let mut checks_done = 0usize;
 
         // 1. Drain fairness-deferred slots (pipelined leftovers or epoll events
-        //    carried over from a budget-capped previous drive) first.
+        //    carried over from a budget-capped previous drive) up to
+        //    `MAX_DEFERRED_PER_DRIVE` so deep deferred pipelines never starve
+        //    Step 2 newly ready epoll sockets.
+        let step1_cap = MAX_DEFERRED_PER_DRIVE.min(budget_remaining);
+        let mut deferred_budget = step1_cap;
         let deferred_len = self.deferred.len();
         for _ in 0..deferred_len {
-            if budget_remaining == 0 || wall_hit {
+            if deferred_budget == 0 || wall_hit {
                 more_work = true;
                 break;
             }
             let Some((idx, generation, from_epoll)) = self.deferred.pop_front() else {
                 break;
             };
-            let before = budget_remaining;
-            if self.service_slot_guarded(idx, generation, from_epoll, clock, &mut budget_remaining)
-            {
+            if self.service_slot_guarded(
+                idx,
+                generation,
+                from_epoll,
+                drive_start,
+                &mut clock,
+                &mut deferred_budget,
+                &mut wall_hit,
+                &mut checks_done,
+            ) {
                 more_work = true;
             }
-            checks_done += before - budget_remaining;
-            if checks_done >= WALL_CHECK_STRIDE {
-                checks_done = 0;
-                if clock.now.elapsed() >= self.max_drive_wall_time {
-                    wall_hit = true;
-                }
-            }
         }
+        budget_remaining -= step1_cap - deferred_budget;
 
-        // 2. Drain epoll-ready sockets up to bounded events, requests, and wall time.
-        let mut err_backoff_ms: Option<u64> = None;
-        if self.live_count > 0 && budget_remaining > 0 && !wall_hit {
-            let mut zero_spins = 0u8;
-            let ready_count = loop {
-                match self.epoll_fd.poll_read_ready(cx) {
-                    Poll::Pending => {
-                        self.epoll_err_streak = 0;
-                        break 0;
-                    }
-                    Poll::Ready(Ok(mut guard)) => {
-                        let count = loop {
-                            match self.epoll_fd.get_ref().wait(&mut *self.events, 0) {
-                                Ok(n) => break Ok(n),
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                Err(e) => break Err(e),
-                            }
-                        };
-                        match count {
-                            Ok(0) => {
-                                self.epoll_err_streak = 0;
-                                // Clear readiness ONLY when epoll_wait returns
-                                // Ok(0), then immediately re-poll
-                                // `poll_read_ready(cx)` until `Poll::Pending`
-                                // so Tokio ALWAYS registers a reader waker.
-                                guard.clear_ready();
-                                zero_spins += 1;
-                                if zero_spins >= 4 {
-                                    more_work = true;
-                                    break 0;
-                                }
-                                continue;
-                            }
-                            Ok(n) => {
-                                self.epoll_err_streak = 0;
-                                // NEVER clear readiness after n > 0: keep
-                                // readiness armed and request another drive
-                                // until a subsequent epoll_wait observes Ok(0)
-                                // and poll_read_ready returns Poll::Pending.
-                                more_work = true;
-                                break n;
-                            }
-                            Err(e) => {
-                                caph_obs::warn!("h1 reactor epoll_wait failed: {e}");
+        // 2. Drain epoll-ready sockets up to bounded events, requests, and wall
+        //    time while honoring any persistent non-EINTR error backoff window.
+        let epoll_backed_off = self
+            .epoll_retry_at_ms
+            .is_some_and(|retry_at| clock.now_ms < retry_at);
+        if self.live_count > 0 && !epoll_backed_off {
+            if budget_remaining > 0 && !wall_hit {
+                let mut zero_spins = 0u8;
+                let ready_count = loop {
+                    match self.epoll_fd.poll_read_ready(cx) {
+                        Poll::Pending => {
+                            #[cfg(test)]
+                            if self.inject_epoll_err {
+                                self.epoll_wait_calls += 1;
                                 self.epoll_err_streak = self.epoll_err_streak.saturating_add(1);
-                                if self.epoll_err_streak <= MAX_CONSECUTIVE_EPOLL_ERRS {
-                                    more_work = true;
-                                } else {
-                                    // Leave readiness armed and rely on a short
-                                    // timer backoff so persistent errors neither
-                                    // stall permanently nor busy-spin.
-                                    err_backoff_ms =
+                                if self.epoll_err_streak >= MAX_CONSECUTIVE_EPOLL_ERRS {
+                                    self.epoll_retry_at_ms =
                                         Some(clock.now_ms.saturating_add(EPOLL_ERR_BACKOFF_MS));
+                                } else {
+                                    more_work = true;
                                 }
                                 break 0;
                             }
+                            self.epoll_err_streak = 0;
+                            self.epoll_retry_at_ms = None;
+                            break 0;
+                        }
+                        Poll::Ready(Ok(mut guard)) => {
+                            #[cfg(test)]
+                            {
+                                self.epoll_wait_calls += 1;
+                            }
+                            let count = loop {
+                                #[cfg(test)]
+                                if self.inject_epoll_err {
+                                    break Err(io::Error::other("injected epoll_wait error"));
+                                }
+                                match self.epoll_fd.get_ref().wait(&mut *self.events, 0) {
+                                    Ok(n) => break Ok(n),
+                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(e) => break Err(e),
+                                }
+                            };
+                            match count {
+                                Ok(0) => {
+                                    self.epoll_err_streak = 0;
+                                    self.epoll_retry_at_ms = None;
+                                    // Clear readiness ONLY when epoll_wait returns
+                                    // Ok(0), then immediately re-poll
+                                    // `poll_read_ready(cx)` until `Poll::Pending`
+                                    // so Tokio ALWAYS registers a reader waker.
+                                    guard.clear_ready();
+                                    zero_spins += 1;
+                                    if zero_spins >= 4 {
+                                        more_work = true;
+                                        break 0;
+                                    }
+                                    continue;
+                                }
+                                Ok(n) => {
+                                    self.epoll_err_streak = 0;
+                                    self.epoll_retry_at_ms = None;
+                                    // NEVER clear readiness after n > 0: keep
+                                    // readiness armed and request another drive
+                                    // until a subsequent epoll_wait observes Ok(0)
+                                    // and poll_read_ready returns Poll::Pending.
+                                    more_work = true;
+                                    break n;
+                                }
+                                Err(e) => {
+                                    caph_obs::warn!("h1 reactor epoll_wait failed: {e}");
+                                    self.epoll_err_streak = self.epoll_err_streak.saturating_add(1);
+                                    if self.epoll_err_streak >= MAX_CONSECUTIVE_EPOLL_ERRS {
+                                        // Leave readiness armed and gate retries
+                                        // until the backoff deadline elapses so
+                                        // sibling polls do not re-issue failing
+                                        // syscalls and the timer wakes on time.
+                                        self.epoll_retry_at_ms =
+                                            Some(clock.now_ms.saturating_add(EPOLL_ERR_BACKOFF_MS));
+                                    } else {
+                                        more_work = true;
+                                    }
+                                    break 0;
+                                }
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            caph_obs::warn!("h1 reactor AsyncFd readiness failed: {e}");
+                            self.epoll_err_streak = self.epoll_err_streak.saturating_add(1);
+                            if self.epoll_err_streak >= MAX_CONSECUTIVE_EPOLL_ERRS {
+                                self.epoll_retry_at_ms =
+                                    Some(clock.now_ms.saturating_add(EPOLL_ERR_BACKOFF_MS));
+                            } else {
+                                more_work = true;
+                            }
+                            break 0;
                         }
                     }
-                    Poll::Ready(Err(e)) => {
-                        caph_obs::warn!("h1 reactor AsyncFd readiness failed: {e}");
-                        self.epoll_err_streak = self.epoll_err_streak.saturating_add(1);
-                        if self.epoll_err_streak <= MAX_CONSECUTIVE_EPOLL_ERRS {
-                            more_work = true;
-                        } else {
-                            err_backoff_ms =
-                                Some(clock.now_ms.saturating_add(EPOLL_ERR_BACKOFF_MS));
-                        }
-                        break 0;
-                    }
-                }
-            };
+                };
 
-            for i in 0..ready_count {
-                let (idx, generation) = decode_token(self.events[i].token());
-                if budget_remaining == 0 || wall_hit {
-                    self.deferred.push_back((idx, generation, true));
-                    more_work = true;
-                    continue;
-                }
-                let before = budget_remaining;
-                if self.service_slot_guarded(idx, generation, true, clock, &mut budget_remaining) {
-                    more_work = true;
-                }
-                checks_done += before - budget_remaining;
-                if checks_done >= WALL_CHECK_STRIDE {
-                    checks_done = 0;
-                    if clock.now.elapsed() >= self.max_drive_wall_time {
-                        wall_hit = true;
+                for i in 0..ready_count {
+                    let (idx, generation) = decode_token(self.events[i].token());
+                    if budget_remaining == 0 || wall_hit {
+                        self.deferred.push_back((idx, generation, true));
+                        more_work = true;
+                        continue;
+                    }
+                    if self.service_slot_guarded(
+                        idx,
+                        generation,
+                        true,
+                        drive_start,
+                        &mut clock,
+                        &mut budget_remaining,
+                        &mut wall_hit,
+                        &mut checks_done,
+                    ) {
+                        more_work = true;
                     }
                 }
+            } else {
+                // Step 1 hit budget_remaining == 0 or wall_hit and skipped epoll
+                // polling while live slots remain: ALWAYS request another drive.
+                more_work = true;
             }
-        } else if self.live_count > 0 {
-            // Step 1 hit budget_remaining == 0 or wall_hit and skipped epoll
-            // polling while live slots remain: ALWAYS request another drive.
-            more_work = true;
         }
 
         // 3. Worker-local lazy deadline sweep (idle expiry + quiet-window park to `idle.rs`).
@@ -1674,11 +1771,14 @@ impl PlainH1Reactor {
         if self.live_count > 0 && (timer_fired || clock.now_ms >= self.earliest_deadline_ms) {
             self.sweep_deadlines(clock);
         }
-        if let Some(backoff_ms) = err_backoff_ms
+        if let Some(retry_at) = self.epoll_retry_at_ms
             && self.live_count > 0
-            && backoff_ms < self.earliest_deadline_ms
         {
-            self.earliest_deadline_ms = backoff_ms;
+            if clock.now_ms >= retry_at {
+                more_work = true;
+            } else if retry_at < self.earliest_deadline_ms {
+                self.earliest_deadline_ms = retry_at;
+            }
         }
 
         // 4. Arm one lazy timer for the worker's earliest deadline without
@@ -1926,14 +2026,35 @@ mod tests {
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let clock = BatchClock::capture(reactor.epoch);
+            let mut clock = BatchClock::capture(reactor.epoch);
+            let drive_start = clock.now;
             let mut budget = 16;
-            assert!(!reactor.service_slot(0, gen1, true, clock, &mut budget));
+            let mut wall_hit = false;
+            let mut checks_done = 0;
+            assert!(!reactor.service_slot(
+                0,
+                gen1,
+                true,
+                drive_start,
+                &mut clock,
+                &mut budget,
+                &mut wall_hit,
+                &mut checks_done,
+            ));
             assert_eq!(budget, 16, "stale token must be completely ignored");
             assert_eq!(calls.load(Ordering::SeqCst), 0);
 
             // Real gen2 services the request cleanly.
-            reactor.service_slot(0, gen2, true, clock, &mut budget);
+            reactor.service_slot(
+                0,
+                gen2,
+                true,
+                drive_start,
+                &mut clock,
+                &mut budget,
+                &mut wall_hit,
+                &mut checks_done,
+            );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             let mut buf = Vec::new();
             let (st, body) = read_one_response(&mut c2, &mut buf).await;
@@ -2193,7 +2314,8 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
             // Write prefix directly via non-blocking send before escalation.
             let prefix_len = 17usize;
-            let sent = send_nonblocking(server2.as_raw_fd(), &full_wire[..prefix_len]).unwrap();
+            let sent =
+                caph_sys::send_nonblocking(server2.as_raw_fd(), &full_wire[..prefix_len]).unwrap();
             assert_eq!(sent, prefix_len);
             let caps = Caps {
                 total: 16,
@@ -2447,25 +2569,27 @@ mod tests {
             .expect("connection must promote and remain live inside PlainH1Reactor");
 
             // Step the connection's rhythm smoothly up from the 10 ms initial
-            // quiet window so it remains continuously live inside PlainH1Reactor
-            // (never parking to `idle.rs`) across 10 ms to 20 ms pauses.
-            for ramp_ms in [6u64, 10, 15] {
+            // quiet window so its quiet window exceeds 250 ms while staying
+            // continuously live inside PlainH1Reactor (never parking to idle.rs).
+            for ramp_ms in [5u64, 10, 20, 45, 100] {
                 tokio::time::sleep(Duration::from_millis(ramp_ms)).await;
-                assert_eq!(
-                    test_live_for(&shared),
-                    1,
-                    "slot must stay live in PlainH1Reactor during ramp pause {ramp_ms}ms"
-                );
                 write_all(&mut stream, b"GET /ramp HTTP/1.1\r\nHost: localhost\r\n\r\n")
                     .await
                     .unwrap();
                 let (st, _) = read_one_response(&mut stream, &mut buf).await;
                 assert_eq!(st, 200);
             }
+            assert_eq!(
+                test_live_for(&shared),
+                1,
+                "slot must stay live in PlainH1Reactor with wide quiet window (>= 250ms)"
+            );
 
-            // On a completely quiet worker, every paused keep-alive request
-            // MUST wake the reactor immediately and respond in < 5 ms!
-            for (idx, pause_ms) in [10u64, 12, 15, 18, 20, 15, 12, 16].into_iter().enumerate() {
+            // On a completely quiet worker with ~300 ms quiet window, each
+            // 80 to 100 ms pause leaves >= 150 ms until the quiet timer fires.
+            // A lost epoll waker would stall >= 150 ms; asserting < 50 ms
+            // decisively catches lost wakeups without flaking under CI load.
+            for (idx, pause_ms) in [80u64, 90, 100, 90].into_iter().enumerate() {
                 tokio::time::sleep(Duration::from_millis(pause_ms)).await;
                 assert_eq!(
                     test_live_for(&shared),
@@ -2481,8 +2605,8 @@ mod tests {
                 assert_eq!(st, 200);
                 assert!(body.starts_with(b"GET:/ping:"));
                 assert!(
-                    rtt < Duration::from_millis(5),
-                    "lost epoll wakeup on quiet worker! paused req {idx} (after {pause_ms}ms) took {rtt:?} (expected < 5ms)"
+                    rtt < Duration::from_millis(50),
+                    "lost epoll wakeup on quiet worker! paused req {idx} (after {pause_ms}ms) took {rtt:?} (expected < 50ms)"
                 );
             }
 
@@ -2524,8 +2648,36 @@ mod tests {
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
+            // Enroll the epoll socket FIRST and send a fresh request on it so
+            // Tokio's I/O driver already marks `epoll_fd` readable BEFORE
+            // queueing the 8 deferred pipelines (64 reqs > MAX_DEFERRED_PER_DRIVE).
+            let (mut epoll_client, epoll_srv, epoll_peer) = tcp_pair().await;
+            assert!(
+                try_promote(make_promoted(
+                    &shared,
+                    epoll_srv,
+                    epoll_peer,
+                    Duration::from_secs(10),
+                    Duration::from_secs(5),
+                    RecvBuf::default(),
+                ))
+                .is_none()
+            );
+            drive_once(&mut reactor, &mut timer, &mut armed).await;
+            write_all(
+                &mut epoll_client,
+                b"GET /fresh-epoll HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // Now queue 8 deferred slots (64 reqs total > MAX_DEFERRED_PER_DRIVE = 32)
+            // so Step 1 caps at 32 deferred requests while Step 2 STILL serves
+            // the newly ready epoll socket in the very same drive (Opus L1)!
             let slots_needed = MAX_REQUESTS_PER_DRIVE / MAX_PIPELINE_PER_SLOT;
-            let eight_reqs = b"GET /d HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(MAX_PIPELINE_PER_SLOT);
+            let eight_reqs =
+                b"GET /d HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(MAX_PIPELINE_PER_SLOT);
             let mut clients = Vec::new();
             for _ in 0..slots_needed {
                 let (c, s, p) = tcp_pair().await;
@@ -2544,35 +2696,36 @@ mod tests {
                 clients.push(c);
             }
 
-            // Also send 1 request on socket 0 so epoll has ready work waiting
-            // when Step 1 exhausts the exact 64-request budget!
-            write_all(&mut clients[0], b"GET /after-budget HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-
-            // Drive 1: Step 1 drains all 8 deferred slots (64 reqs == exact budget),
-            // leaving `deferred` empty and skipping Step 2 while `live_count == 8 > 0`.
+            // Drive 1: Step 1 caps at MAX_DEFERRED_PER_DRIVE (32), leaving 4
+            // deferred slots for the next drive, AND Step 2 still runs and
+            // serves `epoll_client` immediately (33 total calls in Drive 1)!
             let more = drive_once(&mut reactor, &mut timer, &mut armed).await;
-            assert!(reactor.deferred.is_empty());
-            assert_eq!(calls.load(Ordering::SeqCst), MAX_REQUESTS_PER_DRIVE);
-            assert!(
-                more,
-                "poll_drive MUST return true when Step 1 exhausts budget and skips epoll while live_count > 0"
+            assert!(more, "remaining deferred slots must request next drive");
+            assert_eq!(
+                reactor.deferred.len(),
+                slots_needed - (MAX_DEFERRED_PER_DRIVE / MAX_PIPELINE_PER_SLOT)
             );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                MAX_DEFERRED_PER_DRIVE + 1,
+                "Step 1 must cap at MAX_DEFERRED_PER_DRIVE so Step 2 newly ready epoll sockets never starve"
+            );
+            let mut epoll_buf = Vec::new();
+            let (st_ep, body_ep) = read_one_response(&mut epoll_client, &mut epoll_buf).await;
+            assert_eq!(st_ep, 200);
+            assert!(body_ep.starts_with(b"GET:/fresh-epoll:"));
 
-            // Yield briefly so Tokio's I/O driver observes the inner epoll fd
-            // becoming readable after Drive 1's `enroll_pending` added the sockets,
-            // then Drive 2 polls epoll and serves the waiting socket request cleanly.
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            // Drive 2 finishes the remaining 32 deferred requests cleanly.
             let _ = drive_once(&mut reactor, &mut timer, &mut armed).await;
+            assert!(reactor.deferred.is_empty());
             assert_eq!(calls.load(Ordering::SeqCst), MAX_REQUESTS_PER_DRIVE + 1);
 
             // Also verify Step 1 hitting `wall_hit` with `deferred` becoming empty
             // while `live_count > 0` returns `more_work = true`!
             reactor.max_drive_wall_time = Duration::ZERO;
             let (mut wc, ws, wp) = tcp_pair().await;
-            let leftover = PlainH1Reactor::build_leftover_buf(&eight_reqs);
+            let one_req = b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            let leftover = PlainH1Reactor::build_leftover_buf(one_req);
             assert!(
                 try_promote(make_promoted(
                     &shared,
@@ -2598,6 +2751,7 @@ mod tests {
             shared.begin_shutdown();
             reactor.shutdown_drain();
             drop(clients);
+            drop(epoll_client);
             drop(wc);
             tokio::time::timeout(Duration::from_secs(2), async {
                 while shared.connections.load(Ordering::Relaxed) != 0
@@ -2714,6 +2868,8 @@ mod tests {
                 Arc::clone(&calls),
             );
             let mut reactor = PlainH1Reactor::new().unwrap();
+            // Isolate pipeline fairness deferral from debug-build CPU speed.
+            reactor.max_drive_wall_time = Duration::from_secs(1);
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
@@ -2936,10 +3092,10 @@ mod tests {
             fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
         }
 
-        struct PanicNeedsHeadersMod;
-        impl Module for PanicNeedsHeadersMod {
-            fn needs_headers(&self) -> bool {
-                panic!("worker-boom-needs-headers");
+        struct PanicAcceptsEmptyHeadersMod;
+        impl Module for PanicAcceptsEmptyHeadersMod {
+            fn accepts_empty_headers(&self) -> bool {
+                panic!("worker-boom-accepts-empty-headers");
             }
             fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
         }
@@ -2964,7 +3120,7 @@ mod tests {
             );
             reg.register("panic_accepts", Arc::new(PanicAcceptsMod));
             reg.register("panic_max", Arc::new(PanicMaxBytesMod));
-            reg.register("panic_hdrs", Arc::new(PanicNeedsHeadersMod));
+            reg.register("panic_hdrs", Arc::new(PanicAcceptsEmptyHeadersMod));
             let cfg = caph_config::load_str(
                 "Caphfile",
                 &format!(
@@ -2996,7 +3152,7 @@ mod tests {
                     b"POST /panic-max HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
                 ),
                 (
-                    "needs_headers",
+                    "accepts_empty_headers",
                     b"GET /panic-headers HTTP/1.1\r\nHost: localhost\r\n\r\n",
                 ),
             ];
@@ -3066,6 +3222,496 @@ mod tests {
             })
             .await
             .expect("zero leaks after module metadata panic tests");
+        });
+    }
+
+    /// Nexus-H1 H1 regression test on the `PlainH1Reactor` path: a `HEAD`
+    /// request hitting a panicking module followed immediately by a second
+    /// keep-alive `GET` request on the same TCP connection MUST emit 0 body
+    /// bytes on the `500` response (retaining `Content-Length: 26`) AND cleanly
+    /// deliver the 2nd response without framing desync.
+    #[test]
+    fn worker_reactor_head_module_panic_suppresses_body_and_preserves_keep_alive() {
+        struct BoomHandleMod;
+        impl Module for BoomHandleMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {
+                panic!("reactor-head-handle-boom");
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut reg = ModuleRegistry::new();
+            reg.register(
+                "ok",
+                Arc::new(CountEchoModule {
+                    calls: Arc::clone(&calls),
+                }),
+            );
+            reg.register("boom", Arc::new(BoomHandleMod));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                &format!(
+                    "{{\n  access_log off\n  max_connections_per_ip off\n  timeouts {{\n    idle 5s\n  }}\n}}\n\
+                     http://localhost:{port} {{\n\
+                       header X-Site \"reactor-head-safe\"\n\
+                       module /ok ok\n\
+                       module /boom boom\n\
+                     }}\n"
+                ),
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(cfg, reg).unwrap();
+            let workers = Arc::new(crate::workers::Workers::start(1).unwrap());
+            let mut listeners = crate::listeners::Listeners::with_workers(Arc::clone(&workers));
+            listeners.reconcile(&shared).await.unwrap();
+
+            let promote_reqs = crate::server::REACTOR_PROMOTE_AFTER_REQS as usize;
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut buf = Vec::new();
+            for _ in 0..promote_reqs {
+                write_all(&mut stream, b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await
+                    .unwrap();
+                let (st, _) = read_one_response(&mut stream, &mut buf).await;
+                assert_eq!(st, 200);
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while test_live_for(&shared) < 1 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("connection must promote into PlainH1Reactor before HEAD panic");
+
+            // Send HEAD /boom followed immediately by keep-alive GET /ok on the same socket.
+            write_all(
+                &mut stream,
+                b"HEAD /boom HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                  GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let mut wire = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while read_buf(&mut stream, &mut wire).await.unwrap() > 0 {}
+            })
+            .await
+            .expect("reactor HEAD panic + keep-alive GET must complete cleanly");
+
+            let mut h1 = ResponseHead::new();
+            let end1 = h1
+                .parse(&wire, &Limits::default())
+                .unwrap()
+                .expect("1st HEAD 500 head complete");
+            assert_eq!(h1.status(), 500);
+            assert_eq!(h1.header(b"content-length"), Some(&b"26"[..]));
+            assert_eq!(h1.header(b"x-site"), Some(&b"reactor-head-safe"[..]));
+
+            let rest = &wire[end1..];
+            assert!(
+                rest.starts_with(b"HTTP/1.1 200 OK\r\n"),
+                "expected 0 body bytes after reactor HEAD 500 head, got {:?}",
+                String::from_utf8_lossy(rest)
+            );
+            let mut h2 = ResponseHead::new();
+            let end2 = h2
+                .parse(rest, &Limits::default())
+                .unwrap()
+                .expect("2nd GET 200 head complete");
+            assert_eq!(h2.status(), 200);
+            assert!(
+                rest[end2..].starts_with(b"GET:/ok:"),
+                "got {:?}",
+                String::from_utf8_lossy(&rest[end2..])
+            );
+
+            shared.begin_shutdown();
+            listeners.stop_all();
+            drop(stream);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while shared.connections.load(Ordering::Relaxed) != 0
+                    || shared.admission.open() != 0
+                    || test_live_for(&shared) != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("zero leaks after reactor HEAD panic test");
+        });
+    }
+
+    /// Nexus-H1 M1 regression test: a slow synchronous module inside a
+    /// pipelined burst MUST trip the wall time limit inside `service_slot`
+    /// after 1 turn (not 8), refresh `clock` timestamps, and defer remaining
+    /// buffered requests cleanly; escalations must also advance `checks_done`.
+    #[test]
+    fn reactor_enforces_in_slot_wall_time_refreshes_clock_and_counts_escalations() {
+        struct SlowMod {
+            calls: Arc<AtomicUsize>,
+        }
+        impl Module for SlowMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(3));
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"slow");
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut reg = ModuleRegistry::new();
+            reg.register(
+                "slow",
+                Arc::new(SlowMod {
+                    calls: Arc::clone(&calls),
+                }),
+            );
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n access_log off\n}\nhttp://localhost:8080 {\n module /slow slow\n respond /esc \"esc\"\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(cfg, reg).unwrap();
+            let mut reactor = PlainH1Reactor::new().unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            // 1. Slow module inside a 4-request buffered pipeline stops after 1 turn
+            //    and refreshes `last_completed_ms` forward instead of reusing stale batch time.
+            let (mut client, server, peer) = tcp_pair().await;
+            let burst = b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(4);
+            let leftover = PlainH1Reactor::build_leftover_buf(&burst);
+            assert!(
+                try_promote(make_promoted(
+                    &shared,
+                    server,
+                    peer,
+                    Duration::from_secs(10),
+                    Duration::from_secs(5),
+                    leftover,
+                ))
+                .is_none()
+            );
+            let before_ms = reactor.instant_to_ms(Instant::now());
+            let more = drive_once(&mut reactor, &mut timer, &mut armed).await;
+            assert!(more, "remaining buffered requests must defer after wall hit");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "in-slot wall check must stop slow pipeline after 1 module turn"
+            );
+            assert!(reactor.hot[0].has_leftover());
+            assert!(
+                reactor.hot[0].last_completed_ms > before_ms,
+                "completion timestamp must refresh after slow callback: before={before_ms} completed={}",
+                reactor.hot[0].last_completed_ms
+            );
+
+            // Drain remaining 3 requests across subsequent drives.
+            for expected in 2..=4 {
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed).await;
+                assert_eq!(calls.load(Ordering::SeqCst), expected);
+            }
+            let mut rbuf = Vec::new();
+            for _ in 0..4 {
+                let (st, body) = read_one_response(&mut client, &mut rbuf).await;
+                assert_eq!(st, 200);
+                assert_eq!(body, b"slow");
+            }
+
+            // 2. Escalations (`NeedSlowRequest`) advance `checks_done` so
+            //    WALL_CHECK_STRIDE escalations trigger `wall_hit` even without
+            //    decrementing `budget_remaining`.
+            reactor.max_drive_wall_time = Duration::ZERO;
+            let mut esc_clients = Vec::new();
+            for _ in 0..WALL_CHECK_STRIDE + 1 {
+                let (c, s, p) = tcp_pair().await;
+                let lo = PlainH1Reactor::build_leftover_buf(
+                    b"GET /esc HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                );
+                assert!(
+                    try_promote(make_promoted(
+                        &shared,
+                        s,
+                        p,
+                        Duration::from_secs(10),
+                        Duration::from_secs(5),
+                        lo,
+                    ))
+                    .is_none()
+                );
+                esc_clients.push(c);
+            }
+            let more_esc = drive_once(&mut reactor, &mut timer, &mut armed).await;
+            assert!(more_esc, "wall_hit after WALL_CHECK_STRIDE escalations must defer remaining slots");
+            assert_eq!(
+                reactor.deferred.len(),
+                1,
+                "9th deferred slot must be deferred after WALL_CHECK_STRIDE (8) escalations hit wall_hit"
+            );
+
+            shared.begin_shutdown();
+            reactor.shutdown_drain();
+            drop(client);
+            drop(esc_clients);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while shared.connections.load(Ordering::Relaxed) != 0
+                    || shared.admission.open() != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("zero leaks after wall time and escalation test");
+        });
+    }
+
+    /// Nexus-H1 M2 regression test: after `MAX_CONSECUTIVE_EPOLL_ERRS` non-EINTR
+    /// failures, `epoll_retry_at_ms` gates Step 2 across sibling root polls
+    /// without re-issuing failing epoll calls or setting `more_work = true`,
+    /// arms the root timer for `retry_at`, and clears both streak and backoff
+    /// upon recovery.
+    #[test]
+    fn reactor_epoll_error_backoff_gates_sibling_polls_and_recovers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8080 {\n module echo\n}\n",
+                Arc::clone(&calls),
+            );
+            let mut reactor = PlainH1Reactor::new().unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, server, peer) = tcp_pair().await;
+            assert!(
+                try_promote(make_promoted(
+                    &shared,
+                    server,
+                    peer,
+                    Duration::from_secs(10),
+                    Duration::from_secs(5),
+                    RecvBuf::default(),
+                ))
+                .is_none()
+            );
+            drive_once(&mut reactor, &mut timer, &mut armed).await;
+            assert_eq!(reactor.live_count(), 1);
+
+            reactor.inject_epoll_err = true;
+            for attempt in 1..=MAX_CONSECUTIVE_EPOLL_ERRS {
+                let more = drive_once(&mut reactor, &mut timer, &mut armed).await;
+                if attempt < MAX_CONSECUTIVE_EPOLL_ERRS {
+                    assert!(
+                        more,
+                        "attempt {attempt} before backoff threshold retries immediately"
+                    );
+                    assert!(reactor.epoll_retry_at_ms.is_none());
+                } else {
+                    assert!(
+                        !more,
+                        "hitting backoff threshold must not self-wake immediately"
+                    );
+                    assert!(reactor.epoll_retry_at_ms.is_some());
+                    assert!(armed.is_some(), "backoff deadline must arm reactor timer");
+                }
+            }
+
+            let wait_calls_at_backoff = reactor.epoll_wait_calls;
+            assert_eq!(reactor.epoll_err_streak, MAX_CONSECUTIVE_EPOLL_ERRS);
+
+            // Simulate repeated sibling root polls during the 10 ms backoff window:
+            // Step 2 MUST be skipped (zero additional epoll calls, more_work == false).
+            for _ in 0..5 {
+                let more = drive_once(&mut reactor, &mut timer, &mut armed).await;
+                assert!(
+                    !more,
+                    "skipping Step 2 during epoll error backoff must not set more_work = true"
+                );
+                assert_eq!(
+                    reactor.epoll_wait_calls, wait_calls_at_backoff,
+                    "sibling root polls must not re-issue failing epoll calls during backoff"
+                );
+            }
+
+            // Wait past EPOLL_ERR_BACKOFF_MS, clear fault, and send a real request.
+            tokio::time::sleep(Duration::from_millis(EPOLL_ERR_BACKOFF_MS + 10)).await;
+            reactor.inject_epoll_err = false;
+            write_all(
+                &mut client,
+                b"GET /recovered HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while calls.load(Ordering::SeqCst) == 0 {
+                    drive_once(&mut reactor, &mut timer, &mut armed).await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .expect("reactor must recover after epoll error backoff elapses");
+
+            assert_eq!(reactor.epoll_err_streak, 0);
+            assert!(reactor.epoll_retry_at_ms.is_none());
+            let mut buf = Vec::new();
+            let (st, body) = read_one_response(&mut client, &mut buf).await;
+            assert_eq!(st, 200);
+            assert_eq!(body, b"GET:/recovered:#1");
+
+            reactor.shutdown_drain();
+            drop(client);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    /// Nexus-H1 L1 regression test: resumed buffered leftover requests preserve
+    /// `from_pipeline = true` (`last_gap_ms == 0`) instead of recording reactor
+    /// scheduling delay as client think time, and `NeedSlowRequest` escalations
+    /// carry prior served/completed/rhythm state cleanly.
+    #[test]
+    fn reactor_preserves_pipeline_provenance_and_escalated_slow_timing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n timeouts {\n idle 15s\n }\n}\n\
+                 http://localhost:8080 {\n module /echo echo\n respond /slow \"ok-slow\"\n}\n",
+                Arc::clone(&calls),
+            );
+            let mut reactor = PlainH1Reactor::new().unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            // 1. Preexisting buffered leftover must record gap_ms == 0 even when
+            //    last_completed_ms is 60 ms in the past.
+            let (mut c1, s1, p1) = tcp_pair().await;
+            let leftover = PlainH1Reactor::build_leftover_buf(
+                b"GET /echo HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let mut cand = make_promoted(
+                &shared,
+                s1,
+                p1,
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+                leftover,
+            );
+            cand.rhythm = Some(Duration::from_millis(80));
+            assert!(try_promote(cand).is_none());
+            // Advance clock by 60 ms BEFORE driving so last_completed_ms lags by >= 60 ms.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            drive_once(&mut reactor, &mut timer, &mut armed).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                reactor.hot[0].last_gap_ms, 0,
+                "resumed buffered leftover request must preserve from_pipeline = true (gap_ms == 0)"
+            );
+            let mut b1 = Vec::new();
+            let (st1, _) = read_one_response(&mut c1, &mut b1).await;
+            assert_eq!(st1, 200);
+            drop(c1);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while reactor.live_count() > 0 {
+                    drive_once(&mut reactor, &mut timer, &mut armed).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("c1 closes cleanly before part 2");
+            assert_eq!(crate::idle::parked(&shared), (0, 0));
+
+            // 2. Fresh slow request on a promoted slot escalates via
+            //    `spawn_reactor_escalated_slow` carrying prior served/completed/rhythm
+            //    state and answers cleanly before parking warm (idle 15s > WARM_FOR 5s).
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let mut cand2 = make_promoted(
+                &shared,
+                s2,
+                p2,
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+                RecvBuf::default(),
+            );
+            cand2.rhythm = Some(Duration::from_millis(30));
+            assert!(try_promote(cand2).is_none());
+            drive_once(&mut reactor, &mut timer, &mut armed).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            write_all(&mut c2, b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drive_once(&mut reactor, &mut timer, &mut armed).await;
+            let mut b2 = Vec::new();
+            let (st2, body2) = read_one_response(&mut c2, &mut b2).await;
+            assert_eq!(st2, 200);
+            assert_eq!(body2, b"ok-slow");
+            let after_slow = Instant::now();
+
+            // After the escalated request finishes with a ~45 ms gap (< WARM_FOR),
+            // the connection stays alive through its rhythm quiet window (~135 ms,
+            // proving carried completed_at and from_pipeline = false!) and then
+            // parks warm in idle.rs!
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let (warm, _cold) = crate::idle::parked(&shared);
+                    if warm >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("escalated slow connection should preserve rhythm and park warm");
+            let parked_after = after_slow.elapsed();
+            assert!(
+                parked_after >= Duration::from_millis(80),
+                "escalated slow connection should honor ~45 ms carried rhythm (~135 ms quiet window), parked after {parked_after:?}"
+            );
+
+            shared.begin_shutdown();
+            reactor.shutdown_drain();
+            drop(c2);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while shared.connections.load(Ordering::Relaxed) != 0
+                    || shared.admission.open() != 0
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("zero leaks after pipeline provenance and slow escalation test");
         });
     }
 }

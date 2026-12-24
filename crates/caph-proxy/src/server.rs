@@ -887,6 +887,116 @@ pub(crate) async fn run_worker_accept_root(
         .await;
 }
 
+/// Delay before retrying a failed per-worker `PlainH1Reactor` creation or
+/// post-panic rebuild so transient fd pressure never permanently disables the
+/// reactor.
+const REACTOR_REBUILD_BACKOFF: Duration = Duration::from_secs(1);
+
+#[allow(clippy::too_many_arguments)]
+fn drive_or_rebuild_h1_reactor(
+    worker_index: usize,
+    h1_reactor: &mut Option<crate::h1_reactor::PlainH1Reactor>,
+    reactor_rebuild_at: &mut Option<tokio::time::Instant>,
+    mut reactor_timer: Pin<&mut tokio::time::Sleep>,
+    reactor_timer_armed: &mut Option<tokio::time::Instant>,
+    cx: &mut std::task::Context<'_>,
+    backoff: Duration,
+    build: impl FnOnce() -> io::Result<crate::h1_reactor::PlainH1Reactor>,
+) -> bool {
+    let mut more_ready = false;
+    if h1_reactor.is_none() {
+        if let Some(retry_at) = *reactor_rebuild_at {
+            let now = tokio::time::Instant::now();
+            if now >= retry_at {
+                *reactor_timer_armed = None;
+                match build() {
+                    Ok(fresh) => {
+                        *h1_reactor = Some(fresh);
+                        *reactor_rebuild_at = None;
+                        more_ready = true;
+                    }
+                    Err(e) => {
+                        caph_obs::warn!(
+                            "worker {worker_index} plain H1 reactor rebuild failed: {e}"
+                        );
+                        let next = now + backoff;
+                        *reactor_rebuild_at = Some(next);
+                        reactor_timer.as_mut().reset(next);
+                        *reactor_timer_armed = Some(next);
+                        if reactor_timer.as_mut().poll(cx).is_ready() {
+                            *reactor_timer_armed = None;
+                            more_ready = true;
+                        }
+                    }
+                }
+            } else {
+                let need_reset = match *reactor_timer_armed {
+                    None => true,
+                    Some(armed) => retry_at < armed,
+                };
+                if need_reset {
+                    reactor_timer.as_mut().reset(retry_at);
+                    *reactor_timer_armed = Some(retry_at);
+                }
+                if reactor_timer.as_mut().poll(cx).is_ready() {
+                    *reactor_timer_armed = None;
+                    more_ready = true;
+                }
+            }
+        }
+        return more_ready;
+    }
+
+    if let Some(reactor) = h1_reactor.as_mut() {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reactor.poll_drive(cx, reactor_timer.as_mut(), reactor_timer_armed)
+        })) {
+            Ok(true) => more_ready = true,
+            Ok(false) => {}
+            Err(payload) => {
+                let message = panic_payload_message(payload);
+                caph_obs::trace::anomaly(
+                    caph_obs::trace::Blame::Ours,
+                    &format!("task crashed: h1_reactor w{worker_index}"),
+                    &message,
+                    None,
+                );
+                *reactor_timer_armed = None;
+                if let Some(mut old) = h1_reactor.take()
+                    && let Err(nested) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            old.shutdown_drain();
+                            drop(old);
+                        }))
+                {
+                    std::mem::forget(nested);
+                }
+                match build() {
+                    Ok(fresh) => {
+                        *h1_reactor = Some(fresh);
+                        *reactor_rebuild_at = None;
+                        more_ready = true;
+                    }
+                    Err(e) => {
+                        caph_obs::warn!(
+                            "worker {worker_index} plain H1 reactor rebuild failed: {e}"
+                        );
+                        let retry_at = tokio::time::Instant::now() + backoff;
+                        *reactor_rebuild_at = Some(retry_at);
+                        reactor_timer.as_mut().reset(retry_at);
+                        *reactor_timer_armed = Some(retry_at);
+                        if reactor_timer.as_mut().poll(cx).is_ready() {
+                            *reactor_timer_armed = None;
+                            more_ready = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    more_ready
+}
+
 async fn run_worker_accept_root_with_tick(
     worker_index: usize,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
@@ -907,10 +1017,12 @@ async fn run_worker_accept_root_with_tick(
     let mut probe_cursor = 1usize;
     let mut cmd_open = true;
     let mut handoff_open = true;
+    let mut reactor_rebuild_at: Option<tokio::time::Instant> = None;
     let mut h1_reactor = match crate::h1_reactor::PlainH1Reactor::new() {
         Ok(reactor) => Some(reactor),
         Err(e) => {
             caph_obs::warn!("worker {worker_index} plain H1 reactor creation failed: {e}");
+            reactor_rebuild_at = Some(tokio::time::Instant::now() + REACTOR_REBUILD_BACKOFF);
             None
         }
     };
@@ -1339,41 +1451,17 @@ async fn run_worker_accept_root_with_tick(
             more_ready = true;
         }
 
-        if let Some(reactor) = h1_reactor.as_mut() {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                reactor.poll_drive(cx, reactor_timer.as_mut(), &mut reactor_timer_armed)
-            })) {
-                Ok(true) => more_ready = true,
-                Ok(false) => {}
-                Err(payload) => {
-                    let message = panic_payload_message(payload);
-                    caph_obs::trace::anomaly(
-                        caph_obs::trace::Blame::Ours,
-                        &format!("task crashed: h1_reactor w{worker_index}"),
-                        &message,
-                        None,
-                    );
-                    reactor_timer_armed = None;
-                    if let Some(mut old) = h1_reactor.take() {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            old.shutdown_drain();
-                            drop(old);
-                        }));
-                    }
-                    h1_reactor = match crate::h1_reactor::PlainH1Reactor::new() {
-                        Ok(fresh) => {
-                            more_ready = true;
-                            Some(fresh)
-                        }
-                        Err(e) => {
-                            caph_obs::warn!(
-                                "worker {worker_index} plain H1 reactor rebuild failed: {e}"
-                            );
-                            None
-                        }
-                    };
-                }
-            }
+        if drive_or_rebuild_h1_reactor(
+            worker_index,
+            &mut h1_reactor,
+            &mut reactor_rebuild_at,
+            reactor_timer.as_mut(),
+            &mut reactor_timer_armed,
+            cx,
+            REACTOR_REBUILD_BACKOFF,
+            crate::h1_reactor::PlainH1Reactor::new,
+        ) {
+            more_ready = true;
         }
 
         if more_ready {
@@ -1677,6 +1765,7 @@ pub(crate) async fn serve_plain(
                             Some((idle_at, None)),
                             LastFastHost::empty(),
                             false,
+                            None,
                         ));
                     }
                     let warm = timing
@@ -1864,6 +1953,18 @@ async fn finish_plain_exit(
     drop(admitted);
 }
 
+/// Prior keep alive timing state carried from a promoted `PlainH1Reactor` slot
+/// into [`spawn_reactor_escalated_slow`] so served status, completion time,
+/// rhythm, idle and quiet deadlines, and pipeline provenance stay intact.
+#[derive(Clone, Copy)]
+pub(crate) struct ReactorEscalatedTiming {
+    pub(crate) idle_at: Instant,
+    pub(crate) quiet_at: Instant,
+    pub(crate) completed_at: Instant,
+    pub(crate) rhythm: Option<Duration>,
+    pub(crate) from_pipeline: bool,
+}
+
 /// Spawns a Tokio continuation for a `PlainH1Reactor` slot that hit
 /// `NeedOwnedInput` (partial head, incomplete body, reverse proxy, static miss,
 /// WebSocket, `access_log`, `rateLimit`, `encode`, `400`/`413`, or shutdown).
@@ -1878,7 +1979,7 @@ pub(crate) fn spawn_reactor_escalated_slow(
     local_port: u16,
     admitted: Admitted,
     conn: ConnGuard,
-    parked_until: Instant,
+    timing: ReactorEscalatedTiming,
     cold: bool,
     buf: RecvBuf,
     skip_fast_once: bool,
@@ -1891,13 +1992,14 @@ pub(crate) fn spawn_reactor_escalated_slow(
             port,
             local_port,
             buf,
-            Some(parked_until),
-            false,
-            None,
-            None,
-            None,
+            Some(timing.idle_at),
+            true,
+            Some(timing.completed_at),
+            timing.rhythm,
+            Some((timing.idle_at, Some(timing.quiet_at))),
             LastFastHost::empty(),
             skip_fast_once,
+            Some(timing.from_pipeline),
         ))
         .await;
         finish_plain_exit(
@@ -2097,6 +2199,7 @@ pub(crate) fn spawn_reactor_module_panic(
     conn: ConnGuard,
     runtime: Arc<Runtime>,
     site_index: usize,
+    head_only: bool,
     keep_alive: bool,
     remaining_buf: RecvBuf,
     cold: bool,
@@ -2112,6 +2215,7 @@ pub(crate) fn spawn_reactor_module_panic(
             remaining_buf,
             runtime,
             site_index,
+            head_only,
             keep_alive,
             prior,
         ))
@@ -2513,13 +2617,14 @@ fn run_plain_sync_step(
         };
         let fd = stream.as_raw_fd();
         run_sync_h1_turn(buf.as_slice(), &mut scratch.work, &ctx, last_host, |wire| {
-            crate::h1_reactor::send_nonblocking(fd, wire)
+            caph_sys::send_nonblocking(fd, wire)
         })
     });
     match outcome {
         SyncTurnOutcome::Complete {
             consumed,
             keep_alive,
+            ..
         } => {
             buf.consume(consumed);
             PlainSyncStep::Complete { keep_alive }
@@ -2770,6 +2875,7 @@ async fn continue_plain_after_cold_response(
         idle_deadline,
         LastFastHost::empty(),
         false,
+        None,
     )
     .await
 }
@@ -2908,6 +3014,7 @@ async fn finish_plain_module_panic_and_continue(
     buf: RecvBuf,
     runtime: Arc<Runtime>,
     site_index: usize,
+    head_only: bool,
     keep_alive: bool,
     prior: ColdTiming,
 ) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
@@ -2918,6 +3025,15 @@ async fn finish_plain_module_panic_and_continue(
     client.buf = buf;
     client.set_retain_burst_buf(true);
     client.enter_active();
+    if head_only {
+        // RFC 9112 section 6.3: a HEAD response must never emit body bytes
+        // while retaining Content-Length matching the GET error payload.
+        let parsed = client.head.parse(
+            b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            &Limits::default(),
+        );
+        debug_assert!(matches!(parsed, Ok(Some(_))));
+    }
     let timeouts = runtime.config.global.timeouts;
     client.configure_write_watch_for_generation(runtime.generation, &timeouts);
     let site_headers = runtime
@@ -2937,6 +3053,9 @@ async fn finish_plain_module_panic_and_continue(
     {
         let aborted = client.was_aborted_slow();
         return (client.stream, None, aborted);
+    }
+    if head_only {
+        client.head.reset();
     }
     continue_plain_after_cold_response(shared, client, keep_alive, prior).await
 }
@@ -2990,6 +3109,7 @@ fn build_plain_cold_continuation<'a>(
                 idle_deadline,
                 LastFastHost::empty(),
                 skip_fast_once,
+                Some(from_buf),
             ))
         }
         SyncTurnOutcome::PendingWrite {
@@ -3040,11 +3160,13 @@ fn build_plain_cold_continuation<'a>(
             consumed,
             runtime,
             site_index,
+            head_only,
             keep_alive,
         } => {
             buf.consume(consumed);
             Box::pin(finish_plain_module_panic_and_continue(
-                shared, stream, peer, port, local_port, buf, runtime, site_index, keep_alive, prior,
+                shared, stream, peer, port, local_port, buf, runtime, site_index, head_only,
+                keep_alive, prior,
             ))
         }
         SyncTurnOutcome::ProtocolError(err) => Box::pin(async move {
@@ -3140,6 +3262,7 @@ async fn serve_plain_active(
                             Some((idle_at, None)),
                             LastFastHost::empty(),
                             false,
+                            None,
                         ));
                     }
                     let warm = timing
@@ -3235,6 +3358,7 @@ async fn serve_plain_slow_loop(
     idle_deadline: Option<(Instant, Option<Instant>)>,
     last_host: LastFastHost,
     skip_fast_once: bool,
+    first_from_buf: Option<bool>,
 ) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
     let mut client = Client::new(
         stream,
@@ -3253,6 +3377,7 @@ async fn serve_plain_slow_loop(
         idle_deadline,
         last_host,
         skip_fast_once,
+        first_from_buf,
     )
     .await
 }
@@ -3270,6 +3395,7 @@ async fn serve_plain_slow_loop_with_client(
     mut idle_deadline: Option<(Instant, Option<Instant>)>,
     mut last_host: LastFastHost,
     mut skip_fast_once: bool,
+    mut first_from_buf: Option<bool>,
 ) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
     let limits = Limits::default();
     let mut runtime = shared.current();
@@ -3293,8 +3419,9 @@ async fn serve_plain_slow_loop_with_client(
         let timeouts = runtime.config.global.timeouts;
         let (head, from_buf) = if !client.buf.is_empty() {
             match client.try_buffered_head(&limits) {
-                Some(head) => (head, true),
+                Some(head) => (head, first_from_buf.take().unwrap_or(true)),
                 None => {
+                    first_from_buf = None;
                     hoisted_scratch = None;
                     batch_count = 0;
                     static_now_stale = false;
@@ -3306,6 +3433,7 @@ async fn serve_plain_slow_loop_with_client(
                 }
             }
         } else if served {
+            first_from_buf = None;
             hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
@@ -3327,6 +3455,7 @@ async fn serve_plain_slow_loop_with_client(
                 false,
             )
         } else {
+            first_from_buf = None;
             hoisted_scratch = None;
             batch_count = 0;
             static_now_stale = false;
@@ -5643,6 +5772,14 @@ fn prepare_h1_fast_module_sync<S: Stream>(
         BufferedBody::Empty { consumed: 0 }
     };
 
+    let Ok(accepts_empty_headers) = module::invoke_accepts_empty_headers(
+        matched.module.as_ref(),
+        format_args!("h1 fast from {}", client.info.remote),
+        None,
+    ) else {
+        return FastModulePrepared::Panicked { keep_alive: false };
+    };
+
     let (consumed, invoke_res) = {
         let raw_target = client.head.target();
         let path = &raw_target[..matched.path_len];
@@ -5661,11 +5798,16 @@ fn prepare_h1_fast_module_sync<S: Stream>(
             BufferedBody::Collected { consumed } => (&scratch.req_body, consumed),
             BufferedBody::NeedMore => unreachable!("handled above"),
         };
+        let headers = if accepts_empty_headers {
+            ModuleHeaders::Empty
+        } else {
+            ModuleHeaders::Head(&client.head)
+        };
         let req = ModuleRequest {
             method: client.head.method(),
             path,
             query,
-            headers: ModuleHeaders::Head(&client.head),
+            headers,
             body: body_slice,
             scheme: client.info.scheme(),
             port: client.info.port,
@@ -5754,6 +5896,24 @@ async fn finish_h1_fast_module_cold<S: Stream>(
                 .await;
                 return Ok((false, async_started));
             }
+            let Ok(accepts_empty_headers) = module::invoke_accepts_empty_headers(
+                matched.module.as_ref(),
+                format_args!("h1 fast from {}", client.info.remote),
+                None,
+            ) else {
+                if let Some(guard) = scratch_slot.take() {
+                    guard.discard();
+                }
+                let _ = send_fast_module_error(
+                    client,
+                    500,
+                    matched.site_headers,
+                    false,
+                    timeouts.body_idle,
+                )
+                .await;
+                return Ok((false, async_started));
+            };
             let raw_target = client.head.target();
             let path = &raw_target[..matched.path_len];
             let query = if matched.has_query {
@@ -5761,11 +5921,16 @@ async fn finish_h1_fast_module_cold<S: Stream>(
             } else {
                 b""
             };
+            let headers = if accepts_empty_headers {
+                ModuleHeaders::Empty
+            } else {
+                ModuleHeaders::Head(&client.head)
+            };
             let req = ModuleRequest {
                 method: client.head.method(),
                 path,
                 query,
-                headers: ModuleHeaders::Head(&client.head),
+                headers,
                 body: &scratch.req_body,
                 scheme: client.info.scheme(),
                 port: client.info.port,
@@ -6007,12 +6172,51 @@ async fn serve_module_slow<D: Downstream>(
         scratch.req_body.clear();
     }
 
+    let is_h1 = matches!(client.protocol(), Protocol::Http10 | Protocol::Http11);
+    let accepts_empty_headers = if is_h1 {
+        let Ok(empty) = module::invoke_accepts_empty_headers(
+            module.as_ref(),
+            format_args!(
+                "{} from {}",
+                client.protocol().as_str(),
+                client.info().remote
+            ),
+            None,
+        ) else {
+            scratch_guard.discard();
+            let vars = req.vars(scheme);
+            let bytes_out = local::send_with_timeout(
+                client,
+                &Local::error(500, None),
+                &site.response_headers,
+                &vars,
+                false,
+                timeouts.body_idle,
+            )
+            .await?;
+            return Ok(Outcome {
+                status: 500,
+                bytes_out,
+                keep_alive: false,
+                upstream: None,
+            });
+        };
+        empty
+    } else {
+        false
+    };
+
     scratch.resp.reset();
+    let headers = if accepts_empty_headers {
+        ModuleHeaders::Empty
+    } else {
+        ModuleHeaders::Head(client.head())
+    };
     let mod_req = ModuleRequest {
         method: client.head().method(),
         path: req.path(),
         query: req.query().map_or(b"", str::as_bytes),
-        headers: ModuleHeaders::Head(client.head()),
+        headers,
         body: &scratch.req_body,
         scheme,
         port: client.info().port,
@@ -9435,6 +9639,7 @@ mod tests {
             let SyncTurnOutcome::ModulePanicked {
                 runtime: matched_rt,
                 site_index,
+                head_only,
                 keep_alive,
                 ..
             } = run_sync_h1_turn(req, &mut work, &ctx, &mut host, |_| Ok(0))
@@ -9442,6 +9647,7 @@ mod tests {
                 panic!("expected ModulePanicked");
             };
             assert_eq!(site_index, 1);
+            assert!(!head_only);
             assert!(Arc::ptr_eq(&matched_rt, &rt_gen1));
 
             // Reload config BEFORE writing the 500 response: gen 2 swaps site 0/1
@@ -9472,6 +9678,7 @@ mod tests {
                     RecvBuf::default(),
                     matched_rt,
                     site_index,
+                    head_only,
                     false && keep_alive,
                     super::ColdTiming::default(),
                 )
@@ -9625,6 +9832,470 @@ mod tests {
                 waited >= Duration::from_millis(80),
                 "quiet window should reflect ~45 ms rhythm (~135 ms), not 10 ms default (waited={waited:?})"
             );
+        });
+    }
+
+    #[test]
+    fn compact_tokio_head_module_panic_suppresses_body_and_preserves_keep_alive() {
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::{
+            module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse},
+            runtime::Shared,
+        };
+
+        struct PanicHandleMod;
+        impl Module for PanicHandleMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {
+                panic!("compact-head-handle-boom");
+            }
+        }
+
+        struct PanicAcceptsMod;
+        impl Module for PanicAcceptsMod {
+            fn accepts_body(&self) -> bool {
+                panic!("compact-head-accepts-boom");
+            }
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
+        }
+
+        struct PanicMaxBytesMod;
+        impl Module for PanicMaxBytesMod {
+            fn accepts_body(&self) -> bool {
+                true
+            }
+            fn max_body_bytes(&self) -> usize {
+                panic!("compact-head-max-boom");
+            }
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
+        }
+
+        struct PanicAcceptsEmptyMod;
+        impl Module for PanicAcceptsEmptyMod {
+            fn accepts_empty_headers(&self) -> bool {
+                panic!("compact-head-empty-boom");
+            }
+            fn handle(&self, _req: &ModuleRequest<'_>, _resp: &mut ModuleResponse) {}
+        }
+
+        struct OkMod;
+        impl Module for OkMod {
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"alive");
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reg = ModuleRegistry::new();
+            reg.register("boom", Arc::new(PanicHandleMod));
+            reg.register("pa", Arc::new(PanicAcceptsMod));
+            reg.register("pm", Arc::new(PanicMaxBytesMod));
+            reg.register("pe", Arc::new(PanicAcceptsEmptyMod));
+            reg.register("ok", Arc::new(OkMod));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n  access_log off\n  timeouts {\n    idle 5s\n  }\n}\n\
+                 http://localhost:8080 {\n\
+                   header X-Site \"head-compact\"\n\
+                   module /boom boom\n\
+                   module /pa pa\n\
+                   module /pm pm\n\
+                   module /pe pe\n\
+                   module /ok ok\n\
+                 }\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(cfg, reg).unwrap();
+
+            // 1. HEAD panic in Module::handle followed immediately by GET /ok on
+            //    the SAME keep-alive TCP connection must emit 0 body bytes on
+            //    500 (with Content-Length: 26) and cleanly parse the 2nd response.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.set_nodelay(true).unwrap();
+            let (server, peer) = listener.accept().await.unwrap();
+            server.set_nodelay(true).unwrap();
+            let shared_srv = Arc::clone(&shared);
+            let srv = tokio::spawn(async move {
+                let (mut s, _, _) =
+                    super::serve_plain_active(&shared_srv, server, peer, 8080, 8080, None).await;
+                let _ = caph_http::io::shutdown(&mut s).await;
+            });
+
+            write_all(
+                &mut client,
+                b"HEAD /boom HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                  GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+            let mut wire = Vec::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while read_buf(&mut client, &mut wire).await.unwrap() > 0 {}
+            })
+            .await
+            .expect("compact HEAD panic + keep-alive GET must complete cleanly");
+            srv.await.unwrap();
+
+            // Parse 1st response (500 to HEAD): MUST have Content-Length: 26 and 0 body bytes.
+            let mut h1 = ResponseHead::new();
+            let end1 = h1
+                .parse(&wire, &Limits::default())
+                .unwrap()
+                .expect("1st response head complete");
+            assert_eq!(h1.status(), 500);
+            assert_eq!(h1.header(b"content-length"), Some(&b"26"[..]));
+            assert_eq!(h1.header(b"x-site"), Some(&b"head-compact"[..]));
+
+            // The VERY NEXT byte after end1 MUST start the 2nd HTTP/1.1 200 response!
+            let rest = &wire[end1..];
+            assert!(
+                rest.starts_with(b"HTTP/1.1 200 OK\r\n"),
+                "expected 0 body bytes after HEAD 500 head, got {:?}",
+                String::from_utf8_lossy(rest)
+            );
+            let mut h2 = ResponseHead::new();
+            let end2 = h2
+                .parse(rest, &Limits::default())
+                .unwrap()
+                .expect("2nd response head complete");
+            assert_eq!(h2.status(), 200);
+            assert_eq!(h2.header(b"content-length"), Some(&b"5"[..]));
+            assert_eq!(&rest[end2..], b"alive");
+
+            // 2. Metadata panics on HEAD (accepts_body, max_body_bytes, accepts_empty_headers)
+            //    must also suppress body bytes while keeping Content-Length: 26.
+            let meta_cases: &[(&str, &[u8])] = &[
+                (
+                    "accepts_body",
+                    b"HEAD /pa HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
+                ),
+                (
+                    "max_body_bytes",
+                    b"HEAD /pm HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
+                ),
+                (
+                    "accepts_empty_headers",
+                    b"HEAD /pe HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                ),
+            ];
+            for &(label, raw_req) in meta_cases {
+                let mut c = TcpStream::connect(addr).await.unwrap();
+                c.set_nodelay(true).unwrap();
+                let (s, p) = listener.accept().await.unwrap();
+                s.set_nodelay(true).unwrap();
+                let sh = Arc::clone(&shared);
+                let task = tokio::spawn(async move {
+                    let (mut st, _, _) =
+                        super::serve_plain_active(&sh, s, p, 8080, 8080, None).await;
+                    let _ = caph_http::io::shutdown(&mut st).await;
+                });
+                write_all(&mut c, raw_req).await.unwrap();
+                let mut out = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while read_buf(&mut c, &mut out).await.unwrap() > 0 {}
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{label}: HEAD metadata panic timed out"));
+                task.await.unwrap();
+                let mut h = ResponseHead::new();
+                let end = h
+                    .parse(&out, &Limits::default())
+                    .unwrap()
+                    .expect("metadata panic head complete");
+                assert_eq!(h.status(), 500, "{label}");
+                assert_eq!(h.header(b"content-length"), Some(&b"26"[..]), "{label}");
+                assert!(
+                    out[end..].is_empty(),
+                    "{label}: HEAD 500 must emit 0 body bytes, got {:?}",
+                    String::from_utf8_lossy(&out[end..])
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn h1_module_headers_parity_across_single_write_split_write_and_slow_paths() {
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::{
+            module::{Module, ModuleHeaders, ModuleRegistry, ModuleRequest, ModuleResponse},
+            runtime::Shared,
+        };
+
+        struct ProbeMod {
+            want_headers: bool,
+            opt_in_empty: bool,
+        }
+        impl Module for ProbeMod {
+            fn needs_headers(&self) -> bool {
+                self.want_headers
+            }
+            fn accepts_empty_headers(&self) -> bool {
+                self.opt_in_empty
+            }
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                let tag = match req.headers {
+                    ModuleHeaders::Head(_) => "Head",
+                    ModuleHeaders::Fields { .. } => "Fields",
+                    ModuleHeaders::Slice(_) => "Slice",
+                    ModuleHeaders::Empty => "Empty",
+                };
+                let probe = req.headers.get(b"x-probe").unwrap_or(b"none");
+                let count = req.headers.iter().count();
+                let body = format!("{tag}:{}:{count}", String::from_utf8_lossy(probe));
+                resp.set_body(body.as_bytes());
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut reg = ModuleRegistry::new();
+            reg.register(
+                "no_hdr_default",
+                Arc::new(ProbeMod {
+                    want_headers: false,
+                    opt_in_empty: false,
+                }),
+            );
+            reg.register(
+                "opt_empty",
+                Arc::new(ProbeMod {
+                    want_headers: false,
+                    opt_in_empty: true,
+                }),
+            );
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n  access_log off\n  timeouts {\n    idle 5s\n  }\n}\n\
+                 http://localhost:8080 {\n\
+                   module /no no_hdr_default\n\
+                   module /empty opt_empty\n\
+                 }\n",
+                &|_| None,
+            )
+            .unwrap();
+            let shared = Shared::new_with_modules(cfg, reg).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            async fn exchange_single(
+                addr: std::net::SocketAddr,
+                listener: &TcpListener,
+                shared: &Arc<Shared>,
+                parts: &[&[u8]],
+            ) -> Vec<u8> {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client.set_nodelay(true).unwrap();
+                let (server, peer) = listener.accept().await.unwrap();
+                server.set_nodelay(true).unwrap();
+                let sh = Arc::clone(shared);
+                let srv = tokio::spawn(async move {
+                    let (mut s, _, _) =
+                        super::serve_plain_active(&sh, server, peer, 8080, 8080, None).await;
+                    let _ = caph_http::io::shutdown(&mut s).await;
+                });
+                for (idx, part) in parts.iter().enumerate() {
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    write_all(&mut client, part).await.unwrap();
+                }
+                let mut raw = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while read_buf(&mut client, &mut raw).await.unwrap() > 0 {}
+                })
+                .await
+                .unwrap();
+                srv.await.unwrap();
+                let mut h = ResponseHead::new();
+                let end = h.parse(&raw, &Limits::default()).unwrap().unwrap();
+                assert_eq!(h.status(), 200);
+                raw[end..].to_vec()
+            }
+
+            // 1. Module with needs_headers() == false (default accepts_empty_headers() == false)
+            //    MUST see identical X-Probe header whether sent in 1 TCP write (sync fast path)
+            //    or split across 2 TCP writes (NeedOwnedInput -> async H1 path)!
+            let single = exchange_single(
+                addr,
+                &listener,
+                &shared,
+                &[b"GET /no HTTP/1.1\r\nHost: localhost\r\nX-Probe: alpha\r\nConnection: close\r\n\r\n"],
+            )
+            .await;
+            let split = exchange_single(
+                addr,
+                &listener,
+                &shared,
+                &[
+                    b"GET /no HTTP/1.1\r\nHost: localhost\r\n",
+                    b"X-Probe: alpha\r\nConnection: close\r\n\r\n",
+                ],
+            )
+            .await;
+            assert_eq!(single, b"Head:alpha:3");
+            assert_eq!(
+                single, split,
+                "single-write sync path and split-write slow path must pass identical headers"
+            );
+
+            // 2. Module with accepts_empty_headers() == true MUST receive Empty consistently
+            //    on 1-write sync path, 2-write split fast path, AND HTTP/1.0 serve_module_slow!
+            let empty_single = exchange_single(
+                addr,
+                &listener,
+                &shared,
+                &[b"GET /empty HTTP/1.1\r\nHost: localhost\r\nX-Probe: alpha\r\nConnection: close\r\n\r\n"],
+            )
+            .await;
+            let empty_split = exchange_single(
+                addr,
+                &listener,
+                &shared,
+                &[
+                    b"GET /empty HTTP/1.1\r\nHost: localhost\r\n",
+                    b"X-Probe: alpha\r\nConnection: close\r\n\r\n",
+                ],
+            )
+            .await;
+            let empty_h10 = exchange_single(
+                addr,
+                &listener,
+                &shared,
+                &[b"GET /empty HTTP/1.0\r\nHost: localhost\r\nX-Probe: alpha\r\n\r\n"],
+            )
+            .await;
+            assert_eq!(empty_single, b"Empty:none:0");
+            assert_eq!(empty_split, b"Empty:none:0");
+            assert_eq!(empty_h10, b"Empty:none:0");
+        });
+    }
+
+    #[test]
+    fn reactor_rebuild_retries_after_backoff_and_recovers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut h1_reactor: Option<crate::h1_reactor::PlainH1Reactor> = None;
+            let backoff = Duration::from_millis(25);
+            let mut rebuild_at = Some(tokio::time::Instant::now() + backoff);
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut timer_armed: Option<tokio::time::Instant> = None;
+
+            // 1. Poll BEFORE backoff elapses: builder must NOT run; timer arms cleanly.
+            let mut build_calls = 0usize;
+            let more = std::future::poll_fn(|cx| {
+                Poll::Ready(super::drive_or_rebuild_h1_reactor(
+                    0,
+                    &mut h1_reactor,
+                    &mut rebuild_at,
+                    timer.as_mut(),
+                    &mut timer_armed,
+                    cx,
+                    backoff,
+                    || {
+                        build_calls += 1;
+                        Err(io::Error::other("EMFILE"))
+                    },
+                ))
+            })
+            .await;
+            assert!(!more);
+            assert_eq!(build_calls, 0);
+            assert!(h1_reactor.is_none());
+            assert!(timer_armed.is_some());
+
+            // 2. Wait for backoff to elapse; simulated rebuild failure schedules another retry.
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let more = std::future::poll_fn(|cx| {
+                Poll::Ready(super::drive_or_rebuild_h1_reactor(
+                    0,
+                    &mut h1_reactor,
+                    &mut rebuild_at,
+                    timer.as_mut(),
+                    &mut timer_armed,
+                    cx,
+                    backoff,
+                    || {
+                        build_calls += 1;
+                        Err(io::Error::other("EMFILE"))
+                    },
+                ))
+            })
+            .await;
+            assert!(!more);
+            assert_eq!(build_calls, 1);
+            assert!(h1_reactor.is_none());
+            assert!(rebuild_at.is_some());
+            assert!(timer_armed.is_some());
+
+            // 3. Immediate poll during second backoff window does not retry early.
+            let more = std::future::poll_fn(|cx| {
+                Poll::Ready(super::drive_or_rebuild_h1_reactor(
+                    0,
+                    &mut h1_reactor,
+                    &mut rebuild_at,
+                    timer.as_mut(),
+                    &mut timer_armed,
+                    cx,
+                    backoff,
+                    || {
+                        build_calls += 1;
+                        crate::h1_reactor::PlainH1Reactor::new()
+                    },
+                ))
+            })
+            .await;
+            assert!(!more);
+            assert_eq!(build_calls, 1);
+
+            // 4. After second backoff window elapses, rebuild succeeds and clears backoff.
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let more = std::future::poll_fn(|cx| {
+                Poll::Ready(super::drive_or_rebuild_h1_reactor(
+                    0,
+                    &mut h1_reactor,
+                    &mut rebuild_at,
+                    timer.as_mut(),
+                    &mut timer_armed,
+                    cx,
+                    backoff,
+                    || {
+                        build_calls += 1;
+                        crate::h1_reactor::PlainH1Reactor::new()
+                    },
+                ))
+            })
+            .await;
+            assert!(more);
+            assert_eq!(build_calls, 2);
+            assert!(h1_reactor.is_some());
+            assert!(rebuild_at.is_none());
         });
     }
 }

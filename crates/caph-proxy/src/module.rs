@@ -773,7 +773,6 @@ pub(crate) fn invoke_max_body_bytes(
 
 /// Invokes [`Module::needs_headers`] inside `catch_unwind` so a panicking
 /// metadata method never unwinds across a reactor or worker root.
-#[allow(dead_code)]
 #[inline]
 pub(crate) fn invoke_needs_headers(
     module: &dyn Module,

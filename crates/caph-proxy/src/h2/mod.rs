@@ -1232,6 +1232,21 @@ fn stage_tls_coalesced_small(
     tls.stage_write_vectored(&[IoSlice::new(&scratch[..pos])])
 }
 
+/// Resets `timer` to `deadline` and immediately re-polls it with `cx` so the
+/// task waker stays registered and any already-elapsed deadline fires in the
+/// same poll cycle without stranding the connection.
+#[inline]
+fn reset_and_poll_sleep(
+    timer: &mut Pin<Box<Sleep>>,
+    deadline: Instant,
+    cx: &mut Context<'_>,
+) -> bool {
+    timer
+        .as_mut()
+        .reset(tokio::time::Instant::from_std(deadline));
+    timer.as_mut().poll(cx).is_ready()
+}
+
 fn flush_output_tls(
     cx: &mut Context<'_>,
     conn: &mut Connection,
@@ -2488,10 +2503,7 @@ impl<S: Stream + 'static> Driver<S> {
                     } else {
                         self.idle_cache_armed = false;
                     }
-                    self.idle_timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::from_std(next_deadline));
-                    if self.idle_timer.as_mut().poll(cx).is_ready() {
+                    if reset_and_poll_sleep(&mut self.idle_timer, next_deadline, cx) {
                         fired = true;
                     }
                 } else {
@@ -7241,6 +7253,48 @@ mod tests {
                 handle.await.unwrap();
             }
 
+            // Deterministic unit check for `reset_and_poll_sleep`: verifies
+            // that resetting to an already-elapsed deadline returns `true`
+            // immediately (mutation-kills removing the post-reset `poll(cx)`),
+            // while resetting to a future deadline registers the waker and
+            // returns `false` until the timer wakes it.
+            let mut sleep = Box::pin(tokio::time::sleep(Duration::from_secs(60)));
+            let noop = Waker::noop();
+            let mut cx_noop = Context::from_waker(noop);
+            assert!(
+                reset_and_poll_sleep(
+                    &mut sleep,
+                    Instant::now() - Duration::from_millis(5),
+                    &mut cx_noop,
+                ),
+                "reset_and_poll_sleep MUST return true immediately for an already-elapsed deadline"
+            );
+            struct LocalWakeCount(std::sync::atomic::AtomicUsize);
+            impl std::task::Wake for LocalWakeCount {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let wakes = Arc::new(LocalWakeCount(std::sync::atomic::AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx_count = Context::from_waker(&waker);
+            assert!(
+                !reset_and_poll_sleep(
+                    &mut sleep,
+                    Instant::now() + Duration::from_millis(20),
+                    &mut cx_count,
+                ),
+                "reset_and_poll_sleep MUST return false for a future deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                wakes.0.load(Ordering::SeqCst) >= 1,
+                "post-reset poll MUST register the supplied waker for the new deadline"
+            );
+
             // Document and verify Duration::ZERO semantics:
             // `idle_cache_trim_delay()` returns `Duration::ZERO`, so pre idle
             // cache trim arming is skipped (`idle_cache_armed` stays `false`).
@@ -7428,7 +7482,9 @@ mod tests {
 
             let mut wire = PREFACE.to_vec();
             frame::settings(&mut wire, &[]);
-            // Stream 1: multi cookie GET hits invoke_needs_headers -> caught panic -> 500 + Alt-Svc.
+            // Stream 1: send panic GET ALONE first and drain completely so
+            // Alt-Svc header + ALTSVC frame emission are isolated to the panic
+            // branch (not masked by later healthy streams).
             wire.extend_from_slice(&encode_req(
                 &mut enc,
                 1,
@@ -7436,19 +7492,51 @@ mod tests {
                 b"/panic-meta",
                 &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
             ));
-            // Stream 3: multi cookie HEAD hits invoke_needs_headers -> 500 with empty body.
-            wire.extend_from_slice(&encode_req(
+            peer.push_input(&wire);
+
+            let dl1 = Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(
+                    &peer,
+                    &mut cursor,
+                    &mut dec,
+                    &mut altsvc_count,
+                    &mut responses,
+                );
+                if responses.get(&1).is_some_and(|e| e.2) {
+                    break;
+                }
+                assert!(Instant::now() < dl1, "timed out waiting for panic stream 1");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let (hdrs1, body1, _) = &responses[&1];
+            assert!(hdrs1.contains(&(b":status".to_vec(), b"500".to_vec())));
+            assert!(hdrs1.contains(&(b"x-site".to_vec(), b"s2".to_vec())));
+            assert!(
+                hdrs1.contains(&(b"content-length".to_vec(), b"26".to_vec())),
+                "default contentLength always must emit content-length on 500 GET"
+            );
+            assert_eq!(body1, b"500 Internal Server Error\n");
+            assert_eq!(
+                altsvc_count, 1,
+                "needs_headers panic 500 branch must itself emit the ALTSVC frame before any healthy stream"
+            );
+
+            // Now submit Stream 3 (multi cookie HEAD -> panic 500 with empty body),
+            // Stream 5 (single cookie GET -> skips needs_headers -> 200), and
+            // Stream 7 (healthy route -> 200), verifying origin ALTSVC dedup too.
+            let mut wire2 = Vec::new();
+            wire2.extend_from_slice(&encode_req(
                 &mut enc,
                 3,
                 b"HEAD",
                 b"/panic-meta",
                 &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
             ));
-            // Stream 5: plain GET (no multi cookie) skips needs_headers and succeeds.
-            wire.extend_from_slice(&encode_req(&mut enc, 5, b"GET", b"/panic-meta", &[]));
-            // Stream 7: subsequent healthy module request on the SAME H2 connection succeeds.
-            wire.extend_from_slice(&encode_req(&mut enc, 7, b"GET", b"/healthy", &[]));
-            peer.push_input(&wire);
+            wire2.extend_from_slice(&encode_req(&mut enc, 5, b"GET", b"/panic-meta", &[]));
+            wire2.extend_from_slice(&encode_req(&mut enc, 7, b"GET", b"/healthy", &[]));
+            peer.push_input(&wire2);
 
             let dl = Instant::now() + Duration::from_secs(2);
             loop {
@@ -7459,7 +7547,7 @@ mod tests {
                     &mut altsvc_count,
                     &mut responses,
                 );
-                if [1u32, 3, 5, 7]
+                if [3u32, 5, 7]
                     .iter()
                     .all(|sid| responses.get(sid).is_some_and(|e| e.2))
                 {
@@ -7469,17 +7557,14 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
 
-            let (hdrs1, body1, _) = &responses[&1];
-            assert!(hdrs1.contains(&(b":status".to_vec(), b"500".to_vec())));
-            assert!(hdrs1.contains(&(b"x-site".to_vec(), b"s2".to_vec())));
-            assert_eq!(body1, b"500 Internal Server Error\n");
-            assert!(
-                altsvc_count >= 1,
-                "needs_headers panic 500 branch must still emit Alt-Svc frame"
+            assert_eq!(
+                altsvc_count, 1,
+                "ALTSVC frame for the same origin must deduplicate across subsequent streams"
             );
 
             let (hdrs3, body3, _) = &responses[&3];
             assert!(hdrs3.contains(&(b":status".to_vec(), b"500".to_vec())));
+            assert!(hdrs3.contains(&(b"content-length".to_vec(), b"26".to_vec())));
             assert!(body3.is_empty(), "HEAD 500 response must carry no body");
 
             let (hdrs5, body5, _) = &responses[&5];

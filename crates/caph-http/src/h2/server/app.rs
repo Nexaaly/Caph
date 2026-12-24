@@ -2441,4 +2441,164 @@ mod tests {
         assert!(!conn.is_finished());
         assert!(conn.failure().is_none());
     }
+
+    #[test]
+    fn oversized_trailers_respect_26_byte_credit_headroom_and_data_drain() {
+        let now = Instant::now();
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+
+        let mut init = PREFACE.to_vec();
+        frame::settings(
+            &mut init,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+        );
+        frame::window_update(&mut init, 0, 2 << 20);
+        let huge_trailers: Vec<(Vec<u8>, Vec<u8>)> = (0..70)
+            .map(|i| {
+                let name = format!("x-huge-credit-{i:03}").into_bytes();
+                let val = vec![b'z'; 4096];
+                (name, val)
+            })
+            .collect();
+
+        // Threshold for connection WINDOW_UPDATE is (connection_window / 4).max(1).
+        let threshold = (conn.config.connection_window / 4).max(1) as usize;
+        // Stream 1: app_done == true with unreleased request body >= threshold
+        // (triggers 26 byte headroom: 13 B RST_STREAM + 13 B conn WINDOW_UPDATE).
+        // Stream 3: app_done == true with unreleased request body < threshold
+        // (requires only 13 byte headroom).
+        // Stream 5: DATA emitted in the same turn consumes headroom right before
+        // oversized trailers on Stream 5.
+        for (id, body_len) in [(1u32, threshold), (3u32, 16usize), (5u32, 0usize)] {
+            let mut req_block = Vec::new();
+            client_enc.encode(
+                [
+                    (
+                        &b":method"[..],
+                        if body_len > 0 {
+                            &b"POST"[..]
+                        } else {
+                            &b"GET"[..]
+                        },
+                    ),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", format!("/c{id}").as_bytes()),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init, id, &req_block, body_len == 0, 16_384);
+            let mut remaining = body_len;
+            while remaining > 0 {
+                let chunk = remaining.min(16_384);
+                remaining -= chunk;
+                frame::data(&mut init, id, &vec![b'x'; chunk], remaining == 0);
+            }
+        }
+        assert_eq!(conn.recv(&init, now), init.len());
+        conn.advance_output(conn.pending_output_len());
+        while conn.poll_event().is_some() {}
+
+        // Case A: Stream 1 has app_done == true and unreleased credit >= threshold.
+        assert!(conn.send_response(1, 200, std::iter::empty(), false));
+        conn.advance_output(conn.pending_output_len());
+        let epoch_s1 = conn.encoder.table_epoch();
+        assert!(
+            conn.queue_end(
+                1,
+                huge_trailers
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            )
+        );
+        conn.app_done(1);
+
+        // Prefill to 25 bytes remaining (< 26 B): MUST defer cleanly!
+        let prefill_25 = OUTPUT_HIGH_WATER - 25;
+        conn.out
+            .inline_write(|buf| buf.resize(buf.len() + prefill_25, 0));
+        conn.flush();
+        assert_eq!(
+            conn.pending_output_len(),
+            prefill_25,
+            "25 B headroom must defer 26 B reset + conn WINDOW_UPDATE"
+        );
+        assert!(conn.has_runnable_output());
+        assert_eq!(conn.encoder.table_epoch(), epoch_s1);
+
+        // Free 1 byte -> exact 26 B headroom: emits 13 B RST_STREAM + 13 B WINDOW_UPDATE!
+        conn.advance_output(1);
+        conn.flush();
+        assert_eq!(conn.pending_output_len(), OUTPUT_HIGH_WATER);
+        assert_eq!(conn.encoder.table_epoch(), epoch_s1);
+        assert!(
+            conn.poll_event().is_none(),
+            "app_done stream must not emit Event::Reset"
+        );
+        conn.advance_output(prefill_25 - 1);
+        let mut wire1 = Vec::new();
+        while !conn.output_slice().is_empty() {
+            let n = conn.output_slice().len();
+            wire1.extend_from_slice(conn.output_slice());
+            conn.advance_output(n);
+        }
+        assert_eq!(wire1.len(), 26);
+        let h_rst = FrameHeader::parse(wire1[..9].try_into().unwrap());
+        let h_wu = FrameHeader::parse(wire1[13..22].try_into().unwrap());
+        assert_eq!(h_rst.kind, frame::RST_STREAM);
+        assert_eq!(h_rst.stream, 1);
+        assert_eq!(h_wu.kind, frame::WINDOW_UPDATE);
+        assert_eq!(h_wu.stream, 0);
+
+        // Case B: Stream 3 has app_done == true and unreleased credit (16) < threshold:
+        // exact 13 B headroom suffices (no conn WINDOW_UPDATE triggered).
+        assert!(conn.send_response(3, 200, std::iter::empty(), false));
+        conn.advance_output(conn.pending_output_len());
+        assert!(
+            conn.queue_end(
+                3,
+                huge_trailers
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            )
+        );
+        conn.app_done(3);
+        let prefill_13 = OUTPUT_HIGH_WATER - 13;
+        conn.out
+            .inline_write(|buf| buf.resize(buf.len() + prefill_13, 0));
+        conn.flush();
+        assert_eq!(conn.pending_output_len(), OUTPUT_HIGH_WATER);
+        assert!(conn.poll_event().is_none());
+        conn.advance_output(conn.pending_output_len());
+
+        // Case C: Stream 5 emits DATA in the same flush turn that leaves 12 B
+        // headroom, then defers oversized trailer RST_STREAM without overflow.
+        assert!(conn.send_response(5, 200, std::iter::empty(), false));
+        conn.advance_output(conn.pending_output_len());
+        assert!(conn.queue_data(5, vec![b'd'; 100]));
+        assert!(
+            conn.queue_end(
+                5,
+                huge_trailers
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            )
+        );
+        let prefill_data = OUTPUT_HIGH_WATER - (frame::HEADER_LEN + 100 + 12);
+        conn.out
+            .inline_write(|buf| buf.resize(buf.len() + prefill_data, 0));
+        conn.flush();
+        assert_eq!(
+            conn.pending_output_len(),
+            OUTPUT_HIGH_WATER - 12,
+            "DATA drains leaving 12 B headroom; 13 B oversized trailer RST_STREAM defers"
+        );
+        assert!(conn.has_runnable_output());
+        conn.advance_output(1);
+        conn.flush();
+        assert_eq!(conn.pending_output_len(), OUTPUT_HIGH_WATER);
+        conn.app_done(5);
+    }
 }

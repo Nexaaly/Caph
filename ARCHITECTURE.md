@@ -388,15 +388,18 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   `false`) to receive `ModuleHeaders::Empty` consistently across all HTTP/1.1 paths. HTTP/2 and HTTP/3 supply
   `ModuleHeaders::Fields` inline, with `Module::needs_headers` (default `true`) only gating whether multi
   cookie HTTP/2 or HTTP/3 requests fall through to `serve_request` so `cookie` lines join with `"; "` per
-  RFC 9113 section 8.2.3. All paths share a byte capped thread local scratch pool (`MODULE_SCRATCH_POOL`).
-  Every metadata query (`accepts_body`, `max_body_bytes`, `needs_headers`, `accepts_empty_headers`) and
-  `Module::handle` call runs through `module::invoke_*` inside `catch_unwind` (discarding tainted scratch,
-  recording a `Blame::Ours` anomaly, safely dropping any caught panic payload inside a nested `catch_unwind`,
-  and answering `500` with the matched generation's site headers while suppressing body bytes on `HEAD` per
-  RFC 9112 section 6.3 without tearing down the connection, plain reactor, or QUIC reactor), executes at most
-  once (queueing already produced responses under flow control or large payloads with zero body copy on
-  HTTP/3 instead of redispatching), sanitizes status and headers, and suppresses bodies on `204`, `304`, and
-  `205`.
+  RFC 9113 section 8.2.3. Async HTTP/1.1, HTTP/2, and HTTP/3 fast paths share a byte capped thread local
+  scratch pool (`MODULE_SCRATCH_POOL`), while the synchronous HTTP/1.1 turn engine (`h1_turn.rs`) keeps a
+  worker owned reusable `ModuleScratch` inside `TurnWork` (replacing it on panic). Every metadata query
+  (`accepts_body`, `max_body_bytes`, `needs_headers`, `accepts_empty_headers`) and `Module::handle` call runs
+  through `module::invoke_*` inside `catch_unwind` (discarding tainted scratch, recording a `Blame::Ours`
+  anomaly, safely dropping any caught panic payload inside a nested `catch_unwind`, and answering `500` with
+  the matched generation's site headers while suppressing body bytes on `HEAD` per RFC 9112 section 6.3
+  without tearing down the connection, plain reactor, or QUIC reactor). Committed `Module::handle` calls
+  execute at most once (pre execution fallbacks to the owned async path may requery metadata before invoking
+  `Module::handle`, and already produced responses queue under flow control or large payloads with zero body
+  copy on HTTP/3 instead of redispatching), sanitize status and headers, and suppress bodies on `204`, `304`,
+  and `205`.
 - **An issued certificate is checked before it is stored or served**: it parses, names every requested
   identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are re-checked on
   load, and live under a per-CA directory so a staging certificate is never served in production.

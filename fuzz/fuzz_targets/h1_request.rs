@@ -35,6 +35,18 @@ fn check_borrowed_parity(
             assert_eq!(borrowed.upgrade(), owned.upgrade());
             assert_eq!(borrowed.is_idempotent(), owned.is_idempotent());
             assert!(borrowed.headers().eq(owned.headers()));
+            for (name, _) in owned.headers() {
+                assert_eq!(borrowed.is_hop_by_hop(name), owned.is_hop_by_hop(name));
+            }
+            for probe in [
+                &b"connection"[..],
+                b"keep-alive",
+                b"te",
+                b"upgrade",
+                b"x-custom",
+            ] {
+                assert_eq!(borrowed.is_hop_by_hop(probe), owned.is_hop_by_hop(probe));
+            }
 
             let mut copied = RequestHead::new();
             copied.copy_from_borrowed(&borrowed);
@@ -48,6 +60,9 @@ fn check_borrowed_parity(
             assert_eq!(copied.keep_alive(), owned.keep_alive());
             assert_eq!(copied.upgrade(), owned.upgrade());
             assert!(copied.headers().eq(owned.headers()));
+            for (name, _) in owned.headers() {
+                assert_eq!(copied.is_hop_by_hop(name), owned.is_hop_by_hop(name));
+            }
         }
         (Err(borrowed_err), Err(owned_err)) => {
             assert_eq!(borrowed_err, owned_err);
@@ -62,6 +77,23 @@ fuzz_target!(|data: &[u8]| {
     let limits = Limits::default();
     let mut head = RequestHead::new();
     let mut last_host = LastFastHost::empty();
+    // Also exercise tight non-default limits (head bytes, header count, target).
+    let tight_limits = Limits {
+        max_head_bytes: 128,
+        max_headers: 4,
+        max_target_bytes: 32,
+        ..Limits::default()
+    };
+    let mut tight_head = RequestHead::new();
+    let mut tight_host = LastFastHost::empty();
+    let tight_res = tight_head.parse(data, &tight_limits);
+    check_borrowed_parity(
+        data,
+        tight_res,
+        &tight_head,
+        &tight_limits,
+        &mut tight_host,
+    );
     // As from a socket: a prefix first, then everything.
     let cut = data.first().map_or(0, |&b| usize::from(b)).min(data.len());
     let prefix_res = head.parse(&data[..cut], &limits);

@@ -741,8 +741,7 @@ impl<S: Stream> Client<S> {
             || buf_cap > HEAD_MAX_RETAIN_BYTES
             || hdr_cap > HEAD_MAX_RETAIN_HEADERS
             || tok_cap > HEAD_MAX_RETAIN_TOKENS;
-        // ADAPTER(tg-h1-http): replace `Decoder::new(framing)` with `self.body.reset(framing)`.
-        self.body = Decoder::new(framing);
+        self.body.reset(framing);
         self.body_chunk = None;
         self.body_eof = false;
         self.continue_sent = false;

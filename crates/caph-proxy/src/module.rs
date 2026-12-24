@@ -16,7 +16,10 @@ use std::{
 };
 
 use caph_config::{HeaderAction, HeaderOp};
-use caph_http::{h1::RequestHead, hpack::FieldList};
+use caph_http::{
+    h1::{RequestHead, RequestHeadRef},
+    hpack::FieldList,
+};
 
 /// Maximum retained buffer capacity inside a recycled [`ModuleResponse`] or
 /// worker scratch buffer (256 KiB). Buffers grown past this threshold shrink
@@ -42,6 +45,9 @@ pub enum ModuleHeaders<'a> {
     /// Borrowed directly from Caph's parsed HTTP/1.x [`RequestHead`] (also used
     /// on the HTTP/2 and HTTP/3 body/slow paths).
     Head(&'a RequestHead),
+    /// Borrowed directly from Caph's zero-copy HTTP/1.1 [`RequestHeadRef`] on
+    /// the synchronous turn fast path.
+    Borrowed(&'a RequestHeadRef<'a>),
     /// Borrowed directly from an HPACK/QPACK decoded [`FieldList`] on the
     /// HTTP/2 and HTTP/3 inline fast paths, synthesizing `(b"host", authority)`
     /// once and filtering pseudo-headers and duplicate `host`/`content-length`
@@ -87,16 +93,18 @@ where
     }
 }
 
-enum HeaderIterInner<'a, A, B, C> {
+enum HeaderIterInner<'a, A, D, B, C> {
     Head(A),
+    Borrowed(D),
     Fields(FieldsHeaderIter<'a, B>),
     Slice(C),
     Empty,
 }
 
-impl<'a, A, B, C> Iterator for HeaderIterInner<'a, A, B, C>
+impl<'a, A, D, B, C> Iterator for HeaderIterInner<'a, A, D, B, C>
 where
     A: Iterator<Item = (&'a [u8], &'a [u8])>,
+    D: Iterator<Item = (&'a [u8], &'a [u8])>,
     B: Iterator<Item = (&'a [u8], &'a [u8])>,
     C: Iterator<Item = (&'a [u8], &'a [u8])>,
 {
@@ -106,6 +114,7 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             HeaderIterInner::Head(it) => it.next(),
+            HeaderIterInner::Borrowed(it) => it.next(),
             HeaderIterInner::Fields(it) => it.next(),
             HeaderIterInner::Slice(it) => it.next(),
             HeaderIterInner::Empty => None,
@@ -119,6 +128,7 @@ impl<'a> ModuleHeaders<'a> {
     pub fn iter(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         match *self {
             ModuleHeaders::Head(head) => HeaderIterInner::Head(head.headers()),
+            ModuleHeaders::Borrowed(head) => HeaderIterInner::Borrowed(head.headers()),
             ModuleHeaders::Fields { fields, authority } => {
                 HeaderIterInner::Fields(FieldsHeaderIter {
                     host: (!authority.is_empty()).then_some(authority),
@@ -136,6 +146,7 @@ impl<'a> ModuleHeaders<'a> {
     pub fn get(&self, name: &[u8]) -> Option<&'a [u8]> {
         match *self {
             ModuleHeaders::Head(head) => head.header(name),
+            ModuleHeaders::Borrowed(head) => head.header(name),
             ModuleHeaders::Fields { fields, authority } => {
                 if name.eq_ignore_ascii_case(b"host") {
                     return (!authority.is_empty()).then_some(authority);

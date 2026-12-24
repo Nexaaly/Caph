@@ -19,11 +19,14 @@ use std::{
     cell::{Cell, RefCell},
     io,
     net::SocketAddr,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 use caph_config::{Handler, HeaderOp};
-use caph_http::h1::{Decoder, Framing, HeadError, Limits, RequestHead, Step, Version};
+use caph_http::h1::{
+    Decoder, Framing, HeadError, LastFastHost, Limits, ParsedBorrowed, Step, Version,
+    decode_complete_buffered_chunked, parse_request_head_borrowed,
+};
 
 use crate::{
     conn::{authority_port, host_without_port},
@@ -36,10 +39,6 @@ use crate::{
 pub(crate) const TURN_RX_CAP: usize = 16 * 1024;
 /// Upper RX capacity bound retained on a worker between turns (`64 KiB`).
 const TURN_RX_MAX_RETAIN: usize = 64 * 1024;
-/// Maximum retained `RequestHead` buffer size across turns (`4 KiB`).
-const HEAD_MAX_RETAIN_BYTES: usize = 4096;
-const HEAD_MAX_RETAIN_HEADERS: usize = 64;
-const HEAD_MAX_RETAIN_TOKENS: usize = 16;
 
 /// Cap on decoded payload bytes for synchronous buffered chunked request bodies.
 const SYNC_BUFFERED_CHUNKED_LIMIT: usize = 4 * 1024;
@@ -67,10 +66,7 @@ const H1_200_HTML_UTF8_CL: &[u8] =
 /// Converts `SystemTime::now()` to signed Unix epoch seconds.
 #[inline]
 pub(crate) fn unix_seconds_now() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs() as i64,
-        Err(before) => -(before.duration().as_secs() as i64),
-    }
+    caph_codec::time::unix_seconds_now()
 }
 
 /// Inline 1-second RFC 9110 `Date` header line cache storing both the 37-byte
@@ -100,10 +96,8 @@ impl BatchDateCache {
     #[cold]
     #[inline(never)]
     fn refresh_slow(&mut self, epoch_secs: i64) {
-        // ADAPTER(tg-h1-http): swap to `caph_codec::time::append_http_date_header_line_for_epoch`
-        // once `tg-h1-http` merges into `crates/caph-codec/src/time.rs`.
-        let date = caph_codec::time::http_date_bytes(epoch_secs);
-        self.line_crlf[6..35].copy_from_slice(&date);
+        let line = caph_codec::time::http_date_header_line_for_epoch(epoch_secs);
+        self.line_crlf[6..35].copy_from_slice(&line[6..35]);
         self.seconds = epoch_secs;
     }
 
@@ -492,49 +486,26 @@ impl FastHostCache {
 /// field from `rx` so callers can pass `&scratch.rx[pos..]` alongside
 /// `&mut scratch.work` with zero copying.
 pub(crate) struct TurnWork {
-    pub(crate) head: RequestHead,
+    pub(crate) body_decoder: Decoder,
+    pub(crate) last_valid_host: LastFastHost,
     pub(crate) module: ModuleScratch,
     pub(crate) date_cache: BatchDateCache,
-    oversized_head: bool,
 }
 
 impl TurnWork {
     pub(crate) fn new() -> Self {
         Self {
-            head: RequestHead::new(),
+            body_decoder: Decoder::new(Framing::None),
+            last_valid_host: LastFastHost::empty(),
             module: ModuleScratch::new_for_h1_turn(),
             date_cache: BatchDateCache::new(),
-            oversized_head: false,
         }
-    }
-
-    #[inline]
-    fn trim_head(&mut self) {
-        if self.oversized_head {
-            self.shrink_oversized_head();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn shrink_oversized_head(&mut self) {
-        self.head.shrink_to(HEAD_MAX_RETAIN_BYTES);
-        self.oversized_head = false;
-    }
-
-    #[inline]
-    fn note_head_size(&mut self, consumed: usize) {
-        let (buf_cap, hdr_cap, tok_cap) = self.head.capacities();
-        self.oversized_head = consumed > HEAD_MAX_RETAIN_BYTES
-            || buf_cap > HEAD_MAX_RETAIN_BYTES
-            || hdr_cap > HEAD_MAX_RETAIN_HEADERS
-            || tok_cap > HEAD_MAX_RETAIN_TOKENS;
     }
 }
 
 /// Worker-owned synchronous turn scratch: `16 KiB` RX staging, `4 KiB` wire TX,
-/// reusable [`RequestHead`], reusable [`ModuleScratch`], and inline 1-second
-/// [`BatchDateCache`].
+/// reusable [`Decoder`], cached validated [`LastFastHost`], reusable
+/// [`ModuleScratch`], and inline 1-second [`BatchDateCache`].
 ///
 /// STRICT INVARIANT: ZERO references to `TurnScratch` EVER cross an `.await`.
 pub(crate) struct TurnScratch {
@@ -674,103 +645,41 @@ enum SyncBodyError {
     Malformed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SingleChunkProbe {
-    Hit(SyncBody),
-    Fallback,
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Strictly validates the common complete single-chunk buffered chunked body
-/// (`<1..=16 hex>\r\n<payload>\r\n0\r\n\r\n` or `0\r\n\r\n`, zero extensions,
-/// zero trailers) with zero `Decoder` allocations. Any partial, multi-chunk,
-/// extension, trailer, or malformed input falls back to `caph_http::h1::Decoder`
-/// for 100% byte-for-byte RFC 9112 equivalence.
-#[inline]
-fn try_decode_single_chunk_fast(input: &[u8], max_bytes: usize) -> SingleChunkProbe {
-    let mut i = 0usize;
-    let mut size = 0u64;
-    let mut digits = 0u8;
-    while i < input.len() {
-        if let Some(d) = hex_nibble(input[i]) {
-            if digits == 16 {
-                return SingleChunkProbe::Fallback;
-            }
-            size = (size << 4) | u64::from(d);
-            digits += 1;
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    if digits == 0 || i + 1 >= input.len() || input[i] != b'\r' || input[i + 1] != b'\n' {
-        return SingleChunkProbe::Fallback;
-    }
-    let data_start = i + 2;
-    if size == 0 {
-        if data_start + 1 < input.len()
-            && input[data_start] == b'\r'
-            && input[data_start + 1] == b'\n'
-        {
-            return SingleChunkProbe::Hit(SyncBody::Empty {
-                consumed: data_start + 2,
-            });
-        }
-        return SingleChunkProbe::Fallback;
-    }
-    if size > max_bytes as u64 || size > SYNC_BUFFERED_CHUNKED_LIMIT as u64 {
-        return SingleChunkProbe::Fallback;
-    }
-    let len = size as usize;
-    let Some(data_end) = data_start.checked_add(len) else {
-        return SingleChunkProbe::Fallback;
-    };
-    let Some(total_end) = data_end.checked_add(7) else {
-        return SingleChunkProbe::Fallback;
-    };
-    if input.len() >= total_end && &input[data_end..total_end] == b"\r\n0\r\n\r\n" {
-        return SingleChunkProbe::Hit(SyncBody::Borrowed {
-            start: data_start,
-            len,
-            consumed: total_end,
-        });
-    }
-    SingleChunkProbe::Fallback
-}
-
 fn decode_buffered_chunked_sync(
     input: &[u8],
     max_bytes: usize,
+    body_decoder: &mut Decoder,
     out: &mut Vec<u8>,
 ) -> Result<SyncBody, SyncBodyError> {
     if input.is_empty() {
         return Ok(SyncBody::NeedMore);
     }
-    match try_decode_single_chunk_fast(input, max_bytes) {
-        SingleChunkProbe::Hit(body) => return Ok(body),
-        SingleChunkProbe::Fallback => {}
+    let base_ptr = input.as_ptr() as usize;
+    if let Some((payload, consumed)) = decode_complete_buffered_chunked(input) {
+        if payload.len() > max_bytes {
+            return Err(SyncBodyError::TooLarge);
+        }
+        if payload.is_empty() {
+            return Ok(SyncBody::Empty { consumed });
+        }
+        if payload.len() <= SYNC_BUFFERED_CHUNKED_LIMIT {
+            let start = payload.as_ptr() as usize - base_ptr;
+            return Ok(SyncBody::Borrowed {
+                start,
+                len: payload.len(),
+                consumed,
+            });
+        }
+        return Ok(SyncBody::NeedMore);
     }
 
-    // ADAPTER(tg-h1-http): replace `Decoder::new(Framing::Chunked)` with a
-    // reusable `work.body_decoder.reset(Framing::Chunked)` once `Decoder::reset`
-    // lands in `crates/caph-http/src/h1/body.rs`.
-    let base_ptr = input.as_ptr() as usize;
-    let mut probe = Decoder::new(Framing::Chunked);
+    body_decoder.reset(Framing::Chunked);
     let mut pos = 0usize;
     let mut total = 0usize;
     let mut first_chunk: Option<(usize, usize)> = None;
     let mut collected = false;
     loop {
-        match probe.decode(&input[pos..]) {
+        match body_decoder.decode(&input[pos..]) {
             Ok((consumed, Step::Data(slice))) => {
                 debug_assert!(consumed > 0);
                 let len = slice.len();
@@ -810,7 +719,7 @@ fn decode_buffered_chunked_sync(
             }
             Ok((consumed, Step::End)) => {
                 pos += consumed;
-                debug_assert!(probe.is_done());
+                debug_assert!(body_decoder.is_done());
                 return Ok(if collected {
                     SyncBody::Collected { consumed: pos }
                 } else if let Some((start, len)) = first_chunk {
@@ -844,6 +753,7 @@ fn decode_buffered_body_sync(
     framing: Framing,
     body_input: &[u8],
     max_bytes: usize,
+    body_decoder: &mut Decoder,
     out: &mut Vec<u8>,
 ) -> Result<SyncBody, SyncBodyError> {
     match framing {
@@ -862,7 +772,7 @@ fn decode_buffered_body_sync(
                 consumed: n_usize,
             })
         }
-        Framing::Chunked => decode_buffered_chunked_sync(body_input, max_bytes, out),
+        Framing::Chunked => decode_buffered_chunked_sync(body_input, max_bytes, body_decoder, out),
         Framing::UntilClose => Ok(SyncBody::NeedMore),
     }
 }
@@ -953,34 +863,25 @@ pub(crate) fn run_sync_h1_turn(
         return SyncTurnOutcome::NeedOwnedInput;
     }
 
-    work.trim_head();
-
-    // ADAPTER(tg-h1-http): swap `work.head.parse(input, ctx.limits)` to
-    // zero-copy `caph_http::h1::parse_request_head_borrowed(...)` with
-    // per-connection `LastFastHost` validity reuse once `tg-h1-http` merges.
-    let head_consumed = match work.head.parse(input, ctx.limits) {
-        Ok(Some(n)) => {
-            work.note_head_size(n);
-            n
-        }
-        Ok(None) => return SyncTurnOutcome::NeedOwnedInput,
+    let head = match parse_request_head_borrowed(input, ctx.limits, &mut work.last_valid_host) {
+        Ok(ParsedBorrowed::Complete(head)) => head,
+        Ok(ParsedBorrowed::Incomplete) => return SyncTurnOutcome::NeedOwnedInput,
+        Ok(ParsedBorrowed::FallbackOwned) => return SyncTurnOutcome::NeedSlowRequest,
         Err(e) => return SyncTurnOutcome::ProtocolError(e),
     };
+    let head_consumed = head.consumed();
 
     if ctx.shutting_down || ctx.runtime.config.global.access_log {
         return SyncTurnOutcome::NeedSlowRequest;
     }
-    if work.head.version() != Version::Http11
-        || work.head.expect_continue()
-        || work.head.method() == b"CONNECT"
-    {
+    if head.version() != Version::Http11 || head.expect_continue() || head.method() == b"CONNECT" {
         return SyncTurnOutcome::NeedSlowRequest;
     }
-    let raw_target = work.head.target();
-    let Some((path, _query)) = work.head.canonical_origin() else {
+    let raw_target = head.target();
+    let Some((path, _query)) = head.canonical_origin() else {
         return SyncTurnOutcome::NeedSlowRequest;
     };
-    let Some(raw_host) = work.head.host() else {
+    let Some(raw_host) = head.host() else {
         return SyncTurnOutcome::NeedSlowRequest;
     };
 
@@ -1022,7 +923,7 @@ pub(crate) fn run_sync_h1_turn(
                 let Some(module) = ctx.runtime.module(site_index, route_index) else {
                     return SyncTurnOutcome::NeedSlowRequest;
                 };
-                let framing = work.head.framing();
+                let framing = head.framing();
                 let bodyful = match framing {
                     Framing::None | Framing::Length(0) => false,
                     Framing::Length(_) | Framing::Chunked => {
@@ -1041,6 +942,7 @@ pub(crate) fn run_sync_h1_turn(
                         framing,
                         body_input,
                         module.max_body_bytes(),
+                        &mut work.body_decoder,
                         &mut work.module.req_body,
                     ) {
                         Ok(SyncBody::NeedMore)
@@ -1067,23 +969,21 @@ pub(crate) fn run_sync_h1_turn(
                     SyncBody::NeedMore => unreachable!("handled above"),
                 };
                 let total_consumed = head_consumed + body_consumed;
-                let keep_alive = work.head.keep_alive() && !ctx.shed_keep_alive;
-                let head_only = work.head.method() == b"HEAD";
+                let keep_alive = head.keep_alive() && !ctx.shed_keep_alive;
+                let head_only = head.method() == b"HEAD";
 
                 // --- TRANSACTIONAL COMMIT POINT: Module::handle runs at most once ---
                 let invoke_res = {
-                    let raw_target = work.head.target();
-                    let path = &raw_target[..path_len];
                     let query = if has_query {
                         &raw_target[path_len + 1..]
                     } else {
                         b""
                     };
                     let req = ModuleRequest {
-                        method: work.head.method(),
+                        method: head.method(),
                         path,
                         query,
-                        headers: ModuleHeaders::Head(&work.head),
+                        headers: ModuleHeaders::Borrowed(&head),
                         body: body_slice,
                         scheme: "http",
                         port: ctx.port,
@@ -1174,17 +1074,17 @@ pub(crate) fn run_sync_h1_turn(
                 };
             }
             Handler::Files(_) => {
-                if has_query || !matches!(work.head.framing(), Framing::None | Framing::Length(0)) {
+                if has_query || !matches!(head.framing(), Framing::None | Framing::Length(0)) {
                     return SyncTurnOutcome::NeedSlowRequest;
                 }
-                let head_only = match work.head.method() {
+                let head_only = match head.method() {
                     b"GET" => false,
                     b"HEAD" => true,
                     _ => return SyncTurnOutcome::NeedSlowRequest,
                 };
                 let mut accept_encoding: Option<&[u8]> = None;
                 let mut seen_range = false;
-                for (name, value) in work.head.headers() {
+                for (name, value) in head.headers() {
                     match name.len() {
                         5 if name.eq_ignore_ascii_case(b"range") => {
                             if seen_range || !value.contains(&b',') {
@@ -1235,7 +1135,7 @@ pub(crate) fn run_sync_h1_turn(
                 ) else {
                     return SyncTurnOutcome::NeedSlowRequest;
                 };
-                let keep_alive = work.head.keep_alive() && !ctx.shed_keep_alive;
+                let keep_alive = head.keep_alive() && !ctx.shed_keep_alive;
                 let body = if head_only {
                     &[][..]
                 } else {
@@ -1673,9 +1573,11 @@ mod tests {
             b"ffffffffffffffff\r\n",               // huge size > max_bytes
         ];
 
+        let mut shared_decoder = Decoder::new(Framing::None);
         for input in cases {
             let mut fast_out = Vec::new();
-            let fast_res = decode_buffered_chunked_sync(input, 256, &mut fast_out);
+            let fast_res =
+                decode_buffered_chunked_sync(input, 256, &mut shared_decoder, &mut fast_out);
 
             // Reference: pure Decoder::new(Framing::Chunked).
             let mut dec = Decoder::new(Framing::Chunked);

@@ -6485,11 +6485,12 @@ mod tests {
                 "runnable multi-quantum bursts must never allocate or arm write_timer"
             );
 
-            // 2. Cooperative service budget: queue 2 streams with 128 KiB each
-            //    (> H2_SERVICE_BUDGET quanta) and confirm a single `poll` yields
-            //    and wakes the task instead of monopolizing the worker.
+            // 2. Cooperative service budget: queue 2 streams with 256 KiB each
+            //    (512 KiB > H2_SERVICE_BUDGET * 64 KiB multi-round flush target)
+            //    and confirm a single `poll` yields and wakes the task instead
+            //    of monopolizing the worker.
             for sid in [5u64, 7] {
-                let payload = Arc::<[u8]>::from(vec![b'B'; 128 * 1024]);
+                let payload = Arc::<[u8]>::from(vec![b'B'; 256 * 1024]);
                 commands_tx
                     .send(Command::Response {
                         stream: sid,
@@ -6543,7 +6544,7 @@ mod tests {
 
             // Unblock socket and drain stream 5 & 7 completely.
             peer.set_write_budget(None);
-            for _ in 0..8 {
+            for _ in 0..16 {
                 let _ = driver.poll(&mut cx);
                 if !driver.conn.has_pending_output() && !driver.conn.has_buffered_output() {
                     break;

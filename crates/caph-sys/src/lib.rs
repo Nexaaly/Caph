@@ -53,7 +53,14 @@ mod ffi {
     pub const SPLICE_F_MOVE: u32 = 1;
     pub const SPLICE_F_NONBLOCK: u32 = 2;
     pub const SPLICE_F_MORE: u32 = 4;
+    pub const EPOLL_CTL_ADD: c_int = 1;
+    pub const EPOLL_CTL_DEL: c_int = 2;
+    pub const EPOLL_CTL_MOD: c_int = 3;
+    pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLRDHUP: u32 = 0x0000_2000;
+    pub const EPOLLONESHOT: u32 = 1 << 30;
     pub const MSG_DONTWAIT: c_int = 0x40;
+    pub const MSG_NOSIGNAL: c_int = 0x4000;
 
     /// `struct rlimit`: `rlim_t` is `unsigned long` on Linux.
     #[repr(C)]
@@ -91,6 +98,7 @@ mod ffi {
         ) -> isize;
         pub fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
         pub fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+        pub fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
     }
 }
 
@@ -144,7 +152,23 @@ impl Epoll {
     }
 
     pub fn add_token(&self, fd: RawFd, token: u64) -> io::Result<()> {
-        self.control(1, fd, token) // EPOLL_CTL_ADD
+        self.control_events(
+            ffi::EPOLL_CTL_ADD,
+            fd,
+            ffi::EPOLLIN | ffi::EPOLLONESHOT,
+            token,
+        )
+    }
+
+    /// Registers `fd` with level triggered persistent `EPOLLIN | EPOLLRDHUP`
+    /// (no `EPOLLOUT`, no `EPOLLONESHOT`) carrying `token`.
+    pub fn add_persistent_in_rdhup(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control_events(
+            ffi::EPOLL_CTL_ADD,
+            fd,
+            ffi::EPOLLIN | ffi::EPOLLRDHUP,
+            token,
+        )
     }
 
     /// Re-enables a registration that its one-shot event disarmed, with a new
@@ -152,12 +176,23 @@ impl Epoll {
     /// no syscall to keep, and goes away when the socket closes; re-arming it
     /// replaces a delete plus an add. ENOENT when `fd` is not registered here.
     pub fn rearm_token(&self, fd: RawFd, token: u64) -> io::Result<()> {
-        self.control(3, fd, token) // EPOLL_CTL_MOD
+        self.control_events(
+            ffi::EPOLL_CTL_MOD,
+            fd,
+            ffi::EPOLLIN | ffi::EPOLLONESHOT,
+            token,
+        )
     }
 
-    fn control(&self, op: std::ffi::c_int, fd: RawFd, token: u64) -> io::Result<()> {
+    fn control_events(
+        &self,
+        op: std::ffi::c_int,
+        fd: RawFd,
+        events: u32,
+        token: u64,
+    ) -> io::Result<()> {
         let event = EpollEvent {
-            events: 1 | (1 << 30), // EPOLLIN | EPOLLONESHOT, level-triggered
+            events,
             data: token,
         };
         // SAFETY: event points to an initialized Linux epoll_event for this call.
@@ -178,7 +213,7 @@ impl Epoll {
     pub fn delete(&self, fd: RawFd) {
         // SAFETY: EPOLL_CTL_DEL ignores the event pointer; closing a socket
         // may already have removed it, in which case the error is harmless.
-        unsafe { ffi::epoll_ctl(self.0.as_raw_fd(), 2, fd, std::ptr::null()) };
+        unsafe { ffi::epoll_ctl(self.0.as_raw_fd(), ffi::EPOLL_CTL_DEL, fd, std::ptr::null()) };
     }
 
     pub fn wait(&self, events: &mut [EpollEvent], timeout_ms: i32) -> io::Result<usize> {
@@ -378,6 +413,25 @@ pub fn recv_spare(fd: RawFd, buf: &mut Vec<u8>) -> io::Result<usize> {
     // SAFETY: recv(2) initialized these `n` bytes of spare capacity.
     unsafe { buf.set_len(buf.len() + n) };
     Ok(n)
+}
+
+/// Sends bytes from `data` without waiting (`send(2)` with
+/// `MSG_DONTWAIT | MSG_NOSIGNAL`) so writing to a closed peer yields
+/// `BrokenPipe` instead of raising `SIGPIPE` and full buffers yield
+/// `WouldBlock`.
+#[inline]
+pub fn send_nonblocking(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+    // SAFETY: `data.as_ptr()` is valid for `data.len()` readable bytes for the
+    // duration of the synchronous `send(2)` call and the kernel validates `fd`.
+    let n = unsafe {
+        ffi::send(
+            fd,
+            data.as_ptr().cast(),
+            data.len(),
+            ffi::MSG_DONTWAIT | ffi::MSG_NOSIGNAL,
+        )
+    };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
 }
 
 /// Moves up to `len` bytes from `from` to `to` inside the kernel, where one of
@@ -631,6 +685,89 @@ mod tests {
             0,
             "EOF"
         );
+    }
+
+    #[test]
+    fn epoll_persistent_in_rdhup_stays_armed_and_detects_peer_half_close() {
+        use std::io::Write;
+        assert_eq!(
+            (
+                super::ffi::EPOLL_CTL_ADD,
+                super::ffi::EPOLL_CTL_DEL,
+                super::ffi::EPOLL_CTL_MOD,
+                super::ffi::EPOLLIN,
+                super::ffi::EPOLLRDHUP,
+                super::ffi::EPOLLONESHOT,
+            ),
+            (1, 2, 3, 0x1, 0x2000, 1 << 30),
+            "Linux epoll ABI constants"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let epoll = super::Epoll::new().unwrap();
+        let tok = (7u64 << 32) | 3;
+        epoll
+            .add_persistent_in_rdhup(server.as_raw_fd(), tok)
+            .unwrap();
+        let mut events = [super::EpollEvent::default(); 4];
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+
+        client.write_all(b"hi").unwrap();
+        assert_eq!(epoll.wait(&mut events, 1000).unwrap(), 1);
+        assert_eq!(events[0].token(), tok);
+        // Persistent level triggered: unread bytes remain reported without rearming.
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 1);
+        assert_eq!(events[0].token(), tok);
+
+        let mut buf = Vec::with_capacity(16);
+        assert_eq!(super::recv_spare(server.as_raw_fd(), &mut buf).unwrap(), 2);
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+
+        // Peer half close fires EPOLLRDHUP readiness immediately.
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(epoll.wait(&mut events, 1000).unwrap(), 1);
+        assert_eq!(events[0].token(), tok);
+        epoll.delete(server.as_raw_fd());
+    }
+
+    #[test]
+    fn send_nonblocking_delivers_bytes_and_reports_epipe_without_sigpipe() {
+        use std::io::Read;
+        assert_eq!(super::ffi::MSG_DONTWAIT, 0x40, "Linux MSG_DONTWAIT");
+        assert_eq!(super::ffi::MSG_NOSIGNAL, 0x4000, "Linux MSG_NOSIGNAL");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let n = super::send_nonblocking(server.as_raw_fd(), b"hello").unwrap();
+        assert_eq!(n, 5);
+        let mut got = [0u8; 5];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+
+        // Closing the peer produces BrokenPipe or ConnectionReset rather than SIGPIPE.
+        drop(client);
+        let mut saw_err = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match super::send_nonblocking(server.as_raw_fd(), b"after-close") {
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => {
+                    assert!(
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ),
+                        "expected BrokenPipe or ConnectionReset, got {e:?}"
+                    );
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "sending to a closed peer must report an error");
+        assert!(super::send_nonblocking(-1, b"x").is_err());
     }
 
     #[test]

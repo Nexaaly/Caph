@@ -64,6 +64,41 @@ const INLINE_H2_FIELDS: usize = 12;
 /// `IndexedFieldPlan` caches verify exact static header identity with zero ABA risk.
 static NEXT_HEAD_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Conservative fixed HPACK overhead for a dynamic `200 OK` static file header
+/// block with `date`: up to 6-byte dynamic table size update prefix + up to
+/// 3-byte `:status` field + up to 32-byte literal `date` field.
+const H2_DYN_BASE_UPPER_BOUND: usize = 6 + 3 + 32;
+
+/// Exact RFC 7541 section 5.1 encoded byte length of a 7 bit HPACK prefix
+/// integer, matching `caph_http::hpack::encoder::encoded_int_len(7, n)` across
+/// every possible `usize` up to `usize::MAX`.
+#[inline]
+const fn encoded_7bit_int_len(n: usize) -> usize {
+    if n < 127 {
+        return 1;
+    }
+    let mut rem = n - 127;
+    let mut len = 2usize;
+    while rem >= 128 {
+        rem >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Conservative per field HPACK literal upper bound in bytes, matching
+/// `caph_http::hpack::estimate_response_block_upper_bound`:
+/// `max(3, 1 + encoded_7bit_int_len(name_len) + name_len) + encoded_7bit_int_len(value_len) + value_len`.
+#[inline]
+const fn h2_dyn_field_upper_bound(name_len: usize, value_len: usize) -> usize {
+    let literal_name = 1usize
+        .saturating_add(encoded_7bit_int_len(name_len))
+        .saturating_add(name_len);
+    let name_part = if literal_name > 3 { literal_name } else { 3 };
+    let value_part = encoded_7bit_int_len(value_len).saturating_add(value_len);
+    name_part.saturating_add(value_part)
+}
+
 const KNOWN_H2_NAMES: [&[u8]; 14] = [
     b"etag",
     b"last-modified",
@@ -311,6 +346,13 @@ struct PrebuiltHeadsInner {
     /// RFC 9114 section 4.2.2 uncompressed field-section size across `:status`,
     /// static fields, and `content-length` (excluding `date`, which adds 65 B).
     h3_field_section_size: u32,
+    /// Precomputed conservative HPACK header-block upper bound (in bytes) for
+    /// dynamic encoding with `content-length` included (including `:status`,
+    /// worst-case table size update prefix, all static fields, and `date`).
+    h2_dyn_bound_with_cl: usize,
+    /// Precomputed conservative HPACK header-block upper bound (in bytes) for
+    /// dynamic encoding with `content-length` omitted (`Http2ContentLength::Minimal`).
+    h2_dyn_bound_no_cl: usize,
     /// Number of fields in `h2_inline` (`0..=INLINE_H2_FIELDS`), or `u8::MAX`
     /// when `h2_overflow` stores the spans (or `h2_overflow == None` if offsets
     /// exceeded `u16::MAX`).
@@ -381,6 +423,27 @@ impl PrebuiltHeads {
         })
     }
 
+    /// Precomputed conservative HPACK header-block upper bound (in bytes)
+    /// covering worst-case dynamic table size updates, `:status: 200`, all
+    /// static fields (with or without `content-length`), literal `date`, and
+    /// optional trailing `alt-svc`.
+    #[inline]
+    pub fn h2_dyn_header_upper_bound(
+        &self,
+        include_content_length: bool,
+        alt_svc_header: Option<&[u8]>,
+    ) -> usize {
+        let base = if include_content_length {
+            self.0.h2_dyn_bound_with_cl
+        } else {
+            self.0.h2_dyn_bound_no_cl
+        };
+        match alt_svc_header {
+            Some(val) => base.saturating_add(h2_dyn_field_upper_bound(b"alt-svc".len(), val.len())),
+            None => base,
+        }
+    }
+
     /// Pre-encoded stateless QPACK field lines (`:status: 200` plus static
     /// fields and `content-length`, without `STATELESS_PREFIX` `[0x00, 0x00]`
     /// and without `date`).
@@ -449,6 +512,8 @@ pub(super) fn build_prebuilt_heads(
         h2_spans: &'a mut Vec<StaticH2FieldSpan>,
         spans_ok: bool,
         h3_uncompressed: usize,
+        h2_dyn_bound_with_cl: usize,
+        h2_dyn_bound_no_cl: usize,
         skip_synthetic_date: bool,
     }
 
@@ -462,6 +527,12 @@ pub(super) fn build_prebuilt_heads(
             caph_http::h1::write::header(self.h1, name, value);
             if !headers::is_h2_connection_specific(name) {
                 let trimmed = headers::trim_ows(value);
+                let is_cl = name.eq_ignore_ascii_case(b"content-length");
+                let field_bound = h2_dyn_field_upper_bound(name.len(), trimmed.len());
+                self.h2_dyn_bound_with_cl = self.h2_dyn_bound_with_cl.saturating_add(field_bound);
+                if !is_cl {
+                    self.h2_dyn_bound_no_cl = self.h2_dyn_bound_no_cl.saturating_add(field_bound);
+                }
                 caph_http::hpack::encode_stateless_field(name, trimmed, false, self.h2);
                 caph_http::qpack::encode_stateless_field(name, trimmed, false, self.h3);
                 // RFC 9114 section 4.2.2: uncompressed name + value + 32 bytes.
@@ -490,7 +561,7 @@ pub(super) fn build_prebuilt_heads(
                     ) {
                         self.h2_spans.push(StaticH2FieldSpan {
                             known_id: known_h2_name_id(name),
-                            is_content_length: name.eq_ignore_ascii_case(b"content-length"),
+                            is_content_length: is_cl,
                             name_start: ns,
                             name_end: ne,
                             val_start: vs,
@@ -514,6 +585,8 @@ pub(super) fn build_prebuilt_heads(
     caph_http::qpack::encode_stateless_status(200, &mut h3);
     // `:status` (7) + `200` (3) + 32 = 42 bytes.
     let mut h3_uncompressed = 7usize + 3 + 32;
+    let mut h2_dyn_bound_with_cl = H2_DYN_BASE_UPPER_BOUND;
+    let mut h2_dyn_bound_no_cl = H2_DYN_BASE_UPPER_BOUND;
 
     // Leading synthetic `(b"Date", b"")` lets `Rules::mark_present` suppress
     // any `?Date` default rule identically to `send_file_head` without baking
@@ -538,10 +611,14 @@ pub(super) fn build_prebuilt_heads(
             h2_spans: &mut h2_spans,
             spans_ok,
             h3_uncompressed,
+            h2_dyn_bound_with_cl,
+            h2_dyn_bound_no_cl,
             skip_synthetic_date: true,
         };
         headers::write_static_response_fields(&mut sink, &base_fields, site_rules);
         h3_uncompressed = sink.h3_uncompressed;
+        h2_dyn_bound_with_cl = sink.h2_dyn_bound_with_cl;
+        h2_dyn_bound_no_cl = sink.h2_dyn_bound_no_cl;
         spans_ok = sink.spans_ok;
     }
 
@@ -550,6 +627,10 @@ pub(super) fn build_prebuilt_heads(
     let len_bytes = format_u64(body_len, &mut len_buf);
     caph_http::hpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h2);
     caph_http::qpack::encode_stateless_field(b"content-length", len_bytes, false, &mut h3);
+    h2_dyn_bound_with_cl = h2_dyn_bound_with_cl.saturating_add(h2_dyn_field_upper_bound(
+        b"content-length".len(),
+        len_bytes.len(),
+    ));
     if spans_ok {
         let val_end = h1.len() - 2;
         let val_start = val_end - len_bytes.len();
@@ -596,6 +677,8 @@ pub(super) fn build_prebuilt_heads(
         h1_len,
         h2_end,
         h3_field_section_size,
+        h2_dyn_bound_with_cl,
+        h2_dyn_bound_no_cl,
         h2_field_count,
         h2_inline,
         h2_overflow,
@@ -2733,5 +2816,211 @@ mod h2_gold_tests {
             "64 workers must spread across 850..=1000ms window, got only {} distinct values",
             distinct.len()
         );
+    }
+
+    #[test]
+    fn prebuilt_h2_dyn_header_upper_bound_dominates_encoded_len_across_all_variants() {
+        use caph_http::hpack::Encoder;
+
+        let empty_rules: Vec<HeaderOp> = Vec::new();
+        let custom_rules = vec![
+            op(
+                HeaderAction::Default,
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            ),
+            op(
+                HeaderAction::Set,
+                "Cache-Control",
+                "  public, max-age=86400, immutable  ",
+            ),
+            op(HeaderAction::Add, "Set-Cookie", "sid=secret_never_indexed"),
+            op(HeaderAction::Add, "X-Custom-One", "value-alpha"),
+            op(HeaderAction::Add, "X-Custom-Two", "value-beta"),
+        ];
+        let mut overflow_rules = Vec::new();
+        for i in 0..16 {
+            overflow_rules.push(op(
+                HeaderAction::Add,
+                &format!("X-Overflow-Header-{i}"),
+                &format!("payload-value-{i}-0123456789abcdef"),
+            ));
+        }
+
+        let cases: [(&str, Option<Coding>, u64, &[HeaderOp]); 4] = [
+            ("identity-default", None, 67_294, &empty_rules),
+            ("brotli-custom", Some(Coding::Br), 14_336, &custom_rules),
+            ("zstd-zero", Some(Coding::Zstd), 0, &custom_rules),
+            (
+                "overflow-custom",
+                Some(Coding::Gzip),
+                123_456,
+                &overflow_rules,
+            ),
+        ];
+        let alt_svcs: [Option<&[u8]>; 2] = [None, Some(b"h3=\":443\"; ma=86400")];
+        let date_epoch = 1_760_000_000i64;
+
+        for (label, coding, body_len, rules) in cases {
+            let heads = build_prebuilt_heads(
+                "\"0123456789abcdef0123456789abcdef\"",
+                "Mon, 21 Oct 2024 12:00:00 GMT",
+                "text/javascript; charset=utf-8",
+                coding,
+                body_len,
+                rules,
+            )
+            .expect("prebuilt heads");
+            let hit = FastStaticHit {
+                heads: heads.clone(),
+                body: None,
+                body_len,
+            };
+
+            for include_cl in [true, false] {
+                for alt_svc in alt_svcs {
+                    let bound = hit.h2_dyn_header_upper_bound(include_cl, alt_svc);
+                    assert_eq!(bound, heads.h2_dyn_header_upper_bound(include_cl, alt_svc));
+
+                    // Verify exact pure conservative formula parity over emitted fields.
+                    let fields: Vec<(&[u8], &[u8])> =
+                        hit.h2_fields(include_cl, alt_svc).unwrap().collect();
+                    let formula = H2_DYN_BASE_UPPER_BOUND
+                        + fields
+                            .iter()
+                            .map(|(n, v)| h2_dyn_field_upper_bound(n.len(), v.len()))
+                            .sum::<usize>();
+                    assert_eq!(
+                        bound, formula,
+                        "{label} include_cl={include_cl} alt_svc={alt_svc:?} formula parity"
+                    );
+
+                    // Verify bound >= actual encoded wire bytes across every dynamic
+                    // HPACK encoder state (cold, warm, disabled table, double table
+                    // size update prefix, and mid-block dynamic table eviction) for
+                    // both default and StableRepresentation admission modes.
+                    for stable in [false, true] {
+                        let mut states: Vec<(&str, Encoder)> = Vec::new();
+
+                        states.push(("cold-4096", Encoder::new()));
+
+                        let mut warm = Encoder::new();
+                        let mut scratch = Vec::new();
+                        for _ in 0..3 {
+                            scratch.clear();
+                            warm.encode_response_tracked(
+                                200,
+                                hit.h2_fields(include_cl, alt_svc).unwrap(),
+                                Some(date_epoch),
+                                stable,
+                                &mut scratch,
+                            );
+                        }
+                        states.push(("warm-4096", warm));
+
+                        let mut zero_tbl = Encoder::new();
+                        zero_tbl.set_peer_max(0);
+                        states.push(("table-zero-pending-update", zero_tbl));
+
+                        let mut double_update = Encoder::new();
+                        double_update.set_peer_max(64);
+                        double_update.set_peer_max(4096);
+                        states.push(("double-table-update", double_update));
+
+                        let mut evicting = Encoder::new();
+                        evicting.set_peer_max(192);
+                        scratch.clear();
+                        evicting.encode_response_tracked(
+                            200,
+                            hit.h2_fields(true, Some(b"h3=\":8443\"; ma=60")).unwrap(),
+                            Some(date_epoch - 1),
+                            stable,
+                            &mut scratch,
+                        );
+                        states.push(("mid-block-evicting-192", evicting));
+
+                        for (state_name, mut enc) in states {
+                            let mut out = Vec::new();
+                            enc.encode_response_tracked(
+                                200,
+                                hit.h2_fields(include_cl, alt_svc).unwrap(),
+                                Some(date_epoch),
+                                stable,
+                                &mut out,
+                            );
+                            assert!(
+                                bound >= out.len(),
+                                "{label} state={state_name} stable={stable} include_cl={include_cl} alt_svc={alt_svc:?}: bound={bound} < actual={}",
+                                out.len()
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                hit.h2_dyn_header_upper_bound(true, None)
+                    > hit.h2_dyn_header_upper_bound(false, None),
+                "{label}: including content-length must increase upper bound"
+            );
+            let alt = b"h3=\":443\"; ma=86400";
+            assert_eq!(
+                hit.h2_dyn_header_upper_bound(true, Some(alt))
+                    - hit.h2_dyn_header_upper_bound(true, None),
+                h2_dyn_field_upper_bound(b"alt-svc".len(), alt.len()),
+                "{label}: alt svc delta must match exact conservative formula"
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_7bit_int_len_matches_rfc7541_boundaries_up_to_usize_max() {
+        assert_eq!(encoded_7bit_int_len(0), 1);
+        assert_eq!(encoded_7bit_int_len(126), 1);
+        assert_eq!(encoded_7bit_int_len(127), 2);
+        assert_eq!(encoded_7bit_int_len(127 + 127), 2);
+        assert_eq!(encoded_7bit_int_len(127 + 128), 3);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 14) - 1), 3);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 14)), 4);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 28) - 1), 5);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 28)), 6);
+
+        let expected_half_max = 1 + ((usize::BITS - 1) as usize).div_ceil(7);
+        let expected_max = 1 + (usize::BITS as usize).div_ceil(7);
+        assert_eq!(encoded_7bit_int_len(usize::MAX / 2), expected_half_max);
+        assert_eq!(encoded_7bit_int_len(usize::MAX), expected_max);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(encoded_7bit_int_len(usize::MAX / 2), 10);
+            assert_eq!(encoded_7bit_int_len(usize::MAX), 11);
+        }
+
+        // Cross check field upper bound against `caph_http::hpack::estimate_response_block_upper_bound`
+        // across empty, short, and multi byte 7 bit length boundaries.
+        let empty_base =
+            caph_http::hpack::estimate_response_block_upper_bound(200, std::iter::empty(), false);
+        for name_len in [0usize, 1, 7, 126, 127, 255] {
+            let name = vec![b'a'; name_len];
+            for val_len in [0usize, 1, 126, 127, 255, 16_511] {
+                let val = vec![b'v'; val_len];
+                let hpack_est = caph_http::hpack::estimate_response_block_upper_bound(
+                    200,
+                    std::iter::once((name.as_slice(), val.as_slice())),
+                    false,
+                ) - empty_base;
+                assert_eq!(
+                    h2_dyn_field_upper_bound(name_len, val_len),
+                    hpack_est,
+                    "field bound mismatch for name_len={name_len}, val_len={val_len}"
+                );
+            }
+        }
+
+        // Saturating arithmetic handles extreme usize inputs without overflow.
+        let half = usize::MAX / 2;
+        assert_eq!(
+            h2_dyn_field_upper_bound(half, 0),
+            1 + expected_half_max + half + 1
+        );
+        assert_eq!(h2_dyn_field_upper_bound(usize::MAX, usize::MAX), usize::MAX);
     }
 }

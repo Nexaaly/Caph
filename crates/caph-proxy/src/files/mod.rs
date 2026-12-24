@@ -198,6 +198,20 @@ impl FastStaticHit {
         self.heads.h2_fields(include_content_length, alt_svc)
     }
 
+    /// Precomputed conservative HPACK header-block upper bound (in bytes)
+    /// covering worst-case dynamic table size updates, `:status: 200`, all
+    /// static fields (with or without `content-length`), literal `date`, and
+    /// optional trailing `alt-svc`.
+    #[inline]
+    pub fn h2_dyn_header_upper_bound(
+        &self,
+        include_content_length: bool,
+        alt_svc_header: Option<&[u8]>,
+    ) -> usize {
+        self.heads
+            .h2_dyn_header_upper_bound(include_content_length, alt_svc_header)
+    }
+
     /// Pre-encoded stateless QPACK field lines (`:status: 200`, static fields,
     /// and `content-length`, excluding `STATELESS_PREFIX` and `date`).
     #[inline]

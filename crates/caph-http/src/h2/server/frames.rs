@@ -6,7 +6,7 @@ use std::{collections::VecDeque, time::Instant};
 use super::{
     CLOSED_MEMORY, ClosedBy, Connection, Continuation, Event, MAX_CONTINUATION_FRAMES, Phase,
     Stream,
-    fast::{FastH2Responder, FastHook, validate_fast_request},
+    fast::{FastH2Responder, FastHook, validate_fast_request_cached},
 };
 use crate::{
     fields as request,
@@ -284,7 +284,8 @@ impl Connection {
         }
         if H::ENABLED
             && end_stream
-            && let Some(req) = validate_fast_request(id, fields)
+            && let Some(req) =
+                validate_fast_request_cached(id, fields, Some(&mut self.cached_authority))
         {
             let mut responder = FastH2Responder::new(self, id, req.method);
             fast_path.call(&req, &mut responder);

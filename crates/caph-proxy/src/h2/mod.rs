@@ -29,7 +29,7 @@ use caph_config::{Handler, HeaderAction, HeaderOp, Http2AltSvc, Http2ContentLeng
 use caph_http::{
     h2::{
         Config, Connection, ErrorCode, Event,
-        server::{AdmissionHint, FastH2Responder, IndexedFieldPlan, OUTPUT_IOV_LIMIT},
+        server::{AdmissionHint, FastH2Responder, IndexedFieldPlan},
     },
     io::{Either, poll_read_buf, race, shutdown},
 };
@@ -65,14 +65,30 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// Maximum time a slow-aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
 /// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
 const ABORT_FLUSH: Duration = Duration::from_millis(100);
-/// Per-connection `TCP_NOTSENT_LOWAT` applied ONLY to negotiated downstream
-/// HTTP/2 sockets (leaving listener default `32 KiB` unchanged for H1 slow
-/// reader defense) so multiplexed H2 streams sustain full 128 KiB TLS bursts.
-const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
+/// Per-connection `TCP_NOTSENT_LOWAT` applied to negotiated downstream HTTP/2
+/// sockets (matching the 32 KiB default for L2 cache residency and slow reader
+/// defense).
+const H2_TCP_NOTSENT_LOWAT: u32 = 32 * 1024;
 /// Bounded `rustls` write buffer limit on negotiated downstream HTTP/2 TLS
-/// streams (raising rustls's 64 KiB default to 128 KiB so one `writev` submits
-/// 8+ encrypted TLS records instead of 4).
-const H2_TLS_BUFFER_LIMIT: usize = 128 * 1024;
+/// streams (136 KiB = 139,264 bytes, fitting eight full 16,406 byte TLS
+/// records plus HTTP/2 framing headroom so both 64 KiB multi stream and
+/// 128 KiB solo stream flush passes complete in one vectored write without
+/// clipping a trailing record).
+const H2_TLS_BUFFER_LIMIT: usize = 136 * 1024;
+/// Maximum `IoSlice` descriptors gathered per vectored write pass.
+const OUTPUT_IOV_LIMIT: usize = 32;
+/// Stack coalescing threshold for tiny multi slice TLS staging bursts so
+/// `rustls::Writer::write_vectored` takes its zero alloc `OutboundChunks::Single`
+/// path without inflating the caller stack frame on single slice bursts.
+const H2_TLS_COALESCE_LIMIT: usize = 512;
+/// Idle duration with zero active streams and zero buffered or pending output
+/// after which connection local `RouteMemoL1` and `StaticPlanCache` heap
+/// allocations are released.
+const IDLE_CACHE_TRIM: Duration = Duration::from_secs(2);
+/// Bounded cooperative service iterations per `Driver::poll` invocation while
+/// actively making non-blocking progress so peer connections on the same worker
+/// never starve.
+const H2_SERVICE_BUDGET: usize = 4;
 /// Maximum distinct origins advertised via RFC 7838 `ALTSVC` frames on one H2
 /// connection.
 const MAX_ALTSVC_ORIGINS: usize = 16;
@@ -80,8 +96,15 @@ const MAX_ALTSVC_ORIGINS: usize = 16;
 const MAX_MEMO_AUTH: usize = 128;
 /// Maximum canonical path length cached in [`RouteMemo`].
 const MAX_MEMO_PATH: usize = 128;
-/// Direct-mapped slot count for connection-local static [`IndexedFieldPlan`] cache.
-const STATIC_PLAN_SLOTS: usize = 32;
+/// Set count for lazily allocated L1 associative [`RouteMemo`] (`16 x 4 = 64` slots).
+const ROUTE_L1_SETS: usize = 16;
+/// Ways per set in [`RouteMemoL1`].
+const ROUTE_L1_WAYS: usize = 4;
+/// Set count for lazily allocated connection-local static [`IndexedFieldPlan`]
+/// cache (`16 x 4 = 64` slots).
+const STATIC_PLAN_SETS: usize = 16;
+/// Ways per set in [`StaticPlanCache`].
+const STATIC_PLAN_WAYS: usize = 4;
 
 /// Serves HTTP/2 on an accepted connection (ALPN `h2`) until it closes.
 pub(crate) async fn serve<S: Stream + 'static>(
@@ -165,6 +188,8 @@ pub(crate) async fn serve<S: Stream + 'static>(
         header_timer: None,
         header_deadline: None,
         idle_timer: Box::pin(tokio::time::sleep(idle)),
+        idle_dirty: false,
+        idle_cache_armed: false,
         last_fast_activity: None,
         write_watch,
         write_stall_at: None,
@@ -172,6 +197,7 @@ pub(crate) async fn serve<S: Stream + 'static>(
         stall_notsent: StallNotsent::Unavailable,
         notsent_credited_bytes: 0,
         write_timer: None,
+        write_timer_armed: false,
         abort_timer: None,
         aborted_slow: false,
         force_linger_abort: false,
@@ -224,37 +250,211 @@ enum FastRouteId {
     Module { site: usize, route: usize },
 }
 
-/// Generation-tagged connection-local last-hit route and site memo.
+#[inline]
+fn route_memo_hash(authority: &[u8], path: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in authority {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in path {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
+}
+
+#[derive(Clone, Copy)]
+struct RouteMemoL1Tag {
+    hash: u64,
+    auth_len: u8,
+    path_len: u8,
+    route_id: FastRouteId,
+}
+
+impl RouteMemoL1Tag {
+    const EMPTY: Self = Self {
+        hash: 0,
+        auth_len: 0,
+        path_len: 0,
+        route_id: FastRouteId::Static { site: 0, route: 0 },
+    };
+}
+
+#[derive(Clone, Copy)]
+struct RouteMemoL1Key {
+    auth: [u8; MAX_MEMO_AUTH],
+    path: [u8; MAX_MEMO_PATH],
+}
+
+impl RouteMemoL1Key {
+    const EMPTY: Self = Self {
+        auth: [0; MAX_MEMO_AUTH],
+        path: [0; MAX_MEMO_PATH],
+    };
+}
+
+#[derive(Clone, Copy)]
+struct RouteMemoL1Set {
+    tags: [RouteMemoL1Tag; ROUTE_L1_WAYS],
+    keys: [RouteMemoL1Key; ROUTE_L1_WAYS],
+    next_victim: u8,
+}
+
+impl RouteMemoL1Set {
+    const EMPTY: Self = Self {
+        tags: [RouteMemoL1Tag::EMPTY; ROUTE_L1_WAYS],
+        keys: [RouteMemoL1Key::EMPTY; ROUTE_L1_WAYS],
+        next_victim: 0,
+    };
+}
+
+/// Lazily allocated 16x4 (64-slot) associative L1 route cache behind [`RouteMemo`]'s
+/// inline L0 slot, invalidated whenever `instance` or `generation` changes.
+struct RouteMemoL1 {
+    instance: u64,
+    generation: u64,
+    sets: [RouteMemoL1Set; ROUTE_L1_SETS],
+}
+
+impl RouteMemoL1 {
+    #[cold]
+    #[inline(never)]
+    fn new_boxed(instance: u64, generation: u64) -> Box<Self> {
+        Box::new(Self {
+            instance,
+            generation,
+            sets: [RouteMemoL1Set::EMPTY; ROUTE_L1_SETS],
+        })
+    }
+
+    fn reset(&mut self, instance: u64, generation: u64) {
+        self.instance = instance;
+        self.generation = generation;
+        for set in &mut self.sets {
+            for tag in &mut set.tags {
+                tag.auth_len = 0;
+                tag.path_len = 0;
+            }
+            set.next_victim = 0;
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, authority: &[u8], path: &[u8]) -> Option<FastRouteId> {
+        if authority.is_empty()
+            || authority.len() > MAX_MEMO_AUTH
+            || path.is_empty()
+            || path.len() > MAX_MEMO_PATH
+        {
+            return None;
+        }
+        let hash = route_memo_hash(authority, path);
+        let set = &self.sets[(hash as usize) & (ROUTE_L1_SETS - 1)];
+        let auth_len = authority.len() as u8;
+        let path_len = path.len() as u8;
+        for way in 0..ROUTE_L1_WAYS {
+            let tag = &set.tags[way];
+            if tag.auth_len == auth_len
+                && tag.path_len == path_len
+                && tag.hash == hash
+                && &set.keys[way].auth[..authority.len()] == authority
+                && &set.keys[way].path[..path.len()] == path
+            {
+                return Some(tag.route_id);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, authority: &[u8], path: &[u8], route_id: FastRouteId) {
+        let hash = route_memo_hash(authority, path);
+        let set = &mut self.sets[(hash as usize) & (ROUTE_L1_SETS - 1)];
+        let auth_len = authority.len() as u8;
+        let path_len = path.len() as u8;
+        let mut empty_way = None;
+        for way in 0..ROUTE_L1_WAYS {
+            let tag = &set.tags[way];
+            if tag.auth_len == 0 {
+                if empty_way.is_none() {
+                    empty_way = Some(way);
+                }
+                continue;
+            }
+            if tag.auth_len == auth_len
+                && tag.path_len == path_len
+                && tag.hash == hash
+                && &set.keys[way].auth[..authority.len()] == authority
+                && &set.keys[way].path[..path.len()] == path
+            {
+                set.tags[way].route_id = route_id;
+                return;
+            }
+        }
+        let target = match empty_way {
+            Some(way) => way,
+            None => {
+                let victim = (set.next_victim as usize) & (ROUTE_L1_WAYS - 1);
+                set.next_victim = set.next_victim.wrapping_add(1) & (ROUTE_L1_WAYS as u8 - 1);
+                victim
+            }
+        };
+        set.tags[target] = RouteMemoL1Tag {
+            hash,
+            auth_len,
+            path_len,
+            route_id,
+        };
+        set.keys[target].auth[..authority.len()].copy_from_slice(authority);
+        set.keys[target].path[..path.len()].copy_from_slice(path);
+    }
+}
+
+/// Instance- and generation-tagged connection-local route and site memo:
+/// inline 1-slot L0 checked first (zero extra pointer deref on single-URI
+/// connections like `baseline-h2`), backed by a lazily allocated `16x4`
+/// (64-slot) associative L1 cache for rotating static URIs.
 ///
-/// Strictly verifies exact `generation`, `authority`, and `path` byte equality
-/// before reusing a resolved `(site, route)` index and NEVER caches response
-/// bytes, headers, or bodies.
+/// Strictly verifies exact `instance`, `generation`, `authority`, and `path`
+/// byte equality before reusing a resolved `(site, route)` index and NEVER
+/// caches response bytes, headers, or bodies.
 struct RouteMemo {
+    site_instance: u64,
     site_gen: u64,
     site_auth_len: u8,
     site_auth: [u8; MAX_MEMO_AUTH],
     site_index: usize,
+    route_instance: u64,
     route_gen: u64,
     route_auth_len: u8,
     route_auth: [u8; MAX_MEMO_AUTH],
     route_path_len: u8,
     route_path: [u8; MAX_MEMO_PATH],
     route_id: FastRouteId,
+    l1: Option<Box<RouteMemoL1>>,
 }
 
 impl RouteMemo {
     const fn new() -> Self {
         Self {
+            site_instance: 0,
             site_gen: 0,
             site_auth_len: 0,
             site_auth: [0; MAX_MEMO_AUTH],
             site_index: 0,
+            route_instance: 0,
             route_gen: 0,
             route_auth_len: 0,
             route_auth: [0; MAX_MEMO_AUTH],
             route_path_len: 0,
             route_path: [0; MAX_MEMO_PATH],
             route_id: FastRouteId::Static { site: 0, route: 0 },
+            l1: None,
         }
     }
 
@@ -262,11 +462,30 @@ impl RouteMemo {
         self.site_auth_len = 0;
         self.route_auth_len = 0;
         self.route_path_len = 0;
+        self.l1 = None;
     }
 
     #[inline]
-    fn lookup_route(&self, generation: u64, authority: &[u8], path: &[u8]) -> Option<FastRouteId> {
-        if self.route_gen == generation
+    fn has_l1(&self) -> bool {
+        self.l1.is_some()
+    }
+
+    /// Drops the lazily allocated 16x4 associative L1 table while keeping the
+    /// inline 1 slot L0 cache intact.
+    fn clear_l1(&mut self) {
+        self.l1 = None;
+    }
+
+    #[inline]
+    fn lookup_route_l0(
+        &self,
+        instance: u64,
+        generation: u64,
+        authority: &[u8],
+        path: &[u8],
+    ) -> Option<FastRouteId> {
+        if self.route_instance == instance
+            && self.route_gen == generation
             && self.route_auth_len != 0
             && self.route_path_len != 0
             && authority.len() == usize::from(self.route_auth_len)
@@ -280,9 +499,46 @@ impl RouteMemo {
         }
     }
 
+    #[cfg(test)]
+    fn lookup_l1_only(
+        &self,
+        instance: u64,
+        generation: u64,
+        authority: &[u8],
+        path: &[u8],
+    ) -> Option<FastRouteId> {
+        self.l1
+            .as_deref()
+            .filter(|l1| l1.instance == instance && l1.generation == generation)
+            .and_then(|l1| l1.lookup(authority, path))
+    }
+
     #[inline]
-    fn lookup_site(&self, generation: u64, authority: &[u8]) -> Option<usize> {
-        if self.site_gen == generation
+    fn lookup_route(
+        &mut self,
+        instance: u64,
+        generation: u64,
+        authority: &[u8],
+        path: &[u8],
+    ) -> Option<FastRouteId> {
+        if let Some(hit) = self.lookup_route_l0(instance, generation, authority, path) {
+            return Some(hit);
+        }
+        if let Some(l1) = self.l1.as_deref()
+            && l1.instance == instance
+            && l1.generation == generation
+            && let Some(hit) = l1.lookup(authority, path)
+        {
+            self.record_route_l0(instance, generation, authority, path, hit);
+            return Some(hit);
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_site(&self, instance: u64, generation: u64, authority: &[u8]) -> Option<usize> {
+        if self.site_instance == instance
+            && self.site_gen == generation
             && self.site_auth_len != 0
             && authority.len() == usize::from(self.site_auth_len)
             && &self.site_auth[..usize::from(self.site_auth_len)] == authority
@@ -294,8 +550,9 @@ impl RouteMemo {
     }
 
     #[inline]
-    fn record_site(&mut self, generation: u64, authority: &[u8], site: usize) {
+    fn record_site(&mut self, instance: u64, generation: u64, authority: &[u8], site: usize) {
         if !authority.is_empty() && authority.len() <= MAX_MEMO_AUTH {
+            self.site_instance = instance;
             self.site_gen = generation;
             self.site_auth_len = authority.len() as u8;
             self.site_auth[..authority.len()].copy_from_slice(authority);
@@ -304,19 +561,59 @@ impl RouteMemo {
     }
 
     #[inline]
-    fn record_route(&mut self, generation: u64, authority: &[u8], path: &[u8], id: FastRouteId) {
-        if !authority.is_empty()
-            && authority.len() <= MAX_MEMO_AUTH
-            && !path.is_empty()
-            && path.len() <= MAX_MEMO_PATH
+    fn record_route_l0(
+        &mut self,
+        instance: u64,
+        generation: u64,
+        authority: &[u8],
+        path: &[u8],
+        id: FastRouteId,
+    ) {
+        self.route_instance = instance;
+        self.route_gen = generation;
+        self.route_auth_len = authority.len() as u8;
+        self.route_auth[..authority.len()].copy_from_slice(authority);
+        self.route_path_len = path.len() as u8;
+        self.route_path[..path.len()].copy_from_slice(path);
+        self.route_id = id;
+    }
+
+    #[inline]
+    fn record_route(
+        &mut self,
+        instance: u64,
+        generation: u64,
+        authority: &[u8],
+        path: &[u8],
+        id: FastRouteId,
+    ) {
+        if authority.is_empty()
+            || authority.len() > MAX_MEMO_AUTH
+            || path.is_empty()
+            || path.len() > MAX_MEMO_PATH
         {
-            self.route_gen = generation;
-            self.route_auth_len = authority.len() as u8;
-            self.route_auth[..authority.len()].copy_from_slice(authority);
-            self.route_path_len = path.len() as u8;
-            self.route_path[..path.len()].copy_from_slice(path);
-            self.route_id = id;
+            return;
         }
+        if let Some(l1) = self.l1.as_deref_mut() {
+            if l1.instance != instance || l1.generation != generation {
+                l1.reset(instance, generation);
+            }
+            l1.insert(authority, path, id);
+        } else if self.route_auth_len != 0
+            && self.route_path_len != 0
+            && self.route_instance == instance
+            && self.route_gen == generation
+        {
+            // Promote the displaced L0 entry alongside the new distinct route
+            // so single-URI connections never allocate L1.
+            let mut l1 = RouteMemoL1::new_boxed(instance, generation);
+            let prev_auth = &self.route_auth[..usize::from(self.route_auth_len)];
+            let prev_path = &self.route_path[..usize::from(self.route_path_len)];
+            l1.insert(prev_auth, prev_path, self.route_id);
+            l1.insert(authority, path, id);
+            self.l1 = Some(l1);
+        }
+        self.record_route_l0(instance, generation, authority, path, id);
     }
 
     #[inline]
@@ -327,14 +624,16 @@ impl RouteMemo {
         authority: &[u8],
         path: &[u8],
     ) -> Option<FastRouteId> {
-        if let Some(hit) = self.lookup_route(runtime.generation, authority, path) {
+        let instance = runtime.instance;
+        let generation = runtime.generation;
+        if let Some(hit) = self.lookup_route(instance, generation, authority, path) {
             return Some(hit);
         }
-        let site_index = match self.lookup_site(runtime.generation, authority) {
+        let site_index = match self.lookup_site(instance, generation, authority) {
             Some(idx) => idx,
             None => {
                 let idx = resolve_fast_site_slow(runtime, info, authority)?;
-                self.record_site(runtime.generation, authority, idx);
+                self.record_site(instance, generation, authority, idx);
                 idx
             }
         };
@@ -362,7 +661,7 @@ impl RouteMemo {
                 | Handler::Respond { .. }
                 | Handler::Redirect { .. } => return None,
             };
-            self.record_route(runtime.generation, authority, path, id);
+            self.record_route(instance, generation, authority, path, id);
             return Some(id);
         }
         None
@@ -434,6 +733,104 @@ impl StaticPlanSlot {
     };
 }
 
+#[derive(Clone, Copy)]
+struct StaticPlanSet {
+    ways: [StaticPlanSlot; STATIC_PLAN_WAYS],
+    next_victim: u8,
+}
+
+impl StaticPlanSet {
+    const EMPTY: Self = Self {
+        ways: [StaticPlanSlot::EMPTY; STATIC_PLAN_WAYS],
+        next_victim: 0,
+    };
+}
+
+/// Lazily allocated 16x4 (64-slot) set-associative connection-local cache for
+/// static file [`IndexedFieldPlan`] replays.
+struct StaticPlanCache {
+    sets: [StaticPlanSet; STATIC_PLAN_SETS],
+}
+
+impl StaticPlanCache {
+    #[cold]
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            sets: [StaticPlanSet::EMPTY; STATIC_PLAN_SETS],
+        })
+    }
+
+    #[inline]
+    fn set_index(head_id: u64) -> usize {
+        ((head_id ^ (head_id >> 5) ^ (head_id >> 6)) as usize) & (STATIC_PLAN_SETS - 1)
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        head_id: u64,
+        include_content_length: bool,
+        has_alt_svc_header: bool,
+        date_epoch: i64,
+        is_valid: impl Fn(&IndexedFieldPlan) -> bool,
+    ) -> Option<IndexedFieldPlan> {
+        let set = &self.sets[Self::set_index(head_id)];
+        for slot in &set.ways {
+            if slot.head_id == head_id
+                && slot.include_content_length == include_content_length
+                && slot.has_alt_svc_header == has_alt_svc_header
+                && let Some(plan) = slot.plan
+                && plan.date_epoch() == Some(date_epoch)
+                && is_valid(&plan)
+            {
+                return Some(plan);
+            }
+        }
+        None
+    }
+
+    fn insert(
+        &mut self,
+        head_id: u64,
+        include_content_length: bool,
+        has_alt_svc_header: bool,
+        plan: IndexedFieldPlan,
+    ) {
+        let set = &mut self.sets[Self::set_index(head_id)];
+        let mut empty_way = None;
+        for (way, slot) in set.ways.iter_mut().enumerate() {
+            if slot.plan.is_none() {
+                if empty_way.is_none() {
+                    empty_way = Some(way);
+                }
+                continue;
+            }
+            if slot.head_id == head_id
+                && slot.include_content_length == include_content_length
+                && slot.has_alt_svc_header == has_alt_svc_header
+            {
+                slot.plan = Some(plan);
+                return;
+            }
+        }
+        let target = match empty_way {
+            Some(way) => way,
+            None => {
+                let victim = (set.next_victim as usize) & (STATIC_PLAN_WAYS - 1);
+                set.next_victim = set.next_victim.wrapping_add(1) & (STATIC_PLAN_WAYS as u8 - 1);
+                victim
+            }
+        };
+        set.ways[target] = StaticPlanSlot {
+            head_id,
+            include_content_length,
+            has_alt_svc_header,
+            plan: Some(plan),
+        };
+    }
+}
+
 struct Driver<S> {
     server: Arc<Server>,
     /// Connection-cached config snapshot, refreshed only when `server.generation()` changes.
@@ -441,12 +838,12 @@ struct Driver<S> {
     seen_gen: u64,
     /// Per-connection pre-encoded stateless HPACK `alt-svc` field (empty when none).
     alt_svc_hpack: Box<[u8]>,
-    /// Connection-local generation-tagged route & site memo (never caches response bytes).
+    /// Connection-local instance- and generation-tagged route & site memo (never caches response bytes).
     route_memo: RouteMemo,
     /// Single-slot epoch-validated indexed HPACK replay plan for repeated module responses.
     module_plan: Option<ModulePlanSlot>,
-    /// Lazily allocated 32-slot direct-mapped indexed HPACK replay plan table for static files.
-    static_plans: Option<Box<[StaticPlanSlot; STATIC_PLAN_SLOTS]>>,
+    /// Lazily allocated 16x4 (64-slot) set-associative indexed HPACK replay plan cache for static files.
+    static_plans: Option<Box<StaticPlanCache>>,
     /// Origins already advertised via RFC 7838 `ALTSVC` frames on this connection.
     sent_altsvc_origins: Vec<Box<[u8]>>,
     /// Bounded deduplicated slow path authoritative origins queued to emit
@@ -478,8 +875,15 @@ struct Driver<S> {
     header_timer: Option<Pin<Box<Sleep>>>,
     header_deadline: Option<Instant>,
     idle_timer: Pin<Box<Sleep>>,
-    /// Timestamp of the last inline fast-path response so an active connection
-    /// serving only zero-stream fast hits never triggers `idle_timer` prematurely.
+    /// True once active streams ran since the last idle check so `idle_timer`
+    /// is never locked or reset on every poll while streams are in flight.
+    idle_dirty: bool,
+    /// True while `idle_timer` has been armed to check idle cache trimming
+    /// (freeing `route_memo.l1` and `static_plans`) ahead of the full `idle`
+    /// connection timeout without resetting the timer during active bursts.
+    idle_cache_armed: bool,
+    /// Timestamp of the last inline fast-path response or active-stream drain so
+    /// an active connection never triggers `idle_timer` prematurely.
     last_fast_activity: Option<Instant>,
     /// Sustained throughput meter for socket/flow-control write stalls.
     write_watch: RateWatch,
@@ -497,8 +901,10 @@ struct Driver<S> {
     /// stall that must be deducted when userspace refills the socket buffer,
     /// keeping the `RateWatch` floor exact without double-crediting.
     notsent_credited_bytes: usize,
-    /// Bounds how long pending output may stall on an unreadable peer.
+    /// Lazily allocated reusable timer bounding genuine write/flow stalls;
+    /// logically disarmed via `write_timer_armed` instead of dropping per burst.
     write_timer: Option<Pin<Box<Sleep>>>,
+    write_timer_armed: bool,
     /// Short bounded flush window for `GOAWAY(ENHANCE_YOUR_CALM)` after a slow abort.
     abort_timer: Option<Pin<Box<Sleep>>>,
     aborted_slow: bool,
@@ -798,6 +1204,49 @@ enum StallNotsent {
     Baseline(u32),
 }
 
+#[inline]
+fn stage_tls_batch(
+    tls: &mut caph_tls::ServerTls<tokio::net::TcpStream>,
+    slices: &[IoSlice<'_>],
+    offered: usize,
+) -> std::io::Result<usize> {
+    if slices.len() > 1 && offered <= H2_TLS_COALESCE_LIMIT {
+        stage_tls_coalesced_small(tls, slices)
+    } else {
+        tls.stage_write_vectored(slices)
+    }
+}
+
+#[inline(never)]
+fn stage_tls_coalesced_small(
+    tls: &mut caph_tls::ServerTls<tokio::net::TcpStream>,
+    slices: &[IoSlice<'_>],
+) -> std::io::Result<usize> {
+    let mut scratch = [0u8; H2_TLS_COALESCE_LIMIT];
+    let mut pos = 0usize;
+    for s in slices {
+        let next = pos + s.len();
+        scratch[pos..next].copy_from_slice(s);
+        pos = next;
+    }
+    tls.stage_write_vectored(&[IoSlice::new(&scratch[..pos])])
+}
+
+/// Resets `timer` to `deadline` and immediately re-polls it with `cx` so the
+/// task waker stays registered and any already-elapsed deadline fires in the
+/// same poll cycle without stranding the connection.
+#[inline]
+fn reset_and_poll_sleep(
+    timer: &mut Pin<Box<Sleep>>,
+    deadline: Instant,
+    cx: &mut Context<'_>,
+) -> bool {
+    timer
+        .as_mut()
+        .reset(tokio::time::Instant::from_std(deadline));
+    timer.as_mut().poll(cx).is_ready()
+}
+
 fn flush_output_tls(
     cx: &mut Context<'_>,
     conn: &mut Connection,
@@ -808,16 +1257,62 @@ fn flush_output_tls(
     // Preserve encrypted bytes flushed to the socket inside `TlsStream::poll_read`
     // since the previous pass (handshake bytes were discarded once in `serve`).
     let mut wrote_bytes = tls.take_written_bytes();
-    let mut flush_pending = false;
 
+    // Drain any pending encrypted TLS records FIRST before staging new
+    // plaintext so we never allocate `Vec<&[u8]>` or bloat live ciphertext
+    // while `rustls` already has unsent records waiting on the socket.
+    if tls.wants_write() {
+        match tls.poll_flush_tls_records(cx) {
+            Poll::Ready(Ok(())) => {
+                wrote_bytes += tls.take_written_bytes();
+            }
+            Poll::Ready(Err(_)) => {
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return FlushOutcome::Done;
+            }
+            Poll::Pending => {
+                wrote_bytes += tls.take_written_bytes();
+                return FlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty: !conn.has_buffered_output(),
+                    flush_pending: true,
+                };
+            }
+        }
+    }
+
+    let mut flush_pending = false;
     while conn.has_buffered_output() {
         let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
-        let count = conn.fill_output_slices(&mut slices);
+        let raw_count = conn.fill_output_slices(&mut slices);
+        if raw_count == 0 {
+            break;
+        }
+        // Cap each staging batch to `H2_TLS_BUFFER_LIMIT` (136 KiB) and flush
+        // immediately so live ciphertext stays bounded and `rustls` never scans
+        // huge `OutboundChunks::Multiple` slice lists.
+        let mut batch = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
+        let mut count = 0usize;
+        let mut offered = 0usize;
+        for raw in &slices[..raw_count] {
+            if raw.is_empty() {
+                continue;
+            }
+            let rem = H2_TLS_BUFFER_LIMIT - offered;
+            if rem == 0 {
+                break;
+            }
+            let take = raw.len().min(rem);
+            batch[count] = IoSlice::new(&raw[..take]);
+            count += 1;
+            offered += take;
+        }
         if count == 0 {
             break;
         }
-        let offered: usize = slices[..count].iter().map(|s| s.len()).sum();
-        let accepted = match tls.stage_write_vectored(&slices[..count]) {
+        let accepted = match stage_tls_batch(tls, &batch[..count], offered) {
             Ok(n) => n,
             Err(_) => {
                 if aborted_slow {
@@ -829,9 +1324,7 @@ fn flush_output_tls(
         if accepted > 0 {
             conn.advance_output(accepted);
         }
-        // Only flush TLS records mid-loop once rustls fills its 128 KiB buffer
-        // so each `writev` carries 8+ full TLS records instead of 1 to 4.
-        if accepted < offered {
+        if tls.wants_write() {
             match tls.poll_flush_tls_records(cx) {
                 Poll::Ready(Ok(())) => {
                     let flushed = tls.take_written_bytes();
@@ -852,27 +1345,12 @@ fn flush_output_tls(
                     break;
                 }
             }
+        } else if accepted == 0 {
+            break;
         }
     }
 
     let out_empty = !conn.has_buffered_output();
-    if !flush_pending && tls.wants_write() {
-        match tls.poll_flush_tls_records(cx) {
-            Poll::Ready(Ok(())) => {
-                wrote_bytes += tls.take_written_bytes();
-            }
-            Poll::Ready(Err(_)) => {
-                if aborted_slow {
-                    *force_linger_abort = true;
-                }
-                return FlushOutcome::Done;
-            }
-            Poll::Pending => {
-                wrote_bytes += tls.take_written_bytes();
-                flush_pending = true;
-            }
-        }
-    }
     if out_empty && !flush_pending && conn.is_finished() {
         return FlushOutcome::Done;
     }
@@ -884,15 +1362,48 @@ fn flush_output_tls(
 }
 
 impl<S: Stream + 'static> Driver<S> {
+    #[inline]
+    fn arm_write_timer(&mut self, deadline: tokio::time::Instant) {
+        match self.write_timer.as_mut() {
+            Some(timer) => timer.as_mut().reset(deadline),
+            None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(deadline))),
+        }
+        self.write_timer_armed = true;
+    }
+
+    #[inline]
+    fn disarm_write_timer(&mut self) {
+        self.write_timer_armed = false;
+    }
+
+    #[inline]
+    fn idle_cache_trim_delay(&self) -> Duration {
+        (self.idle / 2).min(IDLE_CACHE_TRIM)
+    }
+
+    #[inline]
+    fn has_trimmable_caches(&self) -> bool {
+        self.route_memo.has_l1() || self.static_plans.is_some()
+    }
+
+    #[inline]
+    fn trim_idle_caches(&mut self) {
+        self.route_memo.clear_l1();
+        self.static_plans = None;
+        self.idle_cache_armed = false;
+    }
+
     #[cold]
     #[inline(never)]
     fn abort_slow_connection(&mut self, already_failed: bool) {
         self.aborted_slow = true;
+        self.trim_idle_caches();
         self.write_stall_at = None;
         self.was_socket_stalled = false;
         self.stall_notsent = StallNotsent::Unavailable;
         self.notsent_credited_bytes = 0;
         self.write_timer = None;
+        self.write_timer_armed = false;
         self.header_timer = None;
         self.header_deadline = None;
         if !already_failed {
@@ -1008,6 +1519,7 @@ impl<S: Stream + 'static> Driver<S> {
         self.route_memo.invalidate();
         self.module_plan = None;
         self.static_plans = None;
+        self.idle_cache_armed = false;
     }
 
     #[cold]
@@ -1056,10 +1568,7 @@ impl<S: Stream + 'static> Driver<S> {
             self.write_stall_at = Some(Instant::now());
             let arm_wait = self.stall_timer_wait(wait);
             let next = tokio::time::Instant::now() + arm_wait;
-            match self.write_timer.as_mut() {
-                Some(timer) => timer.as_mut().reset(next),
-                None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
-            }
+            self.arm_write_timer(next);
         } else if self.write_stall_at.is_none() {
             let wait = self.write_watch.next_wait(limit);
             self.write_stall_at = Some(Instant::now());
@@ -1069,15 +1578,13 @@ impl<S: Stream + 'static> Driver<S> {
                 StallNotsent::Unavailable
             };
             let next = tokio::time::Instant::now() + wait;
-            match self.write_timer.as_mut() {
-                Some(timer) => timer.as_mut().reset(next),
-                None => self.write_timer = Some(Box::pin(tokio::time::sleep_until(next))),
-            }
+            self.arm_write_timer(next);
         }
-        let timer_ready = self
-            .write_timer
-            .as_mut()
-            .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
+        let timer_ready = self.write_timer_armed
+            && self
+                .write_timer
+                .as_mut()
+                .is_some_and(|timer| timer.as_mut().poll(cx).is_ready());
         if timer_ready {
             let started = self.write_stall_at.take();
             if !self.closing
@@ -1088,12 +1595,14 @@ impl<S: Stream + 'static> Driver<S> {
                         if self.write_watch.charge(started.elapsed()) {
                             self.stall_notsent = self.sample_stall_notsent();
                             let wait = self.write_watch.next_wait(limit);
-                            if !wait.is_zero()
-                                && let Some(timer) = self.write_timer.as_mut()
-                            {
+                            if !wait.is_zero() {
                                 let next = tokio::time::Instant::now() + wait;
-                                timer.as_mut().reset(next);
-                                if timer.as_mut().poll(cx).is_pending() {
+                                self.arm_write_timer(next);
+                                if self
+                                    .write_timer
+                                    .as_mut()
+                                    .is_some_and(|timer| timer.as_mut().poll(cx).is_pending())
+                                {
                                     self.write_stall_at = Some(Instant::now());
                                     return StallPoll::Continue;
                                 }
@@ -1118,12 +1627,14 @@ impl<S: Stream + 'static> Driver<S> {
                                 .account_progress(started.elapsed(), kernel_drained)
                             {
                                 let wait = self.write_watch.next_wait(limit);
-                                if !wait.is_zero()
-                                    && let Some(timer) = self.write_timer.as_mut()
-                                {
+                                if !wait.is_zero() {
                                     let next = tokio::time::Instant::now() + wait;
-                                    timer.as_mut().reset(next);
-                                    if timer.as_mut().poll(cx).is_pending() {
+                                    self.arm_write_timer(next);
+                                    if self
+                                        .write_timer
+                                        .as_mut()
+                                        .is_some_and(|timer| timer.as_mut().poll(cx).is_pending())
+                                    {
                                         self.write_stall_at = Some(Instant::now());
                                         return StallPoll::Continue;
                                     }
@@ -1147,6 +1658,7 @@ impl<S: Stream + 'static> Driver<S> {
                 let _ = self.write_watch.charge(started.elapsed());
             }
             if self.closing {
+                self.disarm_write_timer();
                 if socket_stalled {
                     self.force_linger_abort = true;
                 }
@@ -1168,11 +1680,13 @@ impl<S: Stream + 'static> Driver<S> {
         // queued output until `is_finished()` or `eof_timer`.
         self.eof = true;
         self.closing = true;
+        self.trim_idle_caches();
         self.write_stall_at = None;
         self.was_socket_stalled = false;
         self.stall_notsent = StallNotsent::Unavailable;
         self.notsent_credited_bytes = 0;
         self.write_timer = None;
+        self.write_timer_armed = false;
         self.partial_frame_started = None;
         self.header_timer = None;
         self.header_deadline = None;
@@ -1217,6 +1731,7 @@ impl<S: Stream + 'static> Driver<S> {
             self.stall_notsent = StallNotsent::Unavailable;
             self.notsent_credited_bytes = 0;
             self.write_timer = None;
+            self.write_timer_armed = false;
             self.conn.shutdown_now();
             fired = true;
         }
@@ -1237,6 +1752,7 @@ impl<S: Stream + 'static> Driver<S> {
             self.stall_notsent = StallNotsent::Unavailable;
             self.notsent_credited_bytes = 0;
             self.write_timer = None;
+            self.write_timer_armed = false;
             self.conn.shutdown_now();
             fired = true;
         }
@@ -1266,7 +1782,7 @@ impl<S: Stream + 'static> Driver<S> {
     }
 
     /// Writes pending HTTP/2 output segments via vectored transport writes
-    /// (aggregating up to 128 KiB of encrypted TLS records per `writev` syscall
+    /// (draining pending TLS records first and staging bounded 136 KiB batches
     /// on TLS streams without copying shared `Arc<[u8]>` bodies) and flushes
     /// buffered transport state when empty.
     #[inline]
@@ -1439,42 +1955,36 @@ impl<S: Stream + 'static> Driver<S> {
                                 .get_or_insert_with(caph_http::hpack::unix_seconds_now);
                             let head_id = hit.head_id();
                             let has_alt_svc_hdr = alt_svc_header.is_some();
-                            let slot_idx = (head_id as usize) & (STATIC_PLAN_SLOTS - 1);
 
-                            let cached_plan = static_plans.as_ref().and_then(|plans| {
-                                let slot = &plans[slot_idx];
-                                (slot.head_id == head_id
-                                    && slot.include_content_length == include_cl
-                                    && slot.has_alt_svc_header == has_alt_svc_hdr)
-                                    .then_some(slot.plan)
-                                    .flatten()
-                                    .filter(|p| {
-                                        p.date_epoch() == Some(date_epoch) && resp.is_plan_valid(p)
-                                    })
+                            let cached_plan = static_plans.as_deref().and_then(|plans| {
+                                plans.lookup(
+                                    head_id,
+                                    include_cl,
+                                    has_alt_svc_hdr,
+                                    date_epoch,
+                                    |p| resp.is_plan_valid(p),
+                                )
                             });
 
                             let sent = if let Some(plan) = cached_plan {
                                 resp.send_indexed_plan_shared(&plan, body)
                             } else if let Some(fields) = hit.h2_fields(include_cl, alt_svc_header) {
+                                let header_bound =
+                                    hit.h2_dyn_header_upper_bound(include_cl, alt_svc_header);
                                 let mut new_plan = None;
-                                let ok = resp.send_dynamic_shared_with_date_hint(
+                                let ok = resp.send_dynamic_shared_with_date_hint_bound(
                                     200,
                                     fields,
                                     Some(date_epoch),
                                     AdmissionHint::StableRepresentation,
+                                    header_bound,
                                     body,
                                     &mut new_plan,
                                 );
                                 if ok && let Some(plan) = new_plan {
-                                    let plans = static_plans.get_or_insert_with(|| {
-                                        Box::new([StaticPlanSlot::EMPTY; STATIC_PLAN_SLOTS])
-                                    });
-                                    plans[slot_idx] = StaticPlanSlot {
-                                        head_id,
-                                        include_content_length: include_cl,
-                                        has_alt_svc_header: has_alt_svc_hdr,
-                                        plan: Some(plan),
-                                    };
+                                    let plans =
+                                        static_plans.get_or_insert_with(StaticPlanCache::new_boxed);
+                                    plans.insert(head_id, include_cl, has_alt_svc_hdr, plan);
                                 }
                                 ok
                             } else {
@@ -1507,11 +2017,42 @@ impl<S: Stream + 'static> Driver<S> {
                             let Some(matched_mod) = runtime.module(site, route) else {
                                 return;
                             };
-                            let site_headers = &runtime.config.sites[site].response_headers;
-                            if (matched_mod.needs_headers() && req.has_multi_cookie)
-                                || !resp.can_try_inline()
-                            {
+                            if !resp.can_try_inline() {
                                 return;
+                            }
+                            let site_headers = &runtime.config.sites[site].response_headers;
+                            if req.has_multi_cookie {
+                                match module::invoke_needs_headers(
+                                    matched_mod.as_ref(),
+                                    format_args!(
+                                        "h2 stream {} from {}",
+                                        req.stream_id, info.remote
+                                    ),
+                                    None,
+                                ) {
+                                    Ok(true) => return,
+                                    Ok(false) => {}
+                                    Err(()) => {
+                                        send_fast_module_panic_500(
+                                            resp,
+                                            req.method.is_head(),
+                                            site_headers,
+                                            alt_svc_hpack,
+                                            minimal_cl,
+                                        );
+                                        if emit_altsvc_frame {
+                                            maybe_queue_altsvc_fast(
+                                                resp,
+                                                info,
+                                                alt_svc_val,
+                                                req.authority,
+                                                sent_altsvc_origins,
+                                            );
+                                        }
+                                        fast_handled = true;
+                                        return;
+                                    }
+                                }
                             }
                             let mod_req = ModuleRequest {
                                 method: req.method_bytes(),
@@ -1695,6 +2236,8 @@ impl<S: Stream + 'static> Driver<S> {
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut service_iters = 0usize;
+        let mut read_would_block = false;
         loop {
             let mut progress = false;
 
@@ -1749,11 +2292,13 @@ impl<S: Stream + 'static> Driver<S> {
                     flush_pending,
                 } => (wrote_bytes, out_empty, flush_pending),
             };
-            // Only loop again after draining output when runnable streams still
-            // sit in `ready` and the socket did not park on `Poll::Pending`,
-            // eliminating the redundant trailing `EAGAIN` read iteration on hot
-            // bursts while keeping large multi-quantum streams flowing.
-            if wrote_bytes > 0 && out_empty && !flush_pending && self.conn.has_runnable_output() {
+            // Separate runnable multi-quantum output from genuine socket or
+            // flow-control stalls so active bursts never allocate or churn
+            // `write_timer`.
+            let socket_stalled = !out_empty || flush_pending;
+            let runnable_output =
+                !socket_stalled && wrote_bytes > 0 && self.conn.has_runnable_output();
+            if runnable_output {
                 progress = true;
             }
             if self.aborted_slow {
@@ -1761,25 +2306,27 @@ impl<S: Stream + 'static> Driver<S> {
                     return Poll::Ready(());
                 }
             } else {
-                let pending_flow = self.conn.has_pending_output();
-                let socket_stalled = !out_empty || flush_pending;
-                let stalled = socket_stalled || pending_flow;
+                let pending_output = self.conn.has_pending_output();
+                let genuinely_stalled = socket_stalled || (pending_output && !runnable_output);
                 let was_socket_stalled = self.was_socket_stalled;
                 self.was_socket_stalled = socket_stalled;
                 // Credit real stream flow-control drains only on pure flow
-                // control stalls (`!socket_stalled && !was_socket_stalled && !read_paused`),
+                // control stalls (`genuinely_stalled && !socket_stalled && !was_socket_stalled && !read_paused`),
                 // so a blocked TLS/TCP socket cannot earn fake progress from
                 // peer `WINDOW_UPDATE`s, `PING` ACKs stay uncredited on pure
                 // flow-control stalls, AND the pass that clears socket
                 // backpressure into a flow-control stall still credits its
                 // real `wrote_bytes`.
-                let progress_bytes =
-                    if pending_flow && !socket_stalled && !was_socket_stalled && !read_paused {
-                        drained_bytes
-                    } else {
-                        wrote_bytes
-                    };
-                if !stalled {
+                let progress_bytes = if genuinely_stalled
+                    && !socket_stalled
+                    && !was_socket_stalled
+                    && !read_paused
+                {
+                    drained_bytes
+                } else {
+                    wrote_bytes
+                };
+                if !genuinely_stalled {
                     let net_progress = self.take_net_progress(progress_bytes, wrote_bytes, false);
                     if let Some(started) = self.write_stall_at.take() {
                         if !self
@@ -1792,7 +2339,7 @@ impl<S: Stream + 'static> Driver<S> {
                     } else if net_progress > 0 {
                         self.write_watch.credit_bytes(net_progress);
                     }
-                    self.write_timer = None;
+                    self.disarm_write_timer();
                     if self.conn.active_streams() == 0 {
                         self.write_watch.reset();
                         self.notsent_credited_bytes = 0;
@@ -1812,12 +2359,31 @@ impl<S: Stream + 'static> Driver<S> {
                 return Poll::Ready(());
             }
 
+            // Cooperative service budget: once this connection has executed
+            // `H2_SERVICE_BUDGET` active passes, flush completed above and
+            // yield cleanly to sibling connections on the same worker before
+            // reading another request batch.
+            service_iters += 1;
+            if service_iters >= H2_SERVICE_BUDGET {
+                let timer_fired = self.poll_timers(cx);
+                let may_read = self.conn.wants_read()
+                    && (self.buffered_input_ready || (!self.eof && !read_would_block));
+                if progress || timer_fired || may_read {
+                    cx.waker().wake_by_ref();
+                }
+                return Poll::Pending;
+            }
+
+            if runnable_output && service_iters == 1 {
+                continue;
+            }
+
             if self.conn.wants_read() {
                 if self.buffered_input_ready {
                     self.buffered_input_ready = false;
                     self.process_input(Instant::now());
                     progress = true;
-                } else if !self.eof {
+                } else if !self.eof && !read_would_block {
                     match poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input) {
                         Poll::Ready(Ok(0)) => {
                             self.handle_peer_eof();
@@ -1832,13 +2398,17 @@ impl<S: Stream + 'static> Driver<S> {
                             self.process_input(Instant::now());
                             progress = true;
                         }
-                        Poll::Pending => {}
+                        Poll::Pending => {
+                            read_would_block = true;
+                        }
                     }
                 }
             }
 
-            progress |= self.poll_timers(cx);
             if !progress {
+                if self.poll_timers(cx) {
+                    continue;
+                }
                 return Poll::Pending;
             }
         }
@@ -1875,22 +2445,71 @@ impl<S: Stream + 'static> Driver<S> {
         }
         if self.conn.active_streams() > 0 {
             self.last_fast_activity = None;
-            self.idle_timer
-                .as_mut()
-                .reset(tokio::time::Instant::now() + self.idle);
-        } else if self.idle_timer.as_mut().poll(cx).is_ready() {
-            if let Some(last) = self.last_fast_activity
-                && let Some(deadline) = last.checked_add(self.idle)
-                && deadline > Instant::now()
-            {
-                self.idle_timer
-                    .as_mut()
-                    .reset(tokio::time::Instant::from_std(deadline));
-                if self.idle_timer.as_mut().poll(cx).is_ready() {
-                    fired = true;
-                }
+            self.idle_dirty = true;
+        } else {
+            let now_opt = if self.idle_dirty {
+                self.idle_dirty = false;
+                let now = Instant::now();
+                self.last_fast_activity = Some(now);
+                Some(now)
             } else {
-                fired |= self.on_idle_timeout();
+                None
+            };
+            let output_idle = !self.conn.has_buffered_output() && !self.conn.has_pending_output();
+            let trim_delay = self.idle_cache_trim_delay();
+            if output_idle
+                && self.has_trimmable_caches()
+                && !self.idle_cache_armed
+                && !trim_delay.is_zero()
+            {
+                let base = *self
+                    .last_fast_activity
+                    .get_or_insert_with(|| now_opt.unwrap_or_else(Instant::now));
+                if let Some(trim_at) = base.checked_add(trim_delay) {
+                    self.idle_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(trim_at));
+                    self.idle_cache_armed = true;
+                }
+            }
+            if self.idle_timer.as_mut().poll(cx).is_ready() {
+                let now = Instant::now();
+                let idle_deadline = self
+                    .last_fast_activity
+                    .and_then(|last| last.checked_add(self.idle));
+                if let Some(deadline) = idle_deadline
+                    && deadline > now
+                {
+                    let mut next_deadline = deadline;
+                    if self.has_trimmable_caches() && !trim_delay.is_zero() {
+                        let trim_deadline = self
+                            .last_fast_activity
+                            .and_then(|last| last.checked_add(trim_delay));
+                        match trim_deadline {
+                            Some(t) if t > now => {
+                                next_deadline = next_deadline.min(t);
+                                self.idle_cache_armed = true;
+                            }
+                            _ if output_idle => {
+                                self.trim_idle_caches();
+                            }
+                            _ => {
+                                if let Some(recheck) = now.checked_add(trim_delay) {
+                                    next_deadline = next_deadline.min(recheck);
+                                }
+                                self.idle_cache_armed = true;
+                            }
+                        }
+                    } else {
+                        self.idle_cache_armed = false;
+                    }
+                    if reset_and_poll_sleep(&mut self.idle_timer, next_deadline, cx) {
+                        fired = true;
+                    }
+                } else {
+                    self.trim_idle_caches();
+                    fired |= self.on_idle_timeout();
+                }
             }
         }
         if self.grace_timer.is_none() && self.shutdown_signal.as_mut().poll(cx).is_ready() {
@@ -4345,8 +4964,8 @@ mod tests {
             std::fs::write(dir.join("big.bin"), &body).unwrap();
 
             // `bodyIdle 800ms` -> `RateWatch` grace = `400ms`, `minBodyRate 4KiB/s`.
-            // With `H2_TCP_NOTSENT_LOWAT = 64 KiB`, draining 32 KiB (to wake EPOLLOUT)
-            // at ~22 KiB/s takes ~1.5s (~3.7x grace). Querying `SIOCOUTQNSD` before
+            // With `H2_TCP_NOTSENT_LOWAT = 32 KiB`, draining 16 KiB (to wake EPOLLOUT)
+            // at ~22 KiB/s takes ~0.73s (>1.8x grace). Querying `SIOCOUTQNSD` before
             // aborting keeps this steady slow client alive while a 0 B/s peer
             // still aborts right after the 400ms grace.
             let caphfile = format!(
@@ -4362,9 +4981,9 @@ mod tests {
             let addr = listener.local_addr().unwrap();
 
             // Connect with a 4 KiB SO_RCVBUF so the server fills
-            // `TCP_NOTSENT_LOWAT = 64 KiB` immediately and every 4 KiB client
+            // `TCP_NOTSENT_LOWAT = 32 KiB` immediately and every 4 KiB client
             // read drains `SIOCOUTQNSD` cleanly while `EPOLLOUT` stays quiet
-            // until 32 KiB drains.
+            // until 16 KiB drains.
             let spawn_client = || {
                 tokio::spawn(async move {
                     let sock = tokio::net::TcpSocket::new_v4().unwrap();
@@ -4379,7 +4998,7 @@ mod tests {
             req_wire.extend_from_slice(&get_request_frame(1, "/big.bin"));
 
             // 1. Steady slow client (~22 KiB/s > 4 KiB/s) survives past 3.5x grace
-            //    (1.44s) under `TCP_NOTSENT_LOWAT = 64 KiB` and receives every byte.
+            //    (1.44s) under `TCP_NOTSENT_LOWAT = 32 KiB` and receives every byte.
             let client_task = spawn_client();
             let (server_slow, peer_addr) = listener.accept().await.unwrap();
             let mut client_slow = client_task.await.unwrap();
@@ -4651,6 +5270,8 @@ mod tests {
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(2))),
+                idle_dirty: false,
+                idle_cache_armed: false,
                 last_fast_activity: None,
                 write_watch: RateWatch::disabled(),
                 write_stall_at: None,
@@ -4658,6 +5279,7 @@ mod tests {
                 stall_notsent: StallNotsent::Unavailable,
                 notsent_credited_bytes: 0,
                 write_timer: None,
+                write_timer_armed: false,
                 abort_timer: None,
                 aborted_slow: false,
                 force_linger_abort: false,
@@ -5135,6 +5757,8 @@ mod tests {
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                idle_dirty: false,
+                idle_cache_armed: false,
                 last_fast_activity: None,
                 write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
                 write_stall_at: Some(Instant::now() - Duration::from_millis(6_100)),
@@ -5142,6 +5766,7 @@ mod tests {
                 stall_notsent: StallNotsent::Unavailable,
                 notsent_credited_bytes: 0,
                 write_timer: None,
+                write_timer_armed: false,
                 abort_timer: None,
                 aborted_slow: false,
                 force_linger_abort: false,
@@ -5210,6 +5835,8 @@ mod tests {
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                idle_dirty: false,
+                idle_cache_armed: false,
                 last_fast_activity: None,
                 write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
                 write_stall_at: None,
@@ -5217,6 +5844,7 @@ mod tests {
                 stall_notsent: StallNotsent::Baseline(0),
                 notsent_credited_bytes: 32 * 1024,
                 write_timer: None,
+                write_timer_armed: false,
                 abort_timer: None,
                 aborted_slow: false,
                 force_linger_abort: false,
@@ -5430,6 +6058,1529 @@ mod tests {
             );
             assert_eq!(server.connections.load(Ordering::Relaxed), 0);
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn static_plan_cache_16x4_handles_colliding_head_ids_without_eviction() {
+        let mut conn = Connection::new(Config::default());
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        conn.output().clear();
+
+        let epoch1 = 1_760_000_001i64;
+        let epoch2 = 1_760_000_002i64;
+        let mut make_plan = |stream_start: u32, epoch: i64| -> IndexedFieldPlan {
+            let mut captured = None;
+            let fields = [
+                (&b"content-type"[..], &b"text/plain"[..]),
+                (b"cache-control", b"public, max-age=60"),
+            ];
+            for step in 0..4u32 {
+                let sid = stream_start + step * 2;
+                let wire = get_request_frame(sid, "/plan");
+                conn.recv_with_fast_path(&wire, Instant::now(), |_req, resp| {
+                    let mut p = None;
+                    let ok = resp.send_dynamic_shared_with_date_hint(
+                        200,
+                        fields.iter().copied(),
+                        Some(epoch),
+                        AdmissionHint::StableRepresentation,
+                        None,
+                        &mut p,
+                    );
+                    assert!(ok);
+                    if p.is_some() {
+                        captured = p;
+                    }
+                });
+                conn.output().clear();
+                if captured.is_some() {
+                    break;
+                }
+            }
+            captured.expect("warm dynamic headers must produce an IndexedFieldPlan")
+        };
+
+        let plan_e1 = make_plan(1, epoch1);
+        let plan_e2 = make_plan(9, epoch2);
+
+        // 1. 64 distinct head_ids that ALL collide on `head_id & 31` (stride 32,
+        //    the worst case for the previous 32-slot direct-mapped cache) experience
+        //    zero evictions and 100% cache hits.
+        let mut cache = StaticPlanCache::new_boxed();
+        let colliding_32: Vec<u64> = (0..64u64).map(|k| 7 + k * 32).collect();
+        for &hid in &colliding_32 {
+            assert_eq!(hid & 31, 7);
+            cache.insert(hid, true, false, plan_e1);
+        }
+        for &hid in &colliding_32 {
+            let hit = cache.lookup(hid, true, false, epoch1, |_| true);
+            assert_eq!(
+                hit,
+                Some(plan_e1),
+                "head_id={hid} must hit 16x4 cache with zero evictions"
+            );
+            // Mismatched include_cl, alt_svc, epoch, or validity callback must miss.
+            assert!(cache.lookup(hid, false, false, epoch1, |_| true).is_none());
+            assert!(cache.lookup(hid, true, true, epoch1, |_| true).is_none());
+            assert!(cache.lookup(hid, true, false, epoch2, |_| true).is_none());
+            assert!(cache.lookup(hid, true, false, epoch1, |_| false).is_none());
+        }
+
+        // 2. Updating every existing head_id to a new date_epoch overwrites in
+        //    place with zero sibling evictions across all 64 colliding IDs.
+        for &hid in &colliding_32 {
+            cache.insert(hid, true, false, plan_e2);
+        }
+        for &hid in &colliding_32 {
+            assert_eq!(
+                cache.lookup(hid, true, false, epoch2, |_| true),
+                Some(plan_e2),
+                "in-place epoch refresh for head_id={hid} must not evict siblings"
+            );
+        }
+
+        // 3. 64-worker stride (stride 64, colliding on `head_id & 63`) also fits
+        //    all 64 distinct head_ids with zero evictions.
+        let mut cache_64 = StaticPlanCache::new_boxed();
+        let colliding_64: Vec<u64> = (0..64u64).map(|k| 13 + k * 64).collect();
+        for &hid in &colliding_64 {
+            assert_eq!(hid & 31, 13);
+            cache_64.insert(hid, false, true, plan_e2);
+        }
+        for &hid in &colliding_64 {
+            assert_eq!(
+                cache_64.lookup(hid, false, true, epoch2, |_| true),
+                Some(plan_e2),
+                "64-worker stride head_id={hid} must hit with zero evictions"
+            );
+        }
+    }
+
+    #[test]
+    fn route_memo_l0_plus_l1_caches_rotating_static_uris_and_invalidates_on_gen_or_instance() {
+        let dir = std::env::temp_dir().join(format!("caph-h2-route-l1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let caphfile = format!(
+            "{{\n  access_log off\n}}\nhttp://static.test:8080 {{\n  files {}\n}}\n",
+            dir.display()
+        );
+        let server_a =
+            Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap()).unwrap();
+        let server_b =
+            Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap()).unwrap();
+        let rt_a = server_a.current();
+        let rt_b = server_b.current();
+        assert_ne!(rt_a.instance, rt_b.instance);
+
+        let info = ConnInfo::new(
+            "127.0.0.1:12370".parse::<SocketAddr>().unwrap(),
+            8080,
+            false,
+            None,
+        );
+        let mut memo = RouteMemo::new();
+
+        // 1. Single-URI repeated hits (like `baseline-h2`) stay strictly in L0
+        //    and NEVER allocate L1 (`memo.l1.is_none()`).
+        for _ in 0..8 {
+            let id = memo.resolve(&rt_a, &info, b"static.test", b"/file-00.js");
+            assert_eq!(id, Some(FastRouteId::Static { site: 0, route: 0 }));
+            assert!(
+                memo.l1.is_none(),
+                "single-URI connection must never allocate RouteMemoL1"
+            );
+        }
+
+        // 2. Warmup across 24 rotating static URIs populates lazy 16x4 L1;
+        //    a full rotation afterwards gets 100% L1 hits (even though L0 misses
+        //    every rotating URI!).
+        let uris: Vec<Vec<u8>> = (0..24)
+            .map(|i| format!("/file-{i:02}.js").into_bytes())
+            .collect();
+        for uri in &uris {
+            let id = memo.resolve(&rt_a, &info, b"static.test", uri);
+            assert_eq!(id, Some(FastRouteId::Static { site: 0, route: 0 }));
+        }
+        assert!(memo.l1.is_some(), "rotating URIs must allocate L1 lazily");
+
+        for uri in &uris {
+            assert_eq!(
+                memo.lookup_l1_only(rt_a.instance, rt_a.generation, b"static.test", uri),
+                Some(FastRouteId::Static { site: 0, route: 0 }),
+                "rotating URI {:?} must hit L1 with zero evictions after warmup",
+                String::from_utf8_lossy(uri)
+            );
+            // Lookup via `lookup_route` also succeeds and promotes into L0.
+            assert_eq!(
+                memo.lookup_route(rt_a.instance, rt_a.generation, b"static.test", uri),
+                Some(FastRouteId::Static { site: 0, route: 0 })
+            );
+        }
+
+        // 3. Changing `generation` immediately invalidates both L0 and L1.
+        let next_gen = rt_a.generation.wrapping_add(1);
+        for uri in &uris {
+            assert!(
+                memo.lookup_route_l0(rt_a.instance, next_gen, b"static.test", uri)
+                    .is_none()
+            );
+            assert!(
+                memo.lookup_l1_only(rt_a.instance, next_gen, b"static.test", uri)
+                    .is_none()
+            );
+            assert!(
+                memo.lookup_route(rt_a.instance, next_gen, b"static.test", uri)
+                    .is_none()
+            );
+        }
+
+        // 4. Changing `instance` (even with the same `generation`) immediately
+        //    invalidates both L0 and L1.
+        for uri in &uris {
+            assert!(
+                memo.lookup_route_l0(rt_b.instance, rt_a.generation, b"static.test", uri)
+                    .is_none()
+            );
+            assert!(
+                memo.lookup_l1_only(rt_b.instance, rt_a.generation, b"static.test", uri)
+                    .is_none()
+            );
+            assert!(
+                memo.lookup_route(rt_b.instance, rt_a.generation, b"static.test", uri)
+                    .is_none()
+            );
+        }
+
+        // 5. Re-resolving against `rt_b` resets L1 in place and caches cleanly for `rt_b`.
+        assert_eq!(
+            memo.resolve(&rt_b, &info, b"static.test", &uris[0]),
+            Some(FastRouteId::Static { site: 0, route: 0 })
+        );
+        assert!(
+            memo.lookup_l1_only(rt_b.instance, rt_b.generation, b"static.test", &uris[1])
+                .is_none(),
+            "stale entries from previous instance must be cleared on reset"
+        );
+        assert_eq!(
+            memo.lookup_l1_only(rt_b.instance, rt_b.generation, b"static.test", &uris[0]),
+            Some(FastRouteId::Static { site: 0, route: 0 })
+        );
+
+        memo.clear_l1();
+        assert!(!memo.has_l1());
+        assert_eq!(
+            memo.lookup_route_l0(rt_b.instance, rt_b.generation, b"static.test", &uris[0]),
+            Some(FastRouteId::Static { site: 0, route: 0 }),
+            "clear_l1 must preserve inline L0 slot"
+        );
+
+        memo.invalidate();
+        assert!(memo.l1.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_output_tls_drains_pending_before_staging_and_coalesces_small_bursts() {
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        };
+
+        block_on(async {
+            let issued = caph_tls::selfsigned::generate(
+                &["tls-drain-first.test"],
+                Duration::from_secs(3600),
+                &[],
+            )
+            .unwrap();
+            let cert_chain = vec![CertificateDer::from(issued.cert_der.clone())];
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8));
+            let mut server_cfg = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, key)
+                .unwrap();
+            server_cfg.alpn_protocols = vec![b"h2".to_vec()];
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+            let client_cfg = caph_tls::config::client_config(roots, &[b"h2"]).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client_task = tokio::spawn(async move {
+                let sock = tokio::net::TcpSocket::new_v4().unwrap();
+                sock.set_recv_buffer_size(4 * 1024).unwrap();
+                let tcp = sock.connect(addr).await.unwrap();
+                caph_tls::stream::connect(
+                    tcp,
+                    client_cfg,
+                    ServerName::try_from("tls-drain-first.test".to_owned()).unwrap(),
+                )
+                .await
+                .unwrap()
+            });
+            let (server_tcp, _) = listener.accept().await.unwrap();
+            let _ = caph_sys::set_tcp_notsent_lowat(
+                std::os::fd::AsRawFd::as_raw_fd(&server_tcp),
+                H2_TCP_NOTSENT_LOWAT,
+            );
+            let mut server_tls = caph_tls::accept(server_tcp, Arc::new(server_cfg))
+                .await
+                .unwrap();
+            let mut client_tls = client_task.await.unwrap();
+            server_tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
+            let _ = server_tls.take_written_bytes();
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            // Part A: Fill socket send queue so `poll_flush_tls_records` hits
+            // `Poll::Pending` with `server_tls.wants_write() == true`, then verify
+            // `flush_output_tls` drains pending ciphertext FIRST and does NOT stage
+            // or advance `conn` while `rustls` still has unsent ciphertext!
+            let filler = vec![b'F'; 64 * 1024];
+            let mut filled_pending = false;
+            for _ in 0..32 {
+                let staged = server_tls
+                    .stage_write_vectored(&[IoSlice::new(&filler)])
+                    .unwrap();
+                assert!(staged > 0);
+                if server_tls.poll_flush_tls_records(&mut cx).is_pending() {
+                    filled_pending = true;
+                    break;
+                }
+            }
+            assert!(filled_pending, "socket must hit backpressure");
+            assert!(server_tls.wants_write());
+            let _ = server_tls.take_written_bytes();
+
+            let mut conn = Connection::new(Config::default());
+            let pending_before = conn.pending_output_len();
+            assert!(pending_before > 0);
+            let mut force_linger = false;
+            match flush_output_tls(
+                &mut cx,
+                &mut conn,
+                &mut server_tls,
+                false,
+                &mut force_linger,
+            ) {
+                FlushOutcome::Running {
+                    out_empty,
+                    flush_pending,
+                    ..
+                } => {
+                    assert!(
+                        flush_pending,
+                        "must report flush_pending on pending TLS records"
+                    );
+                    assert!(!out_empty);
+                    assert_eq!(
+                        conn.pending_output_len(),
+                        pending_before,
+                        "flush_output_tls must NOT stage/advance conn output while tls.wants_write() is pending"
+                    );
+                }
+                FlushOutcome::Done => panic!("expected Running"),
+            }
+
+            // Drain client side until the backlog clears cleanly, then exercise
+            // both small multi slice coalescing (<= 512 B) and multi batch
+            // (> 136 KiB) segmented shared output through `flush_output_tls`.
+            let reader = tokio::spawn(async move {
+                let mut total = Vec::new();
+                let mut buf = Vec::with_capacity(64 * 1024);
+                while let Ok(n) = caph_http::io::read_buf(&mut client_tls, &mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total.extend_from_slice(&buf);
+                    buf.clear();
+                }
+                total
+            });
+
+            // Flush backlogged TLS records + conn preface + small segmented burst
+            // + large 160 KiB segmented burst (> 1 x 136 KiB TLS buffer limit).
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+            frame::window_update(&mut init, 0, 2 << 20);
+            init.extend_from_slice(&get_request_frame(1, "/small"));
+            init.extend_from_slice(&get_request_frame(3, "/large"));
+            let small_body: Arc<[u8]> = Arc::from(vec![b's'; 300]);
+            let large_body: Arc<[u8]> = Arc::from(vec![b'L'; 160 * 1024]);
+            conn.recv_with_fast_path(&init, Instant::now(), |req, resp| {
+                let body = if req.path == b"/small" {
+                    Some(Arc::clone(&small_body))
+                } else {
+                    Some(Arc::clone(&large_body))
+                };
+                assert!(resp.send_dynamic_shared_with_date_hint(
+                    200,
+                    [(&b"content-type"[..], &b"application/octet-stream"[..])].into_iter(),
+                    Some(1_760_000_000),
+                    AdmissionHint::StableRepresentation,
+                    body,
+                    &mut None,
+                ));
+            });
+
+            let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut total_wrote = 0usize;
+            loop {
+                let outcome = std::future::poll_fn(|task_cx| {
+                    let res = flush_output_tls(
+                        task_cx,
+                        &mut conn,
+                        &mut server_tls,
+                        false,
+                        &mut force_linger,
+                    );
+                    match res {
+                        FlushOutcome::Running {
+                            wrote_bytes,
+                            out_empty: true,
+                            flush_pending: false,
+                        } => Poll::Ready(wrote_bytes),
+                        FlushOutcome::Running { wrote_bytes, .. } if wrote_bytes > 0 => {
+                            Poll::Ready(wrote_bytes)
+                        }
+                        FlushOutcome::Running { .. } => Poll::Pending,
+                        FlushOutcome::Done => Poll::Ready(0),
+                    }
+                });
+                total_wrote += tokio::time::timeout_at(dl, outcome).await.unwrap();
+                if !conn.has_buffered_output() && !server_tls.wants_write() {
+                    break;
+                }
+            }
+            assert!(total_wrote >= 96 * 1024);
+            caph_http::io::shutdown(&mut server_tls).await.unwrap();
+            drop(server_tls);
+
+            let received = tokio::time::timeout(Duration::from_secs(3), reader)
+                .await
+                .unwrap()
+                .unwrap();
+            let h2_start = received.iter().position(|&b| b != b'F').unwrap();
+            let frames = parse_frames(&received[h2_start..]);
+            let mut s1_body = Vec::new();
+            let mut s3_body = Vec::new();
+            for (kind, _, stream, payload) in frames {
+                if kind == frame::DATA {
+                    if stream == 1 {
+                        s1_body.extend_from_slice(&payload);
+                    } else if stream == 3 {
+                        s3_body.extend_from_slice(&payload);
+                    }
+                }
+            }
+            assert_eq!(s1_body.as_slice(), &*small_body);
+            assert_eq!(s3_body.as_slice(), &*large_body);
+        });
+    }
+
+    #[test]
+    fn write_timer_skips_runnable_bursts_reuses_box_and_service_budget_yields() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::Wake;
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        block_on(async {
+            let server = test_server(2000, 16);
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12371".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let mut driver = Driver {
+                server: Arc::clone(&server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx: server.shutdown_signal(),
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::with_capacity(32 * 1024),
+                buffered_input_ready: false,
+                commands,
+                commands_tx: commands_tx.clone(),
+                streams: HashMap::new(),
+                idle: Duration::from_secs(60),
+                read_header: Duration::from_secs(10),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
+                idle_dirty: false,
+                idle_cache_armed: false,
+                last_fast_activity: None,
+                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Unavailable,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+
+            let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+
+            // Open 2 streams with 48 KiB each across large windows -> requires
+            // multiple 16 KiB quanta (runnable bursts) without any socket stall.
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut init, 0, 4 << 20);
+            for sid in [1u32, 3, 5, 7] {
+                init.extend_from_slice(&get_request_frame(sid, "/"));
+            }
+            assert_eq!(driver.conn.recv(&init, Instant::now()), init.len());
+            while let Some(ev) = driver.conn.poll_event() {
+                if let Event::Request { stream, .. } = ev {
+                    driver.streams.insert(
+                        stream,
+                        StreamState {
+                            shared: Arc::new(Shared::default()),
+                            is_head: false,
+                            authority: Box::default(),
+                        },
+                    );
+                }
+            }
+
+            // 1. Queue 2 runnable streams (48 KiB each -> 3 quanta total):
+            //    runnable bursts must NOT allocate `write_timer` at all!
+            for sid in [1u64, 3] {
+                let payload = Arc::<[u8]>::from(vec![b'R'; 48 * 1024]);
+                commands_tx
+                    .send(Command::Response {
+                        stream: sid,
+                        status: 200,
+                        fields: crate::mux::PackedFields::new(),
+                        end: false,
+                    })
+                    .unwrap();
+                commands_tx
+                    .send(Command::Data {
+                        stream: sid,
+                        data: crate::mux::PayloadChunk::from_shared(payload),
+                    })
+                    .unwrap();
+                commands_tx
+                    .send(Command::End {
+                        stream: sid,
+                        trailers: crate::mux::PackedFields::new(),
+                    })
+                    .unwrap();
+                commands_tx.send(Command::Done { stream: sid }).unwrap();
+            }
+            for _ in 0..4 {
+                let _ = driver.poll(&mut cx);
+                if !driver.conn.has_pending_output() && !driver.conn.has_buffered_output() {
+                    break;
+                }
+            }
+            assert!(!driver.conn.has_pending_output());
+            assert!(
+                driver.write_timer.is_none() && !driver.write_timer_armed,
+                "runnable multi-quantum bursts must never allocate or arm write_timer"
+            );
+
+            // 2. Cooperative service budget: queue 2 streams with 256 KiB each
+            //    (512 KiB > H2_SERVICE_BUDGET * 64 KiB multi-round flush target)
+            //    and confirm a single `poll` yields and wakes the task instead
+            //    of monopolizing the worker.
+            for sid in [5u64, 7] {
+                let payload = Arc::<[u8]>::from(vec![b'B'; 256 * 1024]);
+                commands_tx
+                    .send(Command::Response {
+                        stream: sid,
+                        status: 200,
+                        fields: crate::mux::PackedFields::new(),
+                        end: false,
+                    })
+                    .unwrap();
+                commands_tx
+                    .send(Command::Data {
+                        stream: sid,
+                        data: crate::mux::PayloadChunk::from_shared(payload),
+                    })
+                    .unwrap();
+                commands_tx
+                    .send(Command::End {
+                        stream: sid,
+                        trailers: crate::mux::PackedFields::new(),
+                    })
+                    .unwrap();
+                commands_tx.send(Command::Done { stream: sid }).unwrap();
+            }
+            wakes.0.store(0, Ordering::SeqCst);
+            let res = driver.poll(&mut cx);
+            assert!(res.is_pending());
+            assert!(
+                driver.conn.has_runnable_output(),
+                "cooperative budget must yield before draining >4 runnable quanta"
+            );
+            assert!(
+                wakes.0.load(Ordering::SeqCst) >= 1,
+                "cooperative budget yield must self-wake task"
+            );
+            assert!(
+                driver.write_timer.is_none() && !driver.write_timer_armed,
+                "cooperative yield while runnable must still not allocate write_timer"
+            );
+
+            // 3. Genuine socket stall allocates `write_timer` lazily ONCE,
+            //    disarms logically on drain (keeping the same Box allocation),
+            //    and reuses that EXACT Box on a subsequent genuine stall!
+            peer.set_write_budget(Some(512));
+            let _ = driver.poll(&mut cx);
+            assert!(driver.write_timer_armed);
+            let first_ptr = driver
+                .write_timer
+                .as_ref()
+                .expect("genuine stall must allocate write_timer")
+                .as_ref()
+                .get_ref() as *const Sleep as usize;
+
+            // Unblock socket and drain stream 5 & 7 completely.
+            peer.set_write_budget(None);
+            for _ in 0..16 {
+                let _ = driver.poll(&mut cx);
+                if !driver.conn.has_pending_output() && !driver.conn.has_buffered_output() {
+                    break;
+                }
+            }
+            assert!(!driver.conn.has_pending_output());
+            assert!(
+                !driver.write_timer_armed,
+                "clearing stall must logically disarm write_timer"
+            );
+            assert_eq!(
+                driver
+                    .write_timer
+                    .as_ref()
+                    .expect("disarming must retain reusable Sleep box")
+                    .as_ref()
+                    .get_ref() as *const Sleep as usize,
+                first_ptr,
+                "disarming write_timer must not drop/reallocate Sleep"
+            );
+
+            // Trigger a second genuine stall on stream 9 -> reuses exact same Sleep!
+            let req9 = get_request_frame(9, "/");
+            assert_eq!(driver.conn.recv(&req9, Instant::now()), req9.len());
+            while let Some(ev) = driver.conn.poll_event() {
+                if let Event::Request { stream, .. } = ev {
+                    driver.streams.insert(
+                        stream,
+                        StreamState {
+                            shared: Arc::new(Shared::default()),
+                            is_head: false,
+                            authority: Box::default(),
+                        },
+                    );
+                }
+            }
+            peer.set_write_budget(Some(128));
+            commands_tx
+                .send(Command::Response {
+                    stream: 9,
+                    status: 200,
+                    fields: crate::mux::PackedFields::new(),
+                    end: false,
+                })
+                .unwrap();
+            commands_tx
+                .send(Command::Data {
+                    stream: 9,
+                    data: crate::mux::PayloadChunk::from_shared(Arc::from(vec![b'S'; 16 * 1024])),
+                })
+                .unwrap();
+            commands_tx
+                .send(Command::End {
+                    stream: 9,
+                    trailers: crate::mux::PackedFields::new(),
+                })
+                .unwrap();
+            commands_tx.send(Command::Done { stream: 9 }).unwrap();
+            let _ = driver.poll(&mut cx);
+            assert!(driver.write_timer_armed);
+            assert_eq!(
+                driver.write_timer.as_ref().unwrap().as_ref().get_ref() as *const Sleep as usize,
+                first_ptr,
+                "second genuine stall must reuse the exact same Sleep allocation"
+            );
+        });
+    }
+
+    #[test]
+    fn idle_connection_trims_route_memo_l1_and_static_plans_while_active_bursts_retain_them() {
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-idle-trim-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths = ["/a.txt", "/b.txt", "/c.txt", "/d.txt"];
+            for p in paths {
+                std::fs::write(dir.join(&p[1..]), format!("payload-for-{p}")).unwrap();
+            }
+
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 600ms\n  }}\n}}\nhttp://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12372".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let idle = Duration::from_millis(600);
+            let mut driver = Driver {
+                server: Arc::clone(&server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx: server.shutdown_signal(),
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(&server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::with_capacity(32 * 1024),
+                buffered_input_ready: false,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                idle,
+                read_header: Duration::from_secs(5),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                idle_dirty: false,
+                idle_cache_armed: false,
+                last_fast_activity: None,
+                write_watch: RateWatch::disabled(),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Unavailable,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            let mut preface = PREFACE.to_vec();
+            frame::settings(&mut preface, &[]);
+            peer.push_input(&preface);
+            assert!(driver.poll(&mut cx).is_pending());
+
+            // Phase 1: Warm static file cache and H2 fast path caches
+            // (`route_memo.l1` and `static_plans`) with rotating static URIs.
+            let mut next_sid = 1u32;
+            for _ in 0..4 {
+                let mut batch = Vec::new();
+                for p in paths {
+                    batch.extend_from_slice(&get_request_frame(next_sid, p));
+                    next_sid += 2;
+                }
+                peer.push_input(&batch);
+                for _ in 0..8 {
+                    assert!(driver.poll(&mut cx).is_pending());
+                    if driver.conn.active_streams() == 0 && !driver.conn.has_buffered_output() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            assert!(
+                driver.route_memo.has_l1(),
+                "rotating static URIs must populate RouteMemoL1"
+            );
+            assert!(
+                driver.static_plans.is_some(),
+                "warm rotating static URIs must populate StaticPlanCache"
+            );
+
+            // Phase 2: Keep sending active rotating bursts every 80ms across
+            // 400ms (> 300ms trim delay): warm L1 + StaticPlanCache MUST stay
+            // intact throughout active traffic.
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let mut batch = Vec::new();
+                for p in paths {
+                    batch.extend_from_slice(&get_request_frame(next_sid, p));
+                    next_sid += 2;
+                }
+                peer.push_input(&batch);
+                assert!(driver.poll(&mut cx).is_pending());
+                assert!(
+                    driver.route_memo.has_l1(),
+                    "active rotating bursts must retain RouteMemoL1"
+                );
+                assert!(
+                    driver.static_plans.is_some(),
+                    "active rotating bursts must retain StaticPlanCache"
+                );
+                assert!(!driver.closing);
+            }
+
+            // Phase 3: Sit idle past the 300ms trim delay (still well before
+            // the 600ms idle connection timeout): both L1 and StaticPlanCache
+            // must be freed while the connection stays open and L0 stays warm.
+            tokio::time::sleep(Duration::from_millis(360)).await;
+            assert!(
+                driver.poll(&mut cx).is_pending(),
+                "trimming idle caches must not close the connection before idle timeout"
+            );
+            assert!(!driver.closing);
+            assert!(
+                !driver.route_memo.has_l1(),
+                "idle connection must free RouteMemoL1"
+            );
+            assert!(
+                driver.static_plans.is_none(),
+                "idle connection must free StaticPlanCache"
+            );
+            assert_eq!(
+                driver.route_memo.lookup_route_l0(
+                    driver.runtime.instance,
+                    driver.runtime.generation,
+                    b"app.test",
+                    b"/d.txt"
+                ),
+                Some(FastRouteId::Static { site: 0, route: 0 }),
+                "idle trim must preserve inline L0 slot"
+            );
+
+            // Phase 4: Subsequent rotating traffic transparently rewarms both caches.
+            for _ in 0..2 {
+                let mut batch = Vec::new();
+                for p in paths {
+                    batch.extend_from_slice(&get_request_frame(next_sid, p));
+                    next_sid += 2;
+                }
+                peer.push_input(&batch);
+                assert!(driver.poll(&mut cx).is_pending());
+            }
+            assert!(driver.route_memo.has_l1());
+            assert!(driver.static_plans.is_some());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn idle_cache_trim_preserves_subsequent_idle_timeout_wakeup_across_durations() {
+        use std::sync::atomic::AtomicBool;
+
+        struct IdleObservation {
+            trim_delay: Duration,
+            idle_base: Option<Instant>,
+            armed_before_trim: bool,
+            trimmed_at: Option<Instant>,
+            closing_at_trim: bool,
+            l0_survived_trim: bool,
+            finished_at: Instant,
+            idle_wakes: usize,
+            l1_at_exit: bool,
+            static_plans_at_exit: bool,
+        }
+
+        struct ObservedDriver {
+            driver: Driver<MockStream>,
+            warmed: Arc<AtomicBool>,
+            armed: Arc<AtomicBool>,
+            watching_idle: Arc<AtomicBool>,
+            idle_base: Option<Instant>,
+            armed_before_trim: bool,
+            trimmed_at: Option<Instant>,
+            closing_at_trim: bool,
+            l0_survived_trim: bool,
+            idle_wakes: usize,
+        }
+
+        impl Future for ObservedDriver {
+            type Output = IdleObservation;
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let this = self.get_mut();
+                let res = this.driver.poll(cx);
+                if this.driver.route_memo.has_l1() && this.driver.static_plans.is_some() {
+                    this.warmed.store(true, Ordering::Release);
+                }
+                if this.driver.idle_cache_armed {
+                    this.armed_before_trim = true;
+                    this.armed.store(true, Ordering::Release);
+                }
+                if let Some(ts) = this.driver.last_fast_activity {
+                    this.idle_base = Some(ts);
+                }
+                if this.watching_idle.load(Ordering::Acquire) {
+                    this.idle_wakes += 1;
+                    if this.trimmed_at.is_none()
+                        && !this.driver.route_memo.has_l1()
+                        && this.driver.static_plans.is_none()
+                    {
+                        this.trimmed_at = Some(Instant::now());
+                        this.closing_at_trim = this.driver.closing;
+                        this.l0_survived_trim = this
+                            .driver
+                            .route_memo
+                            .lookup_route_l0(
+                                this.driver.runtime.instance,
+                                this.driver.runtime.generation,
+                                b"app.test",
+                                b"/d.txt",
+                            )
+                            .is_some();
+                    }
+                }
+                match res {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(()) => Poll::Ready(IdleObservation {
+                        trim_delay: this.driver.idle_cache_trim_delay(),
+                        idle_base: this.idle_base,
+                        armed_before_trim: this.armed_before_trim,
+                        trimmed_at: this.trimmed_at,
+                        closing_at_trim: this.closing_at_trim,
+                        l0_survived_trim: this.l0_survived_trim,
+                        finished_at: Instant::now(),
+                        idle_wakes: this.idle_wakes,
+                        l1_at_exit: this.driver.route_memo.has_l1(),
+                        static_plans_at_exit: this.driver.static_plans.is_some(),
+                    }),
+                }
+            }
+        }
+
+        fn parse_written_stats(written: &[u8]) -> (usize, Option<u32>) {
+            let mut rest = written;
+            let mut ended_streams = 0usize;
+            let mut goaway_code = None;
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                if end > rest.len() {
+                    break;
+                }
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                if (hdr.kind == frame::DATA || hdr.kind == frame::HEADERS)
+                    && hdr.has(frame::END_STREAM)
+                {
+                    ended_streams += 1;
+                } else if hdr.kind == frame::GOAWAY && payload.len() >= 8 {
+                    goaway_code = Some(u32::from_be_bytes(payload[4..8].try_into().unwrap()));
+                }
+            }
+            (ended_streams, goaway_code)
+        }
+
+        fn make_driver(server: &Arc<Server>, idle: Duration) -> (Driver<MockStream>, MockHandle) {
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12373".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let driver = Driver {
+                server: Arc::clone(server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx: server.shutdown_signal(),
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::with_capacity(32 * 1024),
+                buffered_input_ready: false,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                idle,
+                read_header: Duration::from_secs(5),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                idle_dirty: false,
+                idle_cache_armed: false,
+                last_fast_activity: None,
+                write_watch: RateWatch::disabled(),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Unavailable,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+            (driver, peer)
+        }
+
+        async fn run_positive_idle_case(
+            server: Arc<Server>,
+            idle: Duration,
+            expected_trim: Duration,
+        ) {
+            let paths = ["/a.txt", "/b.txt", "/c.txt", "/d.txt"];
+            let (driver, peer) = make_driver(&server, idle);
+            assert_eq!(driver.idle_cache_trim_delay(), expected_trim);
+
+            let warmed = Arc::new(AtomicBool::new(false));
+            let armed = Arc::new(AtomicBool::new(false));
+            let watching_idle = Arc::new(AtomicBool::new(false));
+            let observed = ObservedDriver {
+                driver,
+                warmed: Arc::clone(&warmed),
+                armed: Arc::clone(&armed),
+                watching_idle: Arc::clone(&watching_idle),
+                idle_base: None,
+                armed_before_trim: false,
+                trimmed_at: None,
+                closing_at_trim: false,
+                l0_survived_trim: false,
+                idle_wakes: 0,
+            };
+            let handle = tokio::spawn(observed);
+
+            let mut preface = PREFACE.to_vec();
+            frame::settings(&mut preface, &[]);
+            peer.push_input(&preface);
+
+            let mut next_sid = 1u32;
+            let mut expected_done = 0usize;
+            for _ in 0..4 {
+                let mut batch = Vec::new();
+                for p in paths {
+                    batch.extend_from_slice(&get_request_frame(next_sid, p));
+                    next_sid += 2;
+                    expected_done += 1;
+                }
+                peer.push_input(&batch);
+                let dl = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let (done, _) = parse_written_stats(&peer.written());
+                    if done >= expected_done {
+                        break;
+                    }
+                    assert!(Instant::now() < dl, "warming stalled for idle={idle:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+
+            let arm_dl = Instant::now() + Duration::from_secs(1);
+            while !warmed.load(Ordering::Acquire) || !armed.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < arm_dl,
+                    "caches did not warm and arm trim timer for idle={idle:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // Stop all traffic and perform zero manual polling: the Tokio timer
+            // wheel must wake the task for the cache trim AND wake it again for
+            // the original idle connection deadline without further input.
+            watching_idle.store(true, Ordering::Release);
+            let obs = tokio::time::timeout(idle + Duration::from_secs(3), handle)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("idle={idle:?}: connection failed to wake and close after cache trim")
+                })
+                .unwrap();
+
+            assert_eq!(obs.trim_delay, expected_trim);
+            assert!(
+                obs.armed_before_trim,
+                "idle={idle:?}: pre idle cache trim timer must arm"
+            );
+            let trim_at = obs
+                .trimmed_at
+                .unwrap_or_else(|| panic!("idle={idle:?}: expected cache trim before idle close"));
+            assert!(
+                !obs.closing_at_trim,
+                "idle={idle:?}: cache trim must leave connection open until idle deadline"
+            );
+            assert!(
+                obs.l0_survived_trim,
+                "idle={idle:?}: cache trim must preserve inline L0 slot"
+            );
+            assert!(
+                obs.idle_wakes >= 2,
+                "idle={idle:?}: expected distinct trim and idle timeout wakeups, got {}",
+                obs.idle_wakes
+            );
+            let base = obs.idle_base.expect("last_fast_activity recorded");
+            let jitter = Duration::from_millis(25);
+            assert!(
+                trim_at >= base + expected_trim.saturating_sub(jitter),
+                "idle={idle:?}: trim fired too early ({:?} < {:?})",
+                trim_at.saturating_duration_since(base),
+                expected_trim
+            );
+            assert!(
+                obs.finished_at >= base + idle.saturating_sub(jitter),
+                "idle={idle:?}: connection closed before original idle deadline ({:?} < {:?})",
+                obs.finished_at.saturating_duration_since(base),
+                idle
+            );
+            assert!(
+                obs.finished_at > trim_at,
+                "idle={idle:?}: idle close must occur strictly after cache trim"
+            );
+            let (_, goaway) = parse_written_stats(&peer.written());
+            assert_eq!(
+                goaway,
+                Some(ErrorCode::NoError.to_u32()),
+                "idle={idle:?}: idle close must send GOAWAY(NO_ERROR)"
+            );
+        }
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-idle-wakeup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for p in ["/a.txt", "/b.txt", "/c.txt", "/d.txt"] {
+                std::fs::write(dir.join(&p[1..]), format!("payload-for-{p}")).unwrap();
+            }
+
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 600ms\n  }}\n}}\nhttp://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+
+            // Run < 2s (600ms -> 300ms trim), == 2s (2s -> 1s trim),
+            // > 2s below cap (3s -> 1.5s trim), and > 2s above cap (4.4s -> 2s
+            // capped trim) concurrently so total wall time stays ~4.5s.
+            let cases = [
+                (Duration::from_millis(600), Duration::from_millis(300)),
+                (Duration::from_secs(2), Duration::from_secs(1)),
+                (Duration::from_secs(3), Duration::from_millis(1500)),
+                (Duration::from_millis(4400), IDLE_CACHE_TRIM),
+            ];
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(idle, expected_trim)| {
+                    let srv = Arc::clone(&server);
+                    tokio::spawn(run_positive_idle_case(srv, idle, expected_trim))
+                })
+                .collect();
+            for handle in handles {
+                handle.await.unwrap();
+            }
+
+            // Deterministic unit check for `reset_and_poll_sleep`: verifies
+            // that resetting to an already-elapsed deadline returns `true`
+            // immediately (mutation-kills removing the post-reset `poll(cx)`),
+            // while resetting to a future deadline registers the waker and
+            // returns `false` until the timer wakes it.
+            let mut sleep = Box::pin(tokio::time::sleep(Duration::from_secs(60)));
+            let noop = Waker::noop();
+            let mut cx_noop = Context::from_waker(noop);
+            assert!(
+                reset_and_poll_sleep(
+                    &mut sleep,
+                    Instant::now() - Duration::from_millis(5),
+                    &mut cx_noop,
+                ),
+                "reset_and_poll_sleep MUST return true immediately for an already-elapsed deadline"
+            );
+            struct LocalWakeCount(std::sync::atomic::AtomicUsize);
+            impl std::task::Wake for LocalWakeCount {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let wakes = Arc::new(LocalWakeCount(std::sync::atomic::AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx_count = Context::from_waker(&waker);
+            assert!(
+                !reset_and_poll_sleep(
+                    &mut sleep,
+                    Instant::now() + Duration::from_millis(20),
+                    &mut cx_count,
+                ),
+                "reset_and_poll_sleep MUST return false for a future deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                wakes.0.load(Ordering::SeqCst) >= 1,
+                "post-reset poll MUST register the supplied waker for the new deadline"
+            );
+
+            // Document and verify Duration::ZERO semantics:
+            // `idle_cache_trim_delay()` returns `Duration::ZERO`, so pre idle
+            // cache trim arming is skipped (`idle_cache_armed` stays `false`).
+            // Because `idle_timer` starts as `sleep(Duration::ZERO)`, zero idle
+            // duration means immediate idle shutdown rather than disabled idle
+            // timeout: on the first idle poll with zero active streams it trims
+            // caches, sends GOAWAY(NO_ERROR), and exits cleanly.
+            let (mut driver0, peer0) = make_driver(&server, Duration::ZERO);
+            assert_eq!(driver0.idle_cache_trim_delay(), Duration::ZERO);
+            // Seed a trimmable cache so `has_trimmable_caches()` is true and
+            // `!trim_delay.is_zero()` is directly exercised as the guard that
+            // skips pre idle trim arming while immediate idle close frees it.
+            driver0.static_plans = Some(StaticPlanCache::new_boxed());
+            assert!(driver0.has_trimmable_caches());
+            let warmed0 = Arc::new(AtomicBool::new(false));
+            let armed0 = Arc::new(AtomicBool::new(false));
+            let watching0 = Arc::new(AtomicBool::new(true));
+            let observed0 = ObservedDriver {
+                driver: driver0,
+                warmed: Arc::clone(&warmed0),
+                armed: Arc::clone(&armed0),
+                watching_idle: Arc::clone(&watching0),
+                idle_base: None,
+                armed_before_trim: false,
+                trimmed_at: None,
+                closing_at_trim: false,
+                l0_survived_trim: false,
+                idle_wakes: 0,
+            };
+            let mut init0 = PREFACE.to_vec();
+            frame::settings(&mut init0, &[]);
+            peer0.push_input(&init0);
+            let obs0 = tokio::time::timeout(Duration::from_secs(1), tokio::spawn(observed0))
+                .await
+                .expect("Duration::ZERO idle connection must close immediately")
+                .unwrap();
+            assert_eq!(obs0.trim_delay, Duration::ZERO);
+            assert!(
+                !obs0.armed_before_trim,
+                "Duration::ZERO must never arm separate pre idle cache trim"
+            );
+            assert!(!obs0.l1_at_exit && !obs0.static_plans_at_exit);
+            let (_, goaway0) = parse_written_stats(&peer0.written());
+            assert_eq!(
+                goaway0,
+                Some(ErrorCode::NoError.to_u32()),
+                "Duration::ZERO idle close must send GOAWAY(NO_ERROR)"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn fast_module_needs_headers_panic_returns_500_and_keeps_connection_alive() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        use crate::module::{Module, ModuleRegistry, ModuleResponse};
+
+        struct PanicNeedsHeadersMod;
+        impl Module for PanicNeedsHeadersMod {
+            fn needs_headers(&self) -> bool {
+                panic!("simulated h2 needs_headers panic");
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"handled-single-cookie");
+            }
+        }
+
+        struct HealthyMod;
+        impl Module for HealthyMod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"healthy-h2");
+            }
+        }
+
+        fn encode_req(
+            enc: &mut Encoder,
+            stream: u32,
+            method: &[u8],
+            path: &[u8],
+            extra: &[(&[u8], &[u8])],
+        ) -> Vec<u8> {
+            let mut block = Vec::new();
+            let base: [(&[u8], &[u8]); 4] = [
+                (b":method", method),
+                (b":scheme", b"https"),
+                (b":authority", b"panic.test"),
+                (b":path", path),
+            ];
+            enc.encode(base.into_iter().chain(extra.iter().copied()), &mut block);
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let caphfile = "{\n  access_log off\n  http2 {\n    altSvc frame\n  }\n  timeouts {\n    idle 2s\n  }\n}\n\
+                 http://panic.test:8080 {\n  \
+                   header X-Site s2\n  \
+                   module /panic-meta panic_meta\n  \
+                   module /healthy healthy\n\
+                 }\n";
+            let mut reg = ModuleRegistry::new();
+            reg.register("panic_meta", Arc::new(PanicNeedsHeadersMod));
+            reg.register("healthy", Arc::new(HealthyMod));
+            let server = Server::new_with_modules(
+                caph_config::load_str("Caphfile", caphfile, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+
+            let (io, peer) = mock_stream(None);
+            let mut info = ConnInfo::new(
+                "127.0.0.1:12374".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            info.alt_svc = Some("h3=\":8080\"; ma=86400".into());
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            let mut altsvc_count = 0usize;
+            type StreamMap = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, bool)>;
+            let mut responses: StreamMap = BTreeMap::new();
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         altsvc_count: &mut usize,
+                         responses: &mut StreamMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            for (n, v) in list.iter() {
+                                entry.0.push((n.to_vec(), v.to_vec()));
+                            }
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        frame::ALTSVC => {
+                            *altsvc_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let mut wire = PREFACE.to_vec();
+            frame::settings(&mut wire, &[]);
+            // Stream 1: send panic GET ALONE first and drain completely so
+            // Alt-Svc header + ALTSVC frame emission are isolated to the panic
+            // branch (not masked by later healthy streams).
+            wire.extend_from_slice(&encode_req(
+                &mut enc,
+                1,
+                b"GET",
+                b"/panic-meta",
+                &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
+            ));
+            peer.push_input(&wire);
+
+            let dl1 = Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(
+                    &peer,
+                    &mut cursor,
+                    &mut dec,
+                    &mut altsvc_count,
+                    &mut responses,
+                );
+                if responses.get(&1).is_some_and(|e| e.2) {
+                    break;
+                }
+                assert!(Instant::now() < dl1, "timed out waiting for panic stream 1");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let (hdrs1, body1, _) = &responses[&1];
+            assert!(hdrs1.contains(&(b":status".to_vec(), b"500".to_vec())));
+            assert!(hdrs1.contains(&(b"x-site".to_vec(), b"s2".to_vec())));
+            assert!(
+                hdrs1.contains(&(b"content-length".to_vec(), b"26".to_vec())),
+                "default contentLength always must emit content-length on 500 GET"
+            );
+            assert_eq!(body1, b"500 Internal Server Error\n");
+            assert_eq!(
+                altsvc_count, 1,
+                "needs_headers panic 500 branch must itself emit the ALTSVC frame before any healthy stream"
+            );
+
+            // Now submit Stream 3 (multi cookie HEAD -> panic 500 with empty body),
+            // Stream 5 (single cookie GET -> skips needs_headers -> 200), and
+            // Stream 7 (healthy route -> 200), verifying origin ALTSVC dedup too.
+            let mut wire2 = Vec::new();
+            wire2.extend_from_slice(&encode_req(
+                &mut enc,
+                3,
+                b"HEAD",
+                b"/panic-meta",
+                &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
+            ));
+            wire2.extend_from_slice(&encode_req(&mut enc, 5, b"GET", b"/panic-meta", &[]));
+            wire2.extend_from_slice(&encode_req(&mut enc, 7, b"GET", b"/healthy", &[]));
+            peer.push_input(&wire2);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(
+                    &peer,
+                    &mut cursor,
+                    &mut dec,
+                    &mut altsvc_count,
+                    &mut responses,
+                );
+                if [3u32, 5, 7]
+                    .iter()
+                    .all(|sid| responses.get(sid).is_some_and(|e| e.2))
+                {
+                    break;
+                }
+                assert!(Instant::now() < dl, "timed out waiting for h2 responses");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            assert_eq!(
+                altsvc_count, 1,
+                "ALTSVC frame for the same origin must deduplicate across subsequent streams"
+            );
+
+            let (hdrs3, body3, _) = &responses[&3];
+            assert!(hdrs3.contains(&(b":status".to_vec(), b"500".to_vec())));
+            assert!(hdrs3.contains(&(b"content-length".to_vec(), b"26".to_vec())));
+            assert!(body3.is_empty(), "HEAD 500 response must carry no body");
+
+            let (hdrs5, body5, _) = &responses[&5];
+            assert!(hdrs5.contains(&(b":status".to_vec(), b"200".to_vec())));
+            assert_eq!(body5, b"handled-single-cookie");
+
+            let (hdrs7, body7, _) = &responses[&7];
+            assert!(hdrs7.contains(&(b":status".to_vec(), b"200".to_vec())));
+            assert_eq!(body7, b"healthy-h2");
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly after needs_headers panic")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
         });
     }
 }

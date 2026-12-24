@@ -8,8 +8,11 @@ pub mod body;
 pub mod head;
 pub mod write;
 
-pub use body::{BodyError, Decoder, Step};
-pub use head::{Framing, Limits, RequestHead, ResponseHead, Version};
+pub use body::{BodyError, Decoder, Step, decode_complete_buffered_chunked};
+pub use head::{
+    BORROWED_MAX_HEADERS, BorrowedHeader, Framing, LastFastHost, Limits, ParsedBorrowed,
+    RequestHead, RequestHeadRef, ResponseHead, Version, parse_request_head_borrowed,
+};
 
 /// A head we refuse, with the status code to answer (400, 414, 417, 431, 501, 505).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

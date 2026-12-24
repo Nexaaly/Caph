@@ -453,27 +453,7 @@ impl Encoder {
         fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
         has_date: bool,
     ) -> usize {
-        // Pending table size updates (<= 6 B) + status (<= 6 B) + optional date (<= 35 B).
-        let mut total = if self.update.is_some() { 6usize } else { 0 };
-        total += match status {
-            200 | 204 | 206 | 304 | 400 | 404 | 500 => 1,
-            _ => 6,
-        };
-        if has_date {
-            total += 35;
-        }
-        for (name, value) in fields {
-            if connection_specific(name) {
-                continue;
-            }
-            // Worst-case literal without compression:
-            // up to 5 B name-int + 5 B name-len + name + 5 B val-len + value.
-            total = total
-                .saturating_add(name.len())
-                .saturating_add(value.len())
-                .saturating_add(16);
-        }
-        total
+        estimate_response_block_bound_inner(status, fields, has_date, self.update.is_some())
     }
 
     /// Read-only tighter upper bound (in bytes) checking static and live
@@ -843,6 +823,79 @@ impl Encoder {
             .displaced_value(cost, self.block_seq, self.date_slot.abs_id);
         benefit > displaced
     }
+}
+
+#[inline]
+const fn encoded_int_len(prefix_bits: u8, mut value: u64) -> usize {
+    let max = (1u64 << prefix_bits) - 1;
+    if value < max {
+        return 1;
+    }
+    value -= max;
+    let mut len = 2usize;
+    while value >= 128 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Stateless conservative upper bound (in bytes) on the encoded HPACK block
+/// produced by [`Encoder::encode_response`] or
+/// [`Encoder::encode_response_tracked`] under any dynamic table state (empty,
+/// warm, shrinking, or evicting mid-block).
+///
+/// Accounts for:
+/// - Worst-case 6-byte pending `SETTINGS_HEADER_TABLE_SIZE` update prefix
+///   (up to two 5-bit integers `<= 4096`),
+/// - `:status` field (`1` B for static statuses, up to `5` B for 3-digit HTTP
+///   statuses, up to `7` B for arbitrary `u16`),
+/// - Every non-connection-specific `(name, value)` field at worst-case literal
+///   length (prefix integer + raw name/value bytes, since Huffman is selected
+///   only when strictly shorter and OWS trimming never grows `value`),
+/// - Worst-case 32-byte literal `date` field when `has_date` is `true`
+///   (2-byte 4-bit static name index 33 + 1-byte length + 29-byte raw date).
+pub fn estimate_response_block_upper_bound<'f>(
+    status: u16,
+    fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+    has_date: bool,
+) -> usize {
+    estimate_response_block_bound_inner(status, fields, has_date, true)
+}
+
+fn estimate_response_block_bound_inner<'f>(
+    status: u16,
+    fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+    has_date: bool,
+    include_table_update: bool,
+) -> usize {
+    // Pending table size updates: at most two 5-bit ints <= 4096 (3 + 3 = 6 B).
+    let mut total = if include_table_update { 6usize } else { 0 };
+    total += match status {
+        200 | 204 | 206 | 304 | 400 | 404 | 500 => 1,
+        100..=999 => 5,
+        _ => 7,
+    };
+    if has_date {
+        // Literal without indexing (`0x0f, 18`) + 1-byte len + 29-byte IMF-fixdate = 32 B.
+        total += 32;
+    }
+    for (name, value) in fields {
+        if connection_specific(name) {
+            continue;
+        }
+        // Worst case between indexed dynamic name (`<= 3` B for 4-bit prefix up to
+        // max wire index 61 + 4096/32 = 189) and literal name (`1` B zero-index +
+        // 7-bit length prefix + raw name bytes), plus 7-bit length prefix + raw value.
+        let name_part = 3usize.max(
+            1usize
+                .saturating_add(encoded_int_len(7, name.len() as u64))
+                .saturating_add(name.len()),
+        );
+        let value_part = encoded_int_len(7, value.len() as u64).saturating_add(value.len());
+        total = total.saturating_add(name_part).saturating_add(value_part);
+    }
+    total
 }
 
 #[inline]
@@ -1518,5 +1571,142 @@ mod tests {
             "tight bound {tight_bound} underestimated actual encoded length {} across mid-block eviction",
             actual.len()
         );
+    }
+
+    #[test]
+    fn estimate_response_block_upper_bound_holds_across_all_table_states() {
+        let mut dec = Decoder::new(4096);
+        let mut out = FieldList::default();
+        let epoch = 1_766_467_200i64;
+
+        let long_name = format!("x-{}", "n".repeat(140));
+        let long_val = "v".repeat(300);
+
+        let mut check_case = |enc: &mut Encoder,
+                              status: u16,
+                              fields: &[(&[u8], &[u8])],
+                              date_epoch: Option<i64>,
+                              stable: bool,
+                              label: &str| {
+            let bound = estimate_response_block_upper_bound(
+                status,
+                fields.iter().copied(),
+                date_epoch.is_some(),
+            );
+            let mut actual = Vec::new();
+            let _ = enc.encode_response_tracked(
+                status,
+                fields.iter().copied(),
+                date_epoch,
+                stable,
+                &mut actual,
+            );
+            dec.decode(&actual, 64 * 1024, &mut out).unwrap();
+            assert!(
+                bound >= actual.len(),
+                "{label}: upper bound {bound} < actual {}",
+                actual.len()
+            );
+        };
+
+        // 1. Empty table, warm table, and repeated volatile fields.
+        let mut enc = Encoder::new();
+        let base_fields: Vec<(&[u8], &[u8])> = vec![
+            (b"content-type", b"text/javascript; charset=utf-8"),
+            (b"etag", b"\"abcdef0123456789\""),
+            (b"last-modified", b"Mon, 21 Oct 2024 12:00:00 GMT"),
+            (b"content-length", b"67294"),
+            (b"alt-svc", b"h3=\":443\"; ma=86400"),
+            (b"connection", b"keep-alive"),
+            (b"te", b"trailers"),
+            (b"set-cookie", b"sid=secret; HttpOnly"),
+            (b"authorization", b"Bearer secret"),
+            (long_name.as_bytes(), long_val.as_bytes()),
+        ];
+        for i in 0..5 {
+            check_case(
+                &mut enc,
+                200,
+                &base_fields,
+                Some(epoch),
+                true,
+                &format!("warm pass {i}"),
+            );
+        }
+
+        // 2. Worst-case 6-byte double table size update (shrink to 64 then grow to 4096).
+        enc.set_peer_max(64);
+        enc.set_peer_max(4096);
+        check_case(
+            &mut enc,
+            200,
+            &base_fields,
+            Some(epoch + 1),
+            false,
+            "double table resize update",
+        );
+
+        // 3. Peer SETTINGS_HEADER_TABLE_SIZE = 0 (all literals, table disabled).
+        enc.set_peer_max(0);
+        check_case(
+            &mut enc,
+            418,
+            &base_fields,
+            Some(epoch + 2),
+            true,
+            "table size zero non-static 3-digit status",
+        );
+
+        // 4. Extreme status codes + empty field name present in dynamic table.
+        enc.set_peer_max(256);
+        let empty_name_fields: Vec<(&[u8], &[u8])> = vec![(b"", b"val")];
+        for i in 0..3 {
+            check_case(
+                &mut enc,
+                65535,
+                &empty_name_fields,
+                None,
+                false,
+                &format!("empty name extreme status {i}"),
+            );
+        }
+
+        // 5. Evicting mid-block on a 256-byte dynamic table.
+        let cached_val = b"c".repeat(60);
+        let evictor_val = b"e".repeat(80);
+        for _ in 0..4 {
+            check_case(
+                &mut enc,
+                200,
+                &[(b"x-cached", cached_val.as_slice())],
+                Some(epoch + 3),
+                true,
+                "pre-evict warmup",
+            );
+        }
+        check_case(
+            &mut enc,
+            201,
+            &[
+                (b"x-evictor", evictor_val.as_slice()),
+                (b"x-cached", cached_val.as_slice()),
+            ],
+            Some(epoch + 3),
+            false,
+            "mid-block eviction",
+        );
+
+        // 6. All static statuses + no-date check.
+        for status in [200u16, 204, 206, 304, 400, 404, 500, 100, 301, 503] {
+            check_case(&mut enc, status, &[], None, false, "status only no date");
+            check_case(
+                &mut enc,
+                status,
+                &[],
+                Some(epoch + 4),
+                false,
+                "status only with date",
+            );
+        }
     }
 }

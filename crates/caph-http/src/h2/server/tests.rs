@@ -3146,7 +3146,8 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
     client.conn.app_done(1);
     assert_eq!(client.conn.active_streams(), 0);
 
-    // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round-robin fairness!
+    // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round-robin
+    // interleaving while filling up to the 64 KiB multi-round flush target!
     client.get(3);
     client.get(5);
     client.events();
@@ -3160,25 +3161,20 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
 
     client.conn.flush();
     let frames = client.output();
-    let s3_bytes: usize = frames
+    let data_frames: Vec<(u32, usize)> = frames
         .iter()
-        .filter(|f| f.header.kind == frame::DATA && f.header.stream == 3)
-        .map(|f| f.payload.len())
-        .sum();
-    let s5_bytes: usize = frames
-        .iter()
-        .filter(|f| f.header.kind == frame::DATA && f.header.stream == 5)
-        .map(|f| f.payload.len())
-        .sum();
+        .filter(|f| f.header.kind == frame::DATA)
+        .map(|f| (f.header.stream, f.payload.len()))
+        .collect();
     assert_eq!(
-        s3_bytes,
-        16 * 1024,
-        "multi-stream turn capped at 16 KiB QUANTUM"
-    );
-    assert_eq!(
-        s5_bytes,
-        16 * 1024,
-        "multi-stream turn capped at 16 KiB QUANTUM"
+        data_frames,
+        vec![
+            (3, 16 * 1024),
+            (5, 16 * 1024),
+            (3, 16 * 1024),
+            (5, 16 * 1024),
+        ],
+        "multi-round flush must fill 64 KiB target while interleaving strictly at 16 KiB QUANTUM"
     );
     // Finish streams 3 and 5 before testing isolated blocked-queue boundedness.
     for _ in 0..4 {

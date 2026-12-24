@@ -18,7 +18,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use super::{ClosedBy, Connection, OUTPUT_HIGH_WATER, Stream};
+use super::{ChunkBytes, ClosedBy, Connection, End, OUTPUT_HIGH_WATER, PendingChunk, Stream};
 use crate::{h2::frame, hpack::FieldList};
 
 /// Admission hint for dynamic HPACK response encoding.
@@ -330,14 +330,10 @@ impl<'a> FastH2Responder<'a> {
         // hand the stream to `Connection::flush` with `app_done = true` so no
         // handler task is needed and `after_close` reclaims the slot as soon as
         // `END_STREAM` finishes or the peer resets.
-        self.insert_app_done_stream();
-        let ok = self
-            .conn
-            .send_preencoded_response(self.stream_id, blocks, false)
-            && self.conn.queue_data_shared(self.stream_id, bytes, 0)
-            && self.conn.queue_end(self.stream_id, std::iter::empty());
-        debug_assert!(ok);
-        ok
+        self.conn
+            .write_preencoded_headers(self.stream_id, blocks, false);
+        self.insert_queued_shared_stream(bytes);
+        true
     }
 
     /// Answers the stream inline with pre-encoded stateless HPACK header
@@ -439,13 +435,9 @@ impl<'a> FastH2Responder<'a> {
             return;
         };
 
-        self.insert_app_done_stream();
-        let ok = self
-            .conn
-            .send_preencoded_response(self.stream_id, blocks, false)
-            && self.conn.queue_data_shared(self.stream_id, bytes, 0)
-            && self.conn.queue_end(self.stream_id, std::iter::empty());
-        debug_assert!(ok);
+        self.conn
+            .write_preencoded_headers(self.stream_id, blocks, false);
+        self.insert_queued_shared_stream(bytes);
     }
 
     /// Answers the stream inline by encoding `:status` + `fields` through the
@@ -812,12 +804,6 @@ impl<'a> FastH2Responder<'a> {
             return true;
         }
 
-        self.insert_app_done_stream();
-        self.conn
-            .streams
-            .get_mut(&self.stream_id)
-            .expect("inserted")
-            .responded = true;
         *plan_out = self.conn.write_dynamic_headers_tracked(
             self.stream_id,
             status,
@@ -826,10 +812,127 @@ impl<'a> FastH2Responder<'a> {
             stable,
             false,
         );
-        let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
-            && self.conn.queue_end(self.stream_id, std::iter::empty());
-        debug_assert!(ok);
-        ok
+        self.insert_queued_shared_stream(bytes);
+        true
+    }
+
+    /// Like [`Self::send_dynamic_shared_with_date_hint`], accepting a
+    /// caller-precomputed conservative HPACK header block upper bound (e.g.
+    /// from [`crate::hpack::estimate_response_block_upper_bound`]) so the
+    /// output headroom check runs in O(1) without calling
+    /// `dynamic_headers_wire_tight_bound` or traversing `fields` twice.
+    ///
+    /// Declines cleanly with ZERO encoder/output mutation when
+    /// `pending + headers_wire > OUTPUT_HIGH_WATER`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_dynamic_shared_with_date_hint_bound<'f>(
+        &mut self,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        hint: AdmissionHint,
+        header_block_upper_bound: usize,
+        body: Option<Arc<[u8]>>,
+        plan_out: &mut Option<IndexedFieldPlan>,
+    ) -> bool {
+        if self.handled {
+            return false;
+        }
+
+        let stable = hint == AdmissionHint::StableRepresentation;
+        let pending = self.conn.pending_output_len();
+        let headers_wire = self
+            .conn
+            .headers_wire_from_block_bound(header_block_upper_bound);
+        if pending.saturating_add(headers_wire) > OUTPUT_HIGH_WATER {
+            if pending > 0 {
+                self.conn.output_paused = true;
+            }
+            return false;
+        }
+
+        let body = match self.method {
+            FastH2Method::Head => None,
+            FastH2Method::Get => body.filter(|b| !b.is_empty()),
+        };
+
+        let Some(bytes) = body else {
+            if !self.conn.can_bypass_ready(headers_wire) {
+                return false;
+            }
+            self.handled = true;
+            let before = self.conn.pending_output_len();
+            *plan_out = self.conn.write_dynamic_headers_tracked(
+                self.stream_id,
+                status,
+                fields,
+                date_epoch,
+                stable,
+                true,
+            );
+            let written = self.conn.pending_output_len().saturating_sub(before);
+            debug_assert!(
+                written <= headers_wire,
+                "caller header_block_upper_bound underestimated actual wire bytes: {written} > {headers_wire}"
+            );
+            self.conn.record_bypass(written);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        };
+
+        self.handled = true;
+
+        let body_len_usize = bytes.len();
+        let body_len = body_len_usize as i64;
+        let data_wire = self.conn.data_wire_len(body_len_usize);
+        let fits_output = pending
+            .saturating_add(headers_wire)
+            .saturating_add(data_wire)
+            <= OUTPUT_HIGH_WATER;
+
+        if fits_output
+            && self.conn.can_bypass_ready(body_len_usize)
+            && body_len <= self.conn.peer_window
+            && body_len <= self.conn.send_window
+        {
+            let before = self.conn.pending_output_len();
+            *plan_out = self.conn.write_dynamic_headers_tracked(
+                self.stream_id,
+                status,
+                fields,
+                date_epoch,
+                stable,
+                false,
+            );
+            debug_assert!(
+                self.conn.pending_output_len().saturating_sub(before) <= headers_wire,
+                "caller header_block_upper_bound underestimated actual wire bytes"
+            );
+            self.conn
+                .write_data_frames_end_stream_shared(self.stream_id, bytes);
+            self.conn.send_window -= body_len;
+            self.conn.record_bypass(body_len_usize);
+            self.direct_bytes = body_len_usize;
+            self.conn.record_direct_drained(body_len_usize);
+            self.conn.remember_closed(self.stream_id, ClosedBy::Other);
+            return true;
+        }
+
+        let before = self.conn.pending_output_len();
+        *plan_out = self.conn.write_dynamic_headers_tracked(
+            self.stream_id,
+            status,
+            fields,
+            date_epoch,
+            stable,
+            false,
+        );
+        debug_assert!(
+            self.conn.pending_output_len().saturating_sub(before) <= headers_wire,
+            "caller header_block_upper_bound underestimated actual wire bytes"
+        );
+        self.insert_queued_shared_stream(bytes);
+        true
     }
 
     /// Replays a validated [`IndexedFieldPlan`] with a shared `Arc<[u8]>` body
@@ -903,18 +1006,10 @@ impl<'a> FastH2Responder<'a> {
             return true;
         }
 
-        self.insert_app_done_stream();
-        self.conn
-            .streams
-            .get_mut(&self.stream_id)
-            .expect("inserted")
-            .responded = true;
         self.conn
             .write_indexed_plan_headers(self.stream_id, plan, false);
-        let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
-            && self.conn.queue_end(self.stream_id, std::iter::empty());
-        debug_assert!(ok);
-        ok
+        self.insert_queued_shared_stream(bytes);
+        true
     }
 
     /// Dynamic-HPACK counterpart to [`FastH2Responder::queue_preencoded`]:
@@ -955,41 +1050,48 @@ impl<'a> FastH2Responder<'a> {
             return;
         };
 
-        self.insert_app_done_stream();
-        self.conn
-            .streams
-            .get_mut(&self.stream_id)
-            .expect("inserted")
-            .responded = true;
         self.conn
             .write_dynamic_headers(self.stream_id, status, fields, date_epoch, false);
-        let ok = self.conn.queue_data_shared(self.stream_id, bytes, 0)
-            && self.conn.queue_end(self.stream_id, std::iter::empty());
-        debug_assert!(ok);
+        self.insert_queued_shared_stream(bytes);
     }
 
-    fn insert_app_done_stream(&mut self) {
+    fn insert_queued_shared_stream(&mut self, bytes: Arc<[u8]>) {
+        debug_assert!(!bytes.is_empty());
+        let conn_window = self.conn.send_window;
+        let stream_window = self.conn.peer_window;
+        let runnable = stream_window > 0 && conn_window > 0;
+        let mut pending = VecDeque::with_capacity(1);
+        pending.push_back(PendingChunk {
+            data: ChunkBytes::Shared(bytes),
+            start: 0,
+        });
+        let id = self.stream_id;
         self.conn.streams.insert(
-            self.stream_id,
+            id,
             Stream {
                 recv_open: false,
                 send_open: true,
                 closed_by: None,
                 app_done: true,
-                responded: false,
-                send_window: self.conn.peer_window,
+                responded: true,
+                send_window: stream_window,
                 recv_window: i64::from(self.conn.config.stream_window),
                 recv_credit: 0,
                 unreleased: 0,
                 content_length: None,
                 received: 0,
-                pending: VecDeque::new(),
+                pending,
                 offset: 0,
-                end: None,
-                scheduled: false,
-                in_blocked: false,
+                end: Some(End::Plain),
+                scheduled: runnable,
+                in_blocked: !runnable,
             },
         );
+        if runnable {
+            self.conn.ready.push_back(id);
+        } else {
+            self.conn.blocked.push_back(id);
+        }
     }
 }
 
@@ -1021,19 +1123,72 @@ where
     }
 }
 
+/// Per-connection inline cache storing the most recently validated `:authority`
+/// or `host` bytes (`<= 128` B, zero heap allocation). Populated strictly AFTER
+/// [`crate::h1::head::valid_host`] succeeds so empty or malformed authorities
+/// can never enter the cache.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CachedAuthority {
+    len: u8,
+    bytes: [u8; 128],
+}
+
+impl Default for CachedAuthority {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            len: 0,
+            bytes: [0u8; 128],
+        }
+    }
+}
+
+impl CachedAuthority {
+    /// Returns `true` when `value` is a valid RFC 9110 `Host` / `:authority`,
+    /// short-circuiting [`crate::h1::head::valid_host`] on an exact byte match
+    /// against the cached validated bytes.
+    #[inline]
+    pub(super) fn validate(&mut self, value: &[u8]) -> bool {
+        let cached_len = usize::from(self.len);
+        if cached_len != 0 && value.len() == cached_len && value == &self.bytes[..cached_len] {
+            return true;
+        }
+        self.validate_slow(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_slow(&mut self, value: &[u8]) -> bool {
+        if !crate::h1::head::valid_host(value) {
+            return false;
+        }
+        if value.len() <= self.bytes.len() {
+            self.bytes[..value.len()].copy_from_slice(value);
+            self.len = value.len() as u8;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
 /// Mirror of `crate::h1::Limits::default()` so requests that `RequestHead::parse`
 /// would reject (414 / 431 -> `Protocol`) always bail to the slow path.
 const MAX_FAST_TARGET_BYTES: usize = 8 * 1024;
 const MAX_FAST_HEADERS: usize = 128;
 const MAX_FAST_HEAD_BYTES: usize = 64 * 1024;
 
-/// Lookup table equal to `crate::h1::head::is_tchar(b) && !b.is_ascii_uppercase()`.
-const LOWER_TCHAR: [bool; 256] = {
-    let mut table = [false; 256];
+/// Lookup table equal to `crate::h1::head::is_tchar(b) && !b.is_ascii_uppercase()`
+/// (`1` when allowed, `0` otherwise) for branchless 4-byte-at-a-time checking.
+const LOWER_TCHAR: [u8; 256] = {
+    let mut table = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
         let b = i as u8;
-        table[i] = b.is_ascii_lowercase()
+        if b.is_ascii_lowercase()
             || b.is_ascii_digit()
             || matches!(
                 b,
@@ -1051,7 +1206,10 @@ const LOWER_TCHAR: [bool; 256] = {
                     | b'`'
                     | b'|'
                     | b'~'
-            );
+            )
+        {
+            table[i] = 1;
+        }
         i += 1;
     }
     table
@@ -1059,18 +1217,45 @@ const LOWER_TCHAR: [bool; 256] = {
 
 #[inline]
 fn valid_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.iter().all(|&b| LOWER_TCHAR[usize::from(b)])
+    if name.is_empty() {
+        return false;
+    }
+    let (chunks, tail) = name.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        if (LOWER_TCHAR[usize::from(a)]
+            & LOWER_TCHAR[usize::from(b)]
+            & LOWER_TCHAR[usize::from(c)]
+            & LOWER_TCHAR[usize::from(d)])
+            == 0
+        {
+            return false;
+        }
+    }
+    tail.iter().all(|&b| LOWER_TCHAR[usize::from(b)] != 0)
 }
 
 #[inline]
 fn valid_value(value: &[u8]) -> bool {
     // RFC 9110 section 5.5 + RFC 9113 section 8.2.1: VCHAR, obs-text, SP and
     // HTAB (no NUL/CR/LF/controls), and never beginning or ending with SP/HTAB.
-    value
-        .iter()
-        .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')
-        && !value.first().is_some_and(|&b| b == b' ' || b == b'\t')
-        && !value.last().is_some_and(|&b| b == b' ' || b == b'\t')
+    if let Some(&first) = value.first() {
+        if first == b' ' || first == b'\t' {
+            return false;
+        }
+        let last = *value.last().expect("non-empty");
+        if last == b' ' || last == b'\t' {
+            return false;
+        }
+    }
+    crate::h1::head::all_field_vchar(value)
+}
+
+#[inline]
+fn validate_host_with_cache(value: &[u8], auth_cache: &mut Option<&mut CachedAuthority>) -> bool {
+    match auth_cache.as_deref_mut() {
+        Some(cache) => cache.validate(value),
+        None => crate::h1::head::valid_host(value),
+    }
 }
 
 /// Validates a decoded request `FieldList` (with `end_stream == true`) in one
@@ -1084,73 +1269,113 @@ pub fn validate_fast_request<'a>(
     stream_id: u32,
     fields: &'a FieldList,
 ) -> Option<FastH2Request<'a>> {
+    validate_fast_request_cached(stream_id, fields, None)
+}
+
+/// Like [`validate_fast_request`], using an optional per-connection
+/// [`CachedAuthority`] to skip repeated `valid_host` parsing on matching
+/// validated `:authority` / `host` headers.
+pub(super) fn validate_fast_request_cached<'a>(
+    stream_id: u32,
+    fields: &'a FieldList,
+    mut auth_cache: Option<&mut CachedAuthority>,
+) -> Option<FastH2Request<'a>> {
+    // A valid fast-path request requires `:method`, `:scheme`, `:path`, and at
+    // least one of `:authority` or `host`.
+    if fields.len() < 4 {
+        return None;
+    }
+
     let mut method: Option<FastH2Method> = None;
     let mut scheme: Option<&'a [u8]> = None;
     let mut authority: Option<&'a [u8]> = None;
     let mut target: Option<(&'a [u8], &'a [u8], &'a [u8])> = None;
+    let mut first_regular: Option<(&'a [u8], &'a [u8])> = None;
+
+    let mut iter = fields.iter();
+
+    // Phase 1: Pseudo-header prefix (RFC 9113 section 8.3: all pseudo-headers
+    // MUST appear before any regular field). Every accepted pseudo-header value
+    // below is a strict subset of `valid_value` (`GET`/`HEAD`, `http`/`https`,
+    // `valid_host`, or `split_canonical_origin`), avoiding redundant scans.
+    for (name, value) in &mut iter {
+        if name.first() != Some(&b':') {
+            first_regular = Some((name, value));
+            break;
+        }
+        match name.len() {
+            5 if name == b":path" => {
+                // RFC 9113 section 8.3.1: non-empty canonical origin-form `:path`.
+                if target.is_some() || value.len() > MAX_FAST_TARGET_BYTES {
+                    return None;
+                }
+                let (split_path, split_query) = crate::uri::split_canonical_origin(value)?;
+                target = Some((value, split_path, split_query));
+            }
+            7 if name == b":method" => {
+                let parsed = if value == b"GET" {
+                    FastH2Method::Get
+                } else if value == b"HEAD" {
+                    FastH2Method::Head
+                } else {
+                    return None;
+                };
+                if method.replace(parsed).is_some() {
+                    return None;
+                }
+            }
+            7 if name == b":scheme" => {
+                if !(value == b"https" || value == b"http") || scheme.replace(value).is_some() {
+                    return None;
+                }
+            }
+            10 if name == b":authority" => {
+                if authority.is_some() || !validate_host_with_cache(value, &mut auth_cache) {
+                    return None;
+                }
+                authority = Some(value);
+            }
+            // `:protocol` and unknown pseudo-headers bail to `to_http1`.
+            _ => return None,
+        }
+    }
+
+    let method = method?;
+    let scheme = scheme?;
+    let (raw_target, path, query) = target?;
+
+    // Pure pseudo-header fast exit (`baseline-h2` / minimal GET/HEAD):
+    // `raw_target.len() <= 8192` and `authority.len() <= 255` mathematically
+    // guarantee `h1_headers == 1 <= MAX_FAST_HEADERS` and
+    // `head_bytes <= 8473 < MAX_FAST_HEAD_BYTES`.
+    let Some(first) = first_regular else {
+        let authority = authority?;
+        return Some(FastH2Request {
+            stream_id,
+            method,
+            raw_target,
+            path,
+            query,
+            authority,
+            scheme,
+            accept_encoding: None,
+            fields,
+            has_multi_cookie: false,
+        });
+    };
+
+    // Phase 2: Regular headers. Any misplaced pseudo-header (starting with `:`)
+    // or uppercase name falls into `_` and is rejected by `valid_name` (since
+    // `LOWER_TCHAR[b':'] == 0` and uppercase bytes are `0`).
     let mut host: Option<&'a [u8]> = None;
     let mut accept_encoding: Option<&'a [u8]> = None;
-    let mut regular = false;
     let mut saw_cookie = false;
     let mut has_multi_cookie = false;
     let mut saw_cl = false;
     let mut h1_headers = 1usize; // synthesized `host` header line
     let mut regular_bytes = 0usize;
 
-    for (name, value) in fields.iter() {
-        if let Some(pseudo) = name.strip_prefix(b":") {
-            // RFC 9113 section 8.3: pseudo-headers must precede regular fields.
-            if regular || !valid_value(value) {
-                return None;
-            }
-            match pseudo {
-                b"method" => {
-                    let parsed = match value {
-                        b"GET" => FastH2Method::Get,
-                        b"HEAD" => FastH2Method::Head,
-                        _ => return None,
-                    };
-                    if method.replace(parsed).is_some() {
-                        return None;
-                    }
-                }
-                b"scheme" => {
-                    if !matches!(value, b"http" | b"https") {
-                        return None;
-                    }
-                    if scheme.replace(value).is_some() {
-                        return None;
-                    }
-                }
-                b"authority" => {
-                    if !crate::h1::head::valid_host(value) {
-                        return None;
-                    }
-                    if authority.replace(value).is_some() {
-                        return None;
-                    }
-                }
-                b"path" => {
-                    // RFC 9113 section 8.3.1: non-empty canonical origin-form `:path`.
-                    if value.len() > MAX_FAST_TARGET_BYTES {
-                        return None;
-                    }
-                    let (split_path, split_query) = crate::uri::split_canonical_origin(value)?;
-                    if target.replace((value, split_path, split_query)).is_some() {
-                        return None;
-                    }
-                }
-                // `:protocol` and unknown pseudo-headers bail to `to_http1`.
-                _ => return None,
-            }
-            continue;
-        }
-
-        regular = true;
-        if !valid_name(name) || !valid_value(value) {
-            return None;
-        }
-
+    for (name, value) in std::iter::once(first).chain(iter) {
         match name.len() {
             2 if name == b"te" => {
                 // RFC 9113 section 8.2.2: `te` is only legal with `trailers`.
@@ -1161,13 +1386,25 @@ pub fn validate_fast_request<'a>(
                 regular_bytes = regular_bytes.saturating_add(2 + 4 + value.len());
             }
             4 if name == b"host" => {
-                if !crate::h1::head::valid_host(value) || host.replace(value).is_some() {
+                if host.is_some() {
                     return None;
                 }
+                let valid = match authority {
+                    Some(auth) if value == auth => true,
+                    Some(_) => crate::h1::head::valid_host(value),
+                    None => validate_host_with_cache(value, &mut auth_cache),
+                };
+                if !valid {
+                    return None;
+                }
+                host = Some(value);
             }
             5 if name == b"range" => return None,
             6 if name == b"expect" => return None,
             6 if name == b"cookie" => {
+                if !valid_value(value) {
+                    return None;
+                }
                 if !saw_cookie {
                     saw_cookie = true;
                     h1_headers += 1;
@@ -1196,7 +1433,7 @@ pub fn validate_fast_request<'a>(
             }
             15 if name == b"accept-encoding" => {
                 // Repeated list-valued `accept-encoding` falls back cleanly.
-                if accept_encoding.replace(value).is_some() {
+                if !valid_value(value) || accept_encoding.replace(value).is_some() {
                     return None;
                 }
                 h1_headers += 1;
@@ -1206,18 +1443,18 @@ pub fn validate_fast_request<'a>(
             17 if name == b"transfer-encoding" || name == b"if-modified-since" => return None,
             19 if name == b"if-unmodified-since" => return None,
             _ => {
+                if !valid_name(name) || !valid_value(value) {
+                    return None;
+                }
                 h1_headers += 1;
                 regular_bytes = regular_bytes.saturating_add(name.len() + 4 + value.len());
             }
         }
     }
 
-    let method = method?;
-    let scheme = scheme?;
-    let (raw_target, path, query) = target?;
     let authority = match (authority, host) {
         (Some(auth), Some(h)) => {
-            if !crate::h1::head::same_authority(h, auth, Some(scheme)) {
+            if h != auth && !crate::h1::head::same_authority(h, auth, Some(scheme)) {
                 return None;
             }
             auth
@@ -1267,7 +1504,7 @@ mod tests {
     fn char_class_helpers_match_h1_head_for_every_byte() {
         for b in 0..=255u8 {
             assert_eq!(
-                LOWER_TCHAR[usize::from(b)],
+                LOWER_TCHAR[usize::from(b)] != 0,
                 crate::h1::head::is_tchar(b) && !b.is_ascii_uppercase(),
                 "LOWER_TCHAR mismatch at byte 0x{b:02x}"
             );
@@ -1853,9 +2090,22 @@ mod tests {
                     conn.app_done(stream);
                 }
             }
-            conn.flush();
-            wire_buf.extend_from_slice(conn.output_slice());
-            conn.advance_output(conn.output_slice().len());
+            loop {
+                conn.flush();
+                assert!(
+                    conn.pending_output_len() <= OUTPUT_HIGH_WATER,
+                    "fallback flush exceeded OUTPUT_HIGH_WATER: {} > {}",
+                    conn.pending_output_len(),
+                    OUTPUT_HIGH_WATER
+                );
+                let chunk = conn.output_slice();
+                if chunk.is_empty() {
+                    break;
+                }
+                wire_buf.extend_from_slice(chunk);
+                let n = chunk.len();
+                conn.advance_output(n);
+            }
             assert!(conn.wants_read());
         }
 
@@ -2097,5 +2347,525 @@ mod tests {
         assert!(!valid_on_b);
         assert!(!inline_on_b);
         assert!(!shared_on_b);
+    }
+
+    #[test]
+    fn send_dynamic_shared_with_date_hint_bound_writes_queues_and_rejects_cleanly() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, PREFACE, frame::FrameHeader},
+            hpack::{Decoder, Encoder, estimate_response_block_upper_bound},
+        };
+
+        let now = Instant::now();
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut client_dec = Decoder::new(4096);
+        let mut init = PREFACE.to_vec();
+        frame::settings(
+            &mut init,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 256 * 1024)],
+        );
+        frame::window_update(&mut init, 0, 1024 * 1024);
+        assert_eq!(conn.recv(&init, now), init.len());
+        conn.advance_output(conn.pending_output_len());
+
+        let epoch = 1_766_467_500i64;
+        let fields: [(&[u8], &[u8]); 4] = [
+            (b"content-type", b"application/javascript"),
+            (b"etag", b"\"bound-v1\""),
+            (b"content-length", b"4096"),
+            (b"alt-svc", b"h3=\":443\"; ma=86400"),
+        ];
+        let upper_bound = estimate_response_block_upper_bound(200, fields.iter().copied(), true);
+
+        let make_req = |enc: &mut Encoder, sid: u32| -> Vec<u8> {
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"static.test"),
+                    (b":path", b"/bundle.js"),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, &block, true, 16_384);
+            wire
+        };
+
+        // 1. Warm inline shared writes succeed and capture an IndexedFieldPlan.
+        let body: Arc<[u8]> = Arc::from(vec![b'J'; 4096]);
+        let mut captured_plan = None;
+        for i in 0..4u32 {
+            let w = make_req(&mut client_enc, 1 + i * 2);
+            let mut ok = false;
+            assert_eq!(
+                conn.recv_with_fast_path(&w, now, |_req, resp| {
+                    let mut plan = None;
+                    ok = resp.send_dynamic_shared_with_date_hint_bound(
+                        200,
+                        fields.iter().copied(),
+                        Some(epoch),
+                        AdmissionHint::StableRepresentation,
+                        upper_bound,
+                        Some(Arc::clone(&body)),
+                        &mut plan,
+                    );
+                    if plan.is_some() {
+                        captured_plan = plan;
+                    }
+                }),
+                w.len()
+            );
+            assert!(ok);
+            // Decode every emitted HEADERS frame in wire order to prove HPACK lockstep.
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut rest = wire.as_slice();
+            let mut saw_hdr = false;
+            let mut data_len = 0usize;
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                match hdr.kind {
+                    frame::HEADERS => {
+                        let mut list = FieldList::default();
+                        client_dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                        assert_eq!(list.iter().next(), Some((&b":status"[..], &b"200"[..])));
+                        saw_hdr = true;
+                    }
+                    frame::DATA => data_len += payload.len(),
+                    _ => {}
+                }
+            }
+            assert!(rest.is_empty());
+            assert!(saw_hdr);
+            assert_eq!(data_len, body.len());
+        }
+        assert!(
+            captured_plan.is_some(),
+            "warm stable response must produce IndexedFieldPlan"
+        );
+        assert_eq!(conn.active_streams(), 0);
+
+        // 2. Tight buffer rejection: when pending + headers_wire > OUTPUT_HIGH_WATER,
+        // `send_dynamic_shared_with_date_hint_bound` MUST return false with ZERO
+        // output or encoder mutation (preserving pending SETTINGS_HEADER_TABLE_SIZE updates!).
+        conn.encoder.set_peer_max(1024);
+        assert!(conn.encoder.has_pending_table_update());
+        let epoch_before = conn.encoder.table_epoch();
+        let headers_wire = conn.headers_wire_from_block_bound(upper_bound);
+        let fill_to = OUTPUT_HIGH_WATER - headers_wire + 1;
+        conn.out.inline_write(|buf| buf.resize(fill_to, 0));
+        assert_eq!(conn.pending_output_len(), fill_to);
+
+        let w_tight = make_req(&mut client_enc, 9);
+        let mut accepted = true;
+        assert_eq!(
+            conn.recv_with_fast_path(&w_tight, now, |_req, resp| {
+                let mut plan = None;
+                accepted = resp.send_dynamic_shared_with_date_hint_bound(
+                    200,
+                    fields.iter().copied(),
+                    Some(epoch),
+                    AdmissionHint::StableRepresentation,
+                    upper_bound,
+                    Some(Arc::clone(&body)),
+                    &mut plan,
+                );
+            }),
+            w_tight.len()
+        );
+        assert!(
+            !accepted,
+            "tight output buffer must decline before exceeding OUTPUT_HIGH_WATER"
+        );
+        assert_eq!(
+            conn.pending_output_len(),
+            fill_to,
+            "declined bound call must write zero bytes"
+        );
+        assert!(conn.pending_output_len() <= OUTPUT_HIGH_WATER);
+        assert!(
+            conn.encoder.has_pending_table_update(),
+            "declined bound call must not flush or mutate pending table size update"
+        );
+        assert_eq!(conn.encoder.table_epoch(), epoch_before);
+        assert!(
+            !conn.wants_read(),
+            "declined tight buffer must pause intake"
+        );
+        // Declined request fell cleanly through to Event::Request on stream 9.
+        assert!(matches!(
+            conn.poll_event(),
+            Some(crate::h2::Event::Request { stream: 9, .. })
+        ));
+    }
+
+    #[test]
+    fn cached_authority_hits_mismatches_overlong_and_rejects_malformed_requests() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, ErrorCode, PREFACE, frame::FrameHeader},
+            hpack::Encoder,
+        };
+
+        let make_list = |pairs: &[(&[u8], &[u8])]| -> FieldList {
+            let mut list = FieldList::default();
+            for &(n, v) in pairs {
+                list.push(n, v);
+            }
+            list
+        };
+
+        // 1. Direct unit tests on CachedAuthority + validate_fast_request_cached.
+        let mut cache = CachedAuthority::default();
+        assert!(cache.cached_bytes().is_empty());
+
+        // Invalid authorities must NEVER be cached even when cache is empty.
+        for bad in [
+            &b""[..],
+            b" app.test",
+            b"app.test ",
+            b"app.test\t",
+            b"bad host",
+            b"app.test:0",
+            b"app.test:0443",
+            b"app.test:70000",
+            b"a..b.test",
+            b".leading.test",
+            b"[::zz]",
+            b"app.test\r\n",
+        ] {
+            let list = make_list(&[
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", bad),
+                (b":path", b"/"),
+            ]);
+            assert!(
+                validate_fast_request_cached(1, &list, Some(&mut cache)).is_none(),
+                "invalid authority {bad:?} must fail"
+            );
+            assert!(
+                cache.cached_bytes().is_empty(),
+                "invalid authority {bad:?} must never populate cache"
+            );
+        }
+
+        // First valid authority populates the cache; repeated request hits cache.
+        let req1 = make_list(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b"bench.local:8443"),
+            (b":path", b"/baseline2"),
+        ]);
+        let parsed1 = validate_fast_request_cached(1, &req1, Some(&mut cache)).expect("valid");
+        assert_eq!(parsed1.authority, b"bench.local:8443");
+        assert_eq!(cache.cached_bytes(), b"bench.local:8443");
+
+        let parsed2 = validate_fast_request_cached(3, &req1, Some(&mut cache)).expect("cache hit");
+        assert_eq!(parsed2.authority, b"bench.local:8443");
+        assert_eq!(cache.cached_bytes(), b"bench.local:8443");
+
+        // Mismatch with a different valid authority validates and updates the cache.
+        let req3 = make_list(&[
+            (b":method", b"HEAD"),
+            (b":scheme", b"http"),
+            (b":authority", b"other.example"),
+            (b":path", b"/health"),
+        ]);
+        let parsed3 = validate_fast_request_cached(5, &req3, Some(&mut cache)).expect("valid");
+        assert_eq!(parsed3.authority, b"other.example");
+        assert_eq!(cache.cached_bytes(), b"other.example");
+
+        // Valid >128-byte authority succeeds via valid_host without corrupting cache.
+        let long_auth = format!(
+            "{}.{}.{}.test",
+            "a".repeat(50),
+            "b".repeat(50),
+            "c".repeat(50)
+        );
+        assert!(long_auth.len() > 128 && long_auth.len() <= 253);
+        let req_long = make_list(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", long_auth.as_bytes()),
+            (b":path", b"/long-host"),
+        ]);
+        let parsed_long =
+            validate_fast_request_cached(7, &req_long, Some(&mut cache)).expect("overlong valid");
+        assert_eq!(parsed_long.authority, long_auth.as_bytes());
+        assert_eq!(
+            cache.cached_bytes(),
+            b"other.example",
+            ">128 B authority must leave existing cache slot intact"
+        );
+
+        // Invalid authority after warming cache must still fail and leave cache intact.
+        let req_bad_after = make_list(&[
+            (b":method", b"GET"),
+            (b":scheme", b"https"),
+            (b":authority", b""),
+            (b":path", b"/"),
+        ]);
+        assert!(validate_fast_request_cached(9, &req_bad_after, Some(&mut cache)).is_none());
+        assert_eq!(cache.cached_bytes(), b"other.example");
+
+        // 2. End-to-end Connection test: warm cache, then verify every RFC 9113
+        // malformed header case still produces exact RST_STREAM(PROTOCOL_ERROR).
+        let now = Instant::now();
+        let mut conn = Connection::new(Config::default());
+        let mut enc = Encoder::new();
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        assert_eq!(conn.recv(&init, now), init.len());
+        conn.advance_output(conn.pending_output_len());
+
+        let send_headers = |conn: &mut Connection,
+                            enc: &mut Encoder,
+                            sid: u32,
+                            pairs: &[(&[u8], &[u8])]|
+         -> (bool, Vec<(u8, u32, Vec<u8>)>) {
+            let mut block = Vec::new();
+            enc.encode(pairs.iter().copied(), &mut block);
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, &block, true, 16_384);
+            let mut fast_hit = false;
+            assert_eq!(
+                conn.recv_with_fast_path(&wire, now, |_req, resp| {
+                    fast_hit = resp.send_dynamic_headers(200, &[], Some(b"ok"));
+                }),
+                wire.len()
+            );
+            let mut out_wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                out_wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut frames = Vec::new();
+            let mut rest = out_wire.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                frames.push((hdr.kind, hdr.stream, rest[frame::HEADER_LEN..end].to_vec()));
+                rest = &rest[end..];
+            }
+            assert!(rest.is_empty());
+            (fast_hit, frames)
+        };
+
+        // Warm Connection's per-connection cached authority with two valid requests.
+        for sid in [1u32, 3] {
+            let (hit, frames) = send_headers(
+                &mut conn,
+                &mut enc,
+                sid,
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/ok"),
+                ],
+            );
+            assert!(hit, "valid fast-path request {sid} must succeed");
+            assert!(
+                frames
+                    .iter()
+                    .any(|(k, s, _)| *k == frame::HEADERS && *s == sid)
+            );
+            assert_eq!(conn.cached_authority.cached_bytes(), b"cached.test:443");
+        }
+
+        // Now send malformed requests (using raw HPACK literals where needed for
+        // uppercase names so Encoder::encode does not lowercase them!) and verify
+        // every single one bails from fast path and emits RST_STREAM(Protocol).
+        let send_raw_hpack = |conn: &mut Connection, sid: u32, pairs: &[(&[u8], &[u8])]| {
+            let mut block = Vec::new();
+            for &(name, value) in pairs {
+                block.push(0x00); // Literal without indexing, new name (raw case!)
+                crate::hpack::encode_int(&mut block, 0, 7, name.len() as u64);
+                block.extend_from_slice(name);
+                crate::hpack::encode_int(&mut block, 0, 7, value.len() as u64);
+                block.extend_from_slice(value);
+            }
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, &block, true, 16_384);
+            let mut fast_hit = false;
+            assert_eq!(
+                conn.recv_with_fast_path(&wire, now, |_req, resp| {
+                    fast_hit = resp.send_dynamic_headers(200, &[], Some(b"ok"));
+                }),
+                wire.len()
+            );
+            assert!(!fast_hit, "malformed stream {sid} must NEVER hit fast path");
+            let mut out_wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                out_wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            assert!(out_wire.len() >= frame::HEADER_LEN + 4);
+            let hdr = FrameHeader::parse(out_wire[..frame::HEADER_LEN].try_into().unwrap());
+            assert_eq!(hdr.kind, frame::RST_STREAM, "stream {sid} must RST_STREAM");
+            assert_eq!(hdr.stream, sid);
+            let code = ErrorCode::from_u32(u32::from_be_bytes(
+                out_wire[frame::HEADER_LEN..frame::HEADER_LEN + 4]
+                    .try_into()
+                    .unwrap(),
+            ));
+            assert_eq!(code, ErrorCode::Protocol, "stream {sid} must be Protocol");
+        };
+
+        type FieldPair<'a> = (&'a [u8], &'a [u8]);
+        type MalformedCase<'a> = (&'a str, &'a [FieldPair<'a>]);
+        let malformed_cases: &[MalformedCase<'_>] = &[
+            (
+                "uppercase regular header",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"X-Bad", b"1"),
+                ],
+            ),
+            (
+                "pseudo after regular",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b"x-ok", b"1"),
+                    (b":path", b"/"),
+                ],
+            ),
+            (
+                "duplicate :authority",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                ],
+            ),
+            (
+                "unknown pseudo-header",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b":bogus", b"1"),
+                ],
+            ),
+            (
+                "forbidden connection header",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"connection", b"close"),
+                ],
+            ),
+            (
+                "invalid te header",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"te", b"gzip"),
+                ],
+            ),
+            (
+                "empty :authority",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b""),
+                    (b":path", b"/"),
+                ],
+            ),
+            (
+                "leading space in value",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"accept-encoding", b" gzip"),
+                ],
+            ),
+            (
+                "CR/LF in cookie value",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"cookie", b"a=1\r\nb=2"),
+                ],
+            ),
+            (
+                "mismatched host and :authority",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"host", b"evil.test"),
+                ],
+            ),
+            (
+                "empty :path",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b""),
+                ],
+            ),
+            (
+                "invalid :scheme",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"1bad"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                ],
+            ),
+            (
+                "non-zero content-length with END_STREAM",
+                &[
+                    (b":method", b"GET"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"cached.test:443"),
+                    (b":path", b"/"),
+                    (b"content-length", b"5"),
+                ],
+            ),
+        ];
+
+        for (idx, &(_label, pairs)) in malformed_cases.iter().enumerate() {
+            let sid = 5 + (idx as u32) * 2;
+            send_raw_hpack(&mut conn, sid, pairs);
+            assert_eq!(conn.cached_authority.cached_bytes(), b"cached.test:443");
+        }
+        assert!(conn.failure().is_none());
     }
 }

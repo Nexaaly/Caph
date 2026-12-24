@@ -30,6 +30,35 @@ use crate::{
     workers::ActiveConnGuard,
 };
 
+/// Outcome of one non-blocking plain TCP synchronous write attempt.
+pub enum SyncWriteAttempt {
+    Complete,
+    Partial(usize),
+    WouldBlock,
+    Err(io::Error),
+}
+
+/// Attempts one non-blocking write of `wire` onto a plain Tokio `TcpStream`,
+/// retrying only `EINTR` and mapping `Ok(0)` to `WriteZero`. Uses direct
+/// `send(MSG_DONTWAIT | MSG_NOSIGNAL)` so freshly accepted/resumed sockets
+/// succeed synchronously without hitting Tokio's uninitialized `WRITABLE` flag.
+#[inline]
+pub(crate) fn try_write_tcp_once(tcp: &tokio::net::TcpStream, wire: &[u8]) -> SyncWriteAttempt {
+    let fd = tcp.as_raw_fd();
+    loop {
+        match caph_sys::send_nonblocking(fd, wire) {
+            Ok(n) if n == wire.len() => return SyncWriteAttempt::Complete,
+            Ok(0) => return SyncWriteAttempt::Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => return SyncWriteAttempt::Partial(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return SyncWriteAttempt::WouldBlock;
+            }
+            Err(e) => return SyncWriteAttempt::Err(e),
+        }
+    }
+}
+
 /// Anything a connection can run over: plain TCP or TLS.
 pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
     /// Whether `poll_flush` can buffer bytes that need flushing on the wire.
@@ -48,6 +77,13 @@ pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
     fn raw_fd(&self) -> Option<RawFd> {
         None
     }
+
+    /// Optional single-shot non-blocking synchronous write fast path for fresh
+    /// complete plain responses (`None` for buffered/TLS streams).
+    #[inline]
+    fn try_write_fast(&self, _wire: &[u8]) -> Option<SyncWriteAttempt> {
+        None
+    }
 }
 
 impl Stream for tokio::net::TcpStream {
@@ -59,6 +95,11 @@ impl Stream for tokio::net::TcpStream {
 
     fn raw_fd(&self) -> Option<RawFd> {
         Some(self.as_raw_fd())
+    }
+
+    #[inline]
+    fn try_write_fast(&self, wire: &[u8]) -> Option<SyncWriteAttempt> {
+        Some(try_write_tcp_once(self, wire))
     }
 }
 
@@ -317,6 +358,67 @@ async fn quiet_before_lazy<F: std::future::Future>(
             timer.as_mut().reset(logical_at.into());
             state.registered_at = Some(logical_at);
             if timer.as_mut().poll(cx).is_ready() {
+                state.registered_at = None;
+                return Poll::Ready(Err(()));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Like [`quiet_before_lazy`], but lazily boxes `tokio::time::Sleep` only on
+/// the first `Poll::Pending` wait so compact plain connection futures hold one
+/// 8-byte `Option<Pin<Box<Sleep>>>` instead of an inline timer struct.
+pub(crate) async fn quiet_before_lazy_opt<F: std::future::Future>(
+    logical_at: Instant,
+    mut first_poll_now: Option<Instant>,
+    timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    state: &mut QuietState,
+    future: F,
+) -> Result<F::Output, ()> {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+    let mut future = std::pin::pin!(future);
+    poll_fn(|cx| {
+        if let Poll::Ready(value) = future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        let now = first_poll_now.take().unwrap_or_else(Instant::now);
+        if now >= logical_at {
+            if state.registered_at.is_some_and(|reg| now >= reg) {
+                state.registered_at = None;
+            }
+            return Poll::Ready(Err(()));
+        }
+        let need_reset = match state.registered_at {
+            None => true,
+            Some(reg) => logical_at < reg || now >= reg,
+        };
+        let sleep = match timer.as_mut() {
+            Some(existing) => {
+                if need_reset {
+                    existing.as_mut().reset(logical_at.into());
+                    state.registered_at = Some(logical_at);
+                }
+                existing
+            }
+            None => {
+                state.registered_at = Some(logical_at);
+                timer.insert(Box::pin(tokio::time::sleep_until(logical_at.into())))
+            }
+        };
+        if sleep.as_mut().poll(cx).is_ready() {
+            state.registered_at = None;
+            let fresh = Instant::now();
+            if fresh >= logical_at {
+                return Poll::Ready(Err(()));
+            }
+            sleep.as_mut().reset(logical_at.into());
+            state.registered_at = Some(logical_at);
+            if sleep.as_mut().poll(cx).is_ready() {
                 state.registered_at = None;
                 return Poll::Ready(Err(()));
             }
@@ -639,7 +741,7 @@ impl<S: Stream> Client<S> {
             || buf_cap > HEAD_MAX_RETAIN_BYTES
             || hdr_cap > HEAD_MAX_RETAIN_HEADERS
             || tok_cap > HEAD_MAX_RETAIN_TOKENS;
-        self.body = Decoder::new(framing);
+        self.body.reset(framing);
         self.body_chunk = None;
         self.body_eof = false;
         self.continue_sent = false;
@@ -846,8 +948,76 @@ impl<S: Stream> Client<S> {
         self.out.clear();
         self.last_write_yielded = false;
 
-        if !wire.is_empty()
-            && let Err(e) = self.write_slice_chunk(wire, idle).await
+        if !wire.is_empty() {
+            // Fresh complete plain TCP response fast path: attempt one
+            // non-blocking `try_write(wire)` before constructing any async
+            // `write_slice_chunk` / `lazy_timeout` / `RateWatch` state.
+            let remaining = if !S::NEEDS_FLUSH
+                && let Some(attempt) = self.stream.try_write_fast(wire)
+            {
+                match attempt {
+                    SyncWriteAttempt::Complete => {
+                        if !keep_alive {
+                            self.closed = true;
+                        }
+                        return Ok(());
+                    }
+                    SyncWriteAttempt::Partial(n) => {
+                        self.write_watch.credit_bytes(n);
+                        &wire[n..]
+                    }
+                    SyncWriteAttempt::WouldBlock => wire,
+                    SyncWriteAttempt::Err(e) => {
+                        self.mark_write_error(&e);
+                        return Err(e);
+                    }
+                }
+            } else {
+                wire
+            };
+
+            if let Err(e) = self.write_slice_chunk(remaining, idle).await {
+                self.mark_write_error(&e);
+                return Err(e);
+            }
+        }
+
+        if !keep_alive {
+            self.closed = true;
+        }
+        Ok(())
+    }
+
+    /// Completes an already-started contiguous HTTP/1.x response whose prefix
+    /// (`already_sent` bytes) was written synchronously before async handoff.
+    ///
+    /// Credits `already_sent` bytes to `self.write_watch`, writes ONLY `suffix`
+    /// under `lazy_timeout` + `RateWatch`, and preserves every close/abort
+    /// invariant of [`Self::send_contiguous_response`].
+    pub(crate) async fn send_pending_suffix(
+        &mut self,
+        suffix: &[u8],
+        already_sent: usize,
+        keep_alive: bool,
+        idle: Duration,
+    ) -> io::Result<()> {
+        if self.closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        self.head_pending = false;
+        self.framing_out = H1Framing::None;
+        self.out.clear();
+        self.last_write_yielded = false;
+
+        if already_sent > 0 {
+            self.write_watch.credit_bytes(already_sent);
+        }
+
+        if !suffix.is_empty()
+            && let Err(e) = self.write_slice_chunk(suffix, idle).await
         {
             self.mark_write_error(&e);
             return Err(e);
@@ -4108,6 +4278,210 @@ mod tests {
                 0,
                 "parking must release RecvBuf immediately"
             );
+        });
+    }
+
+    #[test]
+    fn send_contiguous_response_try_write_complete_partial_wouldblock_and_rate_watch() {
+        use std::cell::RefCell;
+
+        use super::SyncWriteAttempt;
+
+        #[derive(Clone, Copy)]
+        enum SyncMode {
+            Complete,
+            Partial(usize),
+            WouldBlock,
+        }
+
+        struct ScriptedTryWriteStream {
+            mode: SyncMode,
+            sync_calls: RefCell<usize>,
+            async_calls: usize,
+            stall_async_forever: bool,
+            written: RefCell<Vec<u8>>,
+        }
+
+        impl ScriptedTryWriteStream {
+            fn new(mode: SyncMode, stall_async_forever: bool) -> Self {
+                Self {
+                    mode,
+                    sync_calls: RefCell::new(0),
+                    async_calls: 0,
+                    stall_async_forever,
+                    written: RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl AsyncRead for ScriptedTryWriteStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for ScriptedTryWriteStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.async_calls += 1;
+                if self.stall_async_forever {
+                    return Poll::Pending;
+                }
+                self.written.borrow_mut().extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl ReadReady for ScriptedTryWriteStream {
+            fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl Stream for ScriptedTryWriteStream {
+            const NEEDS_FLUSH: bool = false;
+
+            fn try_write_fast(&self, wire: &[u8]) -> Option<SyncWriteAttempt> {
+                *self.sync_calls.borrow_mut() += 1;
+                match self.mode {
+                    SyncMode::Complete => {
+                        self.written.borrow_mut().extend_from_slice(wire);
+                        Some(SyncWriteAttempt::Complete)
+                    }
+                    SyncMode::Partial(n) => {
+                        let take = n.min(wire.len());
+                        self.written.borrow_mut().extend_from_slice(&wire[..take]);
+                        Some(SyncWriteAttempt::Partial(take))
+                    }
+                    SyncMode::WouldBlock => Some(SyncWriteAttempt::WouldBlock),
+                }
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let wire =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+
+            // 1. Complete try_write skips async write_slice_chunk completely.
+            let mut complete = Client::new(
+                ScriptedTryWriteStream::new(SyncMode::Complete, true),
+                test_info(),
+            );
+            complete
+                .send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(*complete.stream.sync_calls.borrow(), 1);
+            assert_eq!(complete.stream.async_calls, 0);
+            assert_eq!(complete.stream.written.borrow().as_slice(), wire);
+            assert!(!complete.last_write_yielded());
+            assert!(!complete.is_closed());
+
+            // 2. Partial try_write advances to &wire[n..] with ZERO prefix retransmission.
+            let mut partial = Client::new(
+                ScriptedTryWriteStream::new(SyncMode::Partial(17), false),
+                test_info(),
+            );
+            partial
+                .send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(*partial.stream.sync_calls.borrow(), 1);
+            assert_eq!(partial.stream.async_calls, 1);
+            assert_eq!(
+                partial.stream.written.borrow().as_slice(),
+                wire,
+                "exact bytes written without duplicating prefix"
+            );
+
+            // 3. Partial try_write + stalled suffix triggers RateWatch abort cleanly.
+            let mut slow_partial = Client::new(
+                ScriptedTryWriteStream::new(SyncMode::Partial(12), true),
+                test_info(),
+            );
+            let timeouts = ServerTimeouts {
+                read_header: Duration::from_secs(5),
+                idle: Duration::from_secs(5),
+                body_idle: Duration::from_millis(80),
+                grace: Duration::from_secs(1),
+                min_body_rate: Some(4096),
+            };
+            slow_partial.configure_write_watch_for_generation(1, &timeouts);
+            let err = slow_partial
+                .send_contiguous_response(wire, true, Duration::from_millis(80))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(crate::slow::is_slow_write_error(&err));
+            assert!(slow_partial.was_aborted_slow());
+            assert!(slow_partial.is_closed());
+            assert_eq!(slow_partial.stream.written.borrow().as_slice(), &wire[..12]);
+
+            // 4. WouldBlock falls through to async write_slice_chunk with full wire.
+            let mut blocked = Client::new(
+                ScriptedTryWriteStream::new(SyncMode::WouldBlock, false),
+                test_info(),
+            );
+            blocked
+                .send_contiguous_response(wire, false, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(*blocked.stream.sync_calls.borrow(), 1);
+            assert_eq!(blocked.stream.async_calls, 1);
+            assert_eq!(blocked.stream.written.borrow().as_slice(), wire);
+            assert!(blocked.is_closed());
+
+            // 5. Real loopback TcpStream hits try_write fast path cleanly once writable.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut peer = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            server.writable().await.unwrap();
+            let mut real_client = Client::new(server, test_info());
+            real_client
+                .send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(!real_client.last_write_yielded());
+            let mut got = Vec::new();
+            while got.len() < wire.len() {
+                let n = caph_http::io::read_buf(&mut peer, &mut got).await.unwrap();
+                assert!(n > 0);
+            }
+            assert_eq!(got.as_slice(), wire);
+
+            // 6. send_pending_suffix writes ONLY suffix and honors RateWatch + close.
+            let mut pending = Client::new(
+                ScriptedTryWriteStream::new(SyncMode::Complete, false),
+                test_info(),
+            );
+            pending.configure_write_watch_for_generation(1, &timeouts);
+            pending
+                .send_pending_suffix(&wire[17..], 17, false, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(pending.stream.async_calls, 1);
+            assert_eq!(pending.stream.written.borrow().as_slice(), &wire[17..]);
+            assert!(pending.is_closed());
         });
     }
 }

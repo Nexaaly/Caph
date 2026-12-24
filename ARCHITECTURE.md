@@ -19,7 +19,7 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
  ├─ caph-dns        delegated ACME authoritative zone and bounded stub resolver         built
  ├─ caph-files      static files: try_files, index, conditional and range requests        built
  ├─ caph-codec      JSON, dates, base64, DER, DEFLATE/gzip/zlib, zstd, Brotli             built
- └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, SO_LINGER)
+ └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, SO_LINGER, epoll, send)
 ```
 
 `caph-cache` is a separate workspace crate depending on `caph-http` and
@@ -148,13 +148,24 @@ at one shard.
    wildcard) and refuses unknown names. Everything below then reads and writes through the TLS stream.
    On a plain port, a `GET /.well-known/acme-challenge/<token>` for a token we published is answered from
    `caph-acme/src/challenge.rs` before host routing, so HTTPS redirects never swallow a validation.
-2. The connection reads into its reusable buffer until `caph-http/src/h1/head.rs` returns a complete
+2. Plain HTTP/1.1 keep alive connections run complete buffered requests through the transactional
+   synchronous turn engine (`caph-proxy/src/h1_turn.rs`), which parses directly from the worker
+   receive scratch via `parse_request_head_borrowed`, caches per connection host routing in
+   `FastHostCache` and RFC 9110 `Date` lines in `BatchDateCache`, and writes inline responses
+   through `caph_sys::send_nonblocking`. After `REACTOR_PROMOTE_AFTER_REQS` completed requests,
+   proven plain keep alive connections promote into each worker's `PlainH1Reactor`
+   (`caph-proxy/src/h1_reactor.rs`), which drives a 128 byte `HotSlot` slab over persistent
+   `EPOLLIN | EPOLLRDHUP` (`caph-sys/src/lib.rs`) with generation tagged tokens, bounded deferred
+   and epoll request budgets, in loop wall time checks, and clean escalation back to Tokio on
+   incomplete input, slow writes, large responses, panics, or non fast routes. Connections outside
+   the sync turn read into their reusable buffer until `caph-http/src/h1/head.rs` returns a complete
    `RequestHead` (`conn.rs::read_head`). Brand new silent sockets wait at most `read_header.min(idle)`
    before their first request; the header read timeout applies from the first byte. Parse errors
    map straight to 400/408/414/431/501 responses built by `caph-proxy/src/local.rs`, and the connection
-   closes. Eligible cached static `GET` or `HEAD` requests answer directly from `server.rs::try_h1_fast_static`
-   using `files::try_fast_static_hit`, prebuilt `PrebuiltHeads`, the cached `http_date_header_line`, per
-   connection `Alt-Svc`, and `Client::send_static_head_and_body` before falling through to `serve_request`.
+   closes. Eligible cached static `GET` or `HEAD` requests answer directly from `h1_turn.rs` or
+   `server.rs::try_h1_fast_static` using `files::try_fast_static_hit`, prebuilt `PrebuiltHeads`,
+   the cached `http_date_header_line`, per connection `Alt-Svc`, and `Client::send_static_head_and_body`
+   before falling through to `serve_request`.
 3. `caph-http/src/uri.rs` canonicalizes the path once: decode, remove dot segments, reject anything that
    escapes the root, smuggles a separator or encoded `?`/`#`, or hides a dot segment behind parameters (`..;`). Routing uses
    it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding re-encodes it keeping every octet the
@@ -370,17 +381,25 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   managed hosts); neither swap clobbers the other.
 - **In process modules (`module`) run safely on bounded scratch and at most once.** Custom binaries register
   handlers via `ModuleRegistry` and `caph::main_with_modules` (`caph-proxy/src/module.rs`, `caph/src/lib.rs`),
-  validated during `caph check`, startup, and reload (`runtime::validate_modules`). HTTP/1.1 always passes
-  `ModuleHeaders::Head` inline regardless of `Module::needs_headers`, while `needs_headers` defaults to `true`
-  and gates the HTTP/2 and HTTP/3 inline fast paths (handlers returning `false` run inline with
-  `ModuleHeaders::Empty`, and handlers returning `true` fall through to `serve_request` with
-  `ModuleHeaders::Head`), all sharing a byte capped thread local scratch pool (`MODULE_SCRATCH_POOL`). Every
-  `Module::handle` call (HTTP/1.1 fast path, slow path, HTTP/2 inline, and HTTP/3 inline) runs through
-  `module::invoke_module` inside `catch_unwind` (discarding tainted scratch, recording a `Blame::Ours` anomaly,
-  safely dropping any caught panic payload inside a nested `catch_unwind`, and answering `500` with site
-  headers without tearing down the connection or QUIC reactor), executes at most once (queueing already
-  produced responses under flow control or large payloads with zero body copy on HTTP/3 instead of re
-  dispatching), sanitizes status and headers, and suppresses bodies on `204`, `304`, and `205`.
+  validated during `caph check`, startup, and reload (`runtime::validate_modules`). HTTP/1.1 supplies
+  `ModuleHeaders::Head` by default across both the synchronous turn engine (`h1_turn.rs`, copying from the
+  borrowed head without reparsing) and async paths (`server.rs`) regardless of `Module::needs_headers`;
+  modules that never read request headers may explicitly opt in via `Module::accepts_empty_headers` (default
+  `false`) to receive `ModuleHeaders::Empty` consistently across all HTTP/1.1 paths. HTTP/2 and HTTP/3 supply
+  `ModuleHeaders::Fields` inline, with `Module::needs_headers` (default `true`) only gating whether multi
+  cookie HTTP/2 or HTTP/3 requests fall through to `serve_request` so `cookie` lines join with `"; "` per
+  RFC 9113 section 8.2.3. Async HTTP/1.1, HTTP/2, and HTTP/3 fast paths share a byte capped thread local
+  scratch pool (`MODULE_SCRATCH_POOL`), while the synchronous HTTP/1.1 turn engine (`h1_turn.rs`) keeps a
+  worker owned reusable `ModuleScratch` inside `TurnWork` (replacing it on panic). Every metadata query
+  (`accepts_body`, `max_body_bytes`, `needs_headers`, `accepts_empty_headers`) and `Module::handle` call runs
+  through `module::invoke_*` inside `catch_unwind` (discarding tainted scratch, recording a `Blame::Ours`
+  anomaly, safely dropping any caught panic payload inside a nested `catch_unwind`, and answering `500` with
+  the matched generation's site headers while suppressing body bytes on `HEAD` per RFC 9112 section 6.3
+  without tearing down the connection, plain reactor, or QUIC reactor). Committed `Module::handle` calls
+  execute at most once (pre execution fallbacks to the owned async path may requery metadata before invoking
+  `Module::handle`, and already produced responses queue under flow control or large payloads with zero body
+  copy on HTTP/3 instead of redispatching), sanitize status and headers, and suppress bodies on `204`, `304`,
+  and `205`.
 - **An issued certificate is checked before it is stored or served**: it parses, names every requested
   identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are re-checked on
   load, and live under a per-CA directory so a staging certificate is never served in production.
@@ -494,8 +513,11 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   so no request wakes another thread. A preliminary plain bind precedes the reuseport group best effort,
   so a port another process already listens on fails loudly instead of being shared. Control work (ACME,
   admin socket, watchdog, upstream refresh) runs on the main multi thread runtime.
-- Active TCP connections each have a task (HTTP/3 connections instead run inside each worker's single task
-  QUIC reactor, spawning tasks only for slow path request streams). After each response a plain HTTP/1.x keep alive connection
+- Active TCP connections start on a compact Tokio task, and proven plain HTTP/1.1 keep alive connections
+  promote after `REACTOR_PROMOTE_AFTER_REQS` requests into each worker's `PlainH1Reactor` (`h1_reactor.rs`),
+  driven inside the worker accept root alongside listeners with bounded budgets, backoff on persistent
+  epoll or rebuild errors, and seamless quiet window handoff to `idle.rs` (HTTP/3 connections instead run
+  inside each worker's single task QUIC reactor, spawning tasks only for slow path request streams). After each response a plain HTTP/1.x keep alive connection
   stays active for a quiet window that follows its rhythm (`server.rs::quiet_window`): 10 ms for a new
   connection or a pipelined head, three times its last pause for pauses up to 1 s, so a steady client never
   pays a park and a wake per request; a slower one parks at once. The window only sheds the task: bytes

@@ -1923,12 +1923,15 @@ impl<S: Stream + 'static> Driver<S> {
                             let sent = if let Some(plan) = cached_plan {
                                 resp.send_indexed_plan_shared(&plan, body)
                             } else if let Some(fields) = hit.h2_fields(include_cl, alt_svc_header) {
+                                let header_bound =
+                                    hit.h2_dyn_header_upper_bound(include_cl, alt_svc_header);
                                 let mut new_plan = None;
-                                let ok = resp.send_dynamic_shared_with_date_hint(
+                                let ok = resp.send_dynamic_shared_with_date_hint_bound(
                                     200,
                                     fields,
                                     Some(date_epoch),
                                     AdmissionHint::StableRepresentation,
+                                    header_bound,
                                     body,
                                     &mut new_plan,
                                 );

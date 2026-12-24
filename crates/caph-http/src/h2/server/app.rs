@@ -619,11 +619,14 @@ impl Connection {
             let mut round_progress = false;
             while turns > 0
                 && flushed_payload < pass_target
+                && !hit_output_cap
                 && self.pending_output_len() < OUTPUT_HIGH_WATER
             {
-                // Once this flush pass has already queued data, stop before
-                // starting another quantum turn that would cross `OUTPUT_HIGH_WATER`.
-                if flushed_payload > 0
+                // Once a multi stream flush pass has already queued data, stop
+                // before starting another full quantum turn that would cross
+                // `OUTPUT_HIGH_WATER` and emit a tiny trailing fragment.
+                if !solo_stream
+                    && flushed_payload > 0
                     && self
                         .pending_output_len()
                         .saturating_add(QUANTUM + frame::HEADER_LEN)
@@ -638,10 +641,7 @@ impl Connection {
                 };
                 let max_frame = self.peer_max_frame.max(1);
                 let stream_budget = if solo_stream {
-                    let headroom = OUTPUT_HIGH_WATER.saturating_sub(self.pending_output_len());
-                    let frame_wire = max_frame.saturating_add(frame::HEADER_LEN);
-                    let fit_payload = (headroom / frame_wire).saturating_mul(max_frame);
-                    fit_payload.clamp(QUANTUM, SINGLE_STREAM_FLUSH_BUDGET)
+                    SINGLE_STREAM_FLUSH_BUDGET
                 } else {
                     QUANTUM
                 };
@@ -661,13 +661,21 @@ impl Connection {
                         if available <= 0 || sent >= stream_budget {
                             break;
                         }
+                        let wire_headroom =
+                            OUTPUT_HIGH_WATER.saturating_sub(self.out.pending_len());
+                        if wire_headroom < frame::HEADER_LEN + 1 {
+                            hit_output_cap = true;
+                            break;
+                        }
+                        let max_payload_for_out = wire_headroom - frame::HEADER_LEN;
                         let slice_len = front.data.len();
                         let seg_start = front.start + stream.offset;
                         let remaining = slice_len - seg_start;
                         let n = remaining
                             .min(available as usize)
                             .min(max_frame)
-                            .min(stream_budget - sent);
+                            .min(stream_budget - sent)
+                            .min(max_payload_for_out);
                         let seg_end = seg_start + n;
                         let chunk_done = seg_end == slice_len;
                         let last = chunk_done && stream.pending.len() == 1;
@@ -710,20 +718,44 @@ impl Connection {
                         }
                         continue;
                     }
-                    // All data is out: END_STREAM needs no window (section 6.9.1).
-                    match stream.end.take() {
+                    // All data is out: END_STREAM needs no window (section 6.9.1),
+                    // while terminal DATA and trailer HEADERS still respect
+                    // OUTPUT_HIGH_WATER before mutating encoder or output state.
+                    match &stream.end {
                         Some(End::Plain) => {
+                            let wire_headroom =
+                                OUTPUT_HIGH_WATER.saturating_sub(self.out.pending_len());
+                            if wire_headroom < frame::HEADER_LEN {
+                                hit_output_cap = true;
+                                break;
+                            }
+                            stream.end = None;
                             self.out.inline_write(|out| frame::data(out, id, &[], true));
                             finished = true;
                         }
                         Some(End::Trailers(fields)) => {
-                            self.block.clear();
-                            self.encoder.encode(fields.iter(), &mut self.block);
-                            let block = &self.block;
-                            self.out.inline_write(|out| {
-                                frame::headers(out, id, block, true, max_frame)
-                            });
-                            finished = true;
+                            let pending_out = self.out.pending_len();
+                            let wire_headroom = OUTPUT_HIGH_WATER.saturating_sub(pending_out);
+                            let block_bound = self
+                                .encoder
+                                .estimate_response_block_len(200, fields.iter(), false)
+                                .saturating_sub(1);
+                            let trailer_frames = block_bound.max(1).div_ceil(max_frame);
+                            let trailer_wire_len = block_bound
+                                .saturating_add(trailer_frames.saturating_mul(frame::HEADER_LEN));
+                            if wire_headroom < trailer_wire_len && pending_out > 0 {
+                                hit_output_cap = true;
+                                break;
+                            }
+                            if let Some(End::Trailers(fields)) = stream.end.take() {
+                                self.block.clear();
+                                self.encoder.encode(fields.iter(), &mut self.block);
+                                let block = &self.block;
+                                self.out.inline_write(|out| {
+                                    frame::headers(out, id, block, true, max_frame)
+                                });
+                                finished = true;
+                            }
                         }
                         None => {}
                     }
@@ -732,7 +764,11 @@ impl Connection {
                 if !finished {
                     if stream.is_runnable(self.send_window) {
                         stream.scheduled = true;
-                        self.ready.push_back(id);
+                        if hit_output_cap && sent == 0 {
+                            self.ready.push_front(id);
+                        } else {
+                            self.ready.push_back(id);
+                        }
                     } else if stream.has_output() && !stream.in_blocked {
                         stream.in_blocked = true;
                         if sent > 0 && self.send_window <= 0 {
@@ -1641,5 +1677,436 @@ mod tests {
         conn_zero.flush();
         assert_eq!(parse_data_frames(&mut conn_zero), vec![(1, 1024, true)]);
         assert!(!conn_zero.has_pending_output());
+    }
+
+    #[test]
+    fn flush_strictly_enforces_output_high_water_boundaries() {
+        let now = Instant::now();
+        let make_conn = |ids: &[u32]| {
+            let mut conn = Connection::new(Config::default());
+            let mut enc = Encoder::new();
+            let mut init = PREFACE.to_vec();
+            frame::settings(
+                &mut init,
+                &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+            );
+            frame::window_update(&mut init, 0, 2 << 20);
+            for &id in ids {
+                let path = format!("/hw{id}");
+                let mut req_block = Vec::new();
+                enc.encode(
+                    [
+                        (&b":method"[..], &b"GET"[..]),
+                        (b":scheme", b"https"),
+                        (b":authority", b"app.test"),
+                        (b":path", path.as_bytes()),
+                    ]
+                    .into_iter(),
+                    &mut req_block,
+                );
+                frame::headers(&mut init, id, &req_block, true, 16_384);
+            }
+            assert_eq!(conn.recv(&init, now), init.len());
+            conn.advance_output(conn.pending_output_len());
+            while conn.poll_event().is_some() {}
+            conn
+        };
+
+        let drain_wire = |conn: &mut Connection| -> Vec<u8> {
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            wire
+        };
+
+        // 1. Prefilled to OUTPUT_HIGH_WATER - 1 (1 byte headroom) and
+        //    OUTPUT_HIGH_WATER - HEADER_LEN (9 bytes headroom): flushing a
+        //    16 KiB stream (owned and shared) emits 0 bytes and keeps the
+        //    stream runnable in `ready`.
+        for use_shared in [false, true] {
+            for headroom in [1usize, frame::HEADER_LEN] {
+                let mut conn = make_conn(&[1]);
+                assert!(conn.send_response(1, 200, std::iter::empty(), false));
+                conn.advance_output(conn.pending_output_len());
+                let prefill = OUTPUT_HIGH_WATER - headroom;
+                conn.out
+                    .inline_write(|buf| buf.resize(buf.len() + prefill, 0));
+                let body: Vec<u8> = (0..16 * 1024).map(|i| (i % 251) as u8).collect();
+                if use_shared {
+                    assert!(conn.queue_data_shared(1, Arc::from(body.as_slice()), 0));
+                } else {
+                    assert!(conn.queue_data(1, body.clone()));
+                }
+                assert!(conn.queue_end(1, std::iter::empty()));
+
+                conn.flush();
+                assert_eq!(
+                    conn.pending_output_len(),
+                    prefill,
+                    "headroom={headroom} shared={use_shared}: flush must emit 0 bytes"
+                );
+                assert!(conn.pending_output_len() <= OUTPUT_HIGH_WATER);
+                assert!(conn.has_runnable_output());
+
+                // Draining prefill allows full 16 KiB + END_STREAM to flush intact.
+                conn.advance_output(prefill);
+                conn.flush();
+                let wire = drain_wire(&mut conn);
+                let hdr = FrameHeader::parse(wire[..frame::HEADER_LEN].try_into().unwrap());
+                assert_eq!(hdr.kind, frame::DATA);
+                assert_eq!(hdr.length as usize, body.len());
+                assert!(hdr.has(frame::END_STREAM));
+                assert_eq!(&wire[frame::HEADER_LEN..], body.as_slice());
+                assert!(!conn.has_pending_output());
+            }
+        }
+
+        // 2. Prefilled to exact OUTPUT_HIGH_WATER - (HEADER_LEN + 100):
+        //    emits at most 100 payload bytes (exact OUTPUT_HIGH_WATER total).
+        for use_shared in [false, true] {
+            let mut conn = make_conn(&[1]);
+            assert!(conn.send_response(1, 200, std::iter::empty(), false));
+            conn.advance_output(conn.pending_output_len());
+            let prefill = OUTPUT_HIGH_WATER - (frame::HEADER_LEN + 100);
+            conn.out
+                .inline_write(|buf| buf.resize(buf.len() + prefill, 0));
+            let body: Vec<u8> = (0..16 * 1024).map(|i| ((i * 7) % 251) as u8).collect();
+            if use_shared {
+                assert!(conn.queue_data_shared(1, Arc::from(body.as_slice()), 0));
+            } else {
+                assert!(conn.queue_data(1, body.clone()));
+            }
+            assert!(conn.queue_end(1, std::iter::empty()));
+
+            conn.flush();
+            assert_eq!(
+                conn.pending_output_len(),
+                OUTPUT_HIGH_WATER,
+                "shared={use_shared}: must clamp payload to 100 bytes at exact watermark"
+            );
+            assert!(conn.has_runnable_output());
+            conn.advance_output(prefill);
+            let part1 = drain_wire(&mut conn);
+            let hdr1 = FrameHeader::parse(part1[..frame::HEADER_LEN].try_into().unwrap());
+            assert_eq!(hdr1.kind, frame::DATA);
+            assert_eq!(hdr1.length, 100);
+            assert!(!hdr1.has(frame::END_STREAM));
+            let mut received = part1[frame::HEADER_LEN..].to_vec();
+
+            conn.flush();
+            let part2 = drain_wire(&mut conn);
+            let hdr2 = FrameHeader::parse(part2[..frame::HEADER_LEN].try_into().unwrap());
+            assert_eq!(hdr2.kind, frame::DATA);
+            assert_eq!(hdr2.length as usize, body.len() - 100);
+            assert!(hdr2.has(frame::END_STREAM));
+            received.extend_from_slice(&part2[frame::HEADER_LEN..]);
+            assert_eq!(received, body);
+            assert!(!conn.has_pending_output());
+        }
+
+        // 3. Multiple small pending chunks (two 8 KiB chunks in one turn) near
+        //    OUTPUT_HIGH_WATER where two 9 byte headers would overflow if unchecked.
+        for use_shared in [false, true] {
+            let mut conn = make_conn(&[1, 3]);
+            assert!(conn.send_response(1, 200, std::iter::empty(), false));
+            assert!(conn.send_response(3, 200, std::iter::empty(), false));
+            conn.advance_output(conn.pending_output_len());
+
+            // Exact headroom for one 16 KiB frame on stream 1 plus 16,393 bytes
+            // for stream 3 (fits one 16 KiB frame, NOT two 8 KiB frames with two
+            // 9 byte headers!).
+            let headroom = 2 * (QUANTUM + frame::HEADER_LEN);
+            let prefill = OUTPUT_HIGH_WATER - headroom;
+            conn.out
+                .inline_write(|buf| buf.resize(buf.len() + prefill, 0));
+
+            let s1_body = vec![b'A'; 16 * 1024];
+            let s3_chunk1 = vec![b'B'; 8 * 1024];
+            let s3_chunk2 = vec![b'C'; 8 * 1024];
+            assert!(conn.queue_data(1, s1_body.clone()));
+            assert!(conn.queue_end(1, std::iter::empty()));
+            if use_shared {
+                assert!(conn.queue_data_shared(3, Arc::from(s3_chunk1.as_slice()), 0));
+                assert!(conn.queue_data_shared(3, Arc::from(s3_chunk2.as_slice()), 0));
+            } else {
+                assert!(conn.queue_data(3, s3_chunk1.clone()));
+                assert!(conn.queue_data(3, s3_chunk2.clone()));
+            }
+            assert!(conn.queue_end(3, std::iter::empty()));
+
+            conn.flush();
+            assert_eq!(
+                conn.pending_output_len(),
+                OUTPUT_HIGH_WATER,
+                "shared={use_shared}: fragmented two chunk turn must stay <= OUTPUT_HIGH_WATER"
+            );
+            assert!(conn.has_runnable_output());
+
+            conn.advance_output(prefill);
+            let mut all_wire = drain_wire(&mut conn);
+            conn.flush();
+            all_wire.extend_from_slice(&drain_wire(&mut conn));
+            assert!(!conn.has_pending_output());
+
+            let mut rest = all_wire.as_slice();
+            let mut got1 = Vec::new();
+            let mut got3 = Vec::new();
+            let mut end1 = false;
+            let mut end3 = false;
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                if hdr.kind == frame::DATA {
+                    if hdr.stream == 1 {
+                        got1.extend_from_slice(payload);
+                        end1 |= hdr.has(frame::END_STREAM);
+                    } else if hdr.stream == 3 {
+                        got3.extend_from_slice(payload);
+                        end3 |= hdr.has(frame::END_STREAM);
+                    }
+                }
+            }
+            assert!(rest.is_empty());
+            assert!(end1 && end3);
+            assert_eq!(got1, s1_body);
+            let mut expected3 = s3_chunk1;
+            expected3.extend_from_slice(&s3_chunk2);
+            assert_eq!(got3, expected3);
+        }
+
+        // 4. Terminal empty DATA frame with END_STREAM respects OUTPUT_HIGH_WATER.
+        {
+            let mut conn = make_conn(&[1]);
+            assert!(conn.send_response(1, 200, std::iter::empty(), false));
+            conn.advance_output(conn.pending_output_len());
+            assert!(conn.queue_end(1, std::iter::empty()));
+
+            let prefill = OUTPUT_HIGH_WATER - (frame::HEADER_LEN - 1);
+            conn.out
+                .inline_write(|buf| buf.resize(buf.len() + prefill, 0));
+            conn.flush();
+            assert_eq!(
+                conn.pending_output_len(),
+                prefill,
+                "8 bytes headroom must block 9 byte empty END_STREAM DATA frame"
+            );
+            assert!(conn.has_runnable_output());
+
+            // Free 1 byte so exact 9 byte header fits.
+            conn.advance_output(1);
+            conn.flush();
+            assert_eq!(conn.pending_output_len(), OUTPUT_HIGH_WATER);
+            assert!(!conn.has_pending_output());
+            conn.advance_output(prefill - 1);
+            let wire = drain_wire(&mut conn);
+            assert_eq!(wire.len(), frame::HEADER_LEN);
+            let hdr = FrameHeader::parse(wire[..frame::HEADER_LEN].try_into().unwrap());
+            assert_eq!(hdr.kind, frame::DATA);
+            assert_eq!(hdr.length, 0);
+            assert!(hdr.has(frame::END_STREAM));
+        }
+
+        // 5. Trailer HEADERS respect OUTPUT_HIGH_WATER without mutating HPACK
+        //    dynamic table state when deferred.
+        {
+            let mut conn = make_conn(&[1]);
+            let mut client_dec = Decoder::new(4096);
+            assert!(conn.send_response(1, 200, std::iter::empty(), false));
+            let hdr_wire = drain_wire(&mut conn);
+            let hdr_frame = FrameHeader::parse(hdr_wire[..frame::HEADER_LEN].try_into().unwrap());
+            let mut dec_list = FieldList::default();
+            client_dec
+                .decode(
+                    &hdr_wire[frame::HEADER_LEN..frame::HEADER_LEN + hdr_frame.length as usize],
+                    64 * 1024,
+                    &mut dec_list,
+                )
+                .unwrap();
+
+            assert!(conn.queue_data(1, vec![b'T'; 64]));
+            assert!(
+                conn.queue_end(
+                    1,
+                    [
+                        (&b"grpc-status"[..], &b"0"[..]),
+                        (b"x-checksum", b"sha256=abcdef0123456789"),
+                    ]
+                    .into_iter(),
+                )
+            );
+
+            // Prefill so the 64 byte DATA frame fills right up to OUTPUT_HIGH_WATER,
+            // leaving 0 bytes headroom for trailers.
+            let prefill = OUTPUT_HIGH_WATER - (frame::HEADER_LEN + 64);
+            conn.out
+                .inline_write(|buf| buf.resize(buf.len() + prefill, 0));
+            conn.flush();
+            assert_eq!(
+                conn.pending_output_len(),
+                OUTPUT_HIGH_WATER,
+                "DATA frame may fill to watermark while trailers stay deferred"
+            );
+            assert!(conn.has_runnable_output());
+
+            // Drain prefill + DATA, then prefill to leave only 12 bytes headroom
+            // (too small for trailer HEADERS). Flush must emit 0 bytes and keep
+            // HPACK encoder table completely untouched.
+            conn.advance_output(prefill);
+            let data_wire = drain_wire(&mut conn);
+            let data_hdr = FrameHeader::parse(data_wire[..frame::HEADER_LEN].try_into().unwrap());
+            assert_eq!(data_hdr.kind, frame::DATA);
+            assert_eq!(data_hdr.length, 64);
+            assert!(!data_hdr.has(frame::END_STREAM));
+
+            let tight_prefill = OUTPUT_HIGH_WATER - 12;
+            conn.out
+                .inline_write(|buf| buf.resize(buf.len() + tight_prefill, 0));
+            conn.flush();
+            assert_eq!(
+                conn.pending_output_len(),
+                tight_prefill,
+                "deferred trailers must not overflow OUTPUT_HIGH_WATER"
+            );
+            assert!(conn.has_runnable_output());
+
+            // Drain completely and flush trailers: client decoder must decode them
+            // cleanly with zero HPACK desync.
+            conn.advance_output(tight_prefill);
+            conn.flush();
+            assert!(!conn.has_pending_output());
+            let trailer_wire = drain_wire(&mut conn);
+            let thdr = FrameHeader::parse(trailer_wire[..frame::HEADER_LEN].try_into().unwrap());
+            assert_eq!(thdr.kind, frame::HEADERS);
+            assert!(thdr.has(frame::END_STREAM));
+            assert!(thdr.has(frame::END_HEADERS));
+            let mut tr_list = FieldList::default();
+            client_dec
+                .decode(
+                    &trailer_wire[frame::HEADER_LEN..frame::HEADER_LEN + thdr.length as usize],
+                    64 * 1024,
+                    &mut tr_list,
+                )
+                .unwrap();
+            let tr_pairs: Vec<(Vec<u8>, Vec<u8>)> = tr_list
+                .iter()
+                .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                .collect();
+            assert_eq!(
+                tr_pairs,
+                [
+                    (b"grpc-status".to_vec(), b"0".to_vec()),
+                    (b"x-checksum".to_vec(), b"sha256=abcdef0123456789".to_vec()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn solo_stream_flush_uses_full_128k_budget_across_peer_max_frame_sizes() {
+        let now = Instant::now();
+        for peer_max_frame in [16_384u32, 65_536, 262_144, 16_777_215] {
+            let mut conn = Connection::new(Config::default());
+            let mut enc = Encoder::new();
+            let mut init = PREFACE.to_vec();
+            frame::settings(
+                &mut init,
+                &[
+                    (crate::h2::setting::MAX_FRAME_SIZE, peer_max_frame),
+                    (crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20),
+                ],
+            );
+            frame::window_update(&mut init, 0, 2 << 20);
+            let mut req_block = Vec::new();
+            enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", b"/solo-large"),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init, 1, &req_block, true, 16_384);
+            assert_eq!(conn.recv(&init, now), init.len());
+            conn.advance_output(conn.pending_output_len());
+            while conn.poll_event().is_some() {}
+
+            let body: Vec<u8> = (0..256 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
+            assert!(conn.send_response(1, 200, std::iter::empty(), false));
+            conn.advance_output(conn.pending_output_len());
+            assert!(conn.queue_data_shared(1, Arc::from(body.as_slice()), 0));
+            assert!(conn.queue_end(1, std::iter::empty()));
+
+            // Pass 1: solo flush must emit a full SINGLE_STREAM_FLUSH_BUDGET (128 KiB).
+            conn.flush();
+            assert!(conn.pending_output_len() <= OUTPUT_HIGH_WATER);
+            assert!(conn.has_runnable_output());
+
+            let mut wire1 = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire1.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut pass1_frames = Vec::new();
+            let mut received = Vec::new();
+            let mut rest = wire1.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                assert_eq!(hdr.kind, frame::DATA);
+                assert!((hdr.length as usize) <= peer_max_frame as usize);
+                assert!(!hdr.has(frame::END_STREAM));
+                pass1_frames.push(hdr.length as usize);
+                received.extend_from_slice(payload);
+            }
+            assert!(rest.is_empty());
+            assert_eq!(
+                received.len(),
+                SINGLE_STREAM_FLUSH_BUDGET,
+                "peer_max_frame={peer_max_frame}: solo flush must emit full 128 KiB budget"
+            );
+            if peer_max_frame as usize >= SINGLE_STREAM_FLUSH_BUDGET {
+                assert_eq!(
+                    pass1_frames,
+                    vec![SINGLE_STREAM_FLUSH_BUDGET],
+                    "peer_max_frame={peer_max_frame}: expected single 128 KiB DATA frame"
+                );
+            }
+
+            // Pass 2: emits remaining 128 KiB + END_STREAM cleanly.
+            conn.flush();
+            assert!(conn.pending_output_len() <= OUTPUT_HIGH_WATER);
+            assert!(!conn.has_pending_output());
+            let mut wire2 = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire2.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut rest2 = wire2.as_slice();
+            let mut saw_end = false;
+            while rest2.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest2[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                let payload = &rest2[frame::HEADER_LEN..end];
+                rest2 = &rest2[end..];
+                assert_eq!(hdr.kind, frame::DATA);
+                assert!((hdr.length as usize) <= peer_max_frame as usize);
+                saw_end |= hdr.has(frame::END_STREAM);
+                received.extend_from_slice(payload);
+            }
+            assert!(rest2.is_empty());
+            assert!(saw_end);
+            assert_eq!(received, body);
+        }
     }
 }

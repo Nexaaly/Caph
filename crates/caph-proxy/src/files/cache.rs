@@ -69,16 +69,34 @@ static NEXT_HEAD_ID: AtomicU64 = AtomicU64::new(1);
 /// 3-byte `:status` field + up to 32-byte literal `date` field.
 const H2_DYN_BASE_UPPER_BOUND: usize = 6 + 3 + 32;
 
-/// Conservative per-field HPACK literal upper bound in bytes:
-/// 1-byte literal prefix + up to 5-byte name length + `name_len` +
-/// up to 5-byte value length + `value_len`.
+/// Exact RFC 7541 section 5.1 encoded byte length of a 7 bit HPACK prefix
+/// integer, matching `caph_http::hpack::encoder::encoded_int_len(7, n)` across
+/// every possible `usize` up to `usize::MAX`.
+#[inline]
+const fn encoded_7bit_int_len(n: usize) -> usize {
+    if n < 127 {
+        return 1;
+    }
+    let mut rem = n - 127;
+    let mut len = 2usize;
+    while rem >= 128 {
+        rem >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Conservative per field HPACK literal upper bound in bytes, matching
+/// `caph_http::hpack::estimate_response_block_upper_bound`:
+/// `max(3, 1 + encoded_7bit_int_len(name_len) + name_len) + encoded_7bit_int_len(value_len) + value_len`.
 #[inline]
 const fn h2_dyn_field_upper_bound(name_len: usize, value_len: usize) -> usize {
-    1usize
-        .saturating_add(5)
-        .saturating_add(name_len)
-        .saturating_add(5)
-        .saturating_add(value_len)
+    let literal_name = 1usize
+        .saturating_add(encoded_7bit_int_len(name_len))
+        .saturating_add(name_len);
+    let name_part = if literal_name > 3 { literal_name } else { 3 };
+    let value_part = encoded_7bit_int_len(value_len).saturating_add(value_len);
+    name_part.saturating_add(value_part)
 }
 
 const KNOWN_H2_NAMES: [&[u8]; 14] = [
@@ -2948,9 +2966,61 @@ mod h2_gold_tests {
             assert_eq!(
                 hit.h2_dyn_header_upper_bound(true, Some(alt))
                     - hit.h2_dyn_header_upper_bound(true, None),
-                1 + 5 + b"alt-svc".len() + 5 + alt.len(),
-                "{label}: alt-svc delta must match conservative formula"
+                h2_dyn_field_upper_bound(b"alt-svc".len(), alt.len()),
+                "{label}: alt svc delta must match exact conservative formula"
             );
         }
+    }
+
+    #[test]
+    fn encoded_7bit_int_len_matches_rfc7541_boundaries_up_to_usize_max() {
+        assert_eq!(encoded_7bit_int_len(0), 1);
+        assert_eq!(encoded_7bit_int_len(126), 1);
+        assert_eq!(encoded_7bit_int_len(127), 2);
+        assert_eq!(encoded_7bit_int_len(127 + 127), 2);
+        assert_eq!(encoded_7bit_int_len(127 + 128), 3);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 14) - 1), 3);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 14)), 4);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 28) - 1), 5);
+        assert_eq!(encoded_7bit_int_len(127 + (1usize << 28)), 6);
+
+        let expected_half_max = 1 + ((usize::BITS - 1) as usize).div_ceil(7);
+        let expected_max = 1 + (usize::BITS as usize).div_ceil(7);
+        assert_eq!(encoded_7bit_int_len(usize::MAX / 2), expected_half_max);
+        assert_eq!(encoded_7bit_int_len(usize::MAX), expected_max);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(encoded_7bit_int_len(usize::MAX / 2), 10);
+            assert_eq!(encoded_7bit_int_len(usize::MAX), 11);
+        }
+
+        // Cross check field upper bound against `caph_http::hpack::estimate_response_block_upper_bound`
+        // across empty, short, and multi byte 7 bit length boundaries.
+        let empty_base =
+            caph_http::hpack::estimate_response_block_upper_bound(200, std::iter::empty(), false);
+        for name_len in [0usize, 1, 7, 126, 127, 255] {
+            let name = vec![b'a'; name_len];
+            for val_len in [0usize, 1, 126, 127, 255, 16_511] {
+                let val = vec![b'v'; val_len];
+                let hpack_est = caph_http::hpack::estimate_response_block_upper_bound(
+                    200,
+                    std::iter::once((name.as_slice(), val.as_slice())),
+                    false,
+                ) - empty_base;
+                assert_eq!(
+                    h2_dyn_field_upper_bound(name_len, val_len),
+                    hpack_est,
+                    "field bound mismatch for name_len={name_len}, val_len={val_len}"
+                );
+            }
+        }
+
+        // Saturating arithmetic handles extreme usize inputs without overflow.
+        let half = usize::MAX / 2;
+        assert_eq!(
+            h2_dyn_field_upper_bound(half, 0),
+            1 + expected_half_max + half + 1
+        );
+        assert_eq!(h2_dyn_field_upper_bound(usize::MAX, usize::MAX), usize::MAX);
     }
 }

@@ -2090,9 +2090,22 @@ mod tests {
                     conn.app_done(stream);
                 }
             }
-            conn.flush();
-            wire_buf.extend_from_slice(conn.output_slice());
-            conn.advance_output(conn.output_slice().len());
+            loop {
+                conn.flush();
+                assert!(
+                    conn.pending_output_len() <= OUTPUT_HIGH_WATER,
+                    "fallback flush exceeded OUTPUT_HIGH_WATER: {} > {}",
+                    conn.pending_output_len(),
+                    OUTPUT_HIGH_WATER
+                );
+                let chunk = conn.output_slice();
+                if chunk.is_empty() {
+                    break;
+                }
+                wire_buf.extend_from_slice(chunk);
+                let n = chunk.len();
+                conn.advance_output(n);
+            }
             assert!(conn.wants_read());
         }
 

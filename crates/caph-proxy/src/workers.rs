@@ -31,14 +31,16 @@ use std::{
 use tokio::{
     net::TcpListener,
     runtime::Handle,
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
 };
 
 use crate::{
     admission::Admitted,
     runtime::Shared,
     server::ConnGuard,
-    tls_admission::{TLS_HANDSHAKE_MAX, TLS_PENDING_MAX, TlsAdmission, TlsPendingPermit},
+    tls_admission::{
+        PeerTlsNotifier, TLS_HANDSHAKE_MAX, TLS_PENDING_MAX, TlsAdmission, TlsPendingPermit,
+    },
 };
 
 /// Bounded capacity of each worker's admission time handoff channel.
@@ -244,15 +246,15 @@ pub(crate) struct PeerTlsReservation<'a> {
 /// (zero per request cost).
 pub(crate) struct WorkerBalance {
     slots: Box<[Arc<WorkerSlot>]>,
-    /// Wakes paused accept roots when any worker transitions from zero free
-    /// TLS pending permits or zero free handoff channel slots back to nonzero
-    /// availability.
-    peer_tls_notify: Arc<Notify>,
+    /// Wakes paused accept roots whenever any worker releases a TLS pending
+    /// permit or drains a handoff channel slot while at least one peer waiter
+    /// is parked (Dekker `SeqCst` ordering, zero stale pre-release snapshots).
+    peer_tls_notify: Arc<PeerTlsNotifier>,
 }
 
 impl WorkerBalance {
     pub(crate) fn new(slots: Vec<Arc<WorkerSlot>>) -> Self {
-        let peer_tls_notify = Arc::new(Notify::new());
+        let peer_tls_notify = Arc::new(PeerTlsNotifier::new());
         for slot in &slots {
             slot.tls_admission
                 .attach_peer_notify(Arc::clone(&peer_tls_notify));
@@ -264,13 +266,13 @@ impl WorkerBalance {
     }
 
     #[inline]
-    pub(crate) fn peer_tls_notify(&self) -> &Arc<Notify> {
+    pub(crate) fn peer_tls_notify(&self) -> &Arc<PeerTlsNotifier> {
         &self.peer_tls_notify
     }
 
     #[inline]
     pub(crate) fn notify_peer_tls_capacity(&self) {
-        self.peer_tls_notify.notify_waiters();
+        self.peer_tls_notify.notify_capacity_released();
     }
 
     #[inline]
@@ -2347,6 +2349,109 @@ mod tests {
             );
             stop_plain.send_replace(true);
             stop_tls.send_replace(true);
+        });
+    }
+
+    #[test]
+    fn peer_handoff_drain_wakes_paused_tls_accept_root_without_stale_full_snapshot() {
+        use std::future::Future;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        block_on(async {
+            let shared = shared_with_worker_id(
+                "{\n  access_log off\n  max_connections_per_ip off\n}\n\
+                 http://localhost:8080 {\n  module /who who\n}\n",
+            );
+            let (tx0, _rx0) = mpsc::channel(1);
+            let (tx1, rx1) = mpsc::channel(1);
+            let adm0 = Arc::new(TlsAdmission::with_limits(1, 1));
+            let adm1 = Arc::new(TlsAdmission::with_limits(2, 1));
+            let bal = Arc::new(WorkerBalance::new(vec![
+                Arc::new(WorkerSlot::new(Arc::clone(&adm0), tx0)),
+                Arc::new(WorkerSlot::new(Arc::clone(&adm1), tx1)),
+            ]));
+
+            // Worker 0 is locally TLS-saturated; worker 1 has free TLS permits
+            // but its handoff channel (cap 1) is filled with one real handed-off
+            // TCP connection BEFORE worker 1's accept root drains it.
+            let _held0 = adm0.try_acquire_pending().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _client_tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (srv_tcp, peer) = listener.accept().await.unwrap();
+            let global = &shared.current().config.global;
+            let caps = shared.admission.caps(global);
+            let admitted = shared.admission.admit(peer.ip(), caps, true).unwrap();
+            let mut conn_guard = ConnGuard::new(Arc::clone(&shared));
+            conn_guard.attach_worker(bal.slot(1).acquire_conn());
+            bal.slot(1)
+                .try_send(HandedOffConn {
+                    shared: Arc::clone(&shared),
+                    stream: srv_tcp.into_std().unwrap(),
+                    peer,
+                    port: addr.port(),
+                    local_port: addr.port(),
+                    is_tls: false,
+                    accepted_at: Instant::now(),
+                    admitted,
+                    conn: conn_guard,
+                    tls_permit: None,
+                })
+                .unwrap();
+            assert!(!bal.slot(1).has_handoff_capacity());
+            let mut cursor = 1usize;
+            assert!(
+                bal.try_reserve_peer_tls_handoff(0, &mut cursor).is_none(),
+                "full peer handoff channel must block peer TLS reservation"
+            );
+
+            // Worker 0 registers its peer waiter and rechecks peers -> still None.
+            let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let waker = Waker::from(Arc::clone(&flag));
+            let mut cx = Context::from_waker(&waker);
+            let waiter = bal.peer_tls_notify().register_waiter(&mut cx);
+            assert!(bal.try_reserve_peer_tls_handoff(0, &mut cursor).is_none());
+
+            // Drive worker 1's REAL `run_worker_accept_root` once so its own
+            // `drain_handoff_rx` branch drains the queued socket and triggers
+            // `balance.notify_peer_tls_capacity()` (zero manual notification!).
+            let (_cmd1_tx, cmd1_rx) = mpsc::unbounded_channel();
+            let (stop1_tx, stop1_rx) = oneshot::channel();
+            let mut root1 = Box::pin(crate::server::run_worker_accept_root(
+                1,
+                cmd1_rx,
+                stop1_rx,
+                Arc::clone(&bal),
+                rx1,
+            ));
+            let noop = Waker::noop();
+            let mut root_cx = Context::from_waker(noop);
+            let _ = root1.as_mut().poll(&mut root_cx);
+
+            assert!(
+                flag.0.load(Ordering::SeqCst),
+                "real run_worker_accept_root handoff drain must wake paused peer TLS accept root"
+            );
+            let res = bal.try_reserve_peer_tls_handoff(0, &mut cursor).expect(
+                "peer TLS reservation must succeed once run_worker_accept_root drains channel",
+            );
+            assert_eq!(res.target_idx, 1);
+            drop(res);
+            drop(waiter);
+            assert_eq!(bal.peer_tls_notify().waiter_count(), 0);
+            let _ = stop1_tx.send(());
+            let _ = root1.await;
         });
     }
 }

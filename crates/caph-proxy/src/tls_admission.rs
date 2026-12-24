@@ -25,7 +25,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -333,26 +333,120 @@ impl Drop for TlsClientHandshakeGuard {
     }
 }
 
+/// Lock-free peer TLS capacity notifier with Dekker `SeqCst` ordering so
+/// capacity releases never lose a wakeup to a stale pre-release snapshot.
+///
+/// - Unsaturated fast path (`waiters == 0`): one `SeqCst` fence + atomic load,
+///   zero locks and zero `notify_waiters()` calls.
+/// - Saturated path (`waiters > 0`): every TLS pending permit release and
+///   handoff channel drain calls `notify_waiters()` AFTER releasing capacity.
+#[derive(Debug)]
+pub(crate) struct PeerTlsNotifier {
+    notify: Arc<Notify>,
+    waiters: AtomicUsize,
+}
+
+/// Creates and polls a fresh `OwnedNotified` until one is genuinely `Pending`
+/// (registered in `Notify`'s wait queue). If concurrent `notify_waiters()`
+/// calls complete fresh futures between creation and first poll, retries twice
+/// and schedules an explicit repoll via `cx.waker().wake_by_ref()` if even the
+/// third completes immediately, guaranteeing bounded O(1) arming with zero
+/// unarmed parks.
+fn arm_pending(
+    notify: &Arc<Notify>,
+    cx: &mut Context<'_>,
+) -> Pin<Box<tokio::sync::futures::OwnedNotified>> {
+    for _ in 0..2 {
+        let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+        if notified.as_mut().poll(cx).is_pending() {
+            return notified;
+        }
+    }
+    let mut notified = Box::pin(Arc::clone(notify).notified_owned());
+    if notified.as_mut().poll(cx).is_ready() {
+        cx.waker().wake_by_ref();
+    }
+    notified
+}
+
+impl PeerTlsNotifier {
+    pub(crate) fn new() -> Self {
+        Self {
+            notify: Arc::new(Notify::new()),
+            waiters: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn notify_capacity_released(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.waiters.load(Ordering::Acquire) > 0 {
+            self.notify.notify_waiters();
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn waiter_count(&self) -> usize {
+        self.waiters.load(Ordering::Acquire)
+    }
+
+    /// Registers `cx.waker()` in `notify`'s wait queue via a genuinely
+    /// `Pending` future and increments `waiters` with `SeqCst` BEFORE the
+    /// caller rechecks peer capacity.
+    pub(crate) fn register_waiter(self: &Arc<Self>, cx: &mut Context<'_>) -> PeerTlsWaiter {
+        let notified = arm_pending(&self.notify, cx);
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        PeerTlsWaiter {
+            notifier: Arc::clone(self),
+            notified,
+        }
+    }
+}
+
+/// Linear RAII registration for a paused worker accept root awaiting peer TLS
+/// or handoff capacity recovery.
+pub(crate) struct PeerTlsWaiter {
+    notifier: Arc<PeerTlsNotifier>,
+    notified: Pin<Box<tokio::sync::futures::OwnedNotified>>,
+}
+
+impl PeerTlsWaiter {
+    /// Ensures `cx.waker()` is armed on a genuinely `Pending` notification
+    /// future, ordered with `SeqCst` before the caller's peer capacity recheck.
+    pub(crate) fn poll_arm(&mut self, cx: &mut Context<'_>) {
+        if self.notified.as_mut().poll(cx).is_ready() {
+            self.notified = arm_pending(&self.notifier.notify, cx);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for PeerTlsWaiter {
+    #[inline]
+    fn drop(&mut self) {
+        let prev = self.notifier.waiters.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev > 0, "PeerTlsWaiter underflowed waiters");
+    }
+}
+
 /// Linear RAII permit representing one accepted, unfinished TLS connection in
 /// Stage 1 (`pending`). Dropping it releases both the worker semaphore permit
-/// and any bound per-client Stage 1 count immediately, and notifies paused
-/// peer accept loops when this worker's pending pool transitions from `0` to
-/// nonzero availability.
+/// and any bound per-client Stage 1 count immediately, and notifies any parked
+/// peer accept roots AFTER the permit is returned to the semaphore.
 #[derive(Debug)]
 pub struct TlsPendingPermit {
     permit: Option<OwnedSemaphorePermit>,
-    pending_sem: Arc<Semaphore>,
-    peer_notify: Arc<OnceLock<Arc<Notify>>>,
+    peer_notify: Arc<OnceLock<Arc<PeerTlsNotifier>>>,
     client_guard: Option<ClientPendingGuard>,
 }
 
 impl Drop for TlsPendingPermit {
     #[inline]
     fn drop(&mut self) {
-        let was_empty = self.pending_sem.available_permits() == 0;
         drop(self.permit.take());
-        if was_empty && let Some(notify) = self.peer_notify.get() {
-            notify.notify_waiters();
+        if let Some(notifier) = self.peer_notify.get() {
+            notifier.notify_capacity_released();
         }
     }
 }
@@ -386,10 +480,9 @@ pub struct TlsAdmission {
     /// Milliseconds since `clients.epoch` when local pending occupancy last
     /// reached `>= pending_limit / 2` (`0` if pressure has never occurred).
     last_pressure_ms: AtomicU64,
-    /// Optional shared notify attached by `WorkerBalance` to wake paused peer
-    /// worker accept roots when this worker recovers from 0 available pending
-    /// permits.
-    peer_notify: Arc<OnceLock<Arc<Notify>>>,
+    /// Optional shared notifier attached by `WorkerBalance` to wake paused peer
+    /// worker accept roots after a pending permit is released.
+    peer_notify: Arc<OnceLock<Arc<PeerTlsNotifier>>>,
 }
 
 impl fmt::Debug for TlsAdmission {
@@ -433,7 +526,7 @@ impl TlsAdmission {
 
     /// Attaches the worker-pool peer capacity notifier once during pool setup.
     #[inline]
-    pub(crate) fn attach_peer_notify(&self, notify: Arc<Notify>) {
+    pub(crate) fn attach_peer_notify(&self, notify: Arc<PeerTlsNotifier>) {
         let _ = self.peer_notify.set(notify);
     }
 
@@ -553,7 +646,6 @@ impl TlsAdmission {
             .ok()
             .map(|permit| TlsPendingPermit {
                 permit: Some(permit),
-                pending_sem: Arc::clone(&self.pending),
                 peer_notify: Arc::clone(&self.peer_notify),
                 client_guard: None,
             })
@@ -696,13 +788,11 @@ impl TlsAdmission {
         let sem = Arc::clone(&self.pending);
         let peer_notify = Arc::clone(&self.peer_notify);
         async move {
-            Arc::clone(&sem)
-                .acquire_owned()
+            sem.acquire_owned()
                 .await
                 .ok()
                 .map(|permit| TlsPendingPermit {
                     permit: Some(permit),
-                    pending_sem: sem,
                     peer_notify,
                     client_guard: None,
                 })
@@ -2541,6 +2631,148 @@ mod tests {
             );
             drop(swarm);
             listeners.stop_all();
+        });
+    }
+
+    #[test]
+    fn peer_tls_notifier_wakes_without_stale_snapshot_toctou() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Wake, Waker};
+
+        struct FlagWaker(AtomicBool);
+        impl Wake for FlagWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Deterministic check: permit release wakes a registered peer waiter
+        //    EVEN when another permit was free before drop (no stale `was_empty`
+        //    snapshot can suppress the notification), and waiter count drops to 0.
+        let notifier = Arc::new(PeerTlsNotifier::new());
+        let adm = Arc::new(TlsAdmission::with_limits(2, 1));
+        adm.attach_peer_notify(Arc::clone(&notifier));
+
+        let p1 = adm.try_acquire_pending().unwrap();
+        assert_eq!(adm.available_pending(), 1);
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        let mut waiter = notifier.register_waiter(&mut cx);
+        assert_eq!(notifier.waiter_count(), 1);
+
+        // Even with 1 permit still available (previously `was_empty == false`),
+        // dropping `p1` wakes the registered peer waiter immediately.
+        drop(p1);
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "permit release must wake registered peer waiter without relying on stale pre-release snapshot"
+        );
+
+        // Re-arming consumes the previous wake and catches subsequent releases
+        // (simulating both permit release and handoff channel drain).
+        flag.0.store(false, Ordering::SeqCst);
+        waiter.poll_arm(&mut cx);
+        notifier.notify_capacity_released();
+        assert!(
+            flag.0.load(Ordering::SeqCst),
+            "re-armed PeerTlsWaiter must wake on subsequent handoff drain notification"
+        );
+        drop(waiter);
+        assert_eq!(notifier.waiter_count(), 0);
+
+        // 1b. Deterministic Tokio `notify_waiters()`-before-first-poll race:
+        //     prove that an `OwnedNotified` created BEFORE `notify_waiters()`
+        //     returns `Ready` on first poll, while `arm_pending` + `poll_arm`
+        //     ALWAYS leave a genuinely `Pending` future that wakes on a
+        //     subsequent release even when another waiter already keeps
+        //     `waiters > 0`.
+        {
+            let existing_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+            let existing_waker = Waker::from(Arc::clone(&existing_flag));
+            let mut existing_cx = Context::from_waker(&existing_waker);
+            let _existing_waiter = notifier.register_waiter(&mut existing_cx);
+            assert_eq!(notifier.waiter_count(), 1);
+
+            // Simulate the exact race: future created, then `notify_waiters()`
+            // fires BEFORE first poll -> raw `OwnedNotified` returns Ready!
+            let mut pre_notified = Box::pin(Arc::clone(&notifier.notify).notified_owned());
+            notifier.notify_capacity_released();
+            assert!(
+                pre_notified.as_mut().poll(&mut cx).is_ready(),
+                "sanity: Tokio completes unpolled OwnedNotified created before notify_waiters()"
+            );
+
+            // Now arm via `arm_pending` (and `PeerTlsWaiter::poll_arm` starting
+            // from that pre-completed future): it MUST install a genuinely
+            // `Pending` future that wakes on the NEXT capacity release.
+            let mut raced_waiter = PeerTlsWaiter {
+                notifier: Arc::clone(&notifier),
+                notified: pre_notified,
+            };
+            notifier.waiters.fetch_add(1, Ordering::SeqCst);
+            flag.0.store(false, Ordering::SeqCst);
+            raced_waiter.poll_arm(&mut cx);
+            assert!(
+                !flag.0.load(Ordering::SeqCst),
+                "freshly re-armed future should be Pending, not spuriously woken"
+            );
+            notifier.notify_capacity_released();
+            assert!(
+                flag.0.load(Ordering::SeqCst),
+                "re-armed PeerTlsWaiter must wake on subsequent release after racing notify_waiters()"
+            );
+            drop(raced_waiter);
+            drop(_existing_waiter);
+            assert_eq!(notifier.waiter_count(), 0);
+        }
+
+        // 2. Concurrent multi-thread Dekker stress across 400 cycles proving
+        //    zero lost wakeups between permit/slot releases and waiter registration.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let notifier = Arc::new(PeerTlsNotifier::new());
+            let adm = Arc::new(TlsAdmission::with_limits(2, 1));
+            adm.attach_peer_notify(Arc::clone(&notifier));
+            for _ in 0..400 {
+                let p_a = adm.try_acquire_pending().unwrap();
+                let p_b = adm.try_acquire_pending().unwrap();
+                let releaser = std::thread::spawn(move || {
+                    drop(p_a);
+                    drop(p_b);
+                });
+                let got = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut waiter: Option<PeerTlsWaiter> = None;
+                    std::future::poll_fn(|cx| {
+                        if let Some(p) = adm.try_acquire_pending() {
+                            waiter = None;
+                            return Poll::Ready(p);
+                        }
+                        match waiter.as_mut() {
+                            Some(w) => w.poll_arm(cx),
+                            None => waiter = Some(notifier.register_waiter(cx)),
+                        }
+                        if let Some(p) = adm.try_acquire_pending() {
+                            waiter = None;
+                            return Poll::Ready(p);
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                })
+                .await
+                .expect("concurrent permit release must never lose peer wakeup");
+                drop(got);
+                releaser.join().unwrap();
+            }
+            assert_eq!(notifier.waiter_count(), 0);
+            assert_eq!(adm.available_pending(), 2);
         });
     }
 }

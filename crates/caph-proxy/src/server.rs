@@ -885,7 +885,7 @@ async fn run_worker_accept_root_with_tick(
     let mut listeners: Vec<WorkerListener> = Vec::new();
     let self_slot = Arc::clone(balance.slot(worker_index));
     let mut tls_gate = TlsPendingGate::new(Arc::clone(self_slot.tls_admission()));
-    let mut peer_tls_waiter: Option<Pin<Box<tokio::sync::futures::OwnedNotified>>> = None;
+    let mut peer_tls_waiter: Option<crate::tls_admission::PeerTlsWaiter> = None;
     let mut rr_cursor = 0usize;
     let mut probe_cursor = 1usize;
     let mut cmd_open = true;
@@ -981,7 +981,6 @@ async fn run_worker_accept_root_with_tick(
         let len = listeners.len();
 
         if handoff_open {
-            let handoff_was_full = !self_slot.has_handoff_capacity();
             let before_drain = accepted_total;
             let (phase1_limit, phase1_tls_limit) = phase1_handoff_limits(len, has_local_tls);
             handoff_more = drain_handoff_rx(
@@ -994,8 +993,7 @@ async fn run_worker_accept_root_with_tick(
                 phase1_limit,
                 phase1_tls_limit,
             );
-            if handoff_was_full && accepted_total > before_drain && self_slot.has_handoff_capacity()
-            {
+            if accepted_total > before_drain {
                 balance.notify_peer_tls_capacity();
             }
         }
@@ -1040,20 +1038,19 @@ async fn run_worker_accept_root_with_tick(
                                             AcceptedTlsPermit::Peer(peer_res)
                                         }
                                         None => {
-                                            // Register on `peer_tls_notify` BEFORE rechecking
-                                            // peers so a peer release can never be missed.
-                                            let waiter = peer_tls_waiter.get_or_insert_with(|| {
-                                                Box::pin(
-                                                    Arc::clone(balance.peer_tls_notify())
-                                                        .notified_owned(),
-                                                )
-                                            });
-                                            if waiter.as_mut().poll(cx).is_ready() {
-                                                *waiter = Box::pin(
-                                                    Arc::clone(balance.peer_tls_notify())
-                                                        .notified_owned(),
-                                                );
-                                                let _ = waiter.as_mut().poll(cx);
+                                            // Register on `peer_tls_notify` with SeqCst waiter
+                                            // count BEFORE rechecking peers so a concurrent
+                                            // permit release or channel drain can never lose a
+                                            // wakeup.
+                                            match peer_tls_waiter.as_mut() {
+                                                Some(waiter) => waiter.poll_arm(cx),
+                                                None => {
+                                                    peer_tls_waiter = Some(
+                                                        balance
+                                                            .peer_tls_notify()
+                                                            .register_waiter(cx),
+                                                    );
+                                                }
                                             }
                                             match balance.try_reserve_peer_tls_handoff(
                                                 worker_index,
@@ -1293,7 +1290,6 @@ async fn run_worker_accept_root_with_tick(
             && accepted_total < ACCEPT_BATCH
             && tls_accepted < TLS_ACCEPT_QUANTUM
         {
-            let handoff_was_full = !self_slot.has_handoff_capacity();
             let before_drain = accepted_total;
             handoff_more = drain_handoff_rx(
                 cx,
@@ -1305,8 +1301,7 @@ async fn run_worker_accept_root_with_tick(
                 ACCEPT_BATCH,
                 TLS_ACCEPT_QUANTUM,
             );
-            if handoff_was_full && accepted_total > before_drain && self_slot.has_handoff_capacity()
-            {
+            if accepted_total > before_drain {
                 balance.notify_peer_tls_capacity();
             }
         }

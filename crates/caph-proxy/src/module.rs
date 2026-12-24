@@ -311,12 +311,23 @@ pub(crate) struct ModuleScratch {
 }
 
 impl ModuleScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             resp: ModuleResponse::new(),
             req_body: Vec::new(),
             wire: Vec::with_capacity(SCRATCH_INIT_CAP),
             wire_headers: Vec::with_capacity(256),
+        }
+    }
+
+    /// Allocates a worker-owned scratch buffer pre-sized with a 4 KiB wire TX
+    /// buffer for synchronous HTTP/1.1 turns ([`crate::h1_turn::TurnScratch`]).
+    pub(crate) fn new_for_h1_turn() -> Self {
+        Self {
+            resp: ModuleResponse::new(),
+            req_body: Vec::new(),
+            wire: Vec::with_capacity(4096),
+            wire_headers: Vec::new(),
         }
     }
 

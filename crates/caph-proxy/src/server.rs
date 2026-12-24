@@ -8,7 +8,7 @@
 
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::RefCell,
     future::Future,
     io,
     net::SocketAddr,
@@ -39,13 +39,18 @@ use crate::{
     admission::Admitted,
     conn::{
         BufferedBody, BufferedBodyError, Client, HeadRead, Quiet, QuietState, Stream,
-        authority_port, deadline_after, host_without_port, same_authority, valid_authority,
+        authority_port, deadline_after, host_without_port, quiet_before_lazy_opt, same_authority,
+        valid_authority,
     },
     downstream::{ConnInfo, Downstream, Next, Protocol},
     files,
     forward::{self, Outcome, Request},
+    h1_turn::{
+        FastHostCache, SyncTurnCtx, SyncTurnOutcome, format_h1_module_head, run_sync_h1_turn,
+        with_turn_scratch,
+    },
     local::{self, Local},
-    module::{self, Module, ModuleHeaders, ModuleRequest, ModuleResponse, PooledModuleScratch},
+    module::{self, Module, ModuleHeaders, ModuleRequest, PooledModuleScratch},
     ratelimit,
     runtime::{Runtime, Shared},
     slow::RateWatch,
@@ -890,9 +895,21 @@ async fn run_worker_accept_root_with_tick(
     let mut probe_cursor = 1usize;
     let mut cmd_open = true;
     let mut handoff_open = true;
+    let mut h1_reactor = match crate::h1_reactor::PlainH1Reactor::new() {
+        Ok(reactor) => Some(reactor),
+        Err(e) => {
+            caph_obs::warn!("worker {worker_index} plain H1 reactor creation failed: {e}");
+            None
+        }
+    };
+    let mut reactor_timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut reactor_timer_armed: Option<tokio::time::Instant> = None;
 
     std::future::poll_fn(|cx| {
         if stopped.as_mut().poll(cx).is_ready() {
+            if let Some(reactor) = h1_reactor.as_mut() {
+                reactor.shutdown_drain();
+            }
             tls_gate.clear();
             peer_tls_waiter = None;
             handoff_rx.close();
@@ -1310,6 +1327,12 @@ async fn run_worker_accept_root_with_tick(
             more_ready = true;
         }
 
+        if let Some(reactor) = h1_reactor.as_mut()
+            && reactor.poll_drive(cx, reactor_timer.as_mut(), &mut reactor_timer_armed)
+        {
+            more_ready = true;
+        }
+
         if more_ready {
             cx.waker().wake_by_ref();
         }
@@ -1515,13 +1538,20 @@ pub(crate) struct Resumed {
     pub(crate) buf: RecvBuf,
 }
 
-/// An active plain connection. On a quiet keep-alive boundary, move its
-/// socket and admission guard to the worker's compact idle registry. No task
-/// survives that handoff; a ready socket starts a new active task.
+/// Compact active plain connection driver (`< 512 B` future, `< 4 KiB` hot
+/// code).
+///
+/// Runs complete buffered HTTP/1.1 requests synchronously via
+/// [`run_sync_h1_turn`] on worker-owned [`crate::h1_turn::TurnScratch`] (never
+/// holding scratch references across `.await`), preserves Tokio's short-read
+/// readiness clearing via `buf.read_from(&mut stream)` (zero extra `EAGAIN`),
+/// promotes proven keep-alive connections into the worker's
+/// [`crate::h1_reactor::PlainH1Reactor`], and funnels all cold paths through
+/// one type-erased boxed future.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_plain(
     shared: Arc<Shared>,
-    stream: tokio::net::TcpStream,
+    mut stream: tokio::net::TcpStream,
     peer: SocketAddr,
     port: u16,
     local_port: u16,
@@ -1529,27 +1559,541 @@ pub(crate) async fn serve_plain(
     conn: ConnGuard,
     resumed: Option<Resumed>,
 ) {
-    let cold = resumed.as_ref().is_some_and(|r| r.cold);
-    let (mut stream, park, aborted_slow) =
-        serve_plain_active(&shared, stream, peer, port, local_port, resumed).await;
+    let (parked_until, cold, mut buf) = match resumed {
+        Some(r) => (Some(r.parked_until), r.cold, r.buf),
+        None => (None, false, RecvBuf::default()),
+    };
+    let mut guards = Some((admitted, conn));
+    let mut active_conn = Some(crate::workers::ActiveConnGuard::enter());
+    let mut runtime = shared.current();
+    let mut last_host = FastHostCache::empty();
+    let mut timing = PlainTiming::new(parked_until, runtime.config.global.timeouts.idle);
+    let mut quiet_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut quiet_state = QuietState::new();
+
+    let exit_fut: PlainColdFuture<'_> = loop {
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+        }
+        let timeouts = runtime.config.global.timeouts;
+
+        let from_buf = if !buf.is_empty() {
+            true
+        } else if timing.served {
+            let idle_at = timing.idle_at;
+            let completion_now = timing.completed_at;
+            let read_res = match timing.quiet_until() {
+                Some(until) if should_retain_plain_burst_buf(&buf) => {
+                    let res = quiet_before_lazy_opt(
+                        until,
+                        Some(completion_now),
+                        &mut quiet_timer,
+                        &mut quiet_state,
+                        buf.read_from(&mut stream),
+                    )
+                    .await;
+                    if !matches!(res, Ok(Ok(n)) if n > 0) {
+                        buf.release();
+                    }
+                    res
+                }
+                Some(until) => {
+                    buf.release();
+                    Box::pin(read_plain_burst_released_cold(
+                        &mut stream,
+                        &mut buf,
+                        until,
+                        completion_now,
+                        &mut quiet_timer,
+                        &mut quiet_state,
+                    ))
+                    .await
+                }
+                None => Box::pin(read_plain_quiet_now_cold(&mut stream, &mut buf)).await,
+            };
+            match read_res {
+                Ok(Ok(n)) if n > 0 => false,
+                Ok(Ok(_)) | Ok(Err(_)) => {
+                    drop(active_conn.take());
+                    break Box::pin(close_plain_stream_only(stream));
+                }
+                Err(()) => {
+                    if shared.is_shutting_down() {
+                        drop(active_conn.take());
+                        break Box::pin(serve_plain_slow_loop(
+                            &shared,
+                            stream,
+                            peer,
+                            port,
+                            local_port,
+                            buf,
+                            Some(idle_at),
+                            true,
+                            timing.completed_opt(),
+                            timing.rhythm_opt(),
+                            Some((idle_at, None)),
+                            LastFastHost::empty(),
+                            false,
+                        ));
+                    }
+                    let warm = timing
+                        .rhythm_opt()
+                        .is_some_and(|gap| gap < crate::idle::WARM_FOR);
+                    if idle_at > Instant::now() {
+                        drop(active_conn.take());
+                        if let Some((admitted, conn)) = guards.take() {
+                            crate::idle::park(
+                                stream,
+                                shared,
+                                peer,
+                                port,
+                                local_port,
+                                admitted,
+                                conn,
+                                crate::idle::Park {
+                                    deadline: idle_at,
+                                    cold,
+                                    warm,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    drop(active_conn.take());
+                    break Box::pin(close_plain_stream_only(stream));
+                }
+            }
+        } else {
+            let got = Box::pin(read_first_plain_bytes_cold(
+                &mut stream,
+                &mut buf,
+                &timeouts,
+                timing.parked_until_opt(),
+            ))
+            .await;
+            if !got {
+                drop(active_conn.take());
+                break Box::pin(close_plain_stream_only(stream));
+            }
+            false
+        };
+
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+        }
+        let timeouts = runtime.config.global.timeouts;
+        let shutting_down = shared.is_shutting_down();
+        match run_plain_sync_step(
+            &shared,
+            &runtime,
+            &mut stream,
+            &mut buf,
+            peer,
+            port,
+            local_port,
+            shutting_down,
+            &mut last_host,
+        ) {
+            PlainSyncStep::Complete { keep_alive } => {
+                if buf.is_empty() && !should_retain_plain_burst_buf(&buf) {
+                    buf.release();
+                }
+                if !keep_alive {
+                    drop(active_conn.take());
+                    break Box::pin(close_plain_stream_only(stream));
+                }
+                timing.record_complete(buf.is_empty(), from_buf, &timeouts);
+                if !shutting_down
+                    && (!buf.is_empty() || timing.has_quiet_window())
+                    && crate::h1_reactor::has_active_reactor()
+                    && let Some((admitted, conn)) = guards.take()
+                {
+                    drop(active_conn.take());
+                    match try_promote_plain_cold(
+                        stream, &shared, peer, port, local_port, admitted, conn, buf, last_host,
+                        &timing, &timeouts, cold,
+                    ) {
+                        None => return,
+                        Some(rejected) => {
+                            let (s, b, h, a, c) = *rejected;
+                            stream = s;
+                            buf = b;
+                            last_host = h;
+                            guards = Some((a, c));
+                            active_conn = Some(crate::workers::ActiveConnGuard::enter());
+                        }
+                    }
+                }
+            }
+            PlainSyncStep::Close => {
+                drop(active_conn.take());
+                break Box::pin(close_plain_stream_only(stream));
+            }
+            PlainSyncStep::Escalate(outcome) => {
+                drop(active_conn.take());
+                break build_plain_cold_continuation(
+                    &shared,
+                    stream,
+                    peer,
+                    port,
+                    local_port,
+                    buf,
+                    timing.parked_until_opt(),
+                    timing.served,
+                    timing.completed_opt(),
+                    timing.rhythm_opt(),
+                    timing.idle_deadline_opt(),
+                    *outcome,
+                );
+            }
+        }
+    };
+
+    let (mut stream, park, aborted_slow) = exit_fut.await;
+    if let Some((admitted, conn)) = guards.take() {
+        if aborted_slow {
+            abort_slow_plain(stream, conn, admitted);
+            return;
+        }
+        if let Some((deadline, warm)) = park {
+            crate::idle::park(
+                stream,
+                shared,
+                peer,
+                port,
+                local_port,
+                admitted,
+                conn,
+                crate::idle::Park {
+                    deadline,
+                    cold,
+                    warm,
+                },
+            );
+            return;
+        }
+        Box::pin(shutdown_plain_stream(&mut stream)).await;
+        drop(conn);
+        drop(admitted);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn finish_plain_exit(
+    shared: Arc<Shared>,
+    mut stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    cold: bool,
+    park: Option<(Instant, bool)>,
+    aborted_slow: bool,
+) {
     if aborted_slow {
         abort_slow_plain(stream, conn, admitted);
         return;
     }
-    // Active request bursts keep their promised next request. Once genuinely
-    // idle, a server may close the persistent socket (RFC 9112 section 9.6).
     if let Some((deadline, warm)) = park {
-        let park = crate::idle::Park {
-            deadline,
-            cold,
-            warm,
-        };
-        crate::idle::park(stream, shared, peer, port, local_port, admitted, conn, park);
+        crate::idle::park(
+            stream,
+            shared,
+            peer,
+            port,
+            local_port,
+            admitted,
+            conn,
+            crate::idle::Park {
+                deadline,
+                cold,
+                warm,
+            },
+        );
         return;
     }
     shutdown_plain_stream(&mut stream).await;
     drop(conn);
     drop(admitted);
+}
+
+/// Spawns a Tokio continuation for a `PlainH1Reactor` slot that hit
+/// `NeedOwnedInput` (partial head, incomplete body, reverse proxy, static miss,
+/// WebSocket, `access_log`, `rateLimit`, `encode`, `400`/`413`, or shutdown).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_reactor_escalated_slow(
+    shared: Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    parked_until: Instant,
+    cold: bool,
+    buf: RecvBuf,
+    skip_fast_once: bool,
+) {
+    tokio::spawn(async move {
+        let (stream, park, aborted_slow) = Box::pin(serve_plain_slow_loop(
+            &shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            buf,
+            Some(parked_until),
+            false,
+            None,
+            None,
+            None,
+            LastFastHost::empty(),
+            skip_fast_once,
+        ))
+        .await;
+        finish_plain_exit(
+            shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            admitted,
+            conn,
+            cold,
+            park,
+            aborted_slow,
+        )
+        .await;
+    });
+}
+
+/// Spawns a Tokio continuation for a `PlainH1Reactor` slot whose synchronous
+/// non-blocking write returned partial or `WouldBlock`. Writes ONLY `suffix`
+/// under `RateWatch` (crediting `already_sent` bytes) without re-running the
+/// handler or retransmitting prefixes, then continues keep-alive if allowed.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_reactor_pending_write(
+    shared: Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    suffix: Vec<u8>,
+    already_sent: usize,
+    keep_alive: bool,
+    remaining_buf: RecvBuf,
+    cold: bool,
+) {
+    tokio::spawn(async move {
+        let (stream, park, aborted_slow) = Box::pin(finish_plain_pending_write_and_continue(
+            &shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            remaining_buf,
+            suffix,
+            already_sent,
+            keep_alive,
+        ))
+        .await;
+        finish_plain_exit(
+            shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            admitted,
+            conn,
+            cold,
+            park,
+            aborted_slow,
+        )
+        .await;
+    });
+}
+
+/// Spawns a Tokio continuation for a `PlainH1Reactor` slot that produced a
+/// large (`> 1 KiB`) module response, streaming `(head, body)` under `RateWatch`
+/// without re-running the module.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_reactor_prepared_response(
+    shared: Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    head: Vec<u8>,
+    body: Vec<u8>,
+    head_only: bool,
+    keep_alive: bool,
+    remaining_buf: RecvBuf,
+    cold: bool,
+) {
+    tokio::spawn(async move {
+        let (stream, park, aborted_slow) = Box::pin(finish_plain_prepared_response_and_continue(
+            &shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            remaining_buf,
+            head,
+            body,
+            head_only,
+            keep_alive,
+        ))
+        .await;
+        finish_plain_exit(
+            shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            admitted,
+            conn,
+            cold,
+            park,
+            aborted_slow,
+        )
+        .await;
+    });
+}
+
+/// Spawns a Tokio continuation for a `PlainH1Reactor` slot that hit a large
+/// cached static file (`> 1 KiB`), streaming it vectored under `RateWatch`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_reactor_fast_static(
+    shared: Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    hit: files::FastStaticHit,
+    head_only: bool,
+    keep_alive: bool,
+    remaining_buf: RecvBuf,
+    cold: bool,
+) {
+    tokio::spawn(async move {
+        let (stream, park, aborted_slow) = Box::pin(finish_plain_fast_static_and_continue(
+            &shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            remaining_buf,
+            hit,
+            head_only,
+            keep_alive,
+        ))
+        .await;
+        finish_plain_exit(
+            shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            admitted,
+            conn,
+            cold,
+            park,
+            aborted_slow,
+        )
+        .await;
+    });
+}
+
+/// Spawns a Tokio continuation for a `PlainH1Reactor` slot whose module
+/// panicked, emitting `500` with site headers without re-running the module.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_reactor_module_panic(
+    shared: Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    site_index: usize,
+    keep_alive: bool,
+    remaining_buf: RecvBuf,
+    cold: bool,
+) {
+    tokio::spawn(async move {
+        let (stream, park, aborted_slow) = Box::pin(finish_plain_module_panic_and_continue(
+            &shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            remaining_buf,
+            site_index,
+            keep_alive,
+        ))
+        .await;
+        finish_plain_exit(
+            shared,
+            stream,
+            peer,
+            port,
+            local_port,
+            admitted,
+            conn,
+            cold,
+            park,
+            aborted_slow,
+        )
+        .await;
+    });
+}
+
+/// Spawns a Tokio continuation for a `PlainH1Reactor` slot that sent an invalid
+/// HTTP/1.1 request head, answering `400`/`414`/`431` and closing.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_reactor_protocol_error(
+    _shared: Arc<Shared>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    err: caph_http::h1::HeadError,
+) {
+    tokio::spawn(async move {
+        let (mut stream, aborted_slow) = Box::pin(finish_plain_protocol_error(
+            stream, peer, port, local_port, err,
+        ))
+        .await;
+        if aborted_slow {
+            abort_slow_plain(stream, conn, admitted);
+            return;
+        }
+        shutdown_plain_stream(&mut stream).await;
+        drop(conn);
+        drop(admitted);
+    });
 }
 
 #[cold]
@@ -1661,7 +2205,7 @@ fn quiet_window(gap: Option<Duration>) -> Duration {
 /// from `3 * STEADY_GAP` at `1s` down to `base` at `CONGESTED_MAX_GAP` (`4s`)
 /// before returning `Duration::ZERO`, preventing active connections whose
 /// scheduler sweep briefly crosses `1.0s` from cliff-thrashing `park_warm`.
-fn quiet_window_for_load(gap: Option<Duration>, active_conns: usize) -> Duration {
+pub(crate) fn quiet_window_for_load(gap: Option<Duration>, active_conns: usize) -> Duration {
     let base = plain_burst_window();
     match gap {
         None => base,
@@ -1756,58 +2300,893 @@ async fn read_head_on_shutdown_drain(
     client.read_head_until(timeouts, limits, idle_at).await
 }
 
-/// A deadline means an empty, quiet connection can park (warm when its last
-/// pause was short enough to expect it back soon); otherwise close it.
-async fn serve_plain_active(
+/// Compact timing state for [`serve_plain`] (`44 B` vs `120 B` of nested
+/// `Option<Instant>` / `Option<Duration>` fields).
+#[derive(Clone, Copy)]
+struct PlainTiming {
+    idle_at: Instant,
+    completed_at: Instant,
+    quiet_window_ms: u32,
+    rhythm_ms: u32,
+    served: bool,
+    has_completed: bool,
+    has_parked_until: bool,
+    has_idle_deadline: bool,
+}
+
+impl PlainTiming {
+    fn new(parked_until: Option<Instant>, idle_timeout: Duration) -> Self {
+        let now_fallback = Instant::now();
+        let (idle_at, has_parked_until, completed_at, has_completed) = match parked_until {
+            Some(at) => match at.checked_sub(idle_timeout) {
+                Some(comp) => (at, true, comp, true),
+                None => (at, true, now_fallback, false),
+            },
+            None => (now_fallback, false, now_fallback, false),
+        };
+        Self {
+            idle_at,
+            completed_at,
+            quiet_window_ms: 0,
+            rhythm_ms: u32::MAX,
+            served: false,
+            has_completed,
+            has_parked_until,
+            has_idle_deadline: false,
+        }
+    }
+
+    #[inline]
+    fn parked_until_opt(&self) -> Option<Instant> {
+        self.has_parked_until.then_some(self.idle_at)
+    }
+
+    #[inline]
+    fn completed_opt(&self) -> Option<Instant> {
+        self.has_completed.then_some(self.completed_at)
+    }
+
+    #[inline]
+    fn rhythm_opt(&self) -> Option<Duration> {
+        (self.rhythm_ms != u32::MAX).then(|| Duration::from_millis(u64::from(self.rhythm_ms)))
+    }
+
+    #[inline]
+    fn has_quiet_window(&self) -> bool {
+        self.has_idle_deadline && self.quiet_window_ms > 0
+    }
+
+    #[inline]
+    fn quiet_until(&self) -> Option<Instant> {
+        self.has_quiet_window().then(|| {
+            deadline_after(
+                self.completed_at,
+                Duration::from_millis(u64::from(self.quiet_window_ms)),
+            )
+        })
+    }
+
+    #[inline]
+    fn idle_deadline_opt(&self) -> Option<(Instant, Option<Instant>)> {
+        self.has_idle_deadline
+            .then(|| (self.idle_at, self.quiet_until()))
+    }
+
+    #[inline]
+    fn record_complete(&mut self, buf_empty: bool, from_buf: bool, timeouts: &ServerTimeouts) {
+        let prev_completed = self.completed_opt();
+        let was_served = self.served;
+        self.served = true;
+        if buf_empty {
+            let now = Instant::now();
+            let gap = if from_buf && was_served {
+                Some(Duration::ZERO)
+            } else {
+                prev_completed.map(|at| now.saturating_duration_since(at))
+            };
+            self.rhythm_ms = match gap {
+                Some(d) => d.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+                None => u32::MAX,
+            };
+            self.completed_at = now;
+            self.has_completed = true;
+            let window = timeouts
+                .idle
+                .min(quiet_window_for_load(gap, crate::workers::active_conns()));
+            self.idle_at = deadline_after(now, timeouts.idle);
+            self.quiet_window_ms = window.as_millis().min(u128::from(u32::MAX)) as u32;
+            self.has_idle_deadline = true;
+        } else {
+            if from_buf && was_served {
+                self.rhythm_ms = 0;
+            }
+            self.quiet_window_ms = 0;
+            self.has_idle_deadline = false;
+        }
+    }
+}
+
+/// Compact 16-byte result returned by [`run_plain_sync_step`] so
+/// [`SyncTurnOutcome`] never lives inside [`serve_plain`]'s generator frame.
+enum PlainSyncStep {
+    Complete { keep_alive: bool },
+    Close,
+    Escalate(Box<SyncTurnOutcome>),
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_plain_sync_step(
+    _shared: &Shared,
+    runtime: &Runtime,
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut RecvBuf,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    shutting_down: bool,
+    last_host: &mut FastHostCache,
+) -> PlainSyncStep {
+    let shed_keep_alive = crate::workers::should_shed_keep_alive();
+    let outcome = with_turn_scratch(|scratch| {
+        let ctx = SyncTurnCtx {
+            runtime,
+            limits: &Limits::default(),
+            peer,
+            port,
+            local_port,
+            shutting_down,
+            shed_keep_alive,
+            epoch_secs: None,
+            now_instant: None,
+        };
+        let fd = stream.as_raw_fd();
+        run_sync_h1_turn(buf.as_slice(), &mut scratch.work, &ctx, last_host, |wire| {
+            crate::h1_reactor::send_nonblocking(fd, wire)
+        })
+    });
+    match outcome {
+        SyncTurnOutcome::Complete {
+            consumed,
+            keep_alive,
+        } => {
+            buf.consume(consumed);
+            PlainSyncStep::Complete { keep_alive }
+        }
+        SyncTurnOutcome::WriteError => PlainSyncStep::Close,
+        other => PlainSyncStep::Escalate(Box::new(other)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn close_plain_stream_only(
+    stream: tokio::net::TcpStream,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    (stream, None, false)
+}
+
+type RejectedPromote = Box<(
+    tokio::net::TcpStream,
+    RecvBuf,
+    FastHostCache,
+    Admitted,
+    ConnGuard,
+)>;
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn try_promote_plain_cold(
+    stream: tokio::net::TcpStream,
+    shared: &Arc<Shared>,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    admitted: Admitted,
+    conn: ConnGuard,
+    leftover: RecvBuf,
+    host: FastHostCache,
+    timing: &PlainTiming,
+    timeouts: &ServerTimeouts,
+    cold: bool,
+) -> Option<RejectedPromote> {
+    let now = timing.completed_opt().unwrap_or_else(Instant::now);
+    let (idle_at, quiet_at) = match timing.idle_deadline_opt() {
+        Some((idle_at, Some(q_at))) => (idle_at, q_at),
+        Some((idle_at, None)) => (idle_at, idle_at),
+        None => (
+            deadline_after(now, timeouts.idle),
+            deadline_after(now, plain_burst_window().min(timeouts.idle)),
+        ),
+    };
+    let candidate = crate::h1_reactor::PromoteCandidate {
+        stream,
+        shared: Arc::clone(shared),
+        peer,
+        port,
+        local_port,
+        admitted,
+        conn,
+        leftover,
+        host,
+        idle_deadline: idle_at,
+        quiet_deadline: quiet_at,
+        completed_at: now,
+        rhythm: timing.rhythm_opt(),
+        cold,
+    };
+    crate::h1_reactor::try_promote(candidate)
+        .map(|c| Box::new((c.stream, c.leftover, c.host, c.admitted, c.conn)))
+}
+
+const PLAIN_BURST_BUF_RETAIN_MAX_ACTIVE: usize = 256;
+
+#[inline]
+fn should_retain_plain_burst_buf(buf: &RecvBuf) -> bool {
+    if buf.capacity() > caph_http::buf::POOLED {
+        return false;
+    }
+    #[cfg(feature = "idle-profile")]
+    if std::env::var_os("CAPH_PROFILE_NO_POOL").is_some() {
+        return false;
+    }
+    crate::workers::active_conns() <= PLAIN_BURST_BUF_RETAIN_MAX_ACTIVE
+}
+
+#[cold]
+#[inline(never)]
+async fn read_first_plain_bytes_cold(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut RecvBuf,
+    timeouts: &ServerTimeouts,
+    parked_until: Option<Instant>,
+) -> bool {
+    let wait = match parked_until {
+        Some(at) => at.saturating_duration_since(Instant::now()),
+        None => timeouts.read_header.min(timeouts.idle),
+    };
+    let deadline = deadline_after(Instant::now(), wait);
+    let left = match tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        caph_http::io::read_ready(stream),
+    )
+    .await
+    {
+        Ok(Ok(())) => deadline.saturating_duration_since(Instant::now()),
+        Ok(Err(_)) | Err(_) => return false,
+    };
+    match tokio::time::timeout(left, buf.read_from(stream)).await {
+        Ok(Ok(n)) if n > 0 => true,
+        _ => {
+            buf.release();
+            false
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn read_plain_burst_released_cold(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut RecvBuf,
+    until: Instant,
+    now: Instant,
+    timer: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+    state: &mut QuietState,
+) -> Result<io::Result<usize>, ()> {
+    match quiet_before_lazy_opt(
+        until,
+        Some(now),
+        timer,
+        state,
+        caph_http::io::read_ready(stream),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            let res = quiet_before_lazy_opt(until, None, timer, state, buf.read_from(stream)).await;
+            if !matches!(res, Ok(Ok(n)) if n > 0) {
+                buf.release();
+            }
+            res
+        }
+        Ok(Err(e)) => Ok(Err(e)),
+        Err(()) => Err(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn read_plain_quiet_now_cold(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut RecvBuf,
+) -> Result<io::Result<usize>, ()> {
+    buf.release();
+    let ready = std::future::poll_fn(|cx| {
+        Poll::Ready(match stream.poll_read_ready(cx) {
+            Poll::Ready(res) => Some(res),
+            Poll::Pending => None,
+        })
+    })
+    .await;
+    match ready {
+        Some(Ok(())) => {
+            let res = {
+                let mut fut = std::pin::pin!(buf.read_from(stream));
+                std::future::poll_fn(|cx| {
+                    Poll::Ready(match fut.as_mut().poll(cx) {
+                        Poll::Ready(v) => Some(v),
+                        Poll::Pending => None,
+                    })
+                })
+                .await
+                .ok_or(())
+            };
+            if !matches!(res, Ok(Ok(n)) if n > 0) {
+                buf.release();
+            }
+            res
+        }
+        Some(Err(e)) => Ok(Err(e)),
+        None => Err(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn finish_plain_protocol_error(
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    err: caph_http::h1::HeadError,
+) -> (tokio::net::TcpStream, bool) {
+    let mut client = Client::new(
+        stream,
+        ConnInfo::new(peer, port, false, None).with_local_port(local_port),
+    );
+    handle_invalid_head(&mut client, err, SHUTDOWN_TIMEOUT).await;
+    let aborted = client.was_aborted_slow();
+    (client.stream, aborted)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn continue_plain_after_cold_response(
+    shared: &Shared,
+    client: Client<tokio::net::TcpStream>,
+    keep_alive: bool,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    if !keep_alive || client.was_aborted_slow() {
+        let aborted = client.was_aborted_slow();
+        return (client.stream, None, aborted);
+    }
+    let runtime = shared.current();
+    let timeouts = runtime.config.global.timeouts;
+    let now = Instant::now();
+    let (completed, idle_deadline) = if client.buf.is_empty() {
+        let window = timeouts
+            .idle
+            .min(quiet_window_for_load(None, crate::workers::active_conns()));
+        (
+            Some(now),
+            Some((
+                deadline_after(now, timeouts.idle),
+                (!window.is_zero()).then(|| deadline_after(now, window)),
+            )),
+        )
+    } else {
+        (Some(now), None)
+    };
+    serve_plain_slow_loop_with_client(
+        shared,
+        client,
+        None,
+        true,
+        completed,
+        None,
+        idle_deadline,
+        LastFastHost::empty(),
+        false,
+    )
+    .await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn finish_plain_pending_write_and_continue(
     shared: &Shared,
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     port: u16,
     local_port: u16,
-    resumed: Option<Resumed>,
+    buf: RecvBuf,
+    suffix: Vec<u8>,
+    already_sent: usize,
+    keep_alive: bool,
 ) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
-    let (parked_until, buf) = match resumed {
-        Some(resumed) => (Some(resumed.parked_until), resumed.buf),
-        None => (None, RecvBuf::default()),
-    };
     let mut client = Client::new(
         stream,
         ConnInfo::new(peer, port, false, None).with_local_port(local_port),
     );
     client.buf = buf;
     client.set_retain_burst_buf(true);
-    // Plain connections park into `crate::idle` (dropping this future and
-    // `client`) once quiet; while live in `serve_plain_active` they represent
-    // active non-parked plain load (released before WebSocket tunneling or
-    // shutdown-drain idle waits).
     client.enter_active();
+    let runtime = shared.current();
+    let timeouts = runtime.config.global.timeouts;
+    client.configure_write_watch_for_generation(runtime.generation, &timeouts);
+    if client
+        .send_pending_suffix(&suffix, already_sent, keep_alive, timeouts.body_idle)
+        .await
+        .is_err()
+    {
+        let aborted = client.was_aborted_slow();
+        return (client.stream, None, aborted);
+    }
+    continue_plain_after_cold_response(shared, client, keep_alive).await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn finish_plain_prepared_response_and_continue(
+    shared: &Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    buf: RecvBuf,
+    head: Vec<u8>,
+    body: Vec<u8>,
+    head_only: bool,
+    keep_alive: bool,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    let mut client = Client::new(
+        stream,
+        ConnInfo::new(peer, port, false, None).with_local_port(local_port),
+    );
+    client.buf = buf;
+    client.set_retain_burst_buf(true);
+    client.enter_active();
+    let runtime = shared.current();
+    let timeouts = runtime.config.global.timeouts;
+    client.configure_write_watch_for_generation(runtime.generation, &timeouts);
+    if client
+        .send_static_head_and_body(
+            &[&head],
+            &body,
+            head_only,
+            keep_alive,
+            timeouts.body_idle,
+            files::h1_static_chunk_size(body.len()),
+        )
+        .await
+        .is_err()
+    {
+        let aborted = client.was_aborted_slow();
+        return (client.stream, None, aborted);
+    }
+    continue_plain_after_cold_response(shared, client, keep_alive).await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn finish_plain_fast_static_and_continue(
+    shared: &Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    buf: RecvBuf,
+    hit: files::FastStaticHit,
+    head_only: bool,
+    keep_alive: bool,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    let mut client = Client::new(
+        stream,
+        ConnInfo::new(peer, port, false, None).with_local_port(local_port),
+    );
+    client.buf = buf;
+    client.set_retain_burst_buf(true);
+    client.enter_active();
+    let runtime = shared.current();
+    let timeouts = runtime.config.global.timeouts;
+    client.configure_write_watch_for_generation(runtime.generation, &timeouts);
+    if send_h1_fast_static(
+        &mut client,
+        &hit,
+        &[],
+        head_only,
+        keep_alive,
+        timeouts.body_idle,
+    )
+    .await
+    .is_err()
+    {
+        let aborted = client.was_aborted_slow();
+        return (client.stream, None, aborted);
+    }
+    continue_plain_after_cold_response(shared, client, keep_alive).await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn finish_plain_module_panic_and_continue(
+    shared: &Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    buf: RecvBuf,
+    site_index: usize,
+    keep_alive: bool,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    let mut client = Client::new(
+        stream,
+        ConnInfo::new(peer, port, false, None).with_local_port(local_port),
+    );
+    client.buf = buf;
+    client.set_retain_burst_buf(true);
+    client.enter_active();
+    let runtime = shared.current();
+    let timeouts = runtime.config.global.timeouts;
+    client.configure_write_watch_for_generation(runtime.generation, &timeouts);
+    let site_headers = runtime
+        .config
+        .sites
+        .get(site_index)
+        .map_or(&[][..], |s| s.response_headers.as_slice());
+    if send_fast_module_error(
+        &mut client,
+        500,
+        site_headers,
+        keep_alive,
+        timeouts.body_idle,
+    )
+    .await
+    .is_err()
+    {
+        let aborted = client.was_aborted_slow();
+        return (client.stream, None, aborted);
+    }
+    continue_plain_after_cold_response(shared, client, keep_alive).await
+}
+
+type PlainColdFuture<'a> = Pin<
+    Box<dyn Future<Output = (tokio::net::TcpStream, Option<(Instant, bool)>, bool)> + Send + 'a>,
+>;
+
+/// Synchronous cold factory mapping any non-fast [`SyncTurnOutcome`] onto a
+/// single type-erased boxed future so `serve_plain` never embeds `Client`,
+/// `SyncTurnOutcome`, `FastStaticHit`, `HeadError`, or multiple cold `.await`
+/// generator states in its hot frame.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn build_plain_cold_continuation<'a>(
+    shared: &'a Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    mut buf: RecvBuf,
+    parked_until: Option<Instant>,
+    served: bool,
+    completed: Option<Instant>,
+    rhythm: Option<Duration>,
+    idle_deadline: Option<(Instant, Option<Instant>)>,
+    outcome: SyncTurnOutcome,
+) -> PlainColdFuture<'a> {
+    match outcome {
+        SyncTurnOutcome::NeedOwnedInput | SyncTurnOutcome::NeedSlowRequest => {
+            let skip_fast_once = matches!(outcome, SyncTurnOutcome::NeedSlowRequest);
+            Box::pin(serve_plain_slow_loop(
+                shared,
+                stream,
+                peer,
+                port,
+                local_port,
+                buf,
+                parked_until,
+                served,
+                completed,
+                rhythm,
+                idle_deadline,
+                LastFastHost::empty(),
+                skip_fast_once,
+            ))
+        }
+        SyncTurnOutcome::PendingWrite {
+            consumed,
+            already_sent,
+            suffix,
+            keep_alive,
+        } => {
+            buf.consume(consumed);
+            Box::pin(finish_plain_pending_write_and_continue(
+                shared,
+                stream,
+                peer,
+                port,
+                local_port,
+                buf,
+                suffix,
+                already_sent,
+                keep_alive,
+            ))
+        }
+        SyncTurnOutcome::PreparedResponse {
+            consumed,
+            head,
+            body,
+            head_only,
+            keep_alive,
+        } => {
+            buf.consume(consumed);
+            Box::pin(finish_plain_prepared_response_and_continue(
+                shared, stream, peer, port, local_port, buf, head, body, head_only, keep_alive,
+            ))
+        }
+        SyncTurnOutcome::FastStatic {
+            consumed,
+            hit,
+            head_only,
+            keep_alive,
+        } => {
+            buf.consume(consumed);
+            Box::pin(finish_plain_fast_static_and_continue(
+                shared, stream, peer, port, local_port, buf, hit, head_only, keep_alive,
+            ))
+        }
+        SyncTurnOutcome::ModulePanicked {
+            consumed,
+            site_index,
+            keep_alive,
+        } => {
+            buf.consume(consumed);
+            Box::pin(finish_plain_module_panic_and_continue(
+                shared, stream, peer, port, local_port, buf, site_index, keep_alive,
+            ))
+        }
+        SyncTurnOutcome::ProtocolError(err) => Box::pin(async move {
+            let (stream, aborted_slow) =
+                finish_plain_protocol_error(stream, peer, port, local_port, err).await;
+            (stream, None, aborted_slow)
+        }),
+        SyncTurnOutcome::Complete { .. } | SyncTurnOutcome::WriteError => {
+            unreachable!("handled inline")
+        }
+    }
+}
+
+/// A deadline means an empty, quiet connection can park (warm when its last
+/// pause was short enough to expect it back soon); otherwise close it.
+#[cfg(test)]
+async fn serve_plain_active(
+    shared: &Shared,
+    mut stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    resumed: Option<Resumed>,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    let (parked_until, mut buf) = match resumed {
+        Some(r) => (Some(r.parked_until), r.buf),
+        None => (None, RecvBuf::default()),
+    };
+    let mut active_conn = Some(crate::workers::ActiveConnGuard::enter());
+    let mut runtime = shared.current();
+    let mut last_host = FastHostCache::empty();
+    let mut timing = PlainTiming::new(parked_until, runtime.config.global.timeouts.idle);
+    let mut quiet_timer: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut quiet_state = QuietState::new();
+
+    let cold_fut: PlainColdFuture<'_> = loop {
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+        }
+        let timeouts = runtime.config.global.timeouts;
+
+        let from_buf = if !buf.is_empty() {
+            true
+        } else if timing.served {
+            let idle_at = timing.idle_at;
+            let completion_now = timing.completed_at;
+            let read_res = match timing.quiet_until() {
+                Some(until) if should_retain_plain_burst_buf(&buf) => {
+                    let res = quiet_before_lazy_opt(
+                        until,
+                        Some(completion_now),
+                        &mut quiet_timer,
+                        &mut quiet_state,
+                        buf.read_from(&mut stream),
+                    )
+                    .await;
+                    if !matches!(res, Ok(Ok(n)) if n > 0) {
+                        buf.release();
+                    }
+                    res
+                }
+                Some(until) => {
+                    buf.release();
+                    Box::pin(read_plain_burst_released_cold(
+                        &mut stream,
+                        &mut buf,
+                        until,
+                        completion_now,
+                        &mut quiet_timer,
+                        &mut quiet_state,
+                    ))
+                    .await
+                }
+                None => Box::pin(read_plain_quiet_now_cold(&mut stream, &mut buf)).await,
+            };
+            match read_res {
+                Ok(Ok(n)) if n > 0 => false,
+                Ok(Ok(_)) | Ok(Err(_)) => return (stream, None, false),
+                Err(()) => {
+                    if shared.is_shutting_down() {
+                        drop(active_conn.take());
+                        break Box::pin(serve_plain_slow_loop(
+                            shared,
+                            stream,
+                            peer,
+                            port,
+                            local_port,
+                            buf,
+                            Some(idle_at),
+                            true,
+                            timing.completed_opt(),
+                            timing.rhythm_opt(),
+                            Some((idle_at, None)),
+                            LastFastHost::empty(),
+                            false,
+                        ));
+                    }
+                    let warm = timing
+                        .rhythm_opt()
+                        .is_some_and(|gap| gap < crate::idle::WARM_FOR);
+                    return (
+                        stream,
+                        (idle_at > Instant::now()).then_some((idle_at, warm)),
+                        false,
+                    );
+                }
+            }
+        } else {
+            let got = Box::pin(read_first_plain_bytes_cold(
+                &mut stream,
+                &mut buf,
+                &timeouts,
+                timing.parked_until_opt(),
+            ))
+            .await;
+            if !got {
+                return (stream, None, false);
+            }
+            false
+        };
+
+        if runtime.generation != shared.generation() {
+            runtime = shared.current();
+        }
+        let timeouts = runtime.config.global.timeouts;
+        let shutting_down = shared.is_shutting_down();
+        match run_plain_sync_step(
+            shared,
+            &runtime,
+            &mut stream,
+            &mut buf,
+            peer,
+            port,
+            local_port,
+            shutting_down,
+            &mut last_host,
+        ) {
+            PlainSyncStep::Complete { keep_alive } => {
+                if buf.is_empty() && !should_retain_plain_burst_buf(&buf) {
+                    buf.release();
+                }
+                if !keep_alive {
+                    return (stream, None, false);
+                }
+                timing.record_complete(buf.is_empty(), from_buf, &timeouts);
+            }
+            PlainSyncStep::Close => return (stream, None, false),
+            PlainSyncStep::Escalate(outcome) => {
+                drop(active_conn.take());
+                break build_plain_cold_continuation(
+                    shared,
+                    stream,
+                    peer,
+                    port,
+                    local_port,
+                    buf,
+                    timing.parked_until_opt(),
+                    timing.served,
+                    timing.completed_opt(),
+                    timing.rhythm_opt(),
+                    timing.idle_deadline_opt(),
+                    *outcome,
+                );
+            }
+        }
+    };
+
+    cold_fut.await
+}
+
+/// Full owned-`Client<TcpStream>` plain HTTP/1.1 continuation loop (outlined
+/// cold so the hot `serve_plain_active_inner` future stays compact).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn serve_plain_slow_loop(
+    shared: &Shared,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    local_port: u16,
+    buf: RecvBuf,
+    parked_until: Option<Instant>,
+    served: bool,
+    completed: Option<Instant>,
+    rhythm: Option<Duration>,
+    idle_deadline: Option<(Instant, Option<Instant>)>,
+    last_host: LastFastHost,
+    skip_fast_once: bool,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
+    let mut client = Client::new(
+        stream,
+        ConnInfo::new(peer, port, false, None).with_local_port(local_port),
+    );
+    client.buf = buf;
+    client.set_retain_burst_buf(true);
+    client.enter_active();
+    serve_plain_slow_loop_with_client(
+        shared,
+        client,
+        parked_until,
+        served,
+        completed,
+        rhythm,
+        idle_deadline,
+        last_host,
+        skip_fast_once,
+    )
+    .await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+async fn serve_plain_slow_loop_with_client(
+    shared: &Shared,
+    mut client: Client<tokio::net::TcpStream>,
+    parked_until: Option<Instant>,
+    mut served: bool,
+    mut completed: Option<Instant>,
+    mut rhythm: Option<Duration>,
+    mut idle_deadline: Option<(Instant, Option<Instant>)>,
+    mut last_host: LastFastHost,
+    mut skip_fast_once: bool,
+) -> (tokio::net::TcpStream, Option<(Instant, bool)>, bool) {
     let limits = Limits::default();
     let mut runtime = shared.current();
     let mut shutdown_rx = shared.shutdown_signal();
     let mut shutting_down = *shutdown_rx.borrow_and_update();
-    let mut served = false;
-    let mut last_host = LastFastHost::empty();
-    // The idle deadline, and the quiet boundary (none: park at once).
-    let mut idle_deadline: Option<(Instant, Option<Instant>)> = None;
-    // When the previous response completed: a parked socket was parked with
-    // its idle deadline, so its pause is known without a stored timestamp.
-    let mut completed =
-        parked_until.and_then(|at| at.checked_sub(runtime.config.global.timeouts.idle));
-    // Persistent quiet timer extended lazily via `quiet_state` (never reset
-    // when `logical_quiet_at` advances during an active request burst).
+    if completed.is_none() {
+        completed = parked_until.and_then(|at| at.checked_sub(runtime.config.global.timeouts.idle));
+    }
     let mut quiet_timer = std::pin::pin!(tokio::time::sleep_until(
         parked_until.unwrap_or_else(Instant::now).into()
     ));
     let mut quiet_state = QuietState::new();
-    // Hoisted across back-to-back pipelined module requests only; always
-    // dropped back to the thread-local pool before waiting, parking, or
-    // entering non-module handlers.
     let mut hoisted_scratch: Option<PooledModuleScratch> = None;
-    // The pause before the last request served: its rhythm.
-    let mut rhythm: Option<Duration> = None;
-    // Reuse `completed` as a batch-scoped monotonic timestamp across up to
-    // `MAX_BATCH_REUSE` already-buffered pipelined requests in `client.buf`
-    // (zero extra `Option<Instant>` in the generator frame).
     const MAX_BATCH_REUSE: u8 = 16;
     let mut batch_count: u8 = 0;
     let mut static_now_stale = false;
@@ -1816,11 +3195,7 @@ async fn serve_plain_active(
             runtime = shared.current();
         }
         let timeouts = runtime.config.global.timeouts;
-        // Waiting for the first byte belongs to the compact outer task.
-        // After each response, stay active briefly for request bursts.
         let (head, from_buf) = if !client.buf.is_empty() {
-            // RFC 9112 section 9.3: pipelined bytes may already contain a
-            // complete head. No wait means no header timer is needed yet.
             match client.try_buffered_head(&limits) {
                 Some(head) => (head, true),
                 None => {
@@ -1866,10 +3241,6 @@ async fn serve_plain_active(
             )
         };
         let head = if matches!(head, HeadRead::Park) && shared.is_shutting_down() {
-            // This response was active when shutdown began and may have
-            // promised keep-alive. Honor its next request (RFC 9112 9.6)
-            // until its idle deadline, not a fresh idle timeout. Check
-            // shutdown only at a quiet transition, not each request.
             let (idle_at, _) = idle_deadline.expect("a quiet wait follows a keep-alive response");
             Box::pin(read_head_on_shutdown_drain(
                 &mut client,
@@ -1916,10 +3287,6 @@ async fn serve_plain_active(
         let shed_keep_alive = crate::workers::should_shed_keep_alive();
         let prev_completed = completed;
         let was_served = served;
-        // Defer `Instant::now()` on fast module requests (which have access_log
-        // off and do not need a pre-handler clock read): `try_h1_fast` only
-        // populates `req_now` for static hits, and the slow path captures it
-        // immediately before `serve_request_boxed`.
         let mut req_now: Option<Instant> = match prev_completed {
             Some(ts)
                 if from_buf
@@ -1935,14 +3302,18 @@ async fn serve_plain_active(
                 None
             }
         };
-        let fast = try_h1_fast(
-            shutting_down,
-            shed_keep_alive,
-            &runtime,
-            &client,
-            &mut last_host,
-            &mut req_now,
-        );
+        let fast = if std::mem::take(&mut skip_fast_once) {
+            None
+        } else {
+            try_h1_fast(
+                shutting_down,
+                shed_keep_alive,
+                &runtime,
+                &client,
+                &mut last_host,
+                &mut req_now,
+            )
+        };
         let (keep_alive, req_started) = match fast {
             Some(H1FastDispatch::Module(fast_mod)) => {
                 match serve_h1_fast_module_with_scratch(
@@ -2010,10 +3381,6 @@ async fn serve_plain_active(
         if !keep_alive || client.was_aborted_slow() {
             break None;
         }
-        // RFC 9112 section 9.3: buffered pipelined bytes already start the
-        // next request; its head timeout, not an idle clock, bounds reading.
-        // Only an empty buffer starts the keep-alive clock at response
-        // completion (never restart it when the socket enters epoll).
         if client.buf.is_empty() {
             hoisted_scratch = None;
             batch_count = 0;
@@ -4053,147 +5420,11 @@ async fn read_module_body<D: Downstream>(
     }
 }
 
-/// Direct-mapped per-worker cache of validated static `Content-Type` slices
-/// keyed by `(ptr, len)` (sound because `&'static [u8]` bytes are immutable
-/// for the process lifetime). Caches both valid trimmed slices and invalid
-/// (`None`) results; dynamic `extra_headers` are never cached here.
-const STATIC_CT_CACHE_SLOTS: usize = 16;
-
-#[derive(Clone, Copy)]
-struct StaticCtEntry {
-    /// Non-zero slice data pointer (`0` marks an unoccupied slot; Rust slices
-    /// are always non-null).
-    ptr: usize,
-    len: usize,
-    validated: Option<&'static [u8]>,
-}
-
-impl StaticCtEntry {
-    const EMPTY: Self = Self {
-        ptr: 0,
-        len: 0,
-        validated: None,
-    };
-}
-
-thread_local! {
-    static STATIC_CT_CACHE: [Cell<StaticCtEntry>; STATIC_CT_CACHE_SLOTS] =
-        const { [const { Cell::new(StaticCtEntry::EMPTY) }; STATIC_CT_CACHE_SLOTS] };
-}
-
-#[inline]
-fn static_ct_slot(ptr: usize, len: usize) -> usize {
-    ((ptr >> 3) ^ (ptr >> 7) ^ len) & (STATIC_CT_CACHE_SLOTS - 1)
-}
-
-#[inline]
-fn cached_valid_content_type(ct: Option<&'static [u8]>) -> Option<&'static [u8]> {
-    let ct = ct?;
-    let ptr = ct.as_ptr() as usize;
-    let len = ct.len();
-    let idx = static_ct_slot(ptr, len);
-    STATIC_CT_CACHE.with(|table| {
-        let entry = table[idx].get();
-        if entry.ptr == ptr && entry.len == len {
-            return entry.validated;
-        }
-        validate_and_cache_static_ct(table, idx, ct, ptr, len)
-    })
-}
-
-#[cold]
-#[inline(never)]
-fn validate_and_cache_static_ct(
-    table: &[Cell<StaticCtEntry>; STATIC_CT_CACHE_SLOTS],
-    idx: usize,
-    ct: &'static [u8],
-    ptr: usize,
-    len: usize,
-) -> Option<&'static [u8]> {
-    let validated = module::valid_content_type(Some(ct));
-    table[idx].set(StaticCtEntry {
-        ptr,
-        len,
-        validated,
-    });
-    validated
-}
-
-#[cold]
-#[inline(never)]
-fn format_h1_module_extra_headers(
-    out: &mut Vec<u8>,
-    content_type: Option<(&[u8], &[u8])>,
-    resp: &ModuleResponse,
-    site_headers: &[caph_config::HeaderOp],
-) {
-    let extra = resp
-        .extra_headers
-        .iter()
-        .filter(|(name, value)| module::is_valid_module_header(name, value))
-        .map(|(name, value)| (name.as_slice(), crate::headers::trim_ows(value)));
-    crate::headers::apply_static_response_rules(
-        content_type.into_iter().chain(extra),
-        site_headers,
-        |name, value| caph_http::h1::write::header(out, name, value),
-    );
-}
-
-/// Formats ONLY the HTTP/1.1 module response head into `out` with zero heap
-/// allocation when `out` has capacity so small bodies can coalesce onto `out`
-/// and large bodies can be sent vectored without copying into `out`.
-#[allow(clippy::too_many_arguments)]
-fn format_h1_module_head(
-    out: &mut Vec<u8>,
-    status: u16,
-    resp: &ModuleResponse,
-    body_len: usize,
-    no_content_status: bool,
-    site_headers: &[caph_config::HeaderOp],
-    alt_svc_h1: &[u8],
-    keep_alive: bool,
-) {
-    out.clear();
-    if status == 200 {
-        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
-    } else {
-        caph_http::h1::write::status_line(out, status, b"");
-    }
-    caph_codec::time::append_http_date_header_line(out);
-
-    let content_type = cached_valid_content_type(resp.content_type);
-    if site_headers.is_empty() && resp.extra_headers.is_empty() {
-        if let Some(ct) = content_type {
-            caph_http::h1::write::header(out, b"Content-Type", ct);
-        }
-    } else {
-        format_h1_module_extra_headers(
-            out,
-            content_type.map(|ct| (&b"Content-Type"[..], ct)),
-            resp,
-            site_headers,
-        );
-    }
-
-    if !alt_svc_h1.is_empty() {
-        out.extend_from_slice(alt_svc_h1);
-    }
-    if !keep_alive {
-        out.extend_from_slice(b"Connection: close\r\n");
-    }
-    // RFC 9110 section 8.6: 204 and 304 must never carry Content-Length.
-    // RFC 9110 section 15.3.6: 205 emits Content-Length: 0 (`body_len == 0`).
-    if !no_content_status {
-        caph_http::h1::write::content_length(out, body_len as u64);
-    }
-    caph_http::h1::write::end_head(out);
-}
-
 /// Maximum effective module response body size coalesced directly onto
 /// `scratch.wire` for a single scalar watched write (avoiding `writev`).
-const H1_COALESCE_BODY_MAX: usize = 1024;
+const H1_COALESCE_BODY_MAX: usize = crate::h1_turn::H1_COALESCE_BODY_MAX;
 /// Maximum total coalesced HTTP/1.1 module wire size (head + body).
-const H1_COALESCE_WIRE_MAX: usize = 4096;
+const H1_COALESCE_WIRE_MAX: usize = crate::h1_turn::H1_COALESCE_WIRE_MAX;
 
 enum FastModulePrepared {
     /// Complete response (head + optional small body) coalesced in `scratch.wire`.
@@ -6082,8 +7313,8 @@ mod tests {
         );
         eprintln!("future sizes: serve_plain={plain_bytes} B, serve_request={req_bytes} B");
         assert!(
-            plain_bytes <= 3072,
-            "serve_plain future bloated: {plain_bytes} B (expected <= 3072 B)"
+            plain_bytes <= 1024,
+            "serve_plain future bloated: {plain_bytes} B (expected <= 1024 B)"
         );
         assert!(
             req_bytes <= 2048,
@@ -7192,8 +8423,8 @@ mod tests {
 
     #[test]
     fn static_content_type_cache_validates_and_caches_valid_and_invalid_without_bypassing_extra() {
-        use super::{cached_valid_content_type, format_h1_module_head};
-        use crate::module::ModuleResponse;
+        use super::format_h1_module_head;
+        use crate::{h1_turn::cached_valid_content_type, module::ModuleResponse};
 
         static VALID_TRIM: &[u8] = b"  text/plain \t";
         static VALID_JSON: &[u8] = b"application/json";

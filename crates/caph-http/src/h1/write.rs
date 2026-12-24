@@ -23,6 +23,10 @@ pub fn request_line(out: &mut Vec<u8>, method: &[u8], target: &[u8]) {
 /// status line too (RFC 9110 section 2.5), but the caller must then avoid
 /// chunked framing and 1xx responses.
 pub fn status_line(out: &mut Vec<u8>, status: u16, reason: &[u8]) {
+    if status == 200 && reason.is_empty() {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        return;
+    }
     let reason = if reason.is_empty() {
         crate::status::reason(status).as_bytes()
     } else {
@@ -109,6 +113,33 @@ pub fn content_length(out: &mut Vec<u8>, length: u64) {
         out.extend_from_slice(&line);
         return;
     }
+    if length < 100 {
+        let n = length as u8;
+        let line = [
+            b'C',
+            b'o',
+            b'n',
+            b't',
+            b'e',
+            b'n',
+            b't',
+            b'-',
+            b'L',
+            b'e',
+            b'n',
+            b'g',
+            b't',
+            b'h',
+            b':',
+            b' ',
+            b'0' + (n / 10),
+            b'0' + (n % 10),
+            b'\r',
+            b'\n',
+        ];
+        out.extend_from_slice(&line);
+        return;
+    }
     content_length_multi(out, length);
 }
 
@@ -118,6 +149,90 @@ fn content_length_multi(out: &mut Vec<u8>, mut n: u64) {
     let mut i = 36;
     buf[36] = b'\r';
     buf[37] = b'\n';
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let start = i - 16;
+    buf[start..i].copy_from_slice(b"Content-Length: ");
+    out.extend_from_slice(&buf[start..]);
+}
+
+/// Appends `Content-Length: <length>\r\n\r\n` in a single slice copy, fusing
+/// [`content_length`] and [`end_head`] on the response hot path.
+#[inline]
+pub fn content_length_end_head(out: &mut Vec<u8>, length: u64) {
+    if length < 10 {
+        let line = [
+            b'C',
+            b'o',
+            b'n',
+            b't',
+            b'e',
+            b'n',
+            b't',
+            b'-',
+            b'L',
+            b'e',
+            b'n',
+            b'g',
+            b't',
+            b'h',
+            b':',
+            b' ',
+            b'0' + length as u8,
+            b'\r',
+            b'\n',
+            b'\r',
+            b'\n',
+        ];
+        out.extend_from_slice(&line);
+        return;
+    }
+    if length < 100 {
+        let n = length as u8;
+        let line = [
+            b'C',
+            b'o',
+            b'n',
+            b't',
+            b'e',
+            b'n',
+            b't',
+            b'-',
+            b'L',
+            b'e',
+            b'n',
+            b'g',
+            b't',
+            b'h',
+            b':',
+            b' ',
+            b'0' + (n / 10),
+            b'0' + (n % 10),
+            b'\r',
+            b'\n',
+            b'\r',
+            b'\n',
+        ];
+        out.extend_from_slice(&line);
+        return;
+    }
+    content_length_multi_end_head(out, length);
+}
+
+fn content_length_multi_end_head(out: &mut Vec<u8>, mut n: u64) {
+    // "Content-Length: " (16) + up to 20 u64 decimal digits + "\r\n\r\n" (4) = 40 bytes.
+    let mut buf = [0u8; 40];
+    let mut i = 36;
+    buf[36] = b'\r';
+    buf[37] = b'\n';
+    buf[38] = b'\r';
+    buf[39] = b'\n';
     loop {
         i -= 1;
         buf[i] = b'0' + (n % 10) as u8;
@@ -219,6 +334,18 @@ mod tests {
             content_length(&mut out, n);
             let expected = format!("PRE:Content-Length: {n}\r\n");
             assert_eq!(out, expected.as_bytes(), "content_length mismatch for {n}");
+            assert_eq!(out.capacity(), cap);
+            assert_eq!(out.as_ptr(), ptr);
+
+            out.clear();
+            out.extend_from_slice(b"PRE:");
+            content_length_end_head(&mut out, n);
+            let expected_end = format!("PRE:Content-Length: {n}\r\n\r\n");
+            assert_eq!(
+                out,
+                expected_end.as_bytes(),
+                "content_length_end_head mismatch for {n}"
+            );
             assert_eq!(out.capacity(), cap);
             assert_eq!(out.as_ptr(), ptr);
         }

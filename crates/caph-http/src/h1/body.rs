@@ -29,6 +29,9 @@ const TINY_CHUNK_MIN_BYTES: u64 = 64;
 const MAX_TRAILERS: usize = 16 * 1024;
 /// Maximum number of trailer fields accepted per chunked message.
 const MAX_TRAILER_FIELDS: usize = 64;
+/// Maximum retained capacity of internal `trailers` / `line` buffers across
+/// [`Decoder::reset`] calls so adversarial trailer sections cannot pin memory.
+const MAX_RETAINED_BUF_CAP: usize = 4096;
 
 /// Trailer fields that must never be forwarded: framing, routing, and
 /// authentication fields whose meaning a trailer could forge
@@ -84,7 +87,7 @@ pub enum Step<'a> {
     End,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum State {
     Length(u64),
     UntilClose,
@@ -134,20 +137,68 @@ pub struct Decoder {
     tiny_chunk_credit: u32,
 }
 
+#[inline]
+fn initial_state(framing: Framing) -> State {
+    match framing {
+        Framing::None | Framing::Length(0) => State::Done,
+        Framing::Length(n) => State::Length(n),
+        Framing::Chunked => State::Size {
+            value: 0,
+            digits: 0,
+        },
+        Framing::UntilClose => State::UntilClose,
+    }
+}
+
+/// Fast-path recognition for a complete, single-chunk HTTP/1.1 chunked body
+/// with no chunk extensions and no trailers (`<hex>\r\n<payload>\r\n0\r\n\r\n`
+/// or empty `0\r\n\r\n`).
+///
+/// Returns `Some((payload, consumed))` where `payload` borrows directly from
+/// `input` and `consumed` is the exact wire byte length up to the next message
+/// boundary. Returns `None` on partial, multi-chunk, extended, trailer-bearing,
+/// overflowing, or malformed input so the caller falls back cleanly to
+/// [`Decoder`]'s full RFC 9112 byte state machine.
+#[inline]
+pub fn decode_complete_buffered_chunked(input: &[u8]) -> Option<(&[u8], usize)> {
+    let first = *input.first()?;
+    let mut size = u64::from(hex_value(first)?);
+    let mut i = 1usize;
+    while i < input.len() {
+        let b = input[i];
+        if let Some(d) = hex_value(b) {
+            if i == 16 {
+                return None;
+            }
+            size = (size << 4) | u64::from(d);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if input.get(i..i + 2) != Some(b"\r\n") {
+        return None;
+    }
+    let payload_start = i + 2;
+    if size == 0 {
+        if input.get(payload_start..payload_start + 2) == Some(b"\r\n") {
+            return Some((&input[..0], payload_start + 2));
+        }
+        return None;
+    }
+    let payload_len = usize::try_from(size).ok()?;
+    let payload_end = payload_start.checked_add(payload_len)?;
+    let total_end = payload_end.checked_add(7)?;
+    if input.len() < total_end || &input[payload_end..total_end] != b"\r\n0\r\n\r\n" {
+        return None;
+    }
+    Some((&input[payload_start..payload_end], total_end))
+}
+
 impl Decoder {
     pub fn new(framing: Framing) -> Decoder {
-        let state = match framing {
-            Framing::None => State::Done,
-            Framing::Length(0) => State::Done,
-            Framing::Length(n) => State::Length(n),
-            Framing::Chunked => State::Size {
-                value: 0,
-                digits: 0,
-            },
-            Framing::UntilClose => State::UntilClose,
-        };
         Decoder {
-            state,
+            state: initial_state(framing),
             trailers: Vec::new(),
             line: Vec::new(),
             trailer_bytes: 0,
@@ -155,6 +206,39 @@ impl Decoder {
             ext_credit: MAX_CHUNK_EXT_CREDIT,
             ext_payload_rem: 0,
             tiny_chunk_credit: MAX_TINY_CHUNK_CREDIT,
+        }
+    }
+
+    /// Resets the decoder for a new message with `framing`, matching
+    /// [`Decoder::new`] identically while reusing existing `trailers` and
+    /// `line` allocations when their capacity is at most 4096 bytes.
+    /// Oversized buffers from adversarial trailers are dropped so idle or
+    /// keep alive connections never pin large heap allocations.
+    #[inline]
+    pub fn reset(&mut self, framing: Framing) {
+        self.state = initial_state(framing);
+        self.trailers.clear();
+        self.line.clear();
+        if self.trailers.capacity() > MAX_RETAINED_BUF_CAP
+            || self.line.capacity() > MAX_RETAINED_BUF_CAP
+        {
+            self.release_oversized_buffers();
+        }
+        self.trailer_bytes = 0;
+        self.trailer_fields = 0;
+        self.ext_credit = MAX_CHUNK_EXT_CREDIT;
+        self.ext_payload_rem = 0;
+        self.tiny_chunk_credit = MAX_TINY_CHUNK_CREDIT;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_oversized_buffers(&mut self) {
+        if self.trailers.capacity() > MAX_RETAINED_BUF_CAP {
+            self.trailers = Vec::new();
+        }
+        if self.line.capacity() > MAX_RETAINED_BUF_CAP {
+            self.line = Vec::new();
         }
     }
 
@@ -185,6 +269,24 @@ impl Decoder {
                 } else {
                     (input.len(), Step::Data(input))
                 });
+            }
+            State::Size {
+                value: 0,
+                digits: 0,
+            } => {
+                if let Some((payload, consumed)) = decode_complete_buffered_chunked(input) {
+                    if payload.is_empty() {
+                        self.state = State::Done;
+                        return Ok((consumed, Step::End));
+                    }
+                    if payload.len() as u64 >= TINY_CHUNK_MIN_BYTES || self.tiny_chunk_credit > 0 {
+                        if (payload.len() as u64) < TINY_CHUNK_MIN_BYTES {
+                            self.tiny_chunk_credit -= 1;
+                        }
+                        self.state = State::Done;
+                        return Ok((consumed, Step::Data(payload)));
+                    }
+                }
             }
             _ => {}
         }
@@ -410,13 +512,26 @@ impl Decoder {
     }
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+const HEX_TABLE: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[(b'0' as usize) + i] = i as u8;
+        i += 1;
     }
+    let mut j = 0usize;
+    while j < 6 {
+        t[(b'a' as usize) + j] = (10 + j) as u8;
+        t[(b'A' as usize) + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn hex_value(byte: u8) -> Option<u8> {
+    let v = HEX_TABLE[byte as usize];
+    if v <= 15 { Some(v) } else { None }
 }
 
 #[cfg(test)]
@@ -649,6 +764,162 @@ mod tests {
         for framing in [Framing::None, Framing::Length(0)] {
             let mut decoder = Decoder::new(framing);
             assert_eq!(decoder.decode(b"GET").unwrap(), (0, Step::End));
+        }
+    }
+
+    fn assert_matches_fresh(decoder: &Decoder, framing: Framing) {
+        let fresh = Decoder::new(framing);
+        assert_eq!(decoder.state, fresh.state);
+        assert_eq!(decoder.trailers, fresh.trailers);
+        assert_eq!(decoder.line, fresh.line);
+        assert_eq!(decoder.trailer_bytes, fresh.trailer_bytes);
+        assert_eq!(decoder.trailer_fields, fresh.trailer_fields);
+        assert_eq!(decoder.ext_credit, fresh.ext_credit);
+        assert_eq!(decoder.ext_payload_rem, fresh.ext_payload_rem);
+        assert_eq!(decoder.tiny_chunk_credit, fresh.tiny_chunk_credit);
+    }
+
+    #[test]
+    fn decoder_reset_matches_new_and_reuses_bounded_buffers() {
+        let mut decoder = Decoder::new(Framing::Chunked);
+        // Dirty every internal counter and populate small trailer/line buffers.
+        let mut pos = 0;
+        let sample = b"4;ext=1234\r\nWiki\r\n0\r\nX-Checksum: abcdef\r\n\r\n";
+        while !decoder.is_done() {
+            let (n, step) = decoder.decode(&sample[pos..]).unwrap();
+            pos += n;
+            if matches!(step, Step::End) {
+                break;
+            }
+        }
+        assert_eq!(decoder.trailers(), b"X-Checksum: abcdef\r\n");
+        assert!(
+            decoder.trailers.capacity() > 0 && decoder.trailers.capacity() <= MAX_RETAINED_BUF_CAP
+        );
+        assert!(decoder.line.capacity() > 0 && decoder.line.capacity() <= MAX_RETAINED_BUF_CAP);
+        assert!(decoder.ext_credit < MAX_CHUNK_EXT_CREDIT);
+        assert!(decoder.tiny_chunk_credit < MAX_TINY_CHUNK_CREDIT);
+        let trailers_ptr = decoder.trailers.as_ptr();
+        let line_ptr = decoder.line.as_ptr();
+
+        for framing in [
+            Framing::None,
+            Framing::Length(0),
+            Framing::Length(128),
+            Framing::Chunked,
+            Framing::UntilClose,
+        ] {
+            decoder.reset(framing);
+            assert_matches_fresh(&decoder, framing);
+            assert_eq!(decoder.trailers.as_ptr(), trailers_ptr);
+            assert_eq!(decoder.line.as_ptr(), line_ptr);
+        }
+
+        // Oversized adversarial trailer buffers (> 4096 B) are released on reset.
+        decoder.reset(Framing::Chunked);
+        let mut big = b"0\r\nX-Big: ".to_vec();
+        big.extend(std::iter::repeat_n(b'z', MAX_RETAINED_BUF_CAP + 512));
+        big.extend_from_slice(b"\r\n\r\n");
+        let (_, step) = decoder.decode(&big).unwrap();
+        assert_eq!(step, Step::End);
+        assert!(decoder.trailers.capacity() > MAX_RETAINED_BUF_CAP);
+        assert!(decoder.line.capacity() > MAX_RETAINED_BUF_CAP);
+
+        decoder.reset(Framing::Chunked);
+        assert_matches_fresh(&decoder, Framing::Chunked);
+        assert_eq!(decoder.trailers.capacity(), 0);
+        assert_eq!(decoder.line.capacity(), 0);
+    }
+
+    #[test]
+    fn fast_single_chunk_matches_general_decoder_across_valid_and_adversarial_inputs() {
+        // Direct fast-path matches on single chunks, empty chunked bodies,
+        // uppercase/lowercase hex, leading zeros, embedded CRLF0CRLFCRLF in
+        // payload, and pipelined trailing bytes.
+        let fast_cases: &[(&[u8], &[u8], usize)] = &[
+            (b"0\r\n\r\n", b"", 5),
+            (b"0\r\n\r\nNEXT", b"", 5),
+            (b"00\r\n\r\n", b"", 6),
+            (b"0000000000000000\r\n\r\n", b"", 20),
+            (b"1\r\nA\r\n0\r\n\r\n", b"A", 11),
+            (b"5\r\nhello\r\n0\r\n\r\nNEXT", b"hello", 15),
+            (b"05\r\nhello\r\n0\r\n\r\n", b"hello", 16),
+            (b"a\r\n0123456789\r\n0\r\n\r\n", b"0123456789", 20),
+            (b"A\r\n0123456789\r\n0\r\n\r\n", b"0123456789", 20),
+            (
+                b"14\r\n0123456789abcdefghij\r\n0\r\n\r\n",
+                b"0123456789abcdefghij",
+                31,
+            ),
+            (
+                b"c\r\nab\r\n0\r\n\r\ncde\r\n0\r\n\r\n",
+                b"ab\r\n0\r\n\r\ncde",
+                22,
+            ),
+            (b"0000000000000005\r\nhello\r\n0\r\n\r\n", b"hello", 30),
+        ];
+
+        for &(wire, expected_payload, expected_consumed) in fast_cases {
+            assert_eq!(
+                decode_complete_buffered_chunked(wire),
+                Some((expected_payload, expected_consumed)),
+                "fast helper mismatch for {wire:?}"
+            );
+            // Byte-by-byte (step=1, bypasses fast path) must match full-buffer decode.
+            let (out_byte, consumed_byte, dec_byte) =
+                decode_all(Framing::Chunked, wire, 1).unwrap();
+            let (out_full, consumed_full, dec_full) =
+                decode_all(Framing::Chunked, wire, wire.len().max(1)).unwrap();
+            assert_eq!(out_full, expected_payload);
+            assert_eq!(consumed_full, expected_consumed);
+            assert_eq!(out_full, out_byte);
+            assert_eq!(consumed_full, consumed_byte);
+            assert_eq!(dec_full.trailers(), dec_byte.trailers());
+            assert!(dec_full.is_done());
+        }
+
+        // Inputs that MUST return None from decode_complete_buffered_chunked
+        // and fall back cleanly to the general decoder (yielding identical
+        // results between full-buffer and byte-by-byte decoding).
+        let fallback_cases: &[&[u8]] = &[
+            b"",
+            b"5\r\nhel",                                // partial payload
+            b"5\r\nhello\r\n0\r\n\r",                   // partial terminator
+            b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n",   // multi-chunk
+            b"5;ext=1\r\nhello\r\n0\r\n\r\n",           // chunk extension
+            b"5 ;ext=1\r\nhello\r\n0\r\n\r\n",          // BWS + extension
+            b"5\r\nhello\r\n0;ext=1\r\n\r\n",           // terminator extension
+            b"5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n",       // trailers
+            b"0\r\nX-T: 1\r\n\r\n",                     // empty body + trailers
+            b"5\r\nhello\r\n00\r\n\r\n",                // double-zero terminator
+            b"+5\r\nhello\r\n0\r\n\r\n",                // leading +
+            b"-5\r\nhello\r\n0\r\n\r\n",                // leading -
+            b" 5\r\nhello\r\n0\r\n\r\n",                // leading space
+            b"5 \r\nhello\r\n0\r\n\r\n",                // trailing space w/o ext
+            b"5\nhello\r\n0\r\n\r\n",                   // bare LF after size
+            b"5\rhello\r\n0\r\n\r\n",                   // bare CR after size
+            b"5\r\nhello\n0\r\n\r\n",                   // bare LF after data
+            b"5\r\nhelloX\r\n0\r\n\r\n",                // data longer than size
+            b"5\r\nhello\r\n0\r\n\n",                   // bare LF ending
+            b"00000000000000005\r\nhello\r\n0\r\n\r\n", // 17 hex digits
+            b"00000000000000000\r\n\r\n",               // 17 zeros
+            b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n",  // u64::MAX overflow
+            b"7fffffffffffffff\r\nhello\r\n0\r\n\r\n",  // huge size overflow
+            b"g\r\n\r\n",                               // non-hex
+            b"\r\n",                                    // missing size
+        ];
+
+        for &wire in fallback_cases {
+            assert_eq!(
+                decode_complete_buffered_chunked(wire),
+                None,
+                "fast helper should decline {wire:?}"
+            );
+            let res_byte = decode_all(Framing::Chunked, wire, 1)
+                .map(|(o, c, d)| (o, c, d.trailers().to_vec()));
+            let res_full = decode_all(Framing::Chunked, wire, wire.len().max(1))
+                .map(|(o, c, d)| (o, c, d.trailers().to_vec()));
+            assert_eq!(res_full, res_byte, "parity mismatch on {wire:?}");
         }
     }
 }

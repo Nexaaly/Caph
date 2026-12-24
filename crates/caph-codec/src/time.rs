@@ -31,6 +31,12 @@ fn unix_seconds(time: SystemTime) -> i64 {
     }
 }
 
+/// Current wall-clock time as whole Unix epoch seconds.
+#[inline]
+pub fn unix_seconds_now() -> i64 {
+    unix_seconds(SystemTime::now())
+}
+
 pub fn civil_from_unix(seconds: i64) -> Civil {
     let days = seconds.div_euclid(86_400);
     let rem = seconds.rem_euclid(86_400) as u32;
@@ -100,7 +106,7 @@ struct CachedHttpDate {
 thread_local! {
     static CACHED_HTTP_DATE: RefCell<CachedHttpDate> = const {
         RefCell::new(CachedHttpDate {
-            seconds: i64::MIN,
+            seconds: 0,
             line: *b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n",
         })
     };
@@ -113,20 +119,45 @@ fn refresh_http_date(cache: &mut CachedHttpDate, seconds: i64) {
     cache.seconds = seconds;
 }
 
+/// Appends `epoch_secs` (Unix epoch seconds) as a preformatted HTTP/1.1 `date`
+/// header line (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes) directly
+/// into `out`, using the thread-local 1-second cache with zero `SystemTime::now()`
+/// syscall and zero heap allocation (when `out` has capacity).
+///
+/// Keyed by exact equality on `epoch_secs`, so both forward second rollovers
+/// and backward clock adjustments refresh immediately.
+#[inline]
+pub fn append_http_date_header_line_for_epoch(epoch_secs: i64, out: &mut Vec<u8>) {
+    CACHED_HTTP_DATE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.seconds != epoch_secs {
+            refresh_http_date(&mut cache, epoch_secs);
+        }
+        out.extend_from_slice(&cache.line);
+    });
+}
+
+/// Formats `epoch_secs` (Unix epoch seconds) as a preformatted HTTP/1.1 `date`
+/// header line (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes) using the
+/// thread-local 1-second cache with zero `SystemTime::now()` syscall.
+#[inline]
+pub fn http_date_header_line_for_epoch(epoch_secs: i64) -> [u8; 37] {
+    CACHED_HTTP_DATE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.seconds != epoch_secs {
+            refresh_http_date(&mut cache, epoch_secs);
+        }
+        cache.line
+    })
+}
+
 /// Appends the current time as a preformatted HTTP/1.1 `date` header line
 /// (`date: Sun, 06 Nov 1994 08:49:37 GMT\r\n`, 37 bytes) directly into `out`,
 /// cached per thread for the current second with zero heap allocation (when
 /// `out` has capacity) and a single copy straight into `out`.
 #[inline]
 pub fn append_http_date_header_line(out: &mut Vec<u8>) {
-    let seconds = unix_seconds(SystemTime::now());
-    CACHED_HTTP_DATE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache.seconds != seconds {
-            refresh_http_date(&mut cache, seconds);
-        }
-        out.extend_from_slice(&cache.line);
-    });
+    append_http_date_header_line_for_epoch(unix_seconds_now(), out);
 }
 
 /// Current time as a preformatted HTTP/1.1 `date` header line
@@ -134,28 +165,15 @@ pub fn append_http_date_header_line(out: &mut Vec<u8>) {
 /// for the current second with zero heap allocation.
 #[inline]
 pub fn http_date_header_line() -> [u8; 37] {
-    let seconds = unix_seconds(SystemTime::now());
-    CACHED_HTTP_DATE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache.seconds != seconds {
-            refresh_http_date(&mut cache, seconds);
-        }
-        cache.line
-    })
+    http_date_header_line_for_epoch(unix_seconds_now())
 }
 
 /// Current time as an IMF-fixdate, cached per thread for the current second so
 /// high-throughput response paths avoid calendar math and heap allocation.
 #[inline]
 pub fn http_date_now() -> [u8; 29] {
-    let seconds = unix_seconds(SystemTime::now());
-    CACHED_HTTP_DATE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache.seconds != seconds {
-            refresh_http_date(&mut cache, seconds);
-        }
-        cache.line[6..35].try_into().expect("29-byte IMF-fixdate")
-    })
+    let line = http_date_header_line_for_epoch(unix_seconds_now());
+    line[6..35].try_into().expect("29-byte IMF-fixdate")
 }
 
 /// `Sun, 06 Nov 1994 08:49:37 GMT`, the only format a sender may generate.
@@ -527,5 +545,65 @@ mod tests {
                 return;
             }
         }
+    }
+
+    #[test]
+    fn append_http_date_header_line_for_epoch_handles_zero_negative_rollover_and_backward_step() {
+        let cases: &[(i64, &[u8])] = &[
+            (0, b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"),
+            (1, b"date: Thu, 01 Jan 1970 00:00:01 GMT\r\n"),
+            // Backward adjustment back to epoch 0 and negative timestamps.
+            (0, b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"),
+            (-1, b"date: Wed, 31 Dec 1969 23:59:59 GMT\r\n"),
+            (-86_400, b"date: Wed, 31 Dec 1969 00:00:00 GMT\r\n"),
+            // RFC 9110 example + second rollover + backward jump.
+            (784_111_777, b"date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
+            (784_111_777, b"date: Sun, 06 Nov 1994 08:49:37 GMT\r\n"),
+            (784_111_778, b"date: Sun, 06 Nov 1994 08:49:38 GMT\r\n"),
+            (784_111_776, b"date: Sun, 06 Nov 1994 08:49:36 GMT\r\n"),
+            // Midnight rollover on leap day 2024-02-29 -> 2024-03-01 and back.
+            (1_709_251_199, b"date: Thu, 29 Feb 2024 23:59:59 GMT\r\n"),
+            (1_709_251_200, b"date: Fri, 01 Mar 2024 00:00:00 GMT\r\n"),
+            (1_709_251_199, b"date: Thu, 29 Feb 2024 23:59:59 GMT\r\n"),
+            // Year 9999 upper bound.
+            (253_402_300_799, b"date: Fri, 31 Dec 9999 23:59:59 GMT\r\n"),
+        ];
+
+        let mut out = Vec::with_capacity(64);
+        let cap = out.capacity();
+        let ptr = out.as_ptr();
+
+        for &(epoch_secs, expected) in cases {
+            out.clear();
+            out.extend_from_slice(b"PRE:");
+            append_http_date_header_line_for_epoch(epoch_secs, &mut out);
+            assert_eq!(&out[..4], b"PRE:");
+            assert_eq!(&out[4..], expected, "epoch_secs={epoch_secs}");
+            assert_eq!(
+                http_date_header_line_for_epoch(epoch_secs).as_slice(),
+                expected,
+                "header line helper mismatch for epoch_secs={epoch_secs}"
+            );
+            assert_eq!(out.capacity(), cap);
+            assert_eq!(out.as_ptr(), ptr);
+        }
+
+        // Verify extreme negative timestamp (former sentinel value i64::MIN)
+        // refreshes cleanly rather than returning a stale cached 1970 value.
+        out.clear();
+        append_http_date_header_line_for_epoch(i64::MIN, &mut out);
+        let mut expected_min = b"date: ".to_vec();
+        expected_min.extend_from_slice(&http_date_bytes(i64::MIN));
+        expected_min.extend_from_slice(b"\r\n");
+        assert_eq!(out, expected_min);
+
+        // Fresh thread starts at epoch 0 and formats epoch 0 without needing refresh.
+        std::thread::spawn(|| {
+            let mut buf = Vec::with_capacity(64);
+            append_http_date_header_line_for_epoch(0, &mut buf);
+            assert_eq!(buf, b"date: Thu, 01 Jan 1970 00:00:00 GMT\r\n");
+        })
+        .join()
+        .unwrap();
     }
 }

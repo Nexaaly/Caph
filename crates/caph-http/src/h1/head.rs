@@ -240,6 +240,856 @@ impl Fields {
     }
 }
 
+/// Inline connection-scoped cache of the last RFC 9110 section 7.2 validated
+/// `Host` header value (at most 128 bytes, zero heap allocation).
+///
+/// Values are only stored AFTER [`valid_host`] succeeds, so an exact byte
+/// match on subsequent keep alive requests skips per-byte DNS/IPv6/port
+/// validation safely.
+#[derive(Clone, Copy, Debug)]
+pub struct LastFastHost {
+    bytes: [u8; 128],
+    len: u8,
+}
+
+impl Default for LastFastHost {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for LastFastHost {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for LastFastHost {}
+
+impl LastFastHost {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0u8; 128],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::new()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// True when `host` exactly matches the previously validated non-empty
+    /// cached `Host` value.
+    #[inline]
+    pub fn matches(&self, host: &[u8]) -> bool {
+        let len = self.len as usize;
+        len != 0 && len == host.len() && &self.bytes[..len] == host
+    }
+
+    /// Returns `true` iff `host` is a valid RFC 9110 `Host` value, updating
+    /// the inline cache only after [`valid_host`] succeeds.
+    #[inline]
+    pub fn validate_and_cache(&mut self, host: &[u8]) -> bool {
+        if self.matches(host) {
+            return true;
+        }
+        self.validate_and_cache_slow(host)
+    }
+
+    #[inline(never)]
+    fn validate_and_cache_slow(&mut self, host: &[u8]) -> bool {
+        if !valid_host(host) {
+            return false;
+        }
+        if host.len() <= self.bytes.len() {
+            self.bytes[..host.len()].copy_from_slice(host);
+            self.len = host.len() as u8;
+        }
+        true
+    }
+}
+
+/// Maximum number of header fields stored inline inside [`RequestHeadRef`].
+/// Requests carrying more headers cleanly return [`ParsedBorrowed::FallbackOwned`].
+pub const BORROWED_MAX_HEADERS: usize = 16;
+
+/// Maximum number of custom non-protected `Connection` tokens stored inline
+/// inside [`RequestHeadRef`].
+const BORROWED_MAX_CONN_TOKENS: usize = 2;
+
+const BORROWED_FLAG_CLOSE: u8 = 1 << 0;
+const BORROWED_FLAG_KEEP_ALIVE: u8 = 1 << 1;
+const BORROWED_FLAG_EXPECT_CONTINUE: u8 = 1 << 2;
+const BORROWED_FLAG_UPGRADE_TOKEN: u8 = 1 << 3;
+const BORROWED_FLAG_HAS_UPGRADE: u8 = 1 << 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompactSpan {
+    start: u16,
+    end: u16,
+}
+
+impl CompactSpan {
+    const EMPTY: CompactSpan = CompactSpan { start: 0, end: 0 };
+
+    #[inline]
+    fn new(start: usize, end: usize) -> CompactSpan {
+        debug_assert!(start <= end && end <= u16::MAX as usize);
+        CompactSpan {
+            start: start as u16,
+            end: end as u16,
+        }
+    }
+
+    #[inline]
+    fn get(self, buf: &[u8]) -> &[u8] {
+        &buf[self.start as usize..self.end as usize]
+    }
+
+    #[inline]
+    fn to_span(self) -> Span {
+        Span {
+            start: u32::from(self.start),
+            end: u32::from(self.end),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompactHeader {
+    name: CompactSpan,
+    value: CompactSpan,
+}
+
+impl CompactHeader {
+    const EMPTY: CompactHeader = CompactHeader {
+        name: CompactSpan::EMPTY,
+        value: CompactSpan::EMPTY,
+    };
+}
+
+/// One zero-copy borrowed HTTP/1.1 header `(name, value)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorrowedHeader<'a> {
+    pub name: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// Zero-copy borrowed HTTP/1.1 request head parsed in a single pass directly
+/// from an incoming receive buffer, enforcing 100% of [`RequestHead::parse`]'s
+/// RFC 9112 validation rules without copying headers into an owned buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct RequestHeadRef<'a> {
+    raw: &'a [u8],
+    framing: Framing,
+    method: CompactSpan,
+    target: CompactSpan,
+    /// `end == 0` encodes `None` (a validated `Host` header is always non-empty).
+    host: CompactSpan,
+    upgrade: CompactSpan,
+    canonical_path_len: Option<NonZeroU32>,
+    version: Version,
+    flags: u8,
+    header_count: u8,
+    /// Low 2 bits: `conn_token_count` (`0..=2`); upper bits: `leading_skip << 2`
+    /// (`leading_skip` is in `{0, 2, 4, 6, 8}`).
+    meta: u8,
+    headers: [CompactHeader; BORROWED_MAX_HEADERS],
+    conn_tokens: [CompactSpan; BORROWED_MAX_CONN_TOKENS],
+}
+
+impl<'a> RequestHeadRef<'a> {
+    #[inline]
+    fn conn_token_count(&self) -> usize {
+        (self.meta & 0x03) as usize
+    }
+
+    #[inline]
+    fn leading_skip(&self) -> usize {
+        (self.meta >> 2) as usize
+    }
+
+    /// Total wire bytes consumed from the input buffer, including any skipped
+    /// leading empty lines (`raw_head().len() + skipped`).
+    #[inline]
+    pub fn consumed(&self) -> usize {
+        self.raw.len() + self.leading_skip()
+    }
+
+    /// Raw head bytes (starting at the request line and ending after the
+    /// terminating `\r\n\r\n`, excluding any skipped leading empty lines).
+    #[inline]
+    pub fn raw_head(&self) -> &'a [u8] {
+        self.raw
+    }
+
+    #[inline]
+    pub fn method(&self) -> &'a [u8] {
+        self.method.get(self.raw)
+    }
+
+    #[inline]
+    pub fn target(&self) -> &'a [u8] {
+        self.target.get(self.raw)
+    }
+
+    /// Returns `Some((path, query))` in O(1) without re-scanning when the
+    /// parsed target was proven to be a canonical ASCII origin-form target
+    /// matching [`crate::uri::split_canonical_origin`].
+    #[inline]
+    pub fn canonical_origin(&self) -> Option<(&'a [u8], &'a [u8])> {
+        let path_len = self.canonical_path_len?.get() as usize;
+        let raw = self.target();
+        let path = &raw[..path_len];
+        let query = if path_len < raw.len() {
+            &raw[path_len + 1..]
+        } else {
+            b""
+        };
+        Some((path, query))
+    }
+
+    #[inline]
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    #[inline]
+    pub fn host(&self) -> Option<&'a [u8]> {
+        (self.host.end != 0).then(|| self.host.get(self.raw))
+    }
+
+    #[inline]
+    pub fn framing(&self) -> Framing {
+        self.framing
+    }
+
+    #[inline]
+    pub fn expect_continue(&self) -> bool {
+        (self.flags & BORROWED_FLAG_EXPECT_CONTINUE) != 0
+    }
+
+    /// Whether the client allows reusing the connection after this exchange.
+    #[inline]
+    pub fn keep_alive(&self) -> bool {
+        let close = (self.flags & BORROWED_FLAG_CLOSE) != 0;
+        let keep_alive_token = (self.flags & BORROWED_FLAG_KEEP_ALIVE) != 0;
+        match self.version {
+            Version::Http11 => !close,
+            Version::Http10 => keep_alive_token && !close,
+        }
+    }
+
+    /// The `Upgrade` value, only when `Connection` also carries the `upgrade`
+    /// token (RFC 9110 section 7.8).
+    #[inline]
+    pub fn upgrade(&self) -> Option<&'a [u8]> {
+        let mask = BORROWED_FLAG_UPGRADE_TOKEN | BORROWED_FLAG_HAS_UPGRADE;
+        if (self.flags & mask) == mask {
+            Some(self.upgrade.get(self.raw))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn header_count(&self) -> usize {
+        self.header_count as usize
+    }
+
+    #[inline]
+    pub fn header_at(&self, index: usize) -> Option<BorrowedHeader<'a>> {
+        if index < self.header_count as usize {
+            let h = self.headers[index];
+            Some(BorrowedHeader {
+                name: h.name.get(self.raw),
+                value: h.value.get(self.raw),
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn header(&self, name: &[u8]) -> Option<&'a [u8]> {
+        self.headers[..self.header_count as usize]
+            .iter()
+            .find(|h| h.name.get(self.raw).eq_ignore_ascii_case(name))
+            .map(|h| h.value.get(self.raw))
+    }
+
+    #[inline]
+    pub fn headers(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone {
+        let raw = self.raw;
+        self.headers[..self.header_count as usize]
+            .iter()
+            .map(move |h| (h.name.get(raw), h.value.get(raw)))
+    }
+
+    /// True for fields that must not be forwarded: the static hop-by-hop set,
+    /// Content-Length (re-derived), and names listed in `Connection`.
+    #[inline]
+    pub fn is_hop_by_hop(&self, name: &[u8]) -> bool {
+        HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h))
+            || self.conn_tokens[..self.conn_token_count()]
+                .iter()
+                .any(|t| t.get(self.raw).eq_ignore_ascii_case(name))
+    }
+
+    /// Safe methods plus PUT, DELETE and QUERY (RFC 9110 section 9.2.2, RFC 10008).
+    #[inline]
+    pub fn is_idempotent(&self) -> bool {
+        matches!(
+            self.method(),
+            b"GET" | b"HEAD" | b"OPTIONS" | b"TRACE" | b"PUT" | b"DELETE" | b"QUERY"
+        )
+    }
+}
+
+/// Outcome of [`parse_request_head_borrowed`].
+#[derive(Clone, Copy, Debug)]
+pub enum ParsedBorrowed<'a> {
+    /// Complete, fully validated RFC 9112 request head borrowing directly from
+    /// `input`. Call [`RequestHeadRef::consumed`] for the total wire bytes
+    /// consumed (including any skipped leading empty lines).
+    Complete(RequestHeadRef<'a>),
+    /// Input is valid so far, but the terminating blank line has not arrived yet.
+    Incomplete,
+    /// Inline fast-path capacity exceeded (more than [`BORROWED_MAX_HEADERS`]
+    /// headers, more than 2 custom `Connection` tokens, or head line offsets
+    /// past `u16::MAX`); caller should fall back to [`RequestHead::parse`] on
+    /// the same unmodified input.
+    FallbackOwned,
+}
+
+#[cold]
+#[inline(never)]
+fn finish_borrowed_error<'a>(
+    rest: &[u8],
+    resume: usize,
+    limits: &Limits,
+    first_err: HeadError,
+) -> Result<ParsedBorrowed<'a>, HeadError> {
+    match find_head_end(rest, resume, limits)? {
+        Some(_) => Err(first_err),
+        None => Ok(ParsedBorrowed::Incomplete),
+    }
+}
+
+/// Scans `rest[from..scan]` for the next `\r\n` terminator while enforcing the
+/// exact same NUL / bare-CR / bare-LF / `max_head_bytes` rules as
+/// [`find_head_end`].
+#[inline]
+fn find_line_strict(
+    rest: &[u8],
+    from: usize,
+    scan: usize,
+    max_head_bytes: usize,
+) -> Result<Option<usize>, HeadError> {
+    let mut i = from;
+    let (chunks, _) = rest[i..scan].as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_le_bytes(chunk);
+        let mask = has_zero_mask(word) | has_byte_mask(word, b'\r') | has_byte_mask(word, b'\n');
+        if mask == 0 {
+            i += 8;
+            continue;
+        }
+        i += (mask.trailing_zeros() >> 3) as usize;
+        return match rest[i] {
+            b'\r' => {
+                if i + 1 < rest.len() && rest[i + 1] != b'\n' {
+                    return Err(HeadError::bad("bare CR"));
+                }
+                if i + 1 < scan {
+                    Ok(Some(i))
+                } else if rest.len() >= max_head_bytes {
+                    Err(HeadError::new(431, "header section too large"))
+                } else {
+                    Ok(None)
+                }
+            }
+            b'\n' => Err(HeadError::bad("bare LF")),
+            0 => Err(HeadError::bad("NUL in head")),
+            _ => unreachable!(),
+        };
+    }
+    while i < scan {
+        match rest[i] {
+            b'\r' => {
+                if i + 1 < rest.len() && rest[i + 1] != b'\n' {
+                    return Err(HeadError::bad("bare CR"));
+                }
+                if i + 1 < scan {
+                    return Ok(Some(i));
+                }
+                break;
+            }
+            b'\n' => return Err(HeadError::bad("bare LF")),
+            0 => return Err(HeadError::bad("NUL in head")),
+            _ => i += 1,
+        }
+    }
+    if rest.len() >= max_head_bytes {
+        Err(HeadError::new(431, "header section too large"))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_request_line_slow(
+    rest_line: &[u8],
+    limits: &Limits,
+) -> Result<(usize, Option<NonZeroU32>, Version), HeadError> {
+    let target_len = find_byte(rest_line, b' ').ok_or(HeadError::bad("malformed request line"))?;
+    if target_len == 0 {
+        return Err(HeadError::bad("empty request target"));
+    }
+    if target_len > limits.max_target_bytes {
+        return Err(HeadError::new(414, "request target too long"));
+    }
+    let target = &rest_line[..target_len];
+    let canonical_path_len = validate_target_and_canonical_hint(target)?;
+    let version = match &rest_line[target_len + 1..] {
+        b"HTTP/1.1" => Version::Http11,
+        b"HTTP/1.0" => Version::Http10,
+        v if v.starts_with(b"HTTP/")
+            && v.len() == 8
+            && v[5].is_ascii_digit()
+            && v[6] == b'.'
+            && v[7].is_ascii_digit() =>
+        {
+            return Err(HeadError::new(505, "HTTP version not supported"));
+        }
+        _ => return Err(HeadError::bad("invalid HTTP version")),
+    };
+    Ok((target_len, canonical_path_len, version))
+}
+
+#[cold]
+#[inline(never)]
+fn parse_content_length_list(
+    value: &[u8],
+    content_length: &mut Option<u64>,
+) -> Result<(), HeadError> {
+    for item in value.split(|&b| b == b',') {
+        let length =
+            parse_decimal(trim_ows(item)).ok_or(HeadError::bad("invalid Content-Length"))?;
+        match *content_length {
+            Some(existing) if existing != length => {
+                return Err(HeadError::bad("conflicting Content-Length"));
+            }
+            _ => *content_length = Some(length),
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn parse_transfer_encoding_list(
+    value: &[u8],
+    chunked_final: &mut bool,
+    other_coding: &mut bool,
+) -> Result<(), HeadError> {
+    for coding in value.split(|&b| b == b',') {
+        let coding = trim_ows(coding);
+        if coding.is_empty() {
+            continue;
+        }
+        if *chunked_final {
+            return Err(HeadError::bad("coding after chunked"));
+        }
+        if coding.eq_ignore_ascii_case(b"chunked") {
+            *chunked_final = true;
+        } else if !all_tchar(coding) {
+            return Err(HeadError::bad("invalid transfer coding"));
+        } else {
+            *other_coding = true;
+        }
+    }
+    Ok(())
+}
+
+/// Fused single-pass zero-copy HTTP/1.1 request head parser and validator.
+///
+/// Enforces 100% of the exact same RFC 9112 rules, limits, and error codes as
+/// [`RequestHead::parse`] without scanning the buffer twice or copying headers
+/// into an owned vector, while reusing `last_host` to skip repeated per-byte
+/// `Host` validation across keep alive requests.
+pub fn parse_request_head_borrowed<'a>(
+    input: &'a [u8],
+    limits: &Limits,
+    last_host: &mut LastFastHost,
+) -> Result<ParsedBorrowed<'a>, HeadError> {
+    let mut skip = 0usize;
+    if input.starts_with(b"\r\n") {
+        while input[skip..].starts_with(b"\r\n") && skip < 8 {
+            skip += 2;
+        }
+    }
+    let rest = &input[skip..];
+    let scan = rest.len().min(limits.max_head_bytes);
+
+    let Some(line_end) = find_line_strict(rest, 0, scan, limits.max_head_bytes)? else {
+        return Ok(ParsedBorrowed::Incomplete);
+    };
+    if line_end > u16::MAX as usize {
+        return Ok(ParsedBorrowed::FallbackOwned);
+    }
+
+    let line = &rest[..line_end];
+    let method_end = if line.starts_with(b"GET ") {
+        3
+    } else if line.starts_with(b"POST ") {
+        4
+    } else {
+        let Some(me) = find_byte(line, b' ') else {
+            return finish_borrowed_error(
+                rest,
+                line_end + 2,
+                limits,
+                HeadError::bad("malformed request line"),
+            );
+        };
+        if me == 0 || !all_tchar(&line[..me]) {
+            return finish_borrowed_error(
+                rest,
+                line_end + 2,
+                limits,
+                HeadError::bad("invalid method"),
+            );
+        }
+        me
+    };
+
+    let after_method = &line[method_end + 1..];
+    // Fast path for the common `HTTP/1.1` request line: if `after_method` ends
+    // with ` HTTP/1.1` and `validate_target_and_canonical_hint` accepts the
+    // candidate target slice (which proves every byte is in `0x21..=0x7e`,
+    // excluding SP `0x20`), the first SP is mathematically guaranteed to be at
+    // `after_method.len() - 9`, skipping a separate `find_byte(..., b' ')` scan.
+    let (target_len, canonical_path_len, version) = if after_method.len() > 9
+        && &after_method[after_method.len() - 9..] == b" HTTP/1.1"
+        && after_method.len() - 9 <= limits.max_target_bytes
+    {
+        let cand_len = after_method.len() - 9;
+        match validate_target_and_canonical_hint(&after_method[..cand_len]) {
+            Ok(hint) => (cand_len, hint, Version::Http11),
+            Err(_) => match parse_request_line_slow(after_method, limits) {
+                Ok(parsed) => parsed,
+                Err(e) => return finish_borrowed_error(rest, line_end + 2, limits, e),
+            },
+        }
+    } else {
+        match parse_request_line_slow(after_method, limits) {
+            Ok(parsed) => parsed,
+            Err(e) => return finish_borrowed_error(rest, line_end + 2, limits, e),
+        }
+    };
+
+    let method_span = CompactSpan::new(0, method_end);
+    let target_span = CompactSpan::new(method_end + 1, method_end + 1 + target_len);
+
+    let mut headers = [CompactHeader::EMPTY; BORROWED_MAX_HEADERS];
+    let mut header_count = 0usize;
+    let mut conn_tokens = [CompactSpan::EMPTY; BORROWED_MAX_CONN_TOKENS];
+    let mut conn_token_count = 0usize;
+
+    let mut host_count = 0u32;
+    let mut host: Option<CompactSpan> = None;
+    let mut expect_continue = false;
+    let mut expect_other = false;
+    let mut content_length: Option<u64> = None;
+    let mut transfer_encoding = false;
+    let mut chunked_final = false;
+    let mut other_coding = false;
+    let mut close = false;
+    let mut keep_alive_token = false;
+    let mut upgrade_token = false;
+    let mut upgrade: Option<CompactSpan> = None;
+
+    let mut pos = line_end + 2;
+    let end = loop {
+        if pos + 1 < scan && rest[pos] == b'\r' && rest[pos + 1] == b'\n' {
+            break pos + 2;
+        }
+        let Some(hdr_end) = find_line_strict(rest, pos, scan, limits.max_head_bytes)? else {
+            return Ok(ParsedBorrowed::Incomplete);
+        };
+        if hdr_end == pos {
+            break pos + 2;
+        }
+        if hdr_end > u16::MAX as usize {
+            return Ok(ParsedBorrowed::FallbackOwned);
+        }
+        let hdr_line = &rest[pos..hdr_end];
+        let next_pos = hdr_end + 2;
+        if hdr_line[0] == b' ' || hdr_line[0] == b'\t' {
+            return finish_borrowed_error(
+                rest,
+                next_pos,
+                limits,
+                HeadError::bad("obsolete line folding"),
+            );
+        }
+        let Some(colon) = find_byte(hdr_line, b':') else {
+            return finish_borrowed_error(
+                rest,
+                next_pos,
+                limits,
+                HeadError::bad("header without colon"),
+            );
+        };
+        let name = &hdr_line[..colon];
+        if name.is_empty() || !all_tchar(name) {
+            return finish_borrowed_error(
+                rest,
+                next_pos,
+                limits,
+                HeadError::bad("invalid header name"),
+            );
+        }
+        let mut value = hdr_line.get(colon + 1..).unwrap_or(&[]);
+        let mut leading = 0usize;
+        while let Some((&(b' ' | b'\t'), tail)) = value.split_first() {
+            value = tail;
+            leading += 1;
+        }
+        while let Some((&(b' ' | b'\t'), head_part)) = value.split_last() {
+            value = head_part;
+        }
+        if !all_field_vchar(value) {
+            return finish_borrowed_error(
+                rest,
+                next_pos,
+                limits,
+                HeadError::bad("invalid byte in header value"),
+            );
+        }
+        if header_count == limits.max_headers {
+            return finish_borrowed_error(
+                rest,
+                next_pos,
+                limits,
+                HeadError::new(431, "too many headers"),
+            );
+        }
+        if header_count == BORROWED_MAX_HEADERS {
+            return Ok(ParsedBorrowed::FallbackOwned);
+        }
+        let value_start = colon + 1 + leading;
+        let value_end = value_start + value.len();
+        let name_span = CompactSpan::new(pos, pos + colon);
+        let value_span = CompactSpan::new(pos + value_start, pos + value_end);
+        headers[header_count] = CompactHeader {
+            name: name_span,
+            value: value_span,
+        };
+        header_count += 1;
+
+        match name.len() {
+            4 if name.eq_ignore_ascii_case(b"host") => {
+                host_count += 1;
+                host = Some(value_span);
+                if !last_host.validate_and_cache(value) {
+                    return finish_borrowed_error(
+                        rest,
+                        next_pos,
+                        limits,
+                        HeadError::bad("invalid Host header"),
+                    );
+                }
+            }
+            6 if name.eq_ignore_ascii_case(b"expect") => {
+                if value.eq_ignore_ascii_case(b"100-continue") {
+                    expect_continue = true;
+                } else {
+                    expect_other = true;
+                }
+            }
+            7 if name.eq_ignore_ascii_case(b"upgrade") => {
+                upgrade = Some(value_span);
+            }
+            10 if name.eq_ignore_ascii_case(b"connection") => {
+                if value.eq_ignore_ascii_case(b"keep-alive") {
+                    keep_alive_token = true;
+                } else if value.eq_ignore_ascii_case(b"close") {
+                    close = true;
+                } else {
+                    for token in value.split(|&b| b == b',') {
+                        let token = trim_ows(token);
+                        if token.is_empty() {
+                            continue;
+                        }
+                        if !all_tchar(token) {
+                            return finish_borrowed_error(
+                                rest,
+                                next_pos,
+                                limits,
+                                HeadError::bad("invalid Connection token"),
+                            );
+                        }
+                        if token.eq_ignore_ascii_case(b"close") {
+                            close = true;
+                        } else if token.eq_ignore_ascii_case(b"keep-alive") {
+                            keep_alive_token = true;
+                        } else if token.eq_ignore_ascii_case(b"upgrade") {
+                            upgrade_token = true;
+                        } else if !is_protected_header(token) {
+                            if conn_token_count == BORROWED_MAX_CONN_TOKENS {
+                                return Ok(ParsedBorrowed::FallbackOwned);
+                            }
+                            let offset = token.as_ptr() as usize - rest.as_ptr() as usize;
+                            conn_tokens[conn_token_count] =
+                                CompactSpan::new(offset, offset + token.len());
+                            conn_token_count += 1;
+                        }
+                    }
+                }
+            }
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                if let Some(length) = parse_decimal(value) {
+                    match content_length {
+                        Some(existing) if existing != length => {
+                            return finish_borrowed_error(
+                                rest,
+                                next_pos,
+                                limits,
+                                HeadError::bad("conflicting Content-Length"),
+                            );
+                        }
+                        _ => content_length = Some(length),
+                    }
+                } else if let Err(e) = parse_content_length_list(value, &mut content_length) {
+                    return finish_borrowed_error(rest, next_pos, limits, e);
+                }
+            }
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                transfer_encoding = true;
+                if !chunked_final && value.eq_ignore_ascii_case(b"chunked") {
+                    chunked_final = true;
+                } else if let Err(e) =
+                    parse_transfer_encoding_list(value, &mut chunked_final, &mut other_coding)
+                {
+                    return finish_borrowed_error(rest, next_pos, limits, e);
+                }
+            }
+            _ => {}
+        }
+
+        pos = next_pos;
+    };
+
+    if expect_other {
+        return Err(HeadError::new(417, "unsupported expectation"));
+    }
+    if host_count > 1 {
+        return Err(HeadError::bad("multiple Host headers"));
+    }
+    if version == Version::Http11 && host_count == 0 {
+        return Err(HeadError::bad("missing Host header"));
+    }
+    if canonical_path_len.is_none() {
+        let target_bytes = target_span.get(rest);
+        if let Some((scheme, after_scheme)) = split_http_scheme(target_bytes) {
+            let auth_end = after_scheme
+                .iter()
+                .position(|&b| b == b'/' || b == b'?')
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..auth_end];
+            if !valid_host(authority) {
+                return Err(HeadError::bad("invalid absolute-URI authority"));
+            }
+            if let Some(host_span) = host {
+                let host_bytes = host_span.get(rest);
+                if !same_authority(host_bytes, authority, Some(scheme)) {
+                    return Err(HeadError::bad(
+                        "Host header differs from absolute-URI authority",
+                    ));
+                }
+            }
+        }
+    }
+    let framing = if transfer_encoding {
+        if content_length.is_some() {
+            return Err(HeadError::bad("Transfer-Encoding with Content-Length"));
+        }
+        if version == Version::Http10 {
+            return Err(HeadError::bad("Transfer-Encoding on HTTP/1.0"));
+        }
+        if other_coding && chunked_final {
+            return Err(HeadError::new(501, "unsupported transfer coding"));
+        }
+        if !chunked_final {
+            return Err(HeadError::bad("final transfer coding is not chunked"));
+        }
+        Framing::Chunked
+    } else if let Some(length) = content_length {
+        Framing::Length(length)
+    } else {
+        Framing::None
+    };
+
+    let mut flags = 0u8;
+    if close {
+        flags |= BORROWED_FLAG_CLOSE;
+    }
+    if keep_alive_token {
+        flags |= BORROWED_FLAG_KEEP_ALIVE;
+    }
+    if expect_continue {
+        flags |= BORROWED_FLAG_EXPECT_CONTINUE;
+    }
+    if upgrade_token {
+        flags |= BORROWED_FLAG_UPGRADE_TOKEN;
+    }
+    let upgrade_span = match upgrade {
+        Some(span) => {
+            flags |= BORROWED_FLAG_HAS_UPGRADE;
+            span
+        }
+        None => CompactSpan::EMPTY,
+    };
+
+    Ok(ParsedBorrowed::Complete(RequestHeadRef {
+        raw: &rest[..end],
+        framing,
+        method: method_span,
+        target: target_span,
+        host: host.unwrap_or(CompactSpan::EMPTY),
+        upgrade: upgrade_span,
+        canonical_path_len,
+        version,
+        flags,
+        header_count: header_count as u8,
+        meta: (conn_token_count as u8) | ((skip as u8) << 2),
+        headers,
+        conn_tokens,
+    }))
+}
+
 /// Clone copies the head's own buffer: a cache's background revalidation
 /// keeps the request after its client is answered.
 #[derive(Clone, Debug, Default)]
@@ -278,6 +1128,43 @@ impl RequestHead {
         self.expect_continue = false;
         self.framing = None;
         self.canonical_path_len = None;
+    }
+
+    /// Populates this owned [`RequestHead`] directly from an already-validated
+    /// [`RequestHeadRef`], reusing existing vector capacity and skipping a
+    /// second parse when a fast turn promotes to an async continuation.
+    pub fn copy_from_borrowed(&mut self, borrowed: &RequestHeadRef<'_>) {
+        self.reset();
+        self.fields.buf.extend_from_slice(borrowed.raw);
+        for h in &borrowed.headers[..borrowed.header_count as usize] {
+            self.fields.headers.push(Header {
+                name: h.name.to_span(),
+                value: h.value.to_span(),
+            });
+        }
+        for tok in &borrowed.conn_tokens[..borrowed.conn_token_count()] {
+            self.fields.connection_tokens.push(tok.to_span());
+        }
+        match borrowed.framing {
+            Framing::Length(n) => self.fields.content_length = Some(n),
+            Framing::Chunked => {
+                self.fields.transfer_encoding = true;
+                self.fields.chunked_final = true;
+            }
+            Framing::None | Framing::UntilClose => {}
+        }
+        self.fields.close = (borrowed.flags & BORROWED_FLAG_CLOSE) != 0;
+        self.fields.keep_alive = (borrowed.flags & BORROWED_FLAG_KEEP_ALIVE) != 0;
+        self.fields.upgrade_token = (borrowed.flags & BORROWED_FLAG_UPGRADE_TOKEN) != 0;
+        self.fields.upgrade =
+            ((borrowed.flags & BORROWED_FLAG_HAS_UPGRADE) != 0).then(|| borrowed.upgrade.to_span());
+        self.method = borrowed.method.to_span();
+        self.target = borrowed.target.to_span();
+        self.version = Some(borrowed.version);
+        self.host = (borrowed.host.end != 0).then(|| borrowed.host.to_span());
+        self.expect_continue = borrowed.expect_continue();
+        self.framing = Some(borrowed.framing);
+        self.canonical_path_len = borrowed.canonical_path_len;
     }
 
     /// True when any internal storage vector holds a heap allocation.
@@ -1163,6 +2050,7 @@ pub fn all_field_vchar(bytes: &[u8]) -> bool {
 const TARGET_BIT_VCHAR: u8 = 1;
 const TARGET_BIT_PCHAR: u8 = 2;
 const TARGET_BIT_QCHAR: u8 = 4;
+const TARGET_BIT_SAFE_PCHAR: u8 = 8;
 
 /// Single-table byte classifier for request-target validation and conservative
 /// canonical origin-form detection, derived directly from
@@ -1179,6 +2067,9 @@ const TARGET_BYTE_CLASS: [u8; 256] = {
         }
         if crate::uri::CANONICAL_PCHAR[b] {
             bits |= TARGET_BIT_PCHAR;
+            if c != b'.' {
+                bits |= TARGET_BIT_SAFE_PCHAR;
+            }
         }
         if crate::uri::CANONICAL_QUERY_BYTE[b] {
             bits |= TARGET_BIT_QCHAR;
@@ -1187,6 +2078,16 @@ const TARGET_BYTE_CLASS: [u8; 256] = {
         b += 1;
     }
     table
+};
+
+const _: () = {
+    let mut b = 0usize;
+    while b < 256 {
+        let cls = TARGET_BYTE_CLASS[b];
+        assert!((cls & TARGET_BIT_SAFE_PCHAR) == 0 || (cls & TARGET_BIT_VCHAR) != 0);
+        assert!((cls & TARGET_BIT_QCHAR) == 0 || (cls & TARGET_BIT_VCHAR) != 0);
+        b += 1;
+    }
 };
 
 #[cold]
@@ -1215,11 +2116,16 @@ fn validate_target_and_canonical_hint(target: &[u8]) -> Result<Option<NonZeroU32
     while i < target.len() {
         let b = target[i];
         let cls = TARGET_BYTE_CLASS[b as usize];
+        if (cls & TARGET_BIT_SAFE_PCHAR) != 0 {
+            prev_slash = false;
+            i += 1;
+            continue;
+        }
         if (cls & TARGET_BIT_VCHAR) == 0 {
             return Err(HeadError::bad("invalid byte in request target"));
         }
-        if (cls & TARGET_BIT_PCHAR) != 0 {
-            if b == b'.' && prev_slash {
+        if b == b'.' {
+            if prev_slash {
                 return finish_non_canonical_target(&target[i + 1..]);
             }
             prev_slash = false;
@@ -1232,13 +2138,14 @@ fn validate_target_and_canonical_hint(target: &[u8]) -> Result<Option<NonZeroU32
             let mut q = i + 1;
             while q < target.len() {
                 let qcls = TARGET_BYTE_CLASS[target[q] as usize];
+                if (qcls & TARGET_BIT_QCHAR) != 0 {
+                    q += 1;
+                    continue;
+                }
                 if (qcls & TARGET_BIT_VCHAR) == 0 {
                     return Err(HeadError::bad("invalid byte in request target"));
                 }
-                if (qcls & TARGET_BIT_QCHAR) == 0 {
-                    return finish_non_canonical_target(&target[q + 1..]);
-                }
-                q += 1;
+                return finish_non_canonical_target(&target[q + 1..]);
             }
             return Ok(u32::try_from(i).ok().and_then(NonZeroU32::new));
         } else {
@@ -2579,6 +3486,356 @@ mod tests {
                         "hint mismatch for b={b:#x} pattern={pattern:?}"
                     );
                 }
+            }
+        }
+    }
+
+    fn assert_borrowed_matches_owned(
+        raw: &[u8],
+        limits: &Limits,
+        last_host: &mut LastFastHost,
+        allow_fallback: bool,
+    ) {
+        let mut owned = RequestHead::new();
+        let owned_res = owned.parse(raw, limits);
+        let borrowed_res = parse_request_head_borrowed(raw, limits, last_host);
+        match (borrowed_res, owned_res) {
+            (Ok(ParsedBorrowed::FallbackOwned), _) => {
+                assert!(
+                    allow_fallback,
+                    "unexpected FallbackOwned on {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            (Ok(ParsedBorrowed::Incomplete), Ok(None)) => {}
+            (Ok(ParsedBorrowed::Complete(head)), Ok(Some(owned_consumed))) => {
+                assert_eq!(
+                    head.consumed(),
+                    owned_consumed,
+                    "consumed mismatch on {raw:?}"
+                );
+                assert_eq!(head.method(), owned.method());
+                assert_eq!(head.target(), owned.target());
+                assert_eq!(head.canonical_origin(), owned.canonical_origin());
+                assert_eq!(head.version(), owned.version());
+                assert_eq!(head.host(), owned.host());
+                assert_eq!(head.framing(), owned.framing());
+                assert_eq!(head.expect_continue(), owned.expect_continue());
+                assert_eq!(head.keep_alive(), owned.keep_alive());
+                assert_eq!(head.upgrade(), owned.upgrade());
+                assert_eq!(head.is_idempotent(), owned.is_idempotent());
+
+                let b_headers: Vec<_> = head.headers().collect();
+                let o_headers: Vec<_> = owned.headers().collect();
+                assert_eq!(b_headers, o_headers, "headers mismatch on {raw:?}");
+                assert_eq!(head.header_count(), o_headers.len());
+                for (idx, &(n, v)) in o_headers.iter().enumerate() {
+                    assert_eq!(
+                        head.header_at(idx),
+                        Some(BorrowedHeader { name: n, value: v })
+                    );
+                    assert_eq!(head.header(n), owned.header(n));
+                    assert_eq!(head.is_hop_by_hop(n), owned.is_hop_by_hop(n));
+                }
+                assert_eq!(head.header_at(o_headers.len()), None);
+                for probe in [
+                    &b"host"[..],
+                    b"connection",
+                    b"upgrade",
+                    b"content-length",
+                    b"transfer-encoding",
+                    b"x-secret",
+                    b"x-custom",
+                    b"authorization",
+                ] {
+                    assert_eq!(
+                        head.is_hop_by_hop(probe),
+                        owned.is_hop_by_hop(probe),
+                        "hop_by_hop mismatch for {probe:?} on {raw:?}"
+                    );
+                }
+
+                // Verify copy_from_borrowed reproduces owned RequestHead identically.
+                let mut promoted = RequestHead::new();
+                promoted.copy_from_borrowed(&head);
+                assert_eq!(promoted.method(), owned.method());
+                assert_eq!(promoted.target(), owned.target());
+                assert_eq!(promoted.canonical_origin(), owned.canonical_origin());
+                assert_eq!(promoted.version(), owned.version());
+                assert_eq!(promoted.host(), owned.host());
+                assert_eq!(promoted.framing(), owned.framing());
+                assert_eq!(promoted.expect_continue(), owned.expect_continue());
+                assert_eq!(promoted.keep_alive(), owned.keep_alive());
+                assert_eq!(promoted.upgrade(), owned.upgrade());
+                assert_eq!(promoted.headers().collect::<Vec<_>>(), o_headers);
+            }
+            (Err(be), Err(oe)) => {
+                assert_eq!(
+                    be,
+                    oe,
+                    "error mismatch on {:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            (b, o) => panic!(
+                "result mismatch on {:?}: borrowed={b:?}, owned={o:?}",
+                String::from_utf8_lossy(raw)
+            ),
+        }
+    }
+
+    #[test]
+    fn last_fast_host_caches_only_validated_hosts_and_never_poisons() {
+        let mut cache = LastFastHost::new();
+        assert!(cache.is_empty());
+        assert_eq!(cache, LastFastHost::default());
+        assert!(!cache.matches(b""));
+        assert!(!cache.validate_and_cache(b""));
+        assert!(cache.is_empty());
+
+        // Invalid hosts must never be cached.
+        for bad in [
+            &b"bad host"[..],
+            b"example.com:0",
+            b"example.com:080",
+            b".example.com",
+            b"a..b",
+            b"[::1::2]",
+        ] {
+            assert!(!cache.validate_and_cache(bad));
+            assert!(cache.is_empty());
+        }
+
+        // Valid host caches and hits on exact match.
+        assert!(cache.validate_and_cache(b"localhost:8080"));
+        assert!(!cache.is_empty());
+        assert_eq!(cache.as_bytes(), b"localhost:8080");
+        assert!(cache.matches(b"localhost:8080"));
+        assert!(!cache.matches(b"LOCALHOST:8080"));
+        assert!(cache.validate_and_cache(b"localhost:8080"));
+
+        // Subsequent invalid host does not poison existing valid cache.
+        assert!(!cache.validate_and_cache(b"bad/host"));
+        assert_eq!(cache.as_bytes(), b"localhost:8080");
+
+        // Valid host > 128 bytes succeeds without corrupting inline cache.
+        let long_valid = format!("{}.{}.{}", "a".repeat(60), "b".repeat(60), "c".repeat(20));
+        assert!(long_valid.len() > 128 && long_valid.len() <= 253);
+        assert!(cache.validate_and_cache(long_valid.as_bytes()));
+        assert_eq!(cache.as_bytes(), b"localhost:8080");
+
+        // Clear restores equality with fresh default regardless of prior bytes.
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache, LastFastHost::new());
+    }
+
+    #[test]
+    fn borrowed_parser_differential_parity_across_100_plus_valid_and_adversarial_inputs() {
+        assert_eq!(std::mem::size_of::<RequestHeadRef<'_>>(), 192);
+        assert_eq!(std::mem::size_of::<ParsedBorrowed<'_>>(), 192);
+
+        let limits = Limits::default();
+        let mut last_host = LastFastHost::new();
+
+        // 1. Broad corpus of valid and adversarial HTTP/1.1 + HTTP/1.0 heads
+        //    (covering every RFC 9112 rule, smuggling vector, obs-fold, bare CR/LF,
+        //    NUL, Host edge cases, TE/CL conflicts, Expect, Upgrade, Connection,
+        //    leading CRLF tolerance, absolute-URI authority, and pipelining).
+        let long_target_414 = format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "a".repeat(9000));
+        let long_target_with_space =
+            format!("GET /a {} HTTP/1.1\r\nHost: a\r\n\r\n", "b".repeat(9000));
+        let long_label = format!("GET / HTTP/1.1\r\nHost: {}.com\r\n\r\n", "a".repeat(64));
+        let huge_head_431 = format!("GET / HTTP/1.1\r\nHost: a\r\nX: {}", "y".repeat(70_000));
+        let sixteen_headers = format!(
+            "GET /16 HTTP/1.1\r\nHost: a\r\n{}\r\n",
+            "X-H: 1\r\n".repeat(15)
+        );
+        let two_conn_tokens = "GET / HTTP/1.1\r\nHost: a\r\nConnection: X-1, X-2\r\n\r\n";
+
+        let corpus: Vec<&[u8]> = vec![
+            // Valid HTTP/1.1 shapes (including HttpArena 3 shapes & pipelining).
+            b"GET /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n",
+            b"POST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 20\r\n\r\n01234567890123456789",
+            b"POST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            b"GET /a?b=c HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
+            b"HEAD /static/app.js HTTP/1.1\r\nHost: example.com\r\nAccept-Encoding: gzip, br\r\n\r\n",
+            b"PUT /item HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+            b"DELETE /item/1 HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\n\r\n",
+            b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"QUERY /search HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n",
+            b"PATCH /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost:  a  \r\nX-Test:\tv \t\r\nX-Obs: \x80\xfe\xff\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com.\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n",
+            b"GET / HTTP/1.0\r\n\r\n",
+            b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            b"GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close, X-Secret, Host\r\nX-Secret: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: , , keep-alive , \r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nKeep-Alive: timeout=5, max=100\r\n\r\n",
+            b"GET http://example.com/a HTTP/1.1\r\nHost: EXAMPLE.COM:80\r\n\r\n",
+            b"GET https://example.com:443/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET http://[::1]:80/ HTTP/1.1\r\nHost: [::1]\r\n\r\n",
+            b"GET http://example.com/ HTTP/1.0\r\n\r\n",
+            b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"POST /bin HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n\x00\n\r\x7f",
+            b"GET /a/../b HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /a//b HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /a%2fb HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /a?k=v#frag HTTP/1.1\r\nHost: a\r\n\r\n",
+            sixteen_headers.as_bytes(),
+            two_conn_tokens.as_bytes(),
+            // Leading CRLF limits & incomplete frames.
+            b"",
+            b"\r",
+            b"\r\n",
+            b"\r\n\r\n",
+            b"\r\n\r\n\r\n\r\n\r\n",
+            b"\r\n\r\n\r\n\r\n\r\n\r\n",
+            b"\r\n\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\r",
+            b"BAD_INCOMPLETE_LINE\r\n",
+            b"GET / HTTP/2.0\r\nHost: a\r\n",
+            // Smuggling: TE+CL, duplicate/conflicting CL, invalid CL, invalid TE, HTTP/1.0 TE.
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+            b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+            b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4, 5\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +4\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -4\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4 4\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x4\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: \r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5,\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \"chunked\"\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding : chunked\r\n\r\n",
+            // Bare CR/LF, NUL, obs-fold, bad header name/value/colon/Connection.
+            b"GET / HTTP/1.1\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: b\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n c\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: b\r\n\tc\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: b\x00c\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: b\x7fc\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: b\x01c\r\n\r\n",
+            b"GET /\x00 HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nno-colon\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\n: empty-name\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nBad Name: 1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: bad token\r\n\r\n",
+            // Error-precedence traps (framing error later in head overrides semantic error).
+            b"GET / HTTP/2.0\r\nHost: a\r\nX: \x00\r\n\r\n",
+            b"GET / HTTP/1.1\r\nExpect: bogus\r\nX: \x00\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: bad host\r\nX: b\n\r\n",
+            b"GET / HTTP/1.1\r\nBad Header: 1\r\nX: a\rX\r\n\r\n",
+            // Request-line & version & Expect errors.
+            b"GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
+            b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"G(T / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b" / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /\x80 HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/0.9\r\nHost: a\r\n\r\n",
+            b"GET / FOO/1.1\r\nHost: a\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: magic\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nExpect: magic\r\n\r\n",
+            b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nExpect: magic\r\n\r\n",
+            // Host & absolute-URI authority rules.
+            b"GET / HTTP/1.1\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: \r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a\r\nHost: bad host\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com:0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com:080\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com:65536\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: .example.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: example..com\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: example.com..\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [::1::2]\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: [::1]:0\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n",
+            b"GET http://a.example:8080/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            b"GET http://a.example/ HTTP/1.1\r\nHost: a.example:443\r\n\r\n",
+            b"GET http://user@a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n",
+            b"GET http://a..example/ HTTP/1.1\r\nHost: a..example\r\n\r\n",
+            long_target_414.as_bytes(),
+            long_target_with_space.as_bytes(),
+            long_label.as_bytes(),
+            huge_head_431.as_bytes(),
+        ];
+        assert!(corpus.len() >= 110);
+
+        for &raw in &corpus {
+            assert_borrowed_matches_owned(raw, &limits, &mut last_host, false);
+        }
+
+        // 2. Fallback cases (> 16 headers, > 4 custom Connection tokens, and
+        //    tight max_headers / max_head_bytes limit boundaries).
+        let seventeen_headers = format!(
+            "GET /17 HTTP/1.1\r\nHost: a\r\n{}\r\n",
+            "X-H: 1\r\n".repeat(16)
+        );
+        assert!(matches!(
+            parse_request_head_borrowed(seventeen_headers.as_bytes(), &limits, &mut last_host),
+            Ok(ParsedBorrowed::FallbackOwned)
+        ));
+        // When max_headers == 16, 17 headers must return exact 431 (not FallbackOwned).
+        let tight_hdrs = Limits {
+            max_headers: 16,
+            ..limits
+        };
+        assert_borrowed_matches_owned(
+            seventeen_headers.as_bytes(),
+            &tight_hdrs,
+            &mut last_host,
+            false,
+        );
+
+        let three_conn_tokens = b"GET / HTTP/1.1\r\nHost: a\r\nConnection: X-1, X-2, X-3\r\n\r\n";
+        assert!(matches!(
+            parse_request_head_borrowed(three_conn_tokens, &limits, &mut last_host),
+            Ok(ParsedBorrowed::FallbackOwned)
+        ));
+
+        // 3. Every prefix truncation 0..=raw.len() and every max_head_bytes
+        //    boundary 1..=raw.len()+2 matches RequestHead::parse identically.
+        for sample in [
+            &b"GET /baseline11?a=13&b=42 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"[..],
+            b"POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello",
+            b"GET / HTTP/1.1\r\nHost: a\r\n\rX",
+            b"GET / HTTP/1.1\r\nHost: a\r\nX: \x00\r\n\r\n",
+        ] {
+            for cut in 0..=sample.len() {
+                assert_borrowed_matches_owned(&sample[..cut], &limits, &mut last_host, false);
+            }
+            for max_head in 1..=(sample.len() + 2) {
+                let lim = Limits {
+                    max_head_bytes: max_head,
+                    ..limits
+                };
+                assert_borrowed_matches_owned(sample, &lim, &mut last_host, false);
             }
         }
     }

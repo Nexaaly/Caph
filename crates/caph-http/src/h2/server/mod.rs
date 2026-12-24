@@ -514,9 +514,15 @@ const OUTPUT_HIGH_WATER: usize = 256 * 1024;
 /// Bytes one stream may send before the next stream gets a turn when multiple
 /// streams are runnable.
 const QUANTUM: usize = 16 * 1024;
+/// Target payload bytes scheduled per multi-stream flush pass before returning
+/// to the transport (fills a 64 KiB L2-resident TLS write pass while avoiding
+/// single-round burst-tail fragmentation).
+const FLUSH_TARGET_BYTES: usize = 64 * 1024;
+/// Maximum round-robin rounds executed in a single multi-stream flush pass.
+const MAX_FLUSH_ROUNDS: usize = FLUSH_TARGET_BYTES / QUANTUM;
 /// Work-conserving flush budget when only 1 stream is runnable so a single
-/// large static response drains up to a full 128 KiB TLS write pass instead
-/// of pausing every 16 KiB.
+/// large static response drains up to a full 128 KiB pass instead of pausing
+/// every 16 KiB.
 const SINGLE_STREAM_FLUSH_BUDGET: usize = 128 * 1024;
 /// Maximum `IoSlice` descriptors gathered per vectored write pass.
 pub const OUTPUT_IOV_LIMIT: usize = 64;
@@ -571,6 +577,10 @@ pub struct Connection {
     output_paused: bool,
     decoder: Decoder,
     encoder: Encoder,
+    /// Per-connection cached validated `:authority` / `host` bytes (`<= 128` B,
+    /// zero heap allocation) so repeated requests on the same host skip full
+    /// `valid_host` parsing.
+    cached_authority: fast::CachedAuthority,
     fields: FieldList,
     scratch: Vec<u8>,
     block: Vec<u8>,
@@ -643,6 +653,7 @@ impl Connection {
             output_paused: false,
             decoder: Decoder::new(4096),
             encoder: Encoder::new(),
+            cached_authority: fast::CachedAuthority::default(),
             fields: FieldList::default(),
             scratch: Vec::new(),
             block: Vec::new(),
@@ -1085,13 +1096,16 @@ impl Connection {
     /// Removes a stream that is closed on the wire and done in the app;
     /// returns the receive window it still held.
     fn after_close(&mut self, id: u32) {
-        let Some(stream) = self.streams.get(&id) else {
-            return;
-        };
-        if !(stream.closed() && stream.app_done) {
-            return;
+        if let std::collections::hash_map::Entry::Occupied(entry) = self.streams.entry(id)
+            && entry.get().closed()
+            && entry.get().app_done
+        {
+            let stream = entry.remove();
+            self.finish_removed_stream(id, stream);
         }
-        let stream = self.streams.remove(&id).expect("present");
+    }
+
+    fn finish_removed_stream(&mut self, id: u32, stream: Stream) {
         // Body the handler never read would otherwise hold connection window forever.
         self.recv_credit += stream.unreleased as u32;
         self.remember_closed(id, stream.closed_by.unwrap_or(ClosedBy::Other));

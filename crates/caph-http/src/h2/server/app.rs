@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use super::{
-    ChunkBytes, ClosedBy, Connection, End, Event, OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM,
-    SINGLE_STREAM_FLUSH_BUDGET, Stream,
+    ChunkBytes, ClosedBy, Connection, End, Event, FLUSH_TARGET_BYTES, MAX_FLUSH_ROUNDS,
+    OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM, SINGLE_STREAM_FLUSH_BUDGET, Stream,
     fast::{IndexedFieldPlan, MAX_INDEXED_PLAN_BYTES},
 };
 use crate::{
@@ -222,6 +222,15 @@ impl Connection {
             .estimate_response_block_len_tight(status, fields, date_epoch);
         let header_frames = header_bytes.max(1).div_ceil(max_frame);
         header_bytes.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN))
+    }
+
+    /// Computes total `HEADERS` + `CONTINUATION` wire byte upper bound in O(1)
+    /// from a caller-precomputed conservative HPACK block upper bound.
+    #[inline]
+    pub(super) fn headers_wire_from_block_bound(&self, header_block_upper_bound: usize) -> usize {
+        let max_frame = self.peer_max_frame.max(1);
+        let header_frames = header_block_upper_bound.max(1).div_ceil(max_frame);
+        header_block_upper_bound.saturating_add(header_frames.saturating_mul(frame::HEADER_LEN))
     }
 
     pub(super) fn data_wire_len(&self, payload_len: usize) -> usize {
@@ -549,14 +558,16 @@ impl Connection {
 
     /// We sent END_STREAM on `id`.
     fn ended(&mut self, id: u32) {
-        let Some(stream) = self.streams.get_mut(&id) else {
+        let std::collections::hash_map::Entry::Occupied(mut entry) = self.streams.entry(id) else {
             return;
         };
+        let stream = entry.get_mut();
         stream.send_open = false;
         if stream.recv_open && stream.app_done {
             self.stop_request_body(id);
-        } else {
-            self.after_close(id);
+        } else if stream.closed() && stream.app_done {
+            let stream = entry.remove();
+            self.finish_removed_stream(id, stream);
         }
     }
 
@@ -577,138 +588,182 @@ impl Connection {
     }
 
     fn flush_inner(&mut self, batch_app_done: bool) {
-        let mut turns = self.ready.len();
-        let solo_stream = turns == 1;
+        if self.ready.is_empty() {
+            self.reset_bypass_if_idle();
+            return;
+        }
+        let solo_stream = self.ready.len() == 1;
+        let pass_target = if solo_stream {
+            SINGLE_STREAM_FLUSH_BUDGET
+        } else {
+            FLUSH_TARGET_BYTES
+        };
+        let max_rounds = if solo_stream { 1 } else { MAX_FLUSH_ROUNDS };
+        let mut flushed_payload = 0usize;
         // Stream that spent the final connection flow-control credit during
         // this flush pass. Deferring its push to `self.blocked` until after
         // remaining streams that received 0 bytes enter `self.blocked`
         // preserves strict round-robin fairness across connection WINDOW_UPDATEs.
         let mut conn_exhausted_spender: Option<u32> = None;
-        while turns > 0 && self.pending_output_len() < OUTPUT_HIGH_WATER {
-            turns -= 1;
-            let Some(id) = self.ready.pop_front() else {
-                break;
-            };
-            let max_frame = self.peer_max_frame;
-            let stream_budget = if solo_stream {
-                OUTPUT_HIGH_WATER
-                    .saturating_sub(self.pending_output_len())
-                    .clamp(QUANTUM, SINGLE_STREAM_FLUSH_BUDGET)
-            } else {
-                QUANTUM
-            };
-            let Some(stream) = self.streams.get_mut(&id) else {
-                continue;
-            };
-            stream.scheduled = false;
-            if !stream.send_open || stream.closed_by.is_some() {
-                continue;
-            }
-            let stream_app_done = stream.app_done;
-            let mut sent = 0;
-            let mut finished = false;
-            loop {
-                if let Some(front) = stream.pending.front() {
-                    let available = stream.send_window.min(self.send_window);
-                    if available <= 0 || sent >= stream_budget {
-                        break;
-                    }
-                    let slice_len = front.data.len();
-                    let seg_start = front.start + stream.offset;
-                    let remaining = slice_len - seg_start;
-                    let n = remaining
-                        .min(available as usize)
-                        .min(max_frame)
-                        .min(stream_budget - sent);
-                    let seg_end = seg_start + n;
-                    let chunk_done = seg_end == slice_len;
-                    let last = chunk_done && stream.pending.len() == 1;
-                    let end_here = last && matches!(stream.end, Some(End::Plain));
-                    match &front.data {
-                        ChunkBytes::Owned(buf) => {
-                            self.out.inline_write(|out| {
-                                frame::data(out, id, &buf[seg_start..seg_end], end_here);
-                            });
-                            stream.offset += n;
-                            if chunk_done {
-                                stream.pending.pop_front();
-                                stream.offset = 0;
-                            }
-                        }
-                        ChunkBytes::Shared(arc) => {
-                            let flags = if end_here { frame::END_STREAM } else { 0 };
-                            self.out.inline_write(|out| {
-                                frame::write_header(out, n, frame::DATA, flags, id);
-                            });
-                            if chunk_done {
-                                let popped = stream.pending.pop_front().expect("checked front");
-                                stream.offset = 0;
-                                if let ChunkBytes::Shared(owned_arc) = popped.data {
-                                    self.out.push_shared(owned_arc, seg_start, seg_end);
-                                }
-                            } else {
-                                self.out.push_shared(Arc::clone(arc), seg_start, seg_end);
-                                stream.offset += n;
-                            }
-                        }
-                    }
-                    stream.send_window -= n as i64;
-                    self.send_window -= n as i64;
-                    sent += n;
-                    if end_here {
-                        stream.end = None;
-                        finished = true;
-                        break;
-                    }
+        let mut rounds = 0usize;
+        let mut hit_output_cap = false;
+
+        while rounds < max_rounds
+            && !self.ready.is_empty()
+            && flushed_payload < pass_target
+            && !hit_output_cap
+            && self.pending_output_len() < OUTPUT_HIGH_WATER
+        {
+            rounds += 1;
+            let mut turns = self.ready.len();
+            let mut round_progress = false;
+            while turns > 0
+                && flushed_payload < pass_target
+                && self.pending_output_len() < OUTPUT_HIGH_WATER
+            {
+                // Once this flush pass has already queued data, stop before
+                // starting another quantum turn that would cross `OUTPUT_HIGH_WATER`.
+                if flushed_payload > 0
+                    && self
+                        .pending_output_len()
+                        .saturating_add(QUANTUM + frame::HEADER_LEN)
+                        > OUTPUT_HIGH_WATER
+                {
+                    hit_output_cap = true;
+                    break;
+                }
+                turns -= 1;
+                let Some(id) = self.ready.pop_front() else {
+                    break;
+                };
+                let max_frame = self.peer_max_frame.max(1);
+                let stream_budget = if solo_stream {
+                    let headroom = OUTPUT_HIGH_WATER.saturating_sub(self.pending_output_len());
+                    let frame_wire = max_frame.saturating_add(frame::HEADER_LEN);
+                    let fit_payload = (headroom / frame_wire).saturating_mul(max_frame);
+                    fit_payload.clamp(QUANTUM, SINGLE_STREAM_FLUSH_BUDGET)
+                } else {
+                    QUANTUM
+                };
+                let Some(stream) = self.streams.get_mut(&id) else {
+                    continue;
+                };
+                stream.scheduled = false;
+                if !stream.send_open || stream.closed_by.is_some() {
                     continue;
                 }
-                // All data is out: END_STREAM needs no window (section 6.9.1).
-                match stream.end.take() {
-                    Some(End::Plain) => {
-                        self.out.inline_write(|out| frame::data(out, id, &[], true));
-                        finished = true;
+                let stream_app_done = stream.app_done;
+                let mut sent = 0usize;
+                let mut finished = false;
+                loop {
+                    if let Some(front) = stream.pending.front() {
+                        let available = stream.send_window.min(self.send_window);
+                        if available <= 0 || sent >= stream_budget {
+                            break;
+                        }
+                        let slice_len = front.data.len();
+                        let seg_start = front.start + stream.offset;
+                        let remaining = slice_len - seg_start;
+                        let n = remaining
+                            .min(available as usize)
+                            .min(max_frame)
+                            .min(stream_budget - sent);
+                        let seg_end = seg_start + n;
+                        let chunk_done = seg_end == slice_len;
+                        let last = chunk_done && stream.pending.len() == 1;
+                        let end_here = last && matches!(stream.end, Some(End::Plain));
+                        match &front.data {
+                            ChunkBytes::Owned(buf) => {
+                                self.out.inline_write(|out| {
+                                    frame::data(out, id, &buf[seg_start..seg_end], end_here);
+                                });
+                                stream.offset += n;
+                                if chunk_done {
+                                    stream.pending.pop_front();
+                                    stream.offset = 0;
+                                }
+                            }
+                            ChunkBytes::Shared(arc) => {
+                                let flags = if end_here { frame::END_STREAM } else { 0 };
+                                self.out.inline_write(|out| {
+                                    frame::write_header(out, n, frame::DATA, flags, id);
+                                });
+                                if chunk_done {
+                                    let popped = stream.pending.pop_front().expect("checked front");
+                                    stream.offset = 0;
+                                    if let ChunkBytes::Shared(owned_arc) = popped.data {
+                                        self.out.push_shared(owned_arc, seg_start, seg_end);
+                                    }
+                                } else {
+                                    self.out.push_shared(Arc::clone(arc), seg_start, seg_end);
+                                    stream.offset += n;
+                                }
+                            }
+                        }
+                        stream.send_window -= n as i64;
+                        self.send_window -= n as i64;
+                        sent += n;
+                        if end_here {
+                            stream.end = None;
+                            finished = true;
+                            break;
+                        }
+                        continue;
                     }
-                    Some(End::Trailers(fields)) => {
-                        self.block.clear();
-                        self.encoder.encode(fields.iter(), &mut self.block);
-                        let block = &self.block;
-                        self.out
-                            .inline_write(|out| frame::headers(out, id, block, true, max_frame));
-                        finished = true;
+                    // All data is out: END_STREAM needs no window (section 6.9.1).
+                    match stream.end.take() {
+                        Some(End::Plain) => {
+                            self.out.inline_write(|out| frame::data(out, id, &[], true));
+                            finished = true;
+                        }
+                        Some(End::Trailers(fields)) => {
+                            self.block.clear();
+                            self.encoder.encode(fields.iter(), &mut self.block);
+                            let block = &self.block;
+                            self.out.inline_write(|out| {
+                                frame::headers(out, id, block, true, max_frame)
+                            });
+                            finished = true;
+                        }
+                        None => {}
                     }
-                    None => {}
+                    break;
                 }
-                break;
-            }
-            if !finished {
-                if stream.is_runnable(self.send_window) {
-                    stream.scheduled = true;
-                    self.ready.push_back(id);
-                } else if stream.has_output() && !stream.in_blocked {
-                    stream.in_blocked = true;
-                    if sent > 0 && self.send_window <= 0 {
-                        debug_assert!(conn_exhausted_spender.is_none());
-                        conn_exhausted_spender = Some(id);
+                if !finished {
+                    if stream.is_runnable(self.send_window) {
+                        stream.scheduled = true;
+                        self.ready.push_back(id);
+                    } else if stream.has_output() && !stream.in_blocked {
+                        stream.in_blocked = true;
+                        if sent > 0 && self.send_window <= 0 {
+                            debug_assert!(conn_exhausted_spender.is_none());
+                            conn_exhausted_spender = Some(id);
+                        } else {
+                            self.blocked.push_back(id);
+                        }
+                    }
+                }
+                if sent > 0 || finished {
+                    flushed_payload = flushed_payload.saturating_add(sent);
+                    round_progress = true;
+                    self.record_queued_serviced(sent);
+                }
+                if sent > 0 {
+                    if batch_app_done && stream_app_done {
+                        self.record_direct_drained(sent);
                     } else {
-                        self.blocked.push_back(id);
+                        self.events.push_back(Event::Drained {
+                            stream: id,
+                            bytes: sent,
+                        });
                     }
                 }
-            }
-            if sent > 0 || finished {
-                self.record_queued_serviced(sent);
-            }
-            if sent > 0 {
-                if batch_app_done && stream_app_done {
-                    self.record_direct_drained(sent);
-                } else {
-                    self.events.push_back(Event::Drained {
-                        stream: id,
-                        bytes: sent,
-                    });
+                if finished {
+                    self.ended(id);
                 }
             }
-            if finished {
-                self.ended(id);
+            if !round_progress {
+                break;
             }
         }
         if self.send_window <= 0 {
@@ -1357,5 +1412,234 @@ mod tests {
             [48 * 1024, 48 * 1024, 48 * 1024],
             "3 streams under 24 KiB updates must split 144 KiB identically"
         );
+    }
+
+    #[test]
+    fn multi_round_scheduler_eliminates_tail_fragmentation_and_interleaves_fairly() {
+        let now = Instant::now();
+        let make_conn = |ids: &[u32]| {
+            let mut conn = Connection::new(Config::default());
+            let mut enc = Encoder::new();
+            let mut init = PREFACE.to_vec();
+            frame::settings(
+                &mut init,
+                &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+            );
+            frame::window_update(&mut init, 0, 2 * 1024 * 1024);
+            for &id in ids {
+                let path = format!("/s{id}");
+                let mut req_block = Vec::new();
+                enc.encode(
+                    [
+                        (&b":method"[..], &b"GET"[..]),
+                        (b":scheme", b"https"),
+                        (b":authority", b"app.test"),
+                        (b":path", path.as_bytes()),
+                    ]
+                    .into_iter(),
+                    &mut req_block,
+                );
+                frame::headers(&mut init, id, &req_block, true, 16_384);
+            }
+            assert_eq!(conn.recv(&init, now), init.len());
+            conn.advance_output(conn.pending_output_len());
+            while conn.poll_event().is_some() {}
+            conn
+        };
+
+        let parse_data_frames = |conn: &mut Connection| -> Vec<(u32, usize, bool)> {
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut out = Vec::new();
+            let mut rest = wire.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                rest = &rest[end..];
+                if hdr.kind == frame::DATA {
+                    out.push((hdr.stream, hdr.length as usize, hdr.has(frame::END_STREAM)));
+                }
+            }
+            assert!(rest.is_empty());
+            out
+        };
+
+        // (a1) Three 17 KiB streams (51 KiB total): single flush completes ALL three
+        // across 2 rounds without leaving a fragmented 3 KiB tail pass.
+        let mut conn = make_conn(&[1, 3, 5]);
+        for id in [1u32, 3, 5] {
+            assert!(conn.send_response(id, 200, std::iter::empty(), false));
+            assert!(conn.queue_data(id, vec![b'a'; 17 * 1024]));
+            assert!(conn.queue_end(id, std::iter::empty()));
+        }
+        conn.advance_output(conn.pending_output_len());
+        conn.flush();
+        let frames = parse_data_frames(&mut conn);
+        assert_eq!(
+            frames,
+            vec![
+                (1, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (5, 16 * 1024, false),
+                (1, 1024, true),
+                (3, 1024, true),
+                (5, 1024, true),
+            ],
+            "3 x 17 KiB streams must finish in one multi-round flush pass"
+        );
+        assert!(!conn.has_runnable_output());
+
+        // (a2) One small stream (2 KiB) + one large stream (80 KiB): multi-round
+        // fills >= 64 KiB in a single flush call instead of stopping at 18 KiB.
+        let mut conn2 = make_conn(&[1, 3]);
+        assert!(conn2.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn2.send_response(3, 200, std::iter::empty(), false));
+        assert!(conn2.queue_data(1, vec![b'S'; 2 * 1024]));
+        assert!(conn2.queue_end(1, std::iter::empty()));
+        assert!(conn2.queue_data(3, vec![b'L'; 80 * 1024]));
+        assert!(conn2.queue_end(3, std::iter::empty()));
+        conn2.advance_output(conn2.pending_output_len());
+        conn2.flush();
+        let frames2 = parse_data_frames(&mut conn2);
+        let total2: usize = frames2.iter().map(|&(_, len, _)| len).sum();
+        assert!(
+            total2 >= FLUSH_TARGET_BYTES,
+            "expected >= 64 KiB filled across bounded rounds, got {total2}"
+        );
+        assert_eq!(
+            frames2,
+            vec![
+                (1, 2 * 1024, true),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
+            ]
+        );
+        assert!(conn2.has_runnable_output());
+
+        // (b) Six 32 KiB streams: each flush pass fills 64 KiB and rotates fairly
+        // across all 6 streams at 16 KiB quanta with zero starvation.
+        let ids6 = [1u32, 3, 5, 7, 9, 11];
+        let mut conn6 = make_conn(&ids6);
+        for id in ids6 {
+            assert!(conn6.send_response(id, 200, std::iter::empty(), false));
+            assert!(conn6.queue_data(id, vec![b'R'; 32 * 1024]));
+            assert!(conn6.queue_end(id, std::iter::empty()));
+        }
+        conn6.advance_output(conn6.pending_output_len());
+
+        conn6.flush();
+        assert_eq!(
+            parse_data_frames(&mut conn6),
+            vec![
+                (1, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (5, 16 * 1024, false),
+                (7, 16 * 1024, false),
+            ]
+        );
+        conn6.flush();
+        assert_eq!(
+            parse_data_frames(&mut conn6),
+            vec![
+                (9, 16 * 1024, false),
+                (11, 16 * 1024, false),
+                (1, 16 * 1024, true),
+                (3, 16 * 1024, true),
+            ]
+        );
+        conn6.flush();
+        assert_eq!(
+            parse_data_frames(&mut conn6),
+            vec![
+                (5, 16 * 1024, true),
+                (7, 16 * 1024, true),
+                (9, 16 * 1024, true),
+                (11, 16 * 1024, true),
+            ]
+        );
+        assert!(!conn6.has_runnable_output());
+
+        // (c) OUTPUT_HIGH_WATER cap and zero-window blocking/wakeup never overflow or loop.
+        let mut conn_cap = make_conn(&[1, 3]);
+        assert!(conn_cap.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn_cap.send_response(3, 200, std::iter::empty(), false));
+        conn_cap.advance_output(conn_cap.pending_output_len());
+        // Pre-fill output queue to leave room for exactly two 16 KiB turns (36 KiB headroom).
+        let prefill_len = OUTPUT_HIGH_WATER - (36 * 1024);
+        conn_cap
+            .out
+            .inline_write(|buf| buf.resize(buf.len() + prefill_len, 0));
+        assert_eq!(conn_cap.pending_output_len(), prefill_len);
+        assert!(conn_cap.queue_data(1, vec![b'C'; 48 * 1024]));
+        assert!(conn_cap.queue_end(1, std::iter::empty()));
+        assert!(conn_cap.queue_data(3, vec![b'D'; 48 * 1024]));
+        assert!(conn_cap.queue_end(3, std::iter::empty()));
+        conn_cap.flush();
+        assert_eq!(
+            conn_cap.pending_output_len(),
+            prefill_len + 2 * (QUANTUM + frame::HEADER_LEN),
+            "multi-round flush must stop before a third quantum crosses OUTPUT_HIGH_WATER"
+        );
+        assert!(conn_cap.pending_output_len() <= OUTPUT_HIGH_WATER);
+        // Pre-fill to exact OUTPUT_HIGH_WATER: flush must emit 0 bytes with zero spin.
+        let pad = OUTPUT_HIGH_WATER - conn_cap.pending_output_len();
+        conn_cap
+            .out
+            .inline_write(|buf| buf.resize(buf.len() + pad, 0));
+        assert_eq!(conn_cap.pending_output_len(), OUTPUT_HIGH_WATER);
+        conn_cap.flush();
+        assert_eq!(conn_cap.pending_output_len(), OUTPUT_HIGH_WATER);
+
+        // Zero stream window + zero connection window with a 0-window END_STREAM stream behind.
+        let mut conn_zero = Connection::new(Config::default());
+        let mut enc_z = Encoder::new();
+        let mut init_z = PREFACE.to_vec();
+        // Peer initial stream window = 0!
+        frame::settings(&mut init_z, &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 0)]);
+        for &(id, path) in &[(1u32, "/z1"), (3, "/z3")] {
+            let mut req_block = Vec::new();
+            enc_z.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", path.as_bytes()),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init_z, id, &req_block, true, 16_384);
+        }
+        assert_eq!(conn_zero.recv(&init_z, now), init_z.len());
+        conn_zero.advance_output(conn_zero.pending_output_len());
+        assert!(conn_zero.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn_zero.queue_data(1, vec![b'Z'; 1024]));
+        assert!(conn_zero.queue_end(1, std::iter::empty()));
+        // Stream 3 has only empty END_STREAM (0-window runnable).
+        assert!(conn_zero.send_response(3, 200, std::iter::empty(), false));
+        assert!(conn_zero.queue_end(3, std::iter::empty()));
+        conn_zero.advance_output(conn_zero.pending_output_len());
+
+        conn_zero.flush();
+        // Stream 1 moved directly to blocked; stream 3 finished with 0-byte END_STREAM.
+        let z_frames = parse_data_frames(&mut conn_zero);
+        assert_eq!(z_frames, vec![(3, 0, true)]);
+        assert!(!conn_zero.has_runnable_output());
+        assert!(conn_zero.has_pending_output());
+
+        // Waking stream 1 with a stream WINDOW_UPDATE delivers all 1024 bytes + END_STREAM.
+        let mut wu = Vec::new();
+        frame::window_update(&mut wu, 1, 1024);
+        assert_eq!(conn_zero.recv(&wu, now), wu.len());
+        assert!(conn_zero.has_runnable_output());
+        conn_zero.flush();
+        assert_eq!(parse_data_frames(&mut conn_zero), vec![(1, 1024, true)]);
+        assert!(!conn_zero.has_pending_output());
     }
 }

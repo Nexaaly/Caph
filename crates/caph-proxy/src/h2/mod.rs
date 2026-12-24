@@ -2002,11 +2002,42 @@ impl<S: Stream + 'static> Driver<S> {
                             let Some(matched_mod) = runtime.module(site, route) else {
                                 return;
                             };
-                            let site_headers = &runtime.config.sites[site].response_headers;
-                            if (matched_mod.needs_headers() && req.has_multi_cookie)
-                                || !resp.can_try_inline()
-                            {
+                            if !resp.can_try_inline() {
                                 return;
+                            }
+                            let site_headers = &runtime.config.sites[site].response_headers;
+                            if req.has_multi_cookie {
+                                match module::invoke_needs_headers(
+                                    matched_mod.as_ref(),
+                                    format_args!(
+                                        "h2 stream {} from {}",
+                                        req.stream_id, info.remote
+                                    ),
+                                    None,
+                                ) {
+                                    Ok(true) => return,
+                                    Ok(false) => {}
+                                    Err(()) => {
+                                        send_fast_module_panic_500(
+                                            resp,
+                                            req.method.is_head(),
+                                            site_headers,
+                                            alt_svc_hpack,
+                                            minimal_cl,
+                                        );
+                                        if emit_altsvc_frame {
+                                            maybe_queue_altsvc_fast(
+                                                resp,
+                                                info,
+                                                alt_svc_val,
+                                                req.authority,
+                                                sent_altsvc_origins,
+                                            );
+                                        }
+                                        fast_handled = true;
+                                        return;
+                                    }
+                                }
                             }
                             let mod_req = ModuleRequest {
                                 method: req.method_bytes(),
@@ -6885,6 +6916,586 @@ mod tests {
             assert!(driver.static_plans.is_some());
 
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn idle_cache_trim_preserves_subsequent_idle_timeout_wakeup_across_durations() {
+        use std::sync::atomic::AtomicBool;
+
+        struct IdleObservation {
+            trim_delay: Duration,
+            idle_base: Option<Instant>,
+            armed_before_trim: bool,
+            trimmed_at: Option<Instant>,
+            closing_at_trim: bool,
+            l0_survived_trim: bool,
+            finished_at: Instant,
+            idle_wakes: usize,
+            l1_at_exit: bool,
+            static_plans_at_exit: bool,
+        }
+
+        struct ObservedDriver {
+            driver: Driver<MockStream>,
+            warmed: Arc<AtomicBool>,
+            armed: Arc<AtomicBool>,
+            watching_idle: Arc<AtomicBool>,
+            idle_base: Option<Instant>,
+            armed_before_trim: bool,
+            trimmed_at: Option<Instant>,
+            closing_at_trim: bool,
+            l0_survived_trim: bool,
+            idle_wakes: usize,
+        }
+
+        impl Future for ObservedDriver {
+            type Output = IdleObservation;
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let this = self.get_mut();
+                let res = this.driver.poll(cx);
+                if this.driver.route_memo.has_l1() && this.driver.static_plans.is_some() {
+                    this.warmed.store(true, Ordering::Release);
+                }
+                if this.driver.idle_cache_armed {
+                    this.armed_before_trim = true;
+                    this.armed.store(true, Ordering::Release);
+                }
+                if let Some(ts) = this.driver.last_fast_activity {
+                    this.idle_base = Some(ts);
+                }
+                if this.watching_idle.load(Ordering::Acquire) {
+                    this.idle_wakes += 1;
+                    if this.trimmed_at.is_none()
+                        && !this.driver.route_memo.has_l1()
+                        && this.driver.static_plans.is_none()
+                    {
+                        this.trimmed_at = Some(Instant::now());
+                        this.closing_at_trim = this.driver.closing;
+                        this.l0_survived_trim = this
+                            .driver
+                            .route_memo
+                            .lookup_route_l0(
+                                this.driver.runtime.instance,
+                                this.driver.runtime.generation,
+                                b"app.test",
+                                b"/d.txt",
+                            )
+                            .is_some();
+                    }
+                }
+                match res {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(()) => Poll::Ready(IdleObservation {
+                        trim_delay: this.driver.idle_cache_trim_delay(),
+                        idle_base: this.idle_base,
+                        armed_before_trim: this.armed_before_trim,
+                        trimmed_at: this.trimmed_at,
+                        closing_at_trim: this.closing_at_trim,
+                        l0_survived_trim: this.l0_survived_trim,
+                        finished_at: Instant::now(),
+                        idle_wakes: this.idle_wakes,
+                        l1_at_exit: this.driver.route_memo.has_l1(),
+                        static_plans_at_exit: this.driver.static_plans.is_some(),
+                    }),
+                }
+            }
+        }
+
+        fn parse_written_stats(written: &[u8]) -> (usize, Option<u32>) {
+            let mut rest = written;
+            let mut ended_streams = 0usize;
+            let mut goaway_code = None;
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                if end > rest.len() {
+                    break;
+                }
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                if (hdr.kind == frame::DATA || hdr.kind == frame::HEADERS)
+                    && hdr.has(frame::END_STREAM)
+                {
+                    ended_streams += 1;
+                } else if hdr.kind == frame::GOAWAY && payload.len() >= 8 {
+                    goaway_code = Some(u32::from_be_bytes(payload[4..8].try_into().unwrap()));
+                }
+            }
+            (ended_streams, goaway_code)
+        }
+
+        fn make_driver(server: &Arc<Server>, idle: Duration) -> (Driver<MockStream>, MockHandle) {
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12373".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let runtime = server.current();
+            let seen_gen = runtime.generation;
+            let driver = Driver {
+                server: Arc::clone(server),
+                runtime,
+                seen_gen,
+                alt_svc_hpack: Box::default(),
+                route_memo: RouteMemo::new(),
+                module_plan: None,
+                static_plans: None,
+                sent_altsvc_origins: Vec::new(),
+                pending_altsvc_origins: Vec::new(),
+                shutdown_rx: server.shutdown_signal(),
+                shutting_down: false,
+                _conn_guard: ConnGuard::new(Arc::clone(server)),
+                info: Arc::new(info),
+                io,
+                conn: Connection::new(Config::default()),
+                input: Vec::with_capacity(32 * 1024),
+                buffered_input_ready: false,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                idle,
+                read_header: Duration::from_secs(5),
+                preface_deadline: None,
+                partial_frame_started: None,
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                idle_dirty: false,
+                idle_cache_armed: false,
+                last_fast_activity: None,
+                write_watch: RateWatch::disabled(),
+                write_stall_at: None,
+                was_socket_stalled: false,
+                stall_notsent: StallNotsent::Unavailable,
+                notsent_credited_bytes: 0,
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                aborted_slow: false,
+                force_linger_abort: false,
+                eof_timer: None,
+                closing: false,
+                shutdown_signal: Box::pin(std::future::pending()),
+                grace_timer: None,
+                eof: false,
+            };
+            (driver, peer)
+        }
+
+        async fn run_positive_idle_case(
+            server: Arc<Server>,
+            idle: Duration,
+            expected_trim: Duration,
+        ) {
+            let paths = ["/a.txt", "/b.txt", "/c.txt", "/d.txt"];
+            let (driver, peer) = make_driver(&server, idle);
+            assert_eq!(driver.idle_cache_trim_delay(), expected_trim);
+
+            let warmed = Arc::new(AtomicBool::new(false));
+            let armed = Arc::new(AtomicBool::new(false));
+            let watching_idle = Arc::new(AtomicBool::new(false));
+            let observed = ObservedDriver {
+                driver,
+                warmed: Arc::clone(&warmed),
+                armed: Arc::clone(&armed),
+                watching_idle: Arc::clone(&watching_idle),
+                idle_base: None,
+                armed_before_trim: false,
+                trimmed_at: None,
+                closing_at_trim: false,
+                l0_survived_trim: false,
+                idle_wakes: 0,
+            };
+            let handle = tokio::spawn(observed);
+
+            let mut preface = PREFACE.to_vec();
+            frame::settings(&mut preface, &[]);
+            peer.push_input(&preface);
+
+            let mut next_sid = 1u32;
+            let mut expected_done = 0usize;
+            for _ in 0..4 {
+                let mut batch = Vec::new();
+                for p in paths {
+                    batch.extend_from_slice(&get_request_frame(next_sid, p));
+                    next_sid += 2;
+                    expected_done += 1;
+                }
+                peer.push_input(&batch);
+                let dl = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let (done, _) = parse_written_stats(&peer.written());
+                    if done >= expected_done {
+                        break;
+                    }
+                    assert!(Instant::now() < dl, "warming stalled for idle={idle:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+
+            let arm_dl = Instant::now() + Duration::from_secs(1);
+            while !warmed.load(Ordering::Acquire) || !armed.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < arm_dl,
+                    "caches did not warm and arm trim timer for idle={idle:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            // Stop all traffic and perform zero manual polling: the Tokio timer
+            // wheel must wake the task for the cache trim AND wake it again for
+            // the original idle connection deadline without further input.
+            watching_idle.store(true, Ordering::Release);
+            let obs = tokio::time::timeout(idle + Duration::from_secs(3), handle)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("idle={idle:?}: connection failed to wake and close after cache trim")
+                })
+                .unwrap();
+
+            assert_eq!(obs.trim_delay, expected_trim);
+            assert!(
+                obs.armed_before_trim,
+                "idle={idle:?}: pre idle cache trim timer must arm"
+            );
+            let trim_at = obs
+                .trimmed_at
+                .unwrap_or_else(|| panic!("idle={idle:?}: expected cache trim before idle close"));
+            assert!(
+                !obs.closing_at_trim,
+                "idle={idle:?}: cache trim must leave connection open until idle deadline"
+            );
+            assert!(
+                obs.l0_survived_trim,
+                "idle={idle:?}: cache trim must preserve inline L0 slot"
+            );
+            assert!(
+                obs.idle_wakes >= 2,
+                "idle={idle:?}: expected distinct trim and idle timeout wakeups, got {}",
+                obs.idle_wakes
+            );
+            let base = obs.idle_base.expect("last_fast_activity recorded");
+            let jitter = Duration::from_millis(25);
+            assert!(
+                trim_at >= base + expected_trim.saturating_sub(jitter),
+                "idle={idle:?}: trim fired too early ({:?} < {:?})",
+                trim_at.saturating_duration_since(base),
+                expected_trim
+            );
+            assert!(
+                obs.finished_at >= base + idle.saturating_sub(jitter),
+                "idle={idle:?}: connection closed before original idle deadline ({:?} < {:?})",
+                obs.finished_at.saturating_duration_since(base),
+                idle
+            );
+            assert!(
+                obs.finished_at > trim_at,
+                "idle={idle:?}: idle close must occur strictly after cache trim"
+            );
+            let (_, goaway) = parse_written_stats(&peer.written());
+            assert_eq!(
+                goaway,
+                Some(ErrorCode::NoError.to_u32()),
+                "idle={idle:?}: idle close must send GOAWAY(NO_ERROR)"
+            );
+        }
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-idle-wakeup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for p in ["/a.txt", "/b.txt", "/c.txt", "/d.txt"] {
+                std::fs::write(dir.join(&p[1..]), format!("payload-for-{p}")).unwrap();
+            }
+
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 600ms\n  }}\n}}\nhttp://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let server = Server::new(config).unwrap();
+
+            // Run < 2s (600ms -> 300ms trim), == 2s (2s -> 1s trim),
+            // > 2s below cap (3s -> 1.5s trim), and > 2s above cap (4.4s -> 2s
+            // capped trim) concurrently so total wall time stays ~4.5s.
+            let cases = [
+                (Duration::from_millis(600), Duration::from_millis(300)),
+                (Duration::from_secs(2), Duration::from_secs(1)),
+                (Duration::from_secs(3), Duration::from_millis(1500)),
+                (Duration::from_millis(4400), IDLE_CACHE_TRIM),
+            ];
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(idle, expected_trim)| {
+                    let srv = Arc::clone(&server);
+                    tokio::spawn(run_positive_idle_case(srv, idle, expected_trim))
+                })
+                .collect();
+            for handle in handles {
+                handle.await.unwrap();
+            }
+
+            // Document and verify Duration::ZERO semantics:
+            // `idle_cache_trim_delay()` returns `Duration::ZERO`, so pre idle
+            // cache trim arming is skipped (`idle_cache_armed` stays `false`).
+            // Because `idle_timer` starts as `sleep(Duration::ZERO)`, zero idle
+            // duration means immediate idle shutdown rather than disabled idle
+            // timeout: on the first idle poll with zero active streams it trims
+            // caches, sends GOAWAY(NO_ERROR), and exits cleanly.
+            let (mut driver0, peer0) = make_driver(&server, Duration::ZERO);
+            assert_eq!(driver0.idle_cache_trim_delay(), Duration::ZERO);
+            // Seed a trimmable cache so `has_trimmable_caches()` is true and
+            // `!trim_delay.is_zero()` is directly exercised as the guard that
+            // skips pre idle trim arming while immediate idle close frees it.
+            driver0.static_plans = Some(StaticPlanCache::new_boxed());
+            assert!(driver0.has_trimmable_caches());
+            let warmed0 = Arc::new(AtomicBool::new(false));
+            let armed0 = Arc::new(AtomicBool::new(false));
+            let watching0 = Arc::new(AtomicBool::new(true));
+            let observed0 = ObservedDriver {
+                driver: driver0,
+                warmed: Arc::clone(&warmed0),
+                armed: Arc::clone(&armed0),
+                watching_idle: Arc::clone(&watching0),
+                idle_base: None,
+                armed_before_trim: false,
+                trimmed_at: None,
+                closing_at_trim: false,
+                l0_survived_trim: false,
+                idle_wakes: 0,
+            };
+            let mut init0 = PREFACE.to_vec();
+            frame::settings(&mut init0, &[]);
+            peer0.push_input(&init0);
+            let obs0 = tokio::time::timeout(Duration::from_secs(1), tokio::spawn(observed0))
+                .await
+                .expect("Duration::ZERO idle connection must close immediately")
+                .unwrap();
+            assert_eq!(obs0.trim_delay, Duration::ZERO);
+            assert!(
+                !obs0.armed_before_trim,
+                "Duration::ZERO must never arm separate pre idle cache trim"
+            );
+            assert!(!obs0.l1_at_exit && !obs0.static_plans_at_exit);
+            let (_, goaway0) = parse_written_stats(&peer0.written());
+            assert_eq!(
+                goaway0,
+                Some(ErrorCode::NoError.to_u32()),
+                "Duration::ZERO idle close must send GOAWAY(NO_ERROR)"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn fast_module_needs_headers_panic_returns_500_and_keeps_connection_alive() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        use crate::module::{Module, ModuleRegistry, ModuleResponse};
+
+        struct PanicNeedsHeadersMod;
+        impl Module for PanicNeedsHeadersMod {
+            fn needs_headers(&self) -> bool {
+                panic!("simulated h2 needs_headers panic");
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"handled-single-cookie");
+            }
+        }
+
+        struct HealthyMod;
+        impl Module for HealthyMod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"healthy-h2");
+            }
+        }
+
+        fn encode_req(
+            enc: &mut Encoder,
+            stream: u32,
+            method: &[u8],
+            path: &[u8],
+            extra: &[(&[u8], &[u8])],
+        ) -> Vec<u8> {
+            let mut block = Vec::new();
+            let base: [(&[u8], &[u8]); 4] = [
+                (b":method", method),
+                (b":scheme", b"https"),
+                (b":authority", b"panic.test"),
+                (b":path", path),
+            ];
+            enc.encode(base.into_iter().chain(extra.iter().copied()), &mut block);
+            let mut out = Vec::new();
+            frame::headers(&mut out, stream, &block, true, 16_384);
+            out
+        }
+
+        block_on(async {
+            let caphfile = "{\n  access_log off\n  http2 {\n    altSvc frame\n  }\n  timeouts {\n    idle 2s\n  }\n}\n\
+                 http://panic.test:8080 {\n  \
+                   header X-Site s2\n  \
+                   module /panic-meta panic_meta\n  \
+                   module /healthy healthy\n\
+                 }\n";
+            let mut reg = ModuleRegistry::new();
+            reg.register("panic_meta", Arc::new(PanicNeedsHeadersMod));
+            reg.register("healthy", Arc::new(HealthyMod));
+            let server = Server::new_with_modules(
+                caph_config::load_str("Caphfile", caphfile, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+
+            let (io, peer) = mock_stream(None);
+            let mut info = ConnInfo::new(
+                "127.0.0.1:12374".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            info.alt_svc = Some("h3=\":8080\"; ma=86400".into());
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            let mut altsvc_count = 0usize;
+            type StreamMap = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, bool)>;
+            let mut responses: StreamMap = BTreeMap::new();
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         altsvc_count: &mut usize,
+                         responses: &mut StreamMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            for (n, v) in list.iter() {
+                                entry.0.push((n.to_vec(), v.to_vec()));
+                            }
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        frame::ALTSVC => {
+                            *altsvc_count += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            let mut wire = PREFACE.to_vec();
+            frame::settings(&mut wire, &[]);
+            // Stream 1: multi cookie GET hits invoke_needs_headers -> caught panic -> 500 + Alt-Svc.
+            wire.extend_from_slice(&encode_req(
+                &mut enc,
+                1,
+                b"GET",
+                b"/panic-meta",
+                &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
+            ));
+            // Stream 3: multi cookie HEAD hits invoke_needs_headers -> 500 with empty body.
+            wire.extend_from_slice(&encode_req(
+                &mut enc,
+                3,
+                b"HEAD",
+                b"/panic-meta",
+                &[(b"cookie", b"a=1"), (b"cookie", b"b=2")],
+            ));
+            // Stream 5: plain GET (no multi cookie) skips needs_headers and succeeds.
+            wire.extend_from_slice(&encode_req(&mut enc, 5, b"GET", b"/panic-meta", &[]));
+            // Stream 7: subsequent healthy module request on the SAME H2 connection succeeds.
+            wire.extend_from_slice(&encode_req(&mut enc, 7, b"GET", b"/healthy", &[]));
+            peer.push_input(&wire);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                drain(
+                    &peer,
+                    &mut cursor,
+                    &mut dec,
+                    &mut altsvc_count,
+                    &mut responses,
+                );
+                if [1u32, 3, 5, 7]
+                    .iter()
+                    .all(|sid| responses.get(sid).is_some_and(|e| e.2))
+                {
+                    break;
+                }
+                assert!(Instant::now() < dl, "timed out waiting for h2 responses");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let (hdrs1, body1, _) = &responses[&1];
+            assert!(hdrs1.contains(&(b":status".to_vec(), b"500".to_vec())));
+            assert!(hdrs1.contains(&(b"x-site".to_vec(), b"s2".to_vec())));
+            assert_eq!(body1, b"500 Internal Server Error\n");
+            assert!(
+                altsvc_count >= 1,
+                "needs_headers panic 500 branch must still emit Alt-Svc frame"
+            );
+
+            let (hdrs3, body3, _) = &responses[&3];
+            assert!(hdrs3.contains(&(b":status".to_vec(), b"500".to_vec())));
+            assert!(body3.is_empty(), "HEAD 500 response must carry no body");
+
+            let (hdrs5, body5, _) = &responses[&5];
+            assert!(hdrs5.contains(&(b":status".to_vec(), b"200".to_vec())));
+            assert_eq!(body5, b"handled-single-cookie");
+
+            let (hdrs7, body7, _) = &responses[&7];
+            assert!(hdrs7.contains(&(b":status".to_vec(), b"200".to_vec())));
+            assert_eq!(body7, b"healthy-h2");
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly after needs_headers panic")
+                .unwrap();
+            assert_eq!(server.connections.load(Ordering::Relaxed), 0);
         });
     }
 }

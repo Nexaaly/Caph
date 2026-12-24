@@ -1501,8 +1501,22 @@ fn prepare_h3_fast(
     }
 
     let matched = crate::server::try_fast_module(runtime, info, req.path, req.authority)?;
-    if matched.module.needs_headers() && req.has_multi_cookie {
-        return None;
+    if req.has_multi_cookie {
+        match crate::module::invoke_needs_headers(
+            matched.module.as_ref(),
+            format_args!("h3 stream {stream_id} from {}", info.remote),
+            Some(trace),
+        ) {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(()) => {
+                return Some(build_h3_module_panic_reply(
+                    req.method.is_head(),
+                    matched.site_headers,
+                    peer_max_field_section,
+                ));
+            }
+        }
     }
     let scratch_guard = module_scratch.get_or_insert_with(PooledModuleScratch::take);
     scratch_guard.reset_inline();
@@ -1673,5 +1687,342 @@ fn report(quic: &Connection) {
     if let Some((blame, signature)) = anomalous {
         let detail = format!("connection from {} (SNI {sni}), {summary}", quic.remote());
         anomaly(blame, &signature, &detail, Some(quic.trace()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        net::SocketAddr,
+        sync::{Arc, Mutex, atomic::AtomicBool},
+        task::Context,
+        time::Duration,
+    };
+
+    use tokio::sync::watch;
+
+    use super::super::{
+        PortGroup, RetryPolicy,
+        reactor::Reactor,
+        tests::{
+            MockBatchSocket, TempDir, TestClient, counting_waker, decode_h3_response,
+            h3_control_settings, h3_headers, run_rt,
+        },
+    };
+    use crate::{
+        module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse},
+        runtime::Shared as Server,
+    };
+
+    #[test]
+    fn fast_module_needs_headers_panic_returns_500_and_worker_serves_subsequent_connections() {
+        struct PanicNeedsHeadersMod;
+        impl Module for PanicNeedsHeadersMod {
+            fn needs_headers(&self) -> bool {
+                panic!("simulated h3 needs_headers panic");
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"handled-single-cookie-h3");
+            }
+        }
+
+        struct HealthyMod;
+        impl Module for HealthyMod {
+            fn needs_headers(&self) -> bool {
+                false
+            }
+
+            fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                resp.set_status(200);
+                resp.set_content_type(b"text/plain");
+                resp.set_body(b"healthy-h3");
+            }
+        }
+
+        async fn pump_client(
+            reactor: &mut Reactor<MockBatchSocket>,
+            socket: &MockBatchSocket,
+            client: &mut TestClient,
+            remote: SocketAddr,
+        ) {
+            let (_, waker) = counting_waker();
+            for _ in 0..400 {
+                let mut moved = false;
+                for (to, datagram) in socket.take_sent() {
+                    if to == remote {
+                        client.receive(datagram);
+                        moved = true;
+                    }
+                }
+                for _ in 0..32 {
+                    let Some(data) = client.datagram() else {
+                        break;
+                    };
+                    socket.push_rx(remote, data);
+                    moved = true;
+                }
+                let mut cx = Context::from_waker(&waker);
+                let _ = reactor.poll(&mut cx);
+                for (to, datagram) in socket.take_sent() {
+                    if to == remote {
+                        client.receive(datagram);
+                        moved = true;
+                    }
+                }
+                if !moved {
+                    tokio::task::yield_now().await;
+                    let mut cx = Context::from_waker(&waker);
+                    let _ = reactor.poll(&mut cx);
+                    if socket.state.lock().unwrap().sent.is_empty()
+                        && client.actions.is_empty()
+                        && !client.ack_owed.iter().any(|&a| a)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        async fn establish(
+            reactor: &mut Reactor<MockBatchSocket>,
+            socket: &MockBatchSocket,
+            client: &mut TestClient,
+            remote: SocketAddr,
+        ) {
+            while let Some(d) = client.datagram() {
+                socket.push_rx(remote, d);
+            }
+            pump_client(reactor, socket, client, remote).await;
+            client.send_stream(2, &h3_control_settings(), false);
+            pump_client(reactor, socket, client, remote).await;
+            assert!(
+                client.streams.contains_key(&3),
+                "server control stream SETTINGS received"
+            );
+        }
+
+        async fn send_request(
+            reactor: &mut Reactor<MockBatchSocket>,
+            socket: &MockBatchSocket,
+            client: &mut TestClient,
+            remote: SocketAddr,
+            stream_id: u64,
+            fields: &[(&str, &str)],
+        ) -> (BTreeMap<String, Vec<String>>, Vec<u8>) {
+            let req = h3_headers(fields);
+            client.send_stream(stream_id, &req, true);
+            for _ in 0..80 {
+                pump_client(reactor, socket, client, remote).await;
+                if client.streams.get(&stream_id).is_some_and(|(_, fin)| *fin) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let (wire, fin) = client
+                .streams
+                .get(&stream_id)
+                .unwrap_or_else(|| panic!("response missing for h3 stream {stream_id}"));
+            assert!(*fin, "h3 stream {stream_id} must end with FIN");
+            decode_h3_response(wire)
+        }
+
+        run_rt(async {
+            let dir = TempDir(std::env::temp_dir().join(format!(
+                "caph-h3-needs-headers-panic-{}",
+                std::process::id()
+            )));
+            let _ = std::fs::remove_dir_all(&dir.0);
+            std::fs::create_dir_all(&dir.0).unwrap();
+
+            let issued =
+                caph_tls::selfsigned::generate(&["h3.test"], Duration::from_secs(3600), &[])
+                    .unwrap();
+            std::fs::write(
+                dir.0.join("cert.pem"),
+                caph_codec::base64::pem("CERTIFICATE", &issued.cert_der),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.0.join("key.pem"),
+                caph_codec::base64::pem("PRIVATE KEY", &issued.key_pkcs8),
+            )
+            .unwrap();
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls::pki_types::CertificateDer::from(issued.cert_der))
+                .unwrap();
+            let client_tls = caph_tls::config::client_config(roots, &[b"h3"]).unwrap();
+
+            let d = dir.0.display();
+            let caphfile = format!(
+                "{{\n  https_port 8443\n  accessLog off\n}}\n\
+                 h3.test {{\n\
+                   tls {d}/cert.pem {d}/key.pem\n\
+                   header X-Site s3\n\
+                   module /panic-meta panic_meta\n\
+                   module /healthy healthy\n\
+                 }}\n"
+            );
+            let config = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let mut modules = ModuleRegistry::new();
+            modules.register("panic_meta", Arc::new(PanicNeedsHeadersMod));
+            modules.register("healthy", Arc::new(HealthyMod));
+            let server = Server::new_with_modules(config, modules).unwrap();
+
+            let socket = MockBatchSocket::new(false);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let (port_shared, mut rxs) = PortGroup::create(1);
+            let rx_slot = Arc::new(Mutex::new(rxs.pop()));
+            let gso_flag = Arc::new(AtomicBool::new(true));
+            let mut reactor = Box::new(Reactor::new(
+                Arc::clone(&server),
+                socket.clone(),
+                8443,
+                0,
+                port_shared,
+                Some(rx_slot),
+                stop_rx,
+                None,
+                caph_obs::tasks::Heartbeat::detached(),
+                RetryPolicy::Never,
+                Some(gso_flag),
+            ));
+
+            // Connection 1 on this worker reactor.
+            let remote1: SocketAddr = "127.0.0.1:51201".parse().unwrap();
+            let mut client1 = Box::new(TestClient::with_window(
+                Arc::clone(&client_tls),
+                8 << 20,
+                4 << 20,
+            ));
+            establish(&mut reactor, &socket, &mut client1, remote1).await;
+
+            // Stream 0: multi cookie GET hits invoke_needs_headers -> caught panic -> 500.
+            let (hdrs0, body0) = send_request(
+                &mut reactor,
+                &socket,
+                &mut client1,
+                remote1,
+                0,
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "h3.test"),
+                    (":path", "/panic-meta"),
+                    ("cookie", "a=1"),
+                    ("cookie", "b=2"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                hdrs0.get(":status").map(Vec::as_slice),
+                Some(&["500".into()][..])
+            );
+            assert_eq!(
+                hdrs0.get("x-site").map(Vec::as_slice),
+                Some(&["s3".into()][..])
+            );
+            assert_eq!(body0, b"500 Internal Server Error\n");
+
+            // Stream 4: multi cookie HEAD hits invoke_needs_headers -> 500 with empty body.
+            let (hdrs4, body4) = send_request(
+                &mut reactor,
+                &socket,
+                &mut client1,
+                remote1,
+                4,
+                &[
+                    (":method", "HEAD"),
+                    (":scheme", "https"),
+                    (":authority", "h3.test"),
+                    (":path", "/panic-meta"),
+                    ("cookie", "a=1"),
+                    ("cookie", "b=2"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                hdrs4.get(":status").map(Vec::as_slice),
+                Some(&["500".into()][..])
+            );
+            assert!(body4.is_empty(), "HEAD 500 response must carry no body");
+
+            // Stream 8: plain GET without multi cookie skips needs_headers and succeeds.
+            let (hdrs8, body8) = send_request(
+                &mut reactor,
+                &socket,
+                &mut client1,
+                remote1,
+                8,
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "h3.test"),
+                    (":path", "/panic-meta"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                hdrs8.get(":status").map(Vec::as_slice),
+                Some(&["200".into()][..])
+            );
+            assert_eq!(body8, b"handled-single-cookie-h3");
+
+            // Stream 12: healthy route on Connection 1 succeeds cleanly.
+            let (hdrs12, body12) = send_request(
+                &mut reactor,
+                &socket,
+                &mut client1,
+                remote1,
+                12,
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "h3.test"),
+                    (":path", "/healthy"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                hdrs12.get(":status").map(Vec::as_slice),
+                Some(&["200".into()][..])
+            );
+            assert_eq!(body12, b"healthy-h3");
+
+            // Connection 2 on the EXACT SAME H3 worker reactor succeeds cleanly!
+            let remote2: SocketAddr = "127.0.0.1:51202".parse().unwrap();
+            let mut client2 = Box::new(TestClient::with_window(client_tls, 8 << 20, 4 << 20));
+            establish(&mut reactor, &socket, &mut client2, remote2).await;
+
+            let (hdrs_c2, body_c2) = send_request(
+                &mut reactor,
+                &socket,
+                &mut client2,
+                remote2,
+                0,
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "h3.test"),
+                    (":path", "/healthy"),
+                ],
+            )
+            .await;
+            assert_eq!(
+                hdrs_c2.get(":status").map(Vec::as_slice),
+                Some(&["200".into()][..])
+            );
+            assert_eq!(body_c2, b"healthy-h3");
+            assert_eq!(
+                reactor.connections.len(),
+                2,
+                "both H3 connections must remain alive on the same worker reactor"
+            );
+            drop(dir);
+        });
     }
 }

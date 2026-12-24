@@ -655,6 +655,7 @@ impl Connection {
                 let stream_app_done = stream.app_done;
                 let mut sent = 0usize;
                 let mut finished = false;
+                let mut reset_oversized_trailers = false;
                 loop {
                     if let Some(front) = stream.pending.front() {
                         let available = stream.send_window.min(self.send_window);
@@ -734,8 +735,8 @@ impl Connection {
                             finished = true;
                         }
                         Some(End::Trailers(fields)) => {
-                            let pending_out = self.out.pending_len();
-                            let wire_headroom = OUTPUT_HIGH_WATER.saturating_sub(pending_out);
+                            let wire_headroom =
+                                OUTPUT_HIGH_WATER.saturating_sub(self.out.pending_len());
                             let block_bound = self
                                 .encoder
                                 .estimate_response_block_len(200, fields.iter(), false)
@@ -743,25 +744,45 @@ impl Connection {
                             let trailer_frames = block_bound.max(1).div_ceil(max_frame);
                             let trailer_wire_len = block_bound
                                 .saturating_add(trailer_frames.saturating_mul(frame::HEADER_LEN));
-                            if wire_headroom < trailer_wire_len && pending_out > 0 {
-                                hit_output_cap = true;
-                                break;
-                            }
-                            if let Some(End::Trailers(fields)) = stream.end.take() {
-                                self.block.clear();
-                                self.encoder.encode(fields.iter(), &mut self.block);
-                                let block = &self.block;
-                                self.out.inline_write(|out| {
-                                    frame::headers(out, id, block, true, max_frame)
-                                });
-                                finished = true;
+                            if trailer_wire_len > OUTPUT_HIGH_WATER {
+                                const RST_STREAM_WIRE_LEN: usize = frame::HEADER_LEN + 4;
+                                let credit_threshold = (self.config.connection_window / 4).max(1);
+                                let needed_headroom = if stream.app_done
+                                    && self.phase != Phase::Failed
+                                    && self.recv_credit.saturating_add(stream.unreleased as u32)
+                                        >= credit_threshold
+                                {
+                                    RST_STREAM_WIRE_LEN * 2
+                                } else {
+                                    RST_STREAM_WIRE_LEN
+                                };
+                                if wire_headroom < needed_headroom {
+                                    hit_output_cap = true;
+                                    break;
+                                }
+                                stream.end = None;
+                                reset_oversized_trailers = true;
+                            } else {
+                                if wire_headroom < trailer_wire_len {
+                                    hit_output_cap = true;
+                                    break;
+                                }
+                                if let Some(End::Trailers(fields)) = stream.end.take() {
+                                    self.block.clear();
+                                    self.encoder.encode(fields.iter(), &mut self.block);
+                                    let block = &self.block;
+                                    self.out.inline_write(|out| {
+                                        frame::headers(out, id, block, true, max_frame)
+                                    });
+                                    finished = true;
+                                }
                             }
                         }
                         None => {}
                     }
                     break;
                 }
-                if !finished {
+                if !finished && !reset_oversized_trailers {
                     if stream.is_runnable(self.send_window) {
                         stream.scheduled = true;
                         if hit_output_cap && sent == 0 {
@@ -779,7 +800,7 @@ impl Connection {
                         }
                     }
                 }
-                if sent > 0 || finished {
+                if sent > 0 || finished || reset_oversized_trailers {
                     flushed_payload = flushed_payload.saturating_add(sent);
                     round_progress = true;
                     self.record_queued_serviced(sent);
@@ -794,7 +815,31 @@ impl Connection {
                         });
                     }
                 }
-                if finished {
+                if reset_oversized_trailers {
+                    self.trace.record(
+                        "tx RST_STREAM stream={a} code={b:x}",
+                        u64::from(id),
+                        u64::from(ErrorCode::Internal.to_u32()),
+                    );
+                    self.out
+                        .inline_write(|out| frame::rst_stream(out, id, ErrorCode::Internal));
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        let was_open = !stream.closed();
+                        stream.closed_by = Some(ClosedBy::Us);
+                        stream.recv_open = false;
+                        stream.send_open = false;
+                        stream.pending.clear();
+                        stream.offset = 0;
+                        stream.end = None;
+                        if was_open && !stream.app_done {
+                            self.events.push_back(Event::Reset {
+                                stream: id,
+                                code: ErrorCode::Internal,
+                            });
+                        }
+                    }
+                    self.after_close(id);
+                } else if finished {
                     self.ended(id);
                 }
             }
@@ -2108,5 +2153,292 @@ mod tests {
             assert!(saw_end);
             assert_eq!(received, body);
         }
+    }
+
+    #[test]
+    fn oversized_trailers_respect_output_high_water_reset_cleanly_and_preserve_hpack() {
+        let now = Instant::now();
+        let mut conn = Connection::new(Config::default());
+        let mut client_enc = Encoder::new();
+        let mut client_dec = Decoder::new(4096);
+
+        let mut init = PREFACE.to_vec();
+        frame::settings(
+            &mut init,
+            &[(crate::h2::setting::INITIAL_WINDOW_SIZE, 1 << 20)],
+        );
+        frame::window_update(&mut init, 0, 2 << 20);
+        for id in [1u32, 3, 5] {
+            let path = format!("/tr{id}");
+            let mut req_block = Vec::new();
+            client_enc.encode(
+                [
+                    (&b":method"[..], &b"GET"[..]),
+                    (b":scheme", b"https"),
+                    (b":authority", b"app.test"),
+                    (b":path", path.as_bytes()),
+                ]
+                .into_iter(),
+                &mut req_block,
+            );
+            frame::headers(&mut init, id, &req_block, true, 16_384);
+        }
+        assert_eq!(conn.recv(&init, now), init.len());
+        conn.advance_output(conn.pending_output_len());
+        while conn.poll_event().is_some() {}
+
+        let drain_wire = |conn: &mut Connection| -> Vec<u8> {
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            wire
+        };
+
+        let decode_response_headers = |wire: &[u8], dec: &mut Decoder| -> Vec<(Vec<u8>, Vec<u8>)> {
+            let mut block = Vec::new();
+            let mut rest = wire;
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                let payload = &rest[frame::HEADER_LEN..end];
+                rest = &rest[end..];
+                if hdr.kind == frame::HEADERS || hdr.kind == frame::CONTINUATION {
+                    block.extend_from_slice(payload);
+                }
+            }
+            assert!(rest.is_empty());
+            let mut list = FieldList::default();
+            dec.decode(&block, 64 * 1024, &mut list).unwrap();
+            list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect()
+        };
+
+        // Build >256 KiB of distinct trailer fields so the trailer wire size
+        // strictly exceeds OUTPUT_HIGH_WATER even on an empty output buffer.
+        let huge_trailers: Vec<(Vec<u8>, Vec<u8>)> = (0..70)
+            .map(|i| {
+                let name = format!("x-huge-trailer-{i:03}").into_bytes();
+                let val = vec![b'a' + (i % 26) as u8; 4096];
+                (name, val)
+            })
+            .collect();
+
+        // Case 1: Partially full output buffer (12 bytes headroom, 1 byte shy
+        // of the 13 byte RST_STREAM frame). Stream 1 queues >256 KiB trailers.
+        assert!(conn.send_response(1, 200, [(&b"x-stream"[..], &b"one"[..])].into_iter(), false));
+        let h1_wire = drain_wire(&mut conn);
+        let h1 = decode_response_headers(&h1_wire, &mut client_dec);
+        assert!(h1.contains(&(b":status".to_vec(), b"200".to_vec())));
+
+        let epoch_before_s1 = conn.encoder.table_epoch();
+        assert!(
+            conn.queue_end(
+                1,
+                huge_trailers
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            )
+        );
+
+        let tight_prefill = OUTPUT_HIGH_WATER - (frame::HEADER_LEN + 3);
+        conn.out
+            .inline_write(|buf| buf.resize(buf.len() + tight_prefill, 0));
+        conn.flush();
+        assert_eq!(
+            conn.pending_output_len(),
+            tight_prefill,
+            "12 bytes headroom must defer 13 byte RST_STREAM without crossing watermark"
+        );
+        assert!(conn.pending_output_len() <= OUTPUT_HIGH_WATER);
+        assert!(conn.has_runnable_output());
+        assert_eq!(
+            conn.encoder.table_epoch(),
+            epoch_before_s1,
+            "deferred oversized trailer must not mutate HPACK encoder state"
+        );
+
+        // Free 1 byte so exact 13 byte RST_STREAM fits right at OUTPUT_HIGH_WATER.
+        conn.advance_output(1);
+        conn.flush();
+        assert_eq!(
+            conn.pending_output_len(),
+            OUTPUT_HIGH_WATER,
+            "13 byte RST_STREAM must fit cleanly at exact OUTPUT_HIGH_WATER"
+        );
+        assert_eq!(
+            conn.encoder.table_epoch(),
+            epoch_before_s1,
+            "rejected oversized trailer must not mutate HPACK encoder state"
+        );
+        assert!(!conn.has_runnable_output());
+        assert!(!conn.has_pending_output());
+
+        conn.advance_output(tight_prefill - 1);
+        let rst1_wire = drain_wire(&mut conn);
+        assert_eq!(rst1_wire.len(), frame::HEADER_LEN + 4);
+        let rst1_hdr = FrameHeader::parse(rst1_wire[..frame::HEADER_LEN].try_into().unwrap());
+        assert_eq!(rst1_hdr.kind, frame::RST_STREAM);
+        assert_eq!(rst1_hdr.stream, 1);
+        assert_eq!(rst1_hdr.length, 4);
+        assert_eq!(
+            u32::from_be_bytes(rst1_wire[frame::HEADER_LEN..].try_into().unwrap()),
+            ErrorCode::Internal.to_u32()
+        );
+        assert!(matches!(
+            conn.poll_event(),
+            Some(Event::Reset {
+                stream: 1,
+                code: ErrorCode::Internal
+            })
+        ));
+        conn.app_done(1);
+
+        // Case 2: Empty output buffer (`pending_output_len() == 0`).
+        // Stream 3 queues body data followed by >256 KiB trailers.
+        assert!(conn.send_response(
+            3,
+            200,
+            [(&b"x-stream"[..], &b"three"[..])].into_iter(),
+            false
+        ));
+        let h3_wire = drain_wire(&mut conn);
+        let h3 = decode_response_headers(&h3_wire, &mut client_dec);
+        assert!(h3.contains(&(b":status".to_vec(), b"200".to_vec())));
+        assert_eq!(conn.pending_output_len(), 0);
+
+        let epoch_before_s3 = conn.encoder.table_epoch();
+        assert!(conn.queue_data(3, vec![b'P'; 64]));
+        assert!(
+            conn.queue_end(
+                3,
+                huge_trailers
+                    .iter()
+                    .map(|(n, v)| (n.as_slice(), v.as_slice())),
+            )
+        );
+        conn.flush();
+        assert!(
+            conn.pending_output_len() <= OUTPUT_HIGH_WATER,
+            "empty buffer oversized trailer must never exceed OUTPUT_HIGH_WATER"
+        );
+        assert_eq!(
+            conn.encoder.table_epoch(),
+            epoch_before_s3,
+            "oversized trailer on empty buffer must not mutate HPACK encoder state"
+        );
+        assert!(!conn.has_runnable_output());
+        assert!(!conn.has_pending_output());
+
+        let wire3 = drain_wire(&mut conn);
+        let mut rest3 = wire3.as_slice();
+        let mut saw_data3 = false;
+        let mut saw_rst3 = false;
+        while rest3.len() >= frame::HEADER_LEN {
+            let hdr = FrameHeader::parse(rest3[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + hdr.length as usize;
+            let payload = &rest3[frame::HEADER_LEN..end];
+            rest3 = &rest3[end..];
+            match hdr.kind {
+                frame::DATA => {
+                    assert_eq!(hdr.stream, 3);
+                    assert_eq!(payload, &[b'P'; 64]);
+                    assert!(!hdr.has(frame::END_STREAM));
+                    saw_data3 = true;
+                }
+                frame::RST_STREAM => {
+                    assert_eq!(hdr.stream, 3);
+                    assert_eq!(
+                        u32::from_be_bytes(payload.try_into().unwrap()),
+                        ErrorCode::Internal.to_u32()
+                    );
+                    saw_rst3 = true;
+                }
+                other => panic!("unexpected frame kind {other} on stream 3"),
+            }
+        }
+        assert!(rest3.is_empty());
+        assert!(saw_data3 && saw_rst3);
+        let mut saw_reset_ev3 = false;
+        while let Some(ev) = conn.poll_event() {
+            if matches!(
+                ev,
+                Event::Reset {
+                    stream: 3,
+                    code: ErrorCode::Internal
+                }
+            ) {
+                saw_reset_ev3 = true;
+            }
+        }
+        assert!(saw_reset_ev3);
+        conn.app_done(3);
+
+        // Case 3: Subsequent stream 5 encodes valid HPACK response headers and
+        // normal trailers with zero encoder/decoder desync.
+        assert!(
+            conn.send_response(
+                5,
+                200,
+                [
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                    (b"x-stream", b"five"),
+                ]
+                .into_iter(),
+                false,
+            )
+        );
+        let h5_wire = drain_wire(&mut conn);
+        let h5 = decode_response_headers(&h5_wire, &mut client_dec);
+        assert!(h5.contains(&(b":status".to_vec(), b"200".to_vec())));
+        assert!(h5.contains(&(b"x-stream".to_vec(), b"five".to_vec())));
+
+        assert!(conn.queue_data(5, b"clean".to_vec()));
+        assert!(conn.queue_end(
+            5,
+            [(&b"grpc-status"[..], &b"0"[..]), (b"x-after", b"ok")].into_iter(),
+        ));
+        conn.flush();
+        assert!(conn.pending_output_len() <= OUTPUT_HIGH_WATER);
+        let wire5 = drain_wire(&mut conn);
+        let mut rest5 = wire5.as_slice();
+        let mut body5 = Vec::new();
+        let mut trailer5_block = Vec::new();
+        let mut end5 = false;
+        while rest5.len() >= frame::HEADER_LEN {
+            let hdr = FrameHeader::parse(rest5[..frame::HEADER_LEN].try_into().unwrap());
+            let end = frame::HEADER_LEN + hdr.length as usize;
+            let payload = &rest5[frame::HEADER_LEN..end];
+            rest5 = &rest5[end..];
+            assert_eq!(hdr.stream, 5);
+            match hdr.kind {
+                frame::DATA => body5.extend_from_slice(payload),
+                frame::HEADERS | frame::CONTINUATION => {
+                    trailer5_block.extend_from_slice(payload);
+                    end5 |= hdr.has(frame::END_STREAM);
+                }
+                other => panic!("unexpected frame kind {other} on stream 5"),
+            }
+        }
+        assert!(rest5.is_empty());
+        assert_eq!(body5, b"clean");
+        assert!(end5);
+        let mut tr5 = FieldList::default();
+        client_dec
+            .decode(&trailer5_block, 64 * 1024, &mut tr5)
+            .unwrap();
+        let tr5_pairs: Vec<(Vec<u8>, Vec<u8>)> =
+            tr5.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+        assert_eq!(
+            tr5_pairs,
+            [
+                (b"grpc-status".to_vec(), b"0".to_vec()),
+                (b"x-after".to_vec(), b"ok".to_vec()),
+            ]
+        );
+        conn.app_done(5);
+        assert!(!conn.is_finished());
+        assert!(conn.failure().is_none());
     }
 }

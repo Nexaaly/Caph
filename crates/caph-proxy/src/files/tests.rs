@@ -3117,6 +3117,26 @@ fn prebuilt_heads_match_slow_path_stay_stateless_and_account_exact_bytes() {
             .map(|(n, v)| n.len() + v.len() + 32)
             .sum();
         assert_eq!(heads.h3_field_section_size(), expected_h3_size);
+
+        // Verify precomputed conservative HPACK header-block upper bound >= actual dynamic block.
+        let mut dyn_enc = caph_http::hpack::Encoder::new();
+        let mut dyn_out = Vec::new();
+        for include_cl in [true, false] {
+            for alt_svc in [None, Some(&b"h3=\":443\"; ma=86400"[..])] {
+                dyn_out.clear();
+                dyn_enc.encode_response_tracked(
+                    200,
+                    heads.h2_fields(include_cl, alt_svc).unwrap(),
+                    Some(1_760_000_000),
+                    true,
+                    &mut dyn_out,
+                );
+                assert!(
+                    heads.h2_dyn_header_upper_bound(include_cl, alt_svc) >= dyn_out.len(),
+                    "precomputed H2 dynamic bound must dominate encoded block length"
+                );
+            }
+        }
     }
 
     // Verify exact `bytes_used` / `total_bytes` accounting across identity + sidecar

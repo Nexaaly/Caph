@@ -2506,6 +2506,7 @@ impl<S: Stream + 'static> Driver<S> {
                 && service_iters + 1 < H2_SERVICE_BUDGET
                 && !self.closing
                 && !self.aborted_slow
+                && self.grace_timer.is_none()
                 && !self.shutting_down
                 && !self.eof;
             let (wrote_bytes, out_empty, flush_pending, tail_held) =
@@ -2742,7 +2743,11 @@ impl<S: Stream + 'static> Driver<S> {
                 }
             }
         }
-        if self.grace_timer.is_none() && self.shutdown_signal.as_mut().poll(cx).is_ready() {
+        if self.grace_timer.is_none()
+            && !self.closing
+            && !self.aborted_slow
+            && (self.shutdown_signal.as_mut().poll(cx).is_ready() || self.io.near_rekey_limit())
+        {
             self.conn.shutdown();
             self.grace_timer = Some(Box::pin(tokio::time::sleep(SHUTDOWN_GRACE)));
             fired = true;
@@ -3002,6 +3007,7 @@ mod tests {
         /// How many bytes `poll_write` may accept before returning `Pending`.
         write_budget: Option<usize>,
         write_waker: Option<Waker>,
+        near_rekey_limit: bool,
     }
 
     #[derive(Clone)]
@@ -3043,6 +3049,17 @@ mod tests {
         fn max_iovecs(&self) -> usize {
             self.0.lock().unwrap().max_iovecs
         }
+
+        fn set_near_rekey_limit(&self, near: bool) {
+            let mut state = self.0.lock().unwrap();
+            state.near_rekey_limit = near;
+            if let Some(waker) = state.read_waker.take() {
+                waker.wake();
+            }
+            if let Some(waker) = state.write_waker.take() {
+                waker.wake();
+            }
+        }
     }
 
     struct MockStream(Arc<Mutex<MockState>>);
@@ -3057,6 +3074,7 @@ mod tests {
             max_iovecs: 0,
             write_budget,
             write_waker: None,
+            near_rekey_limit: false,
         }));
         (MockStream(Arc::clone(&state)), MockHandle(state))
     }
@@ -3163,7 +3181,11 @@ mod tests {
         }
     }
 
-    impl Stream for MockStream {}
+    impl Stream for MockStream {
+        fn near_rekey_limit(&self) -> bool {
+            self.0.lock().unwrap().near_rekey_limit
+        }
+    }
 
     fn get_request_frame(stream: u32, path: &str) -> Vec<u8> {
         let mut encoder = Encoder::new();
@@ -8785,6 +8807,129 @@ mod tests {
                 .expect("driver exits cleanly")
                 .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn near_rekey_limit_triggers_graceful_goaway_and_drains_inflight_streams() {
+        block_on(async {
+            let server = test_server(5_000, 16);
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12399".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            // Establish HTTP/2 connection and open stream 1 with an initially
+            // closed flow control window so stream 1 stays in flight when
+            // `near_rekey_limit` flips true.
+            let mut init = Vec::new();
+            init.extend_from_slice(PREFACE);
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 0)]);
+            init.extend_from_slice(&get_request_frame(1, "/first"));
+            peer.push_input(&init);
+
+            // Wait until stream 1 HEADERS arrives so we know it is accepted
+            // and in flight while its DATA waits for WINDOW_UPDATE.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let frames = parse_frames(&peer.written());
+                let saw_s1_headers = frames
+                    .iter()
+                    .any(|(kind, _, sid, _)| *kind == frame::HEADERS && *sid == 1);
+                if saw_s1_headers {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for stream 1 HEADERS"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            // Flip `near_rekey_limit` true (simulating a non rekey kTLS socket
+            // crossing the 65,536 record headroom threshold).
+            peer.set_near_rekey_limit(true);
+
+            // Driver must emit step 1 GOAWAY(0x7fff_ffff, NoError) + PING("nxgshut\0").
+            let ping_opaque = loop {
+                let frames = parse_frames(&peer.written());
+                let has_first_goaway = frames.iter().any(|(kind, _, sid, payload)| {
+                    *kind == frame::GOAWAY
+                        && *sid == 0
+                        && payload.len() >= 8
+                        && u32::from_be_bytes(payload[0..4].try_into().unwrap()) == 0x7fff_ffff
+                        && u32::from_be_bytes(payload[4..8].try_into().unwrap()) == 0
+                });
+                let ping = frames.iter().find_map(|(kind, flags, sid, payload)| {
+                    if *kind == frame::PING
+                        && (*flags & 0x1) == 0
+                        && *sid == 0
+                        && payload.len() == 8
+                    {
+                        let mut opaque = [0u8; 8];
+                        opaque.copy_from_slice(payload);
+                        Some(opaque)
+                    } else {
+                        None
+                    }
+                });
+                if has_first_goaway && let Some(opaque) = ping {
+                    break opaque;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for graceful GOAWAY + PING on near_rekey_limit"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+
+            // Client ACKs the shutdown PING and opens stream 1's window so the
+            // in flight response finishes cleanly.
+            let mut reply = Vec::new();
+            frame::ping(&mut reply, ping_opaque, true);
+            frame::window_update(&mut reply, 1, 1024);
+            peer.push_input(&reply);
+
+            // Driver must emit final GOAWAY(1, NoError), deliver stream 1 DATA,
+            // and exit cleanly without requiring peer EOF.
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly after PING ACK and stream 1 drain")
+                .unwrap();
+
+            let frames = parse_frames(&peer.written());
+            let has_final_goaway = frames.iter().any(|(kind, _, sid, payload)| {
+                *kind == frame::GOAWAY
+                    && *sid == 0
+                    && payload.len() >= 8
+                    && u32::from_be_bytes(payload[0..4].try_into().unwrap()) == 1
+                    && u32::from_be_bytes(payload[4..8].try_into().unwrap()) == 0
+            });
+            assert!(
+                has_final_goaway,
+                "expected final GOAWAY(last_stream=1, NoError)"
+            );
+            let mut s1_body = Vec::new();
+            let mut s1_end = false;
+            for (kind, flags, sid, payload) in &frames {
+                if *kind == frame::DATA && *sid == 1 {
+                    s1_body.extend_from_slice(payload);
+                    if (*flags & 0x1) != 0 {
+                        s1_end = true;
+                    }
+                }
+            }
+            assert!(s1_end, "stream 1 must complete cleanly with END_STREAM");
+            assert_eq!(
+                s1_body.as_slice(),
+                &[b'x'; 16],
+                "stream 1 body must be delivered intact"
+            );
         });
     }
 }

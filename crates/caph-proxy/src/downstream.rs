@@ -276,6 +276,14 @@ pub trait Downstream: BodySource + BodySink {
     fn info(&self) -> &ConnInfo;
     fn protocol(&self) -> Protocol;
 
+    /// True when the underlying transport is approaching its Linux kTLS TX
+    /// record limit without in place rekey support and should close after
+    /// the current response (`Connection: close` on HTTP/1.1).
+    #[inline]
+    fn near_rekey_limit(&self) -> bool {
+        false
+    }
+
     /// True when this request arrived as an HTTP/2 or HTTP/3 extended CONNECT
     /// (RFC 8441, RFC 9220) rather than an ordinary HTTP/1.1 request.
     fn is_extended_connect(&self) -> bool {

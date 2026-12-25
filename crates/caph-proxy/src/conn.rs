@@ -84,6 +84,16 @@ pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
     fn try_write_fast(&self, _wire: &[u8]) -> Option<SyncWriteAttempt> {
         None
     }
+
+    /// True when the underlying transport (currently a Linux kTLS socket on a
+    /// kernel or cipher without in place TX rekey support) is approaching its
+    /// AEAD confidentiality record limit and should drain gracefully (`GOAWAY`
+    /// on HTTP/2, `Connection: close` on HTTP/1.1) before hitting the hard
+    /// limit.
+    #[inline]
+    fn near_rekey_limit(&self) -> bool {
+        false
+    }
 }
 
 impl Stream for tokio::net::TcpStream {
@@ -112,6 +122,11 @@ impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnect
 impl Stream for caph_tls::ServerTcpTls {
     fn raw_fd(&self) -> Option<RawFd> {
         Some(self.get_ref().as_raw_fd())
+    }
+
+    #[inline]
+    fn near_rekey_limit(&self) -> bool {
+        caph_tls::ServerTcpTls::near_rekey_limit(self)
     }
 }
 
@@ -1722,6 +1737,11 @@ impl<S: Stream> Downstream for Client<S> {
             Version::Http10 => Protocol::Http10,
             Version::Http11 => Protocol::Http11,
         }
+    }
+
+    #[inline]
+    fn near_rekey_limit(&self) -> bool {
+        self.stream.near_rekey_limit()
     }
 
     async fn continue_100(&mut self) -> std::io::Result<()> {

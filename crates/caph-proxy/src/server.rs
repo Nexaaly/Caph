@@ -4165,7 +4165,8 @@ async fn serve_connection_with_shutdown<S: Stream>(
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
             shutting_down = *shutdown_rx.borrow_and_update();
         }
-        let shed_keep_alive = crate::workers::should_shed_keep_alive();
+        let shed_keep_alive =
+            crate::workers::should_shed_keep_alive() || client.stream.near_rekey_limit();
         if batch_count >= MAX_BATCH_REUSE {
             batch_now = None;
             batch_count = 0;
@@ -6303,7 +6304,7 @@ pub async fn serve_request<D: Downstream>(
     let config = &runtime.config;
     let body_idle = config.global.timeouts.body_idle;
     let shed_keep_alive = matches!(client.protocol(), Protocol::Http10 | Protocol::Http11)
-        && crate::workers::should_shed_keep_alive();
+        && (crate::workers::should_shed_keep_alive() || client.near_rekey_limit());
     let keep_alive = client.head().keep_alive() && !shared.is_shutting_down() && !shed_keep_alive;
     let scheme = client.info().scheme();
     let empty_vars = || RequestVars {
@@ -10296,6 +10297,194 @@ mod tests {
             assert_eq!(build_calls, 2);
             assert!(h1_reactor.is_some());
             assert!(rebuild_at.is_none());
+        });
+    }
+
+    #[test]
+    fn near_rekey_limit_closes_http11_keep_alive_on_fast_and_general_paths() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            struct NearRekeyStream {
+                incoming: Vec<u8>,
+                read_pos: usize,
+                out: Arc<std::sync::Mutex<Vec<u8>>>,
+                near_rekey: bool,
+            }
+            impl ReadReady for NearRekeyStream {
+                fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            impl AsyncRead for NearRekeyStream {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    if self.read_pos < self.incoming.len() {
+                        let avail = &self.incoming[self.read_pos..];
+                        let n = avail.len().min(buf.remaining());
+                        buf.put_slice(&avail[..n]);
+                        self.read_pos += n;
+                    }
+                    Poll::Ready(Ok(()))
+                }
+            }
+            impl AsyncWrite for NearRekeyStream {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    bytes: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    self.out.lock().unwrap().extend_from_slice(bytes);
+                    Poll::Ready(Ok(bytes.len()))
+                }
+                fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            impl Stream for NearRekeyStream {
+                fn near_rekey_limit(&self) -> bool {
+                    self.near_rekey
+                }
+            }
+
+            let dir =
+                std::env::temp_dir().join(format!("caph-server-near-rekey-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hello.txt"), b"static-ok").unwrap();
+
+            let cfg = format!(
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  respond /dyn \"dyn-ok\"\n  files {}\n}}\n",
+                dir.display()
+            );
+            let shared =
+                Shared::new(caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap()).unwrap();
+            let peer: std::net::SocketAddr = "127.0.0.1:44321".parse().unwrap();
+
+            // 1. Warm the static file cache first (near_rekey = false) so the
+            //    next request takes the HTTP/1.1 fast static path.
+            let warm_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let warm_stream = NearRekeyStream {
+                incoming: b"GET /hello.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                read_pos: 0,
+                out: Arc::clone(&warm_out),
+                near_rekey: false,
+            };
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                warm_stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+
+            // 2. Fast static path with near_rekey = true and two pipelined
+            //    keep alive requests must answer only the first with
+            //    Connection: close and close cleanly.
+            let fast_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let fast_stream = NearRekeyStream {
+                incoming: concat!(
+                    "GET /hello.txt HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                    "GET /hello.txt HTTP/1.1\r\nHost: app.test\r\n\r\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                read_pos: 0,
+                out: Arc::clone(&fast_out),
+                near_rekey: true,
+            };
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                fast_stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let fast_wire = String::from_utf8_lossy(&fast_out.lock().unwrap()).into_owned();
+            assert_eq!(
+                fast_wire.matches("HTTP/1.1 200 OK").count(),
+                1,
+                "fast static path must close after 1 response when near_rekey_limit: {fast_wire}"
+            );
+            assert!(
+                fast_wire.contains("date: "),
+                "response must hit fast static prebuilt head path: {fast_wire}"
+            );
+            assert!(
+                fast_wire
+                    .to_ascii_lowercase()
+                    .contains("connection: close\r\n"),
+                "fast static path must send Connection: close when near_rekey_limit: {fast_wire}"
+            );
+            assert!(fast_wire.ends_with("static-ok"));
+
+            // 3. General `serve_request` path (`respond /dyn`) with near_rekey = true
+            //    and two pipelined keep alive requests must also send
+            //    Connection: close and close after 1 response.
+            let gen_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let gen_stream = NearRekeyStream {
+                incoming: concat!(
+                    "GET /dyn HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                    "GET /dyn HTTP/1.1\r\nHost: app.test\r\n\r\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                read_pos: 0,
+                out: Arc::clone(&gen_out),
+                near_rekey: true,
+            };
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                gen_stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let gen_wire = String::from_utf8_lossy(&gen_out.lock().unwrap()).into_owned();
+            assert_eq!(
+                gen_wire.matches("HTTP/1.1 200 OK").count(),
+                1,
+                "general path must close after 1 response when near_rekey_limit: {gen_wire}"
+            );
+            assert!(
+                gen_wire
+                    .to_ascii_lowercase()
+                    .contains("connection: close\r\n"),
+                "general path must send Connection: close when near_rekey_limit: {gen_wire}"
+            );
+            assert!(gen_wire.ends_with("dyn-ok"));
+
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

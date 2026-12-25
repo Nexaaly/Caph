@@ -148,6 +148,7 @@ dependencies = [
  "aws-lc-rs",
  "caph-codec",
  "caph-http",
+ "caph-sys",
  "rustls",
  "tokio",
 ]

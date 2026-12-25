@@ -19,10 +19,21 @@ use std::{
 };
 
 mod identity;
+pub mod ktls;
 mod memory;
 mod socket;
 mod udp;
 pub use identity::{effective_user_id, peer_user_id};
+pub use ktls::{
+    IPPROTO_TCP, KtlsCryptoInfo, KtlsRecv, KtlsSupport, MSG_CTRUNC, MSG_DONTWAIT, MSG_EOR,
+    MSG_NOSIGNAL, SOL_TLS, TCP_ULP, TLS_1_2_VERSION, TLS_1_3_VERSION, TLS_CIPHER_AES_GCM_128,
+    TLS_CIPHER_AES_GCM_256, TLS_CIPHER_CHACHA20_POLY1305, TLS_GET_RECORD_TYPE,
+    TLS_RECORD_TYPE_ALERT, TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC, TLS_RECORD_TYPE_DATA,
+    TLS_RECORD_TYPE_HANDSHAKE, TLS_RX, TLS_SET_RECORD_TYPE, TLS_TX, Tls12CryptoInfoAesGcm128,
+    Tls12CryptoInfoAesGcm256, Tls12CryptoInfoChaCha20Poly1305, TlsCryptoInfo, TlsDirection,
+    probe_ktls_support, recv_tls_record, send_tls_record, send_vectored_nonblocking,
+    set_tcp_ulp_tls, set_tls_crypto,
+};
 pub use memory::{disable_transparent_huge_pages, trim_allocator};
 pub use socket::{
     DEFAULT_TCP_NOTSENT_LOWAT, DEFAULT_TCP_USER_TIMEOUT, set_linger_abort, set_tcp_nodelay,

@@ -135,6 +135,12 @@ pub(crate) async fn exchange<D: Downstream>(
     }
     let framing = d.head().framing();
     let websocket = is_websocket(d);
+    if websocket && d.protocol() == Protocol::Http11 && d.near_rekey_limit() {
+        // Decline new HTTP/1.1 WebSocket upgrades when a non rekey Linux kTLS
+        // socket is draining before KEY_UPDATE_RECORD_LIMIT so the client
+        // opens a fresh TLS session instead of entering a long lived tunnel.
+        return fail(d, request, 503, "ktls_rekey_drain", None).await;
+    }
     let has_body = !matches!(framing, Framing::None | Framing::Length(0));
     let replayable =
         !has_body && (d.head().is_idempotent() || d.head().header(b"idempotency-key").is_some());

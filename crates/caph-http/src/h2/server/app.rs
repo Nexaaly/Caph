@@ -497,6 +497,9 @@ impl Connection {
 
     /// The handler consumed `n` request body bytes: their window returns.
     pub fn release(&mut self, id: u32, n: usize) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
@@ -510,6 +513,9 @@ impl Connection {
 
     /// The handler gave up on the stream (for example its upstream failed).
     pub fn reset(&mut self, id: u32, code: ErrorCode) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         if self.streams.get(&id).is_some_and(|s| !s.closed()) {
             // Our own decision, not the peer's doing: no reset token spent.
             self.out
@@ -519,7 +525,6 @@ impl Connection {
             stream.recv_open = false;
             stream.send_open = false;
             stream.pending.clear();
-            stream.offset = 0;
             stream.end = None;
             self.after_close(id);
         }
@@ -529,6 +534,12 @@ impl Connection {
     /// reset; a request body still arriving is stopped with NO_ERROR
     /// (section 8.1), which tells the client its complete response stands.
     pub fn app_done(&mut self, id: u32) {
+        if self.phase == Phase::Failed {
+            if let Some(stream) = self.streams.remove(&id) {
+                self.finish_removed_stream(id, stream);
+            }
+            return;
+        }
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
@@ -547,6 +558,9 @@ impl Connection {
     }
 
     fn stop_request_body(&mut self, id: u32) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         self.out
             .inline_write(|out| frame::rst_stream(out, id, ErrorCode::NoError));
         if let Some(stream) = self.streams.get_mut(&id) {
@@ -588,6 +602,9 @@ impl Connection {
     }
 
     fn flush_inner(&mut self, batch_app_done: bool) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         if self.ready.is_empty() {
             self.reset_bypass_if_idle();
             return;
@@ -670,7 +687,7 @@ impl Connection {
                         }
                         let max_payload_for_out = wire_headroom - frame::HEADER_LEN;
                         let slice_len = front.data.len();
-                        let seg_start = front.start + stream.offset;
+                        let seg_start = front.start;
                         let remaining = slice_len - seg_start;
                         let n = remaining
                             .min(available as usize)
@@ -686,10 +703,10 @@ impl Connection {
                                 self.out.inline_write(|out| {
                                     frame::data(out, id, &buf[seg_start..seg_end], end_here);
                                 });
-                                stream.offset += n;
                                 if chunk_done {
                                     stream.pending.pop_front();
-                                    stream.offset = 0;
+                                } else if let Some(front) = stream.pending.front_mut() {
+                                    front.start = seg_end;
                                 }
                             }
                             ChunkBytes::Shared(arc) => {
@@ -699,13 +716,14 @@ impl Connection {
                                 });
                                 if chunk_done {
                                     let popped = stream.pending.pop_front().expect("checked front");
-                                    stream.offset = 0;
                                     if let ChunkBytes::Shared(owned_arc) = popped.data {
                                         self.out.push_shared(owned_arc, seg_start, seg_end);
                                     }
                                 } else {
                                     self.out.push_shared(Arc::clone(arc), seg_start, seg_end);
-                                    stream.offset += n;
+                                    if let Some(front) = stream.pending.front_mut() {
+                                        front.start = seg_end;
+                                    }
                                 }
                             }
                         }
@@ -829,7 +847,6 @@ impl Connection {
                         stream.recv_open = false;
                         stream.send_open = false;
                         stream.pending.clear();
-                        stream.offset = 0;
                         stream.end = None;
                         if was_open && !stream.app_done {
                             self.events.push_back(Event::Reset {
@@ -1574,14 +1591,15 @@ mod tests {
         );
         assert!(!conn.has_runnable_output());
 
-        // (a2) One small stream (2 KiB) + one large stream (80 KiB): multi-round
-        // fills >= 64 KiB in a single flush call instead of stopping at 18 KiB.
+        // (a2) One small stream (2 KiB) + one large stream (144 KiB): multi-round
+        // fills >= 128 KiB (FLUSH_TARGET_BYTES across 8 bounded rounds) in a
+        // single flush call instead of stopping at 18 KiB, leaving stream 3 runnable.
         let mut conn2 = make_conn(&[1, 3]);
         assert!(conn2.send_response(1, 200, std::iter::empty(), false));
         assert!(conn2.send_response(3, 200, std::iter::empty(), false));
         assert!(conn2.queue_data(1, vec![b'S'; 2 * 1024]));
         assert!(conn2.queue_end(1, std::iter::empty()));
-        assert!(conn2.queue_data(3, vec![b'L'; 80 * 1024]));
+        assert!(conn2.queue_data(3, vec![b'L'; 144 * 1024]));
         assert!(conn2.queue_end(3, std::iter::empty()));
         conn2.advance_output(conn2.pending_output_len());
         conn2.flush();
@@ -1589,7 +1607,7 @@ mod tests {
         let total2: usize = frames2.iter().map(|&(_, len, _)| len).sum();
         assert!(
             total2 >= FLUSH_TARGET_BYTES,
-            "expected >= 64 KiB filled across bounded rounds, got {total2}"
+            "expected >= 128 KiB filled across bounded rounds, got {total2}"
         );
         assert_eq!(
             frames2,
@@ -1599,12 +1617,17 @@ mod tests {
                 (3, 16 * 1024, false),
                 (3, 16 * 1024, false),
                 (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
             ]
         );
         assert!(conn2.has_runnable_output());
 
-        // (b) Six 32 KiB streams: each flush pass fills 64 KiB and rotates fairly
-        // across all 6 streams at 16 KiB quanta with zero starvation.
+        // (b) Six 32 KiB streams: first flush fills 128 KiB (8 quanta rotating
+        // fairly across all 6 streams before starting round 2), second pass
+        // drains the remaining 64 KiB with zero starvation.
         let ids6 = [1u32, 3, 5, 7, 9, 11];
         let mut conn6 = make_conn(&ids6);
         for id in ids6 {
@@ -1622,12 +1645,6 @@ mod tests {
                 (3, 16 * 1024, false),
                 (5, 16 * 1024, false),
                 (7, 16 * 1024, false),
-            ]
-        );
-        conn6.flush();
-        assert_eq!(
-            parse_data_frames(&mut conn6),
-            vec![
                 (9, 16 * 1024, false),
                 (11, 16 * 1024, false),
                 (1, 16 * 1024, true),
@@ -2600,5 +2617,95 @@ mod tests {
         conn.flush();
         assert_eq!(conn.pending_output_len(), OUTPUT_HIGH_WATER);
         conn.app_done(5);
+    }
+
+    #[test]
+    fn pending_chunks_inline_first_zero_alloc_overflow_advance_fifo_and_clear() {
+        use super::super::PendingChunks;
+
+        let owned = |bytes: &[u8], start: usize| PendingChunk {
+            data: ChunkBytes::Owned(bytes.to_vec()),
+            start,
+        };
+        let shared = |bytes: &[u8], start: usize| PendingChunk {
+            data: ChunkBytes::Shared(Arc::from(bytes)),
+            start,
+        };
+
+        // 1. Empty queue has zero rest capacity.
+        let mut empty = PendingChunks::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.rest_capacity(), 0);
+        assert!(empty.front().is_none());
+        assert!(empty.front_mut().is_none());
+        assert!(empty.pop_front().is_none());
+
+        // 2. Single chunk via `from_single` stays inline with zero `rest` heap allocation.
+        let mut single = PendingChunks::from_single(shared(b"hello world", 0));
+        assert!(!single.is_empty());
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.rest_capacity(), 0);
+        assert_eq!(single.front().unwrap().data.as_slice(), b"hello world");
+        assert_eq!(single.front().unwrap().start, 0);
+
+        // Partial front offset advance via `front_mut`.
+        single.front_mut().unwrap().start += 6;
+        assert_eq!(single.front().unwrap().start, 6);
+        assert_eq!(
+            &single.front().unwrap().data.as_slice()[single.front().unwrap().start..],
+            b"world"
+        );
+        assert_eq!(single.rest_capacity(), 0);
+
+        let popped = single.pop_front().expect("pop single");
+        assert_eq!(popped.start, 6);
+        assert!(single.is_empty());
+        assert_eq!(single.len(), 0);
+        assert_eq!(single.rest_capacity(), 0);
+
+        // 3. Single `push_back` on empty stays inline; 2nd+ chunks overflow into `rest`
+        //    and promote in strict FIFO order on `pop_front`.
+        let mut q = PendingChunks::new();
+        q.push_back(owned(b"chunk-1", 1));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.rest_capacity(), 0);
+
+        q.push_back(shared(b"chunk-2", 2));
+        q.push_back(owned(b"chunk-3", 0));
+        q.push_back(shared(b"chunk-4", 3));
+        assert_eq!(q.len(), 4);
+        assert!(q.rest_capacity() > 0);
+        assert_eq!(q.front().unwrap().data.as_slice(), b"chunk-1");
+        assert_eq!(q.front().unwrap().start, 1);
+
+        // Advance front, pop, and verify promotion of chunk-2 into `first`.
+        q.front_mut().unwrap().start = 5;
+        let c1 = q.pop_front().unwrap();
+        assert_eq!(c1.data.as_slice(), b"chunk-1");
+        assert_eq!(c1.start, 5);
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.front().unwrap().data.as_slice(), b"chunk-2");
+        assert_eq!(q.front().unwrap().start, 2);
+
+        let c2 = q.pop_front().unwrap();
+        assert_eq!(c2.data.as_slice(), b"chunk-2");
+        assert_eq!(c2.start, 2);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.front().unwrap().data.as_slice(), b"chunk-3");
+
+        // 4. `clear()` empties both inline `first` and `rest` cleanly; queue is reusable.
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert!(q.front().is_none());
+        assert!(q.pop_front().is_none());
+
+        q.push_back(owned(b"after-clear", 0));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().unwrap().data.as_slice(), b"after-clear");
+        let after = q.pop_front().unwrap();
+        assert_eq!(after.data.as_slice(), b"after-clear");
+        assert!(q.is_empty());
     }
 }

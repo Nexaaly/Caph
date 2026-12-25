@@ -1,11 +1,11 @@
 //! Frames from the client, one handler per frame type (RFC 9113 section 6),
 //! with the stream-state rules of section 5.1 applied as they arrive.
 
-use std::{collections::VecDeque, time::Instant};
+use std::time::Instant;
 
 use super::{
-    CLOSED_MEMORY, ClosedBy, Connection, Continuation, Event, MAX_CONTINUATION_FRAMES, Phase,
-    Stream,
+    CLOSED_MEMORY, ClosedBy, Connection, Continuation, Event, MAX_CONTINUATION_FRAMES,
+    PendingChunks, Phase, Stream,
     fast::{FastH2Responder, FastHook, validate_fast_request_cached},
 };
 use crate::{
@@ -310,8 +310,7 @@ impl Connection {
                         unreleased: 0,
                         content_length: request.content_length,
                         received: 0,
-                        pending: VecDeque::new(),
-                        offset: 0,
+                        pending: PendingChunks::new(),
                         end: None,
                         scheduled: false,
                         in_blocked: false,

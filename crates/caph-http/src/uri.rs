@@ -209,6 +209,112 @@ pub const fn is_canonical_pchar(b: u8) -> bool {
     CANONICAL_PCHAR[b as usize]
 }
 
+const CLS_SAFE_PCHAR: u8 = 1 << 0;
+const CLS_QUERY: u8 = 1 << 1;
+const CLS_RAW_QUERY: u8 = 1 << 2;
+
+/// Unified 256-byte classifier derived directly from [`CANONICAL_PCHAR`] and
+/// [`CANONICAL_QUERY_BYTE`] for single-table canonical origin scanning.
+const ORIGIN_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        let mut bits = 0u8;
+        if CANONICAL_PCHAR[b] && c != b'.' {
+            bits |= CLS_SAFE_PCHAR;
+        }
+        if CANONICAL_QUERY_BYTE[b] {
+            bits |= CLS_QUERY;
+        }
+        if matches!(c, 0x21..=0x7e) && c != b'#' {
+            bits |= CLS_RAW_QUERY;
+        }
+        table[b] = bits;
+        b += 1;
+    }
+    table
+};
+
+#[inline]
+fn all_origin_class(bytes: &[u8], mask: u8) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        if (ORIGIN_CLASS[usize::from(a)]
+            & ORIGIN_CLASS[usize::from(b)]
+            & ORIGIN_CLASS[usize::from(c)]
+            & ORIGIN_CLASS[usize::from(d)]
+            & mask)
+            == 0
+        {
+            return false;
+        }
+    }
+    let mut acc = mask;
+    for &b in tail {
+        acc &= ORIGIN_CLASS[usize::from(b)];
+    }
+    acc != 0
+}
+
+/// Scans the leading canonical ASCII origin-form path prefix of `raw` up to
+/// the first `?` or end of input, returning the path byte length (`>= 1`).
+///
+/// Rejects any target not starting with `/`, or containing `//`, `/.`, `%`,
+/// `;`, `\`, `#`, controls, whitespace, or non-ASCII bytes in the path.
+#[inline]
+fn scan_canonical_origin_path(raw: &[u8]) -> Option<usize> {
+    if raw.first() != Some(&b'/') {
+        return None;
+    }
+    let mut prev_slash = true;
+    let mut i = 1usize;
+    while i < raw.len() {
+        while let Some(&[a, b, c, d]) = raw[i..].first_chunk::<4>() {
+            if (ORIGIN_CLASS[usize::from(a)]
+                & ORIGIN_CLASS[usize::from(b)]
+                & ORIGIN_CLASS[usize::from(c)]
+                & ORIGIN_CLASS[usize::from(d)]
+                & CLS_SAFE_PCHAR)
+                == 0
+            {
+                break;
+            }
+            prev_slash = false;
+            i += 4;
+        }
+        while let Some(&b) = raw.get(i) {
+            if ORIGIN_CLASS[usize::from(b)] & CLS_SAFE_PCHAR == 0 {
+                break;
+            }
+            prev_slash = false;
+            i += 1;
+        }
+        let Some(&b) = raw.get(i) else {
+            break;
+        };
+        if b == b'?' {
+            return Some(i);
+        }
+        if b == b'/' {
+            if prev_slash {
+                return None;
+            }
+            prev_slash = true;
+            i += 1;
+        } else if b == b'.' {
+            if prev_slash {
+                return None;
+            }
+            prev_slash = false;
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(raw.len())
+}
+
 /// Fast-path scan for an already-canonical ASCII origin-form target.
 ///
 /// Returns `Some((raw_str, path_len))` only when `raw` starts with `/`,
@@ -217,37 +323,12 @@ pub const fn is_canonical_pchar(b: u8) -> bool {
 /// ASCII (`0x21..=0x7e`). Any other input returns `None` and falls back to the
 /// full fail-closed RFC 3986 decoder and normalizer.
 fn canonical_origin(raw: &[u8]) -> Option<(&str, usize)> {
-    if raw.first() != Some(&b'/') {
-        return None;
-    }
-    let mut prev_slash = true;
-    let mut path_len = raw.len();
-    for (i, &b) in raw.iter().enumerate().skip(1) {
-        if b == b'?' {
-            path_len = i;
-            break;
-        }
-        if b == b'/' {
-            if prev_slash {
-                return None;
-            }
-            prev_slash = true;
-        } else if b == b'.' && prev_slash {
-            return None;
-        } else if CANONICAL_PCHAR[b as usize] {
-            prev_slash = false;
-        } else {
-            return None;
-        }
-    }
+    let path_len = scan_canonical_origin_path(raw)?;
     if path_len < raw.len() {
         let query = &raw[path_len + 1..];
         // RFC 3986 section 3.4 / RFC 9112 section 3.2: queries pass through
         // as-is, but never with fragments or control bytes.
-        if !query
-            .iter()
-            .all(|&b| (0x21..=0x7e).contains(&b) && b != b'#')
-        {
+        if !all_origin_class(query, CLS_RAW_QUERY) {
             return None;
         }
     }
@@ -277,7 +358,7 @@ pub(crate) const CANONICAL_QUERY_BYTE: [bool; 256] = {
 /// back to [`parse_target_slow`].
 #[inline]
 pub fn is_canonical_origin_no_query(raw: &[u8]) -> bool {
-    matches!(canonical_origin(raw), Some((text, path_len)) if path_len == text.len())
+    scan_canonical_origin_path(raw) == Some(raw.len())
 }
 
 /// Splits an already-canonical ASCII origin-form request target (`path` or
@@ -296,33 +377,11 @@ pub fn is_canonical_origin_no_query(raw: &[u8]) -> bool {
 /// accepts unchanged as [`ParsedTarget::Canonical`].
 #[inline]
 pub fn split_canonical_origin(raw: &[u8]) -> Option<(&[u8], &[u8])> {
-    if raw.first() != Some(&b'/') {
-        return None;
-    }
-    let mut prev_slash = true;
-    let mut path_len = raw.len();
-    for (i, &b) in raw.iter().enumerate().skip(1) {
-        if b == b'?' {
-            path_len = i;
-            break;
-        }
-        if b == b'/' {
-            if prev_slash {
-                return None;
-            }
-            prev_slash = true;
-        } else if b == b'.' && prev_slash {
-            return None;
-        } else if CANONICAL_PCHAR[usize::from(b)] {
-            prev_slash = false;
-        } else {
-            return None;
-        }
-    }
+    let path_len = scan_canonical_origin_path(raw)?;
     let path = &raw[..path_len];
     let query = if path_len < raw.len() {
         let q = &raw[path_len + 1..];
-        if !q.iter().all(|&b| CANONICAL_QUERY_BYTE[usize::from(b)]) {
+        if !all_origin_class(q, CLS_QUERY) {
             return None;
         }
         q
@@ -1063,6 +1122,72 @@ mod tests {
                     buf.truncate(3);
                     buf.push(b3);
                     check(&buf);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn origin_class_and_chunked_boundaries_reject_every_invalid_offset() {
+        for b in 0u8..=255 {
+            let cls = ORIGIN_CLASS[usize::from(b)];
+            assert_eq!(
+                cls & CLS_SAFE_PCHAR != 0,
+                CANONICAL_PCHAR[usize::from(b)] && b != b'.'
+            );
+            assert_eq!(cls & CLS_QUERY != 0, CANONICAL_QUERY_BYTE[usize::from(b)]);
+            assert_eq!(
+                cls & CLS_RAW_QUERY != 0,
+                (0x21..=0x7e).contains(&b) && b != b'#'
+            );
+        }
+
+        // Verify 4-byte skip boundaries across path lengths 1..=16 and query lengths 0..=12.
+        for plen in 1..=16usize {
+            let mut path = vec![b'a'; plen];
+            path[0] = b'/';
+            assert_eq!(
+                split_canonical_origin(&path),
+                Some((path.as_slice(), &b""[..]))
+            );
+            assert!(is_canonical_origin_no_query(&path));
+            // Inject invalid byte at every offset 1..plen.
+            for bad_pos in 1..plen {
+                for &bad in &[b'%', b';', b'\\', b'#', b' ', 0x00, 0x7f, 0x80] {
+                    let mut mutated = path.clone();
+                    mutated[bad_pos] = bad;
+                    assert_eq!(split_canonical_origin(&mutated), None);
+                    assert!(!is_canonical_origin_no_query(&mutated));
+                }
+            }
+            // Inject `//` and `/.` at every offset after a valid segment.
+            for slash_pos in 1..plen {
+                if slash_pos + 1 < plen {
+                    let mut dbl = path.clone();
+                    dbl[slash_pos] = b'/';
+                    dbl[slash_pos + 1] = b'/';
+                    assert_eq!(split_canonical_origin(&dbl), None);
+
+                    let mut dot = path.clone();
+                    dot[slash_pos] = b'/';
+                    dot[slash_pos + 1] = b'.';
+                    assert_eq!(split_canonical_origin(&dot), None);
+                }
+            }
+        }
+
+        for qlen in 0..=12usize {
+            let mut full = b"/baseline2?".to_vec();
+            full.extend(std::iter::repeat_n(b'1', qlen));
+            assert_eq!(
+                split_canonical_origin(&full),
+                Some((&full[..10], &full[11..]))
+            );
+            for bad_pos in 0..qlen {
+                for &bad in &[b'%', b'#', b' ', b'\\', b'[', 0x00, 0x7f, 0xc3] {
+                    let mut mutated = full.clone();
+                    mutated[11 + bad_pos] = bad;
+                    assert_eq!(split_canonical_origin(&mutated), None);
                 }
             }
         }

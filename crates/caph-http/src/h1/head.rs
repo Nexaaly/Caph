@@ -2024,7 +2024,15 @@ pub fn all_tchar(bytes: &[u8]) -> bool {
 /// every control character, so CR, LF and NUL can never be smuggled through.
 #[inline]
 pub fn is_field_vchar(b: u8) -> bool {
-    b == b'\t' || b == b' ' || (0x21..=0x7e).contains(&b) || b >= 0x80
+    b != 0x7f && (b >= 0x20 || b == b'\t')
+}
+
+#[inline]
+fn swar_word_field_vchar(word: u64) -> bool {
+    let lo = word & SWAR_M7F;
+    // Flags every lane with `b < 0x20 || b == 0x7f` with zero cross lane carries.
+    let suspect = (!(lo + SWAR_ADD60) | (lo + SWAR_LO)) & !word & SWAR_HI;
+    suspect == 0 || (suspect & !exact_byte_mask(word, b'\t')) == 0
 }
 
 /// SWAR word at a time validation of [`is_field_vchar`] across `bytes`.
@@ -2034,17 +2042,25 @@ pub fn is_field_vchar(b: u8) -> bool {
 /// `0x20..=0x7e`, and `0x80..=0xff`.
 #[inline]
 pub fn all_field_vchar(bytes: &[u8]) -> bool {
-    let (chunks, tail) = bytes.as_chunks::<8>();
-    for &chunk in chunks {
-        let word = u64::from_le_bytes(chunk);
-        let lo = word & SWAR_M7F;
-        // Flags every lane with `b < 0x20 || b == 0x7f` with zero cross lane carries.
-        let suspect = (!(lo + SWAR_ADD60) | (lo + SWAR_LO)) & !word & SWAR_HI;
-        if suspect != 0 && (suspect & !exact_byte_mask(word, b'\t')) != 0 {
-            return false;
+    let len = bytes.len();
+    if len >= 8 {
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            if !swar_word_field_vchar(u64::from_le_bytes(chunk)) {
+                return false;
+            }
         }
+        if !tail.is_empty() {
+            let last: [u8; 8] = bytes[len - 8..].try_into().expect("len >= 8");
+            return swar_word_field_vchar(u64::from_le_bytes(last));
+        }
+        return true;
     }
-    tail.iter().all(|&b| is_field_vchar(b))
+    let mut ok = true;
+    for &b in bytes {
+        ok &= (b != 0x7f) & ((b >= 0x20) | (b == b'\t'));
+    }
+    ok
 }
 
 const TARGET_BIT_VCHAR: u8 = 1;
@@ -3836,6 +3852,32 @@ mod tests {
                     ..limits
                 };
                 assert_borrowed_matches_owned(sample, &lim, &mut last_host, false);
+            }
+        }
+    }
+
+    #[test]
+    fn all_field_vchar_matches_scalar_reference_across_lengths_and_bytes() {
+        let reference = |b: u8| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80;
+        for b in 0u8..=255 {
+            assert_eq!(is_field_vchar(b), reference(b), "is_field_vchar(0x{b:02x})");
+        }
+        assert!(all_field_vchar(b""));
+        for len in 1..=24usize {
+            let valid = vec![b'a'; len];
+            assert!(all_field_vchar(&valid), "valid len={len}");
+            for pos in 0..len {
+                for &b in &[
+                    0x00u8, 0x08, 0x09, 0x0a, 0x0d, 0x1f, 0x20, 0x7e, 0x7f, 0x80, 0xff,
+                ] {
+                    let mut buf = valid.clone();
+                    buf[pos] = b;
+                    assert_eq!(
+                        all_field_vchar(&buf),
+                        reference(b),
+                        "len={len} pos={pos} byte=0x{b:02x}"
+                    );
+                }
             }
         }
     }

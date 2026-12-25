@@ -53,7 +53,7 @@ use self::{
     cache::{
         CacheQuery, ExistingHint, FileCache, LoadGuard, PrebuiltHeads, RevalidateGuard,
         SingleFlightLookup, current_cache, invalidate_cache, lookup_cache_singleflight,
-        lookup_fast_front, negotiate_sidecars_memo, update_cache,
+        lookup_fast_front, lookup_fast_front_or_plan, negotiate_sidecars_memo, update_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
@@ -225,6 +225,27 @@ impl FastStaticHit {
     pub fn h3_field_section_size(&self) -> usize {
         self.heads.h3_field_section_size()
     }
+
+    #[cfg(test)]
+    pub(crate) fn heads_strong_count(&self) -> usize {
+        self.heads.strong_count()
+    }
+}
+
+/// Result of [`try_fast_static_hit_or_plan`], avoiding per hit atomic
+/// `Arc<PrebuiltHeads>` reference count churn whenever the caller already holds
+/// a valid header replay plan for `cached.head_id()`.
+pub enum FastStaticPlanHit<P> {
+    /// Caller's plan resolver matched `cached.head_id()` inside the read only
+    /// front cache borrow without cloning `PrebuiltHeads`.
+    Planned {
+        plan: P,
+        body: Option<Arc<[u8]>>,
+        body_len: u64,
+    },
+    /// Plan cache missed or entry came from the backing `FILE_CACHE` fallback;
+    /// caller receives the full [`FastStaticHit`].
+    Full(FastStaticHit),
 }
 
 /// Attempts a zero-disk, zero-spawn static file hit from the current worker's
@@ -248,6 +269,24 @@ pub fn try_fast_static_hit(
         return None;
     }
     lookup_fast_front(q, now)
+}
+
+/// Like [`try_fast_static_hit`], but invokes `resolve_plan(head_id, body_len)`
+/// while holding only a shared read only borrow of `FRONT_CACHE`. When
+/// `resolve_plan` returns `Some(plan)`, skips cloning `Arc<PrebuiltHeads>` and
+/// returns [`FastStaticPlanHit::Planned`].
+///
+/// `resolve_plan` must be a pure connection local lookup that never re enters
+/// `FRONT_CACHE`.
+pub fn try_fast_static_hit_or_plan<P>(
+    q: &FastStaticQuery<'_>,
+    now: std::time::Instant,
+    resolve_plan: impl FnMut(u64, u64) -> Option<P>,
+) -> Option<FastStaticPlanHit<P>> {
+    if !headers::is_static_response_rules(q.rules) {
+        return None;
+    }
+    lookup_fast_front_or_plan(q, now, resolve_plan)
 }
 
 pub struct FileRequest<'a> {

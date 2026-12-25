@@ -14,12 +14,12 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
  │   ├─ caph-quic   QUIC transport (RFC 9000/9001/9002), sans-IO, on rustls::quic        built
  │   ├─ caph-config Caphfile lexer, parser, compiler into immutable route tables         built
  │   └─ caph-obs    logger, access log, anomalies, tasks, alert queue                   built
- ├─ caph-tls        async rustls adapter, SNI certificate store, self-signed certs       built
+ ├─ caph-tls        async rustls adapter, Linux kTLS offload, SNI cert store, self signed certs built
  ├─ caph-acme       ACME client, JWS, CSR, storage, renewal scheduler, DNS-01 planning    built (HTTP-01, DNS-01, ARI)
  ├─ caph-dns        delegated ACME authoritative zone and bounded stub resolver         built
  ├─ caph-files      static files: try_files, index, conditional and range requests        built
  ├─ caph-codec      JSON, dates, base64, DER, DEFLATE/gzip/zlib, zstd, Brotli             built
- └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, SO_LINGER, epoll, send)
+ └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, SO_LINGER, epoll, send, kTLS)
 ```
 
 `caph-cache` is a separate workspace crate depending on `caph-http` and
@@ -143,9 +143,23 @@ at one shard.
    `TCP_NODELAY` and `TCP_USER_TIMEOUT` (`30s`, `caph-sys/src/socket.rs`, also inherited from listeners)
    and takes a snapshot of the
    current `Arc<Runtime>` (config plus resolved upstream handles, `runtime.rs`) for this connection.
-   On a TLS port, `handshake_then_serve` first runs the handshake through `caph-tls/src/stream.rs` under the
-   header read timeout; `caph-tls/src/store.rs` picks the certificate from the SNI (exact, then one-label
-   wildcard) and refuses unknown names. Everything below then reads and writes through the TLS stream.
+   On a TLS port, `caph-tls/src/config.rs` orders server cipher suites with `ignore_client_order` so TCP
+   and QUIC listeners prefer `TLS_AES_128_GCM_SHA256` ahead of 256 bit and ChaCha20 suites.
+   `handshake_then_serve` runs the admitted handshake through `caph_tls::accept_tcp_with_prefix`
+   (`caph-tls/src/ktls.rs`) under the header read timeout, returning a unified `ServerTcpTls`;
+   `caph-tls/src/store.rs` picks the certificate from the SNI (exact, then single label wildcard) and
+   refuses unknown names. On Linux, `caph-sys/src/ktls.rs` probes kernel kTLS support once at startup
+   (`probe_ktls_support`) and `caph-tls/src/ktls.rs` installs `TCP_ULP` `"tls"` plus `TLS_TX` and
+   `TLS_RX` traffic keys onto `KtlsStream` (handling `close_notify`, alerts, and TLS 1.3 `KeyUpdate`
+   rotation in safe Rust with zero `unsafe` code outside `caph-sys`). When kernel TX rekey is
+   unavailable for the negotiated cipher, `KtlsStream::near_rekey_limit` triggers 65,536 records before
+   the confidentiality cap so HTTP/2 starts a graceful two step `GOAWAY` drain and HTTP/1.1 emits
+   `Connection: close` (and declines new WebSocket upgrades with 503 before `101`), while any already
+   established tunnel or single streaming body still terminates fail closed at the hard record limit.
+   Whenever the kernel lacks kTLS,
+   the handshake negotiates TLS 1.2 or an unsupported cipher, or kernel offload declines, `ServerTcpTls`
+   falls back automatically to userspace `rustls` (`UnbufferedServerTls` in `caph-tls/src/ktls.rs` or
+   `ServerTls` in `caph-tls/src/stream.rs`). Everything below then reads and writes through the TLS stream.
    On a plain port, a `GET /.well-known/acme-challenge/<token>` for a token we published is answered from
    `caph-acme/src/challenge.rs` before host routing, so HTTPS redirects never swallow a validation.
 2. Plain HTTP/1.1 keep alive connections run complete buffered requests through the transactional
@@ -201,20 +215,38 @@ at one shard.
 
 ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cleartext HTTP/2 (h2c).
 
-1. `caph-proxy/src/h2/mod.rs` runs one driver task per connection: a hand-written poll loop that applies
-   commands from stream tasks, flushes queued response data, dispatches protocol events, writes, then reads.
-   All wire rules live in `caph-http/src/h2/server/` (sans-IO: bytes in, events and bytes out).
-2. A complete request field section is HPACK-decoded, validated (RFC 9113 sections 8.2 and 8.3,
-   `caph-http/src/fields.rs`) and rebuilt as an HTTP/1.1 head that the strict HTTP/1.1 parser checks
-   again, so routing and header handling have one code path. Before allocating a `MuxStream` or spawning a
-   task, `Driver::poll` drives `Connection::recv_with_fast_path`: eligible cached static `GET` or `HEAD`
-   hits write straight to the connection via `FastH2Responder::send_preencoded` from `PrebuiltHeads`,
-   `http_date_hpack_field`, and per connection stateless HPACK `Alt-Svc`, recording `last_fast_activity` so
-   active connections do not idle out. Frame intake pauses at frame boundaries once pending output crosses
-   `OUTPUT_HIGH_WATER` (256 KiB) and resumes once writes drain to half that mark (128 KiB), with
+1. `caph-proxy/src/h2/mod.rs` runs one driver task per connection: a hand written poll loop with a bounded
+   cooperative budget (`H2_SERVICE_BUDGET = 8`) and `H2_TCP_NOTSENT_LOWAT = 64 KiB` that applies commands
+   from stream tasks, flushes queued response data, dispatches protocol events, writes, then reads. All wire
+   rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes out). On Linux kTLS
+   connections (`ServerTcpTls::is_ktls()`), `flush_output_ktls` bypasses userspace TLS staging completely
+   and writes vectored slices from `Connection::fill_output_slices_capped` (up to `128 KiB` per call)
+   straight to the kernel via `poll_write_vectored_ktls`. On `rustls` and `UnbufferedServerTls` fallback
+   connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` to `144 KiB` (eight full `16,406` byte TLS records
+   plus framing headroom) and `flush_output_tls` applies record aligned `128 KiB` staging: while
+   `Connection::has_runnable_output()` is true and more service passes remain in the same poll wake, each
+   gathered batch at or above `16 KiB` (`H2_TLS_RECORD_LEN`) rounds down to an exact multiple of `16 KiB`
+   and sub record tails wait for the next `flush_batched` pass in that same wake, reducing mid burst stub
+   TLS records (short records can still occur on final passes, kTLS direct writes, or tiny 32 slice
+   gathers below `16 KiB`); on the final pass or once runnable output ends, `flush_output_tls` attempts to
+   flush all remaining buffered bytes without holding a tail, leaving any socket `WouldBlock` remainder
+   queued with a registered wakeup so nothing stalls across a poll yield.
+2. A complete request field section is HPACK decoded and validated (RFC 9113 sections 8.2 and 8.3,
+   `caph-http/src/fields.rs`). Before allocating a `MuxStream` or spawning a task, `Driver::poll` drives
+   `Connection::recv_with_fast_path`: connection local `RouteMemo` resolves repeated and rotating URIs
+   without clobbering L0 on L1 hits, and eligible cached static `GET` or `HEAD` hits use
+   `files::try_fast_static_hit_or_plan` with XOR folded `StaticPlanCache` to replay `IndexedFieldPlan`
+   directly without cloning `Arc<PrebuiltHeads>` on plan hits, falling back to dynamic encoding from
+   `PrebuiltHeads` or stateless `FastH2Responder::send_preencoded` with `http_date_hpack_field` and per
+   connection `Alt-Svc`, recording `last_fast_activity` so active connections do not idle out. Fast
+   handled requests return inline inside `recv_with_fast_path` without rebuilding an HTTP/1.1 head; every
+   miss, gated request, or non fast stream converts via `request::to_http1` into an HTTP/1.1 head that
+   the strict HTTP/1.1 parser checks again before emitting `Event::Request` into the slow path below, so
+   full routing and header handling share one code path. Frame intake pauses at frame boundaries once
+   pending output reaches `OUTPUT_HIGH_WATER` (256 KiB); once `output_paused` is set, half water intake
+   hysteresis holds reads paused until writes drain to `OUTPUT_HIGH_WATER / 2` (128 KiB), with
    `Driver::poll` tracking `buffered_input_ready` to drain remaining buffered frames without waiting for
-   another socket read. Every miss or gated request falls through to `Event::Request` and the full slow
-   path below.
+   another socket read.
 3. Each request runs as its own task over `caph-proxy/src/mux.rs::MuxStream`, which implements
    `Downstream`; `serve_request` and every handler are the HTTP/1.1 ones. Request body chunks reach the task
    through a shared queue, and their flow-control window returns as the handler consumes them. Response data

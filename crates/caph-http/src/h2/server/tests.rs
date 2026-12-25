@@ -3633,7 +3633,70 @@ fn has_runnable_output_tracks_ready_windows_resets_and_connection_failure() {
     assert!(client.conn.queue_end(9, std::iter::empty()));
     assert!(client.conn.has_runnable_output());
 
-    // 4. Connection failure always reports false.
+    // 4. Connection failure always reports false and stops `flush()` and
+    //    `flush_batched()` from appending new DATA frames after fatal GOAWAY,
+    //    while keeping the queued GOAWAY intact to drain via output slices.
+    client.frame(frame::WINDOW_UPDATE, 0, 0, &4096u32.to_be_bytes());
+    assert_eq!(client.conn.send_window, 4096);
+    assert!(client.conn.has_runnable_output());
+    let _ = client.output();
+    let _ = client.conn.take_direct_drained();
+    assert_eq!(client.conn.pending_output_len(), 0);
+
     client.conn.fail_connection(ErrorCode::EnhanceYourCalm);
     assert!(!client.conn.has_runnable_output());
+    let _ = client.events();
+    let goaway_len = client.conn.pending_output_len();
+    assert_eq!(goaway_len, frame::HEADER_LEN + 8);
+
+    client.conn.flush();
+    assert_eq!(
+        client.conn.pending_output_len(),
+        goaway_len,
+        "flush() must append 0 bytes after fail_connection"
+    );
+    assert_eq!(client.conn.send_window, 4096);
+    assert_eq!(client.conn.take_direct_drained(), 0);
+    assert!(client.events().is_empty());
+
+    client.conn.flush_batched();
+    assert_eq!(
+        client.conn.pending_output_len(),
+        goaway_len,
+        "flush_batched() must append 0 bytes after fail_connection"
+    );
+    assert_eq!(client.conn.send_window, 4096);
+    assert_eq!(client.conn.take_direct_drained(), 0);
+    assert!(client.events().is_empty());
+
+    // Fatal GOAWAY itself still drains cleanly through output slice APIs with
+    // zero DATA frames appended behind it.
+    let mut slices = [std::io::IoSlice::new(&[]); 4];
+    let (count, offered) = client.conn.fill_output_slices_capped(&mut slices, 1024);
+    assert!(count > 0);
+    assert_eq!(offered, goaway_len);
+    let mut wire = Vec::with_capacity(offered);
+    for slice in &slices[..count] {
+        wire.extend_from_slice(slice);
+    }
+    client.conn.advance_output(offered);
+    assert_eq!(client.conn.pending_output_len(), 0);
+
+    let header = FrameHeader::parse(wire[..frame::HEADER_LEN].try_into().unwrap());
+    assert_eq!(header.kind, frame::GOAWAY);
+    assert_eq!(header.stream, 0);
+    assert_eq!(header.length as usize, 8);
+    assert_eq!(wire.len(), frame::HEADER_LEN + 8);
+    let last_stream = u32::from_be_bytes(
+        wire[frame::HEADER_LEN..frame::HEADER_LEN + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let err_code = u32::from_be_bytes(
+        wire[frame::HEADER_LEN + 4..frame::HEADER_LEN + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(last_stream, 9);
+    assert_eq!(err_code, ErrorCode::EnhanceYourCalm.to_u32());
 }

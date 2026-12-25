@@ -776,7 +776,11 @@ impl StaticPlanCache {
     #[inline]
     fn set_index(head_id: u64) -> usize {
         const _: () = assert!(STATIC_PLAN_SETS == 16);
-        (head_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+        // `head_id` is 1 based (`0` marks an empty slot); shifting to 0 based
+        // and XOR folding four 4 bit nibbles gives an exact 4 per set spread
+        // for 64 IDs across every power of 2 worker stride from 1 to 4096.
+        let id = head_id.wrapping_sub(1);
+        ((id ^ (id >> 4) ^ (id >> 8) ^ (id >> 12)) as usize) & (STATIC_PLAN_SETS - 1)
     }
 
     #[inline]
@@ -1395,11 +1399,14 @@ fn flush_output_ktls(
 
 /// Userspace `rustls` / `UnbufferedServerTls` write path with bounded `128 KiB`
 /// record aligned staging: when `allow_tail_hold` holds (more runnable output
-/// AND more service passes remain in THIS SAME poll wake), caps each staging
-/// pass to an exact multiple of `H2_TLS_RECORD_LEN` (`16,384 B`) and holds any
-/// `< 16 KiB` tail for the next `flush_batched` pass in this same wake so stub
-/// TLS records are never emitted mid burst; when `!allow_tail_hold`, flushes
-/// all remaining bytes down to zero so nothing ever stalls across a poll yield.
+/// AND more service passes remain in THIS SAME poll wake), rounds each gathered
+/// batch at or above `H2_TLS_RECORD_LEN` (`16,384 B`) down to an exact multiple
+/// of `16,384 B` (even when `OUTPUT_IOV_LIMIT` truncates the gather) and holds
+/// any `< 16 KiB` tail for the next `flush_batched` pass in this same wake to
+/// reduce mid burst stub TLS records while preserving forward progress if 32
+/// tiny descriptors total `< 16 KiB`; when `!allow_tail_hold`, attempts to
+/// flush all remaining bytes without holding a tail so nothing stalls across a
+/// poll yield.
 fn flush_output_tls<T: StagedTlsWrite>(
     cx: &mut Context<'_>,
     conn: &mut Connection,
@@ -1452,9 +1459,19 @@ fn flush_output_tls<T: StagedTlsWrite>(
             H2_TLS_PLAINTEXT_BATCH
         };
         let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
-        let (count, offered) = conn.fill_output_slices_capped(&mut slices, max_batch);
+        let (mut count, mut offered) = conn.fill_output_slices_capped(&mut slices, max_batch);
         if count == 0 {
             break;
+        }
+        if allow_tail_hold && offered >= H2_TLS_RECORD_LEN {
+            let aligned = (offered / H2_TLS_RECORD_LEN) * H2_TLS_RECORD_LEN;
+            if aligned < offered {
+                // `OUTPUT_IOV_LIMIT` truncated the gathered batch mid record;
+                // re gather to the exact 16 KiB multiple so trailing slices
+                // trim cleanly without extra stack copies or mid burst stubs.
+                (count, offered) = conn.fill_output_slices_capped(&mut slices, aligned);
+                debug_assert_eq!(offered, aligned);
+            }
         }
         let accepted = match stage_tls_batch(tls, &slices[..count], offered) {
             Ok(n) => n,
@@ -6322,13 +6339,14 @@ mod tests {
         let plan_e1 = make_plan(1, epoch1);
         let plan_e2 = make_plan(9, epoch2);
 
-        // 1. Fibonacci multiply mixes EVERY power-of-2 worker stride
-        //    (1, 16, 32, 64, 128) cleanly across all 16 sets: 32 distinct
-        //    colliding head_ids per stride experience zero evictions and 100%
-        //    cache hits, plus in-place epoch refresh with zero sibling evictions.
+        // 1. Nibble XOR folding mixes EVERY power of 2 worker stride
+        //    (1, 16, 32, 64, 128) with exact 4/4/4/4 occupancy across all 16
+        //    sets: all 64 distinct head_ids per stride experience zero
+        //    evictions and 100% cache hits, plus in place epoch refresh with
+        //    zero sibling evictions.
         for (stride, offset) in [(1u64, 1u64), (16, 7), (32, 7), (64, 13), (128, 7)] {
             let mut cache = StaticPlanCache::new_boxed();
-            let ids: Vec<u64> = (0..32u64).map(|k| offset + k * stride).collect();
+            let ids: Vec<u64> = (0..64u64).map(|k| offset + k * stride).collect();
             for &hid in &ids {
                 cache.insert(hid, true, false, plan_e1);
             }
@@ -6345,7 +6363,7 @@ mod tests {
                 assert!(cache.lookup(hid, true, false, epoch2, |_| true).is_none());
                 assert!(cache.lookup(hid, true, false, epoch1, |_| false).is_none());
             }
-            // In-place epoch refresh overwrites with zero sibling evictions.
+            // In place epoch refresh overwrites with zero sibling evictions.
             for &hid in &ids {
                 cache.insert(hid, true, false, plan_e2);
             }
@@ -6353,44 +6371,48 @@ mod tests {
                 assert_eq!(
                     cache.lookup(hid, true, false, epoch2, |_| true),
                     Some(plan_e2),
-                    "stride={stride} in-place epoch refresh for head_id={hid} must not evict siblings"
+                    "stride={stride} in place epoch refresh for head_id={hid} must not evict siblings"
                 );
             }
         }
 
-        // 2. Full 64-slot capacity (4 distinct ways in each of the 16 sets)
-        //    fits all 64 distinct head_ids with zero evictions and refreshes
-        //    all 64 in place.
-        let mut per_set = [0usize; STATIC_PLAN_SETS];
-        let mut full_64 = Vec::with_capacity(STATIC_PLAN_SETS * STATIC_PLAN_WAYS);
-        let mut candidate = 1u64;
-        while full_64.len() < STATIC_PLAN_SETS * STATIC_PLAN_WAYS {
-            let set = StaticPlanCache::set_index(candidate);
-            if per_set[set] < STATIC_PLAN_WAYS {
-                per_set[set] += 1;
-                full_64.push(candidate);
+        // 2. Exhaustively verify exact 4 per set distribution for all 64 IDs
+        //    across every power of 2 stride from 1 to 1024 and every 1 based
+        //    worker offset in 1..=stride, plus full 64 slot cache round trip
+        //    at stride 1024 with alt_svc enabled.
+        for shift in 0..=10u32 {
+            let stride = 1u64 << shift;
+            for offset in 1..=stride {
+                let mut per_set = [0usize; STATIC_PLAN_SETS];
+                for k in 0..64u64 {
+                    per_set[StaticPlanCache::set_index(offset + k * stride)] += 1;
+                }
+                assert_eq!(
+                    per_set, [STATIC_PLAN_WAYS; STATIC_PLAN_SETS],
+                    "stride={stride} offset={offset} must place exactly 4 IDs in each of the 16 sets"
+                );
             }
-            candidate += 1;
         }
+        let full_64_1024: Vec<u64> = (0..64u64).map(|k| 13 + k * 1024).collect();
         let mut cache_full = StaticPlanCache::new_boxed();
-        for &hid in &full_64 {
+        for &hid in &full_64_1024 {
             cache_full.insert(hid, false, true, plan_e1);
         }
-        for &hid in &full_64 {
+        for &hid in &full_64_1024 {
             assert_eq!(
                 cache_full.lookup(hid, false, true, epoch1, |_| true),
                 Some(plan_e1),
-                "full 64-slot head_id={hid} must hit with zero evictions"
+                "stride=1024 full 64 slot head_id={hid} must hit with zero evictions"
             );
         }
-        for &hid in &full_64 {
+        for &hid in &full_64_1024 {
             cache_full.insert(hid, false, true, plan_e2);
         }
-        for &hid in &full_64 {
+        for &hid in &full_64_1024 {
             assert_eq!(
                 cache_full.lookup(hid, false, true, epoch2, |_| true),
                 Some(plan_e2),
-                "full 64-slot epoch refresh head_id={hid} must not evict siblings"
+                "stride=1024 full 64 slot epoch refresh head_id={hid} must not evict siblings"
             );
         }
     }
@@ -8034,6 +8056,228 @@ mod tests {
             assert_eq!(s1_body.as_slice(), &*small_body);
             assert_eq!(s3_body.as_slice(), &*med_body);
         });
+    }
+
+    #[test]
+    fn flush_output_tls_preserves_record_alignment_across_iov_limit_truncation() {
+        #[derive(Default)]
+        struct RecordingStagedTls {
+            staged_batches: Vec<usize>,
+            wire_bytes: Vec<u8>,
+            pending_flush: usize,
+            written_to_io: usize,
+        }
+
+        impl StagedTlsWrite for RecordingStagedTls {
+            fn take_written_bytes(&mut self) -> usize {
+                std::mem::take(&mut self.written_to_io)
+            }
+
+            fn wants_write(&self) -> bool {
+                self.pending_flush > 0
+            }
+
+            fn stage_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                let mut total = 0usize;
+                for slice in bufs {
+                    self.wire_bytes.extend_from_slice(slice);
+                    total += slice.len();
+                }
+                self.staged_batches.push(total);
+                self.pending_flush += total;
+                Ok(total)
+            }
+
+            fn poll_flush_tls_records(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.written_to_io += std::mem::take(&mut self.pending_flush);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Part 1: 20 alternating [9 B DATA header inline + 4 KiB shared]
+        // segments = 40 descriptors (> OUTPUT_IOV_LIMIT = 32), 82,100 B queued.
+        // Without trimming after 32 descriptor truncation, the first gather
+        // would offer 16 * 4,105 = 65,680 B (emitting a 144 B stub TLS record
+        // mid burst). With trimming, every staged batch under `allow_tail_hold`
+        // must be an exact multiple of 16,384 B (65,536 B, then 16,384 B) and
+        // hold only the 180 B tail.
+        let mut conn = Connection::new(Config::default());
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+        frame::window_update(&mut init, 0, 2 << 20);
+        for i in 0..20u32 {
+            let sid = 1 + i * 2;
+            init.extend_from_slice(&get_request_frame(sid, "/seg4k"));
+        }
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        while conn.poll_event().is_some() {}
+        for i in 0..20u32 {
+            let sid = 1 + i * 2;
+            assert!(conn.send_response(sid, 200, std::iter::empty(), false));
+        }
+        // Drain SETTINGS + HEADERS so only the 20 DATA frames sit in output.
+        let preface_and_headers = conn.pending_output_len();
+        conn.advance_output(preface_and_headers);
+        assert_eq!(conn.pending_output_len(), 0);
+
+        let bodies_4k: Vec<Arc<[u8]>> =
+            (0..20u8).map(|i| Arc::from(vec![b'a' + i; 4096])).collect();
+        for (i, body) in bodies_4k.iter().enumerate() {
+            let sid = 1 + (i as u32) * 2;
+            assert!(conn.queue_data_shared(sid, Arc::clone(body), 0));
+            assert!(conn.queue_end(sid, std::iter::empty()));
+        }
+        conn.flush();
+        let total_wire = 20 * (frame::HEADER_LEN + 4096);
+        assert_eq!(conn.pending_output_len(), total_wire);
+        assert_eq!(total_wire, 82_100);
+
+        // Confirm raw 32 descriptor gather actually truncates at 65,680 B.
+        let mut probe = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
+        let (probe_count, probe_offered) =
+            conn.fill_output_slices_capped(&mut probe, 5 * H2_TLS_RECORD_LEN);
+        assert_eq!(probe_count, OUTPUT_IOV_LIMIT);
+        assert_eq!(probe_offered, 16 * (frame::HEADER_LEN + 4096));
+        assert_eq!(probe_offered, 65_680);
+
+        let mut tls = RecordingStagedTls::default();
+        let mut force_linger = false;
+        match flush_output_tls(&mut cx, &mut conn, &mut tls, true, false, &mut force_linger) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(tls.staged_batches, vec![65_536, 16_384]);
+                assert_eq!(wrote_bytes, 65_536 + 16_384);
+                assert!(!out_empty);
+                assert!(!flush_pending);
+                assert!(tail_held);
+                assert_eq!(conn.pending_output_len(), total_wire % H2_TLS_RECORD_LEN);
+                assert_eq!(conn.pending_output_len(), 180);
+            }
+            FlushOutcome::Done => panic!("expected Running"),
+        }
+
+        // Final unheld pass flushes the 180 B tail to zero.
+        match flush_output_tls(
+            &mut cx,
+            &mut conn,
+            &mut tls,
+            false,
+            false,
+            &mut force_linger,
+        ) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(tls.staged_batches, vec![65_536, 16_384, 180]);
+                assert_eq!(wrote_bytes, 180);
+                assert!(out_empty);
+                assert!(!flush_pending);
+                assert!(!tail_held);
+                assert_eq!(conn.pending_output_len(), 0);
+            }
+            FlushOutcome::Done => panic!("expected Running"),
+        }
+
+        // Verify byte for byte frame integrity across the mid segment split.
+        assert_eq!(tls.wire_bytes.len(), total_wire);
+        let parsed = parse_frames(&tls.wire_bytes);
+        assert_eq!(parsed.len(), 20);
+        for (i, ((kind, flags, sid, payload), expected_body)) in
+            parsed.into_iter().zip(bodies_4k.iter()).enumerate()
+        {
+            assert_eq!(kind, frame::DATA);
+            assert_eq!(flags, frame::END_STREAM);
+            assert_eq!(sid, 1 + (i as u32) * 2);
+            assert_eq!(payload.as_slice(), expected_body.as_ref());
+        }
+
+        // Part 2: Anti stall check when pending >= 16 KiB yet 32 tiny segments
+        // gather < 16 KiB (40 x [9 B inline + 512 B shared] = 20,840 B total,
+        // first 32 descriptors = 16 * 521 = 8,336 B < 16,384 B).
+        let mut reqs_small = Vec::new();
+        for i in 20..60u32 {
+            let sid = 1 + i * 2;
+            reqs_small.extend_from_slice(&get_request_frame(sid, "/seg512"));
+        }
+        assert_eq!(conn.recv(&reqs_small, Instant::now()), reqs_small.len());
+        while conn.poll_event().is_some() {}
+        for i in 20..60u32 {
+            let sid = 1 + i * 2;
+            assert!(conn.send_response(sid, 200, std::iter::empty(), false));
+        }
+        let hdrs_len = conn.pending_output_len();
+        conn.advance_output(hdrs_len);
+        let body_512: Arc<[u8]> = Arc::from(vec![b'Z'; 512]);
+        for i in 20..60u32 {
+            let sid = 1 + i * 2;
+            assert!(conn.queue_data_shared(sid, Arc::clone(&body_512), 0));
+            assert!(conn.queue_end(sid, std::iter::empty()));
+        }
+        conn.flush();
+        let total_small_wire = 40 * (frame::HEADER_LEN + 512);
+        assert_eq!(conn.pending_output_len(), total_small_wire);
+        assert!(total_small_wire > H2_TLS_RECORD_LEN);
+
+        let mut tls_small = RecordingStagedTls::default();
+        match flush_output_tls(
+            &mut cx,
+            &mut conn,
+            &mut tls_small,
+            true,
+            false,
+            &mut force_linger,
+        ) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                let first_32_bytes = 16 * (frame::HEADER_LEN + 512);
+                assert_eq!(tls_small.staged_batches, vec![first_32_bytes]);
+                assert_eq!(wrote_bytes, first_32_bytes);
+                assert!(!out_empty);
+                assert!(!flush_pending);
+                assert!(tail_held);
+                assert_eq!(conn.pending_output_len(), total_small_wire - first_32_bytes);
+            }
+            FlushOutcome::Done => panic!("expected Running"),
+        }
+        match flush_output_tls(
+            &mut cx,
+            &mut conn,
+            &mut tls_small,
+            false,
+            false,
+            &mut force_linger,
+        ) {
+            FlushOutcome::Running {
+                out_empty,
+                flush_pending,
+                tail_held,
+                ..
+            } => {
+                assert!(out_empty);
+                assert!(!flush_pending);
+                assert!(!tail_held);
+                assert_eq!(conn.pending_output_len(), 0);
+                assert_eq!(tls_small.wire_bytes.len(), total_small_wire);
+            }
+            FlushOutcome::Done => panic!("expected Running"),
+        }
     }
 
     #[test]

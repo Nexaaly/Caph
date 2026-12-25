@@ -587,6 +587,9 @@ impl Connection {
     }
 
     fn flush_inner(&mut self, batch_app_done: bool) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         if self.ready.is_empty() {
             self.reset_bypass_if_idle();
             return;

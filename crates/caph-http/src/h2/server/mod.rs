@@ -155,6 +155,83 @@ struct PendingChunk {
     start: usize,
 }
 
+/// Inline-first pending response body chunk queue: stores the first chunk
+/// directly inside [`Stream`] so single-chunk responses (including queued
+/// zero-copy static files) incur zero heap allocation, spilling into `rest`
+/// only when a second chunk is queued.
+///
+/// Invariant: `first.is_none()` implies `rest.is_empty()`.
+#[derive(Debug)]
+struct PendingChunks {
+    first: Option<PendingChunk>,
+    rest: VecDeque<PendingChunk>,
+}
+
+impl PendingChunks {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            first: None,
+            rest: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn from_single(chunk: PendingChunk) -> Self {
+        Self {
+            first: Some(chunk),
+            rest: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    #[inline]
+    fn front(&self) -> Option<&PendingChunk> {
+        self.first.as_ref()
+    }
+
+    #[inline]
+    fn front_mut(&mut self) -> Option<&mut PendingChunk> {
+        self.first.as_mut()
+    }
+
+    #[inline]
+    fn push_back(&mut self, chunk: PendingChunk) {
+        if self.first.is_none() {
+            self.first = Some(chunk);
+        } else {
+            self.rest.push_back(chunk);
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<PendingChunk> {
+        let popped = self.first.take()?;
+        self.first = self.rest.pop_front();
+        Some(popped)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.first = None;
+        self.rest.clear();
+    }
+
+    #[cfg(test)]
+    fn rest_capacity(&self) -> usize {
+        self.rest.capacity()
+    }
+}
+
 #[derive(Debug)]
 struct Stream {
     /// The client may still send (no END_STREAM or reset yet).
@@ -173,9 +250,7 @@ struct Stream {
     unreleased: usize,
     content_length: Option<u64>,
     received: u64,
-    pending: VecDeque<PendingChunk>,
-    /// Bytes of `pending[0]` past its `start` already sent.
-    offset: usize,
+    pending: PendingChunks,
     end: Option<End>,
     scheduled: bool,
     /// True while an entry for this stream sits in [`Connection::blocked`],
@@ -361,23 +436,36 @@ impl OutputQueue {
     /// Populates `dst` with up to `dst.len()` [`IoSlice`] descriptors across
     /// pending output segments (capped at `OUTPUT_HIGH_WATER` total bytes) for
     /// multi record vectored TLS and TCP writes without copying shared bodies.
+    #[inline]
     fn fill_slices<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
-        if dst.is_empty() {
-            return 0;
+        self.fill_slices_capped(dst, OUTPUT_HIGH_WATER).0
+    }
+
+    /// Populates `dst` with up to `dst.len()` non-empty [`IoSlice`] descriptors
+    /// across pending output segments capped at `max_bytes` total bytes,
+    /// returning `(slice_count, total_bytes)`.
+    #[inline]
+    fn fill_slices_capped<'a>(
+        &'a self,
+        dst: &mut [IoSlice<'a>],
+        max_bytes: usize,
+    ) -> (usize, usize) {
+        if dst.is_empty() || max_bytes == 0 {
+            return (0, 0);
         }
         if self.segments.is_empty() {
             let slice = &self.inline[self.inline_offset..];
             if slice.is_empty() {
-                return 0;
+                return (0, 0);
             }
-            let take = slice.len().min(OUTPUT_HIGH_WATER);
+            let take = slice.len().min(max_bytes);
             dst[0] = IoSlice::new(&slice[..take]);
-            return 1;
+            return (1, take);
         }
         let mut count = 0usize;
         let mut total = 0usize;
         for seg in &self.segments {
-            if count == dst.len() || total >= OUTPUT_HIGH_WATER {
+            if count == dst.len() || total >= max_bytes {
                 break;
             }
             let slice: &'a [u8] = match seg {
@@ -387,12 +475,12 @@ impl OutputQueue {
             if slice.is_empty() {
                 continue;
             }
-            let take = slice.len().min(OUTPUT_HIGH_WATER - total);
+            let take = slice.len().min(max_bytes - total);
             dst[count] = IoSlice::new(&slice[..take]);
             count += 1;
             total += take;
         }
-        count
+        (count, total)
     }
 
     fn advance(&mut self, n: usize) {
@@ -515,9 +603,9 @@ const OUTPUT_HIGH_WATER: usize = 256 * 1024;
 /// streams are runnable.
 const QUANTUM: usize = 16 * 1024;
 /// Target payload bytes scheduled per multi-stream flush pass before returning
-/// to the transport (fills a 64 KiB L2-resident TLS write pass while avoiding
-/// single-round burst-tail fragmentation).
-const FLUSH_TARGET_BYTES: usize = 64 * 1024;
+/// to the transport (fills a full 128 KiB batch of eight 16 KiB TLS records
+/// instead of emitting a tiny 5th trailing stub record).
+const FLUSH_TARGET_BYTES: usize = 128 * 1024;
 /// Maximum round-robin rounds executed in a single multi-stream flush pass.
 const MAX_FLUSH_ROUNDS: usize = FLUSH_TARGET_BYTES / QUANTUM;
 /// Work-conserving flush budget when only 1 stream is runnable so a single
@@ -729,6 +817,22 @@ impl Connection {
         self.out.fill_slices(dst)
     }
 
+    /// Populates `out` with up to `out.len()` non-empty [`IoSlice`] descriptors
+    /// across pending output segments capped at `max_bytes` total bytes without
+    /// copying shared `Arc<[u8]>` bodies, returning `(slice_count, total_bytes)`.
+    ///
+    /// Takes an O(1) single-slice fast path when the output queue is purely
+    /// inline, and slices the final `IoSlice` cleanly when a segment crosses
+    /// `max_bytes`. Pair with [`Connection::advance_output`] after writing.
+    #[inline]
+    pub fn fill_output_slices_capped<'a>(
+        &'a self,
+        out: &mut [IoSlice<'a>],
+        max_bytes: usize,
+    ) -> (usize, usize) {
+        self.out.fill_slices_capped(out, max_bytes)
+    }
+
     /// Marks `n` bytes from [`Connection::output_slice`] or
     /// [`Connection::fill_output_slices`] as written.
     pub fn advance_output(&mut self, n: usize) {
@@ -889,18 +993,26 @@ impl Connection {
         if self.phase == Phase::Failed || self.streams.is_empty() {
             return false;
         }
-        !self.ready.is_empty()
+        self.has_runnable_output()
             || self
                 .streams
                 .values()
                 .any(|stream| stream.send_open && stream.closed_by.is_none() && stream.has_output())
     }
 
-    /// True when at least one stream in `ready` can currently emit frames
-    /// without waiting on peer flow control windows.
+    /// True when at least one live stream in `ready` can currently emit frames
+    /// without waiting on peer flow control windows (including zero-window
+    /// `END_STREAM` and trailers per RFC 9113 section 6.9.1).
     #[inline]
     pub fn has_runnable_output(&self) -> bool {
-        self.phase != Phase::Failed && !self.ready.is_empty()
+        if self.phase == Phase::Failed || self.ready.is_empty() {
+            return false;
+        }
+        self.ready.iter().any(|id| {
+            self.streams
+                .get(id)
+                .is_some_and(|s| s.is_runnable(self.send_window))
+        })
     }
 
     /// Consumes complete frames from `input` while [`Connection::wants_read`]
@@ -1057,7 +1169,6 @@ impl Connection {
                 stream.recv_open = false;
                 stream.send_open = false;
                 stream.pending.clear();
-                stream.offset = 0;
                 stream.end = None;
                 if was_open && !stream.app_done {
                     self.events.push_back(Event::Reset { stream: id, code });

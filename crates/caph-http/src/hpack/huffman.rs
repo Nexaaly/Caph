@@ -17,22 +17,23 @@ const LEAF_BIT: u16 = 0x8000;
 const UNASSIGNED: u16 = u16::MAX;
 
 /// DFA entry bit layout (packed into `u32`):
-/// - bits `0..8`: next DFA state (`0..=255`)
-/// - bits `8..16`: emitted byte when `FLAG_EMIT` is set
-/// - bit `16`: `FLAG_EMIT` (nibble completed a symbol `0..=255`)
-/// - bit `17`: `FLAG_FAIL` (nibble completed `EOS`, always an error)
-const FLAG_EMIT: u32 = 1 << 16;
-const FLAG_FAIL: u32 = 1 << 17;
+/// - bits `4..12`: next DFA row offset (`next_state << 4`, `0..=4080`)
+/// - bits `16..24`: emitted byte when `FLAG_EMIT` is set
+/// - bit `30`: `FLAG_FAIL` (nibble completed `EOS`, always an error)
+/// - bit `31`: `FLAG_EMIT` (nibble completed a symbol `0..=255`)
+const NEXT_ROW_MASK: u32 = 0x0ff0;
+const FLAG_FAIL: u32 = 1 << 30;
+const FLAG_EMIT: u32 = 1 << 31;
 
-/// Compile-time 256-state × 16-nibble decoding automaton (16 KiB) derived
-/// directly from RFC 7541 Appendix B (`tables::HUFFMAN`).
-static NIBBLE_DFA: [[u32; 16]; 256] = build_nibble_dfa();
+/// Compile-time flat 256-state × 16-nibble decoding automaton (16 KiB,
+/// L1-resident) derived directly from RFC 7541 Appendix B (`tables::HUFFMAN`).
+static NIBBLE_DFA: [u32; 4096] = build_nibble_dfa();
 
-const fn build_nibble_dfa() -> [[u32; 16]; 256] {
+const fn build_nibble_dfa() -> [u32; 4096] {
     // A full binary trie for 257 symbols (0..=255 plus EOS) has exactly 256
     // internal nodes. Pre-assign states 0..=7 to the all-ones spine (0..=7
     // trailing 1-bits from root) so end-of-input padding validation is simply
-    // `state <= 7`.
+    // `row <= (7 << 4)`.
     let mut children = [[UNASSIGNED; 2]; 256];
     let mut s = 0usize;
     while s < 7 {
@@ -83,7 +84,7 @@ const fn build_nibble_dfa() -> [[u32; 16]; 256] {
     }
 
     // Compile 4-bit nibble transitions for every (state, nibble).
-    let mut dfa = [[0u32; 16]; 256];
+    let mut dfa = [0u32; 4096];
     let mut state = 0usize;
     while state < 256 {
         let mut nibble = 0usize;
@@ -114,13 +115,13 @@ const fn build_nibble_dfa() -> [[u32; 16]; 256] {
                 }
             }
 
-            let mut entry = cur as u32;
+            let mut entry = (cur as u32) << 4;
             if failed {
                 entry |= FLAG_FAIL;
             } else if emitted {
-                entry |= FLAG_EMIT | ((out_byte as u32) << 8);
+                entry |= FLAG_EMIT | ((out_byte as u32) << 16);
             }
-            dfa[state][nibble] = entry;
+            dfa[(state << 4) | nibble] = entry;
             nibble += 1;
         }
         state += 1;
@@ -183,26 +184,39 @@ pub fn encode_into(input: &[u8], out: &mut [u8]) -> usize {
 
 /// Appends the decoded bytes of `input` to `out`.
 pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
-    out.reserve(input.len());
-    let mut state = 0usize;
-    for &byte in input {
-        let hi = NIBBLE_DFA[state][usize::from(byte >> 4)];
-        if hi & FLAG_EMIT != 0 {
-            out.push((hi >> 8) as u8);
-        } else if hi & FLAG_FAIL != 0 {
-            return Err(HpackError::Huffman("EOS inside a string"));
-        }
-        state = (hi & 0xff) as usize;
-
-        let lo = NIBBLE_DFA[state][usize::from(byte & 0x0f)];
-        if lo & FLAG_EMIT != 0 {
-            out.push((lo >> 8) as u8);
-        } else if lo & FLAG_FAIL != 0 {
-            return Err(HpackError::Huffman("EOS inside a string"));
-        }
-        state = (lo & 0xff) as usize;
+    if input.is_empty() {
+        return Ok(());
     }
-    if state > 7 {
+    // Chunk into 31-byte slices (<= 62 nibbles <= 62 emitted bytes + 1 scratch
+    // slot < 64) so every nibble transition emits branchlessly into a small
+    // stack buffer before appending once per chunk.
+    if input.len() > 31 {
+        out.reserve(input.len().saturating_add(input.len() >> 1));
+    }
+    let mut row = 0usize;
+    let mut buf = [0u8; 64];
+    for chunk in input.chunks(31) {
+        let mut pos = 0usize;
+        let mut failed = 0u32;
+        for &byte in chunk {
+            let hi = NIBBLE_DFA[(row | usize::from(byte >> 4)) & 0xfff];
+            buf[pos & 0x3f] = (hi >> 16) as u8;
+            pos += (hi >> 31) as usize;
+            failed |= hi;
+            row = (hi & NEXT_ROW_MASK) as usize;
+
+            let lo = NIBBLE_DFA[(row | usize::from(byte & 0x0f)) & 0xfff];
+            buf[pos & 0x3f] = (lo >> 16) as u8;
+            pos += (lo >> 31) as usize;
+            failed |= lo;
+            row = (lo & NEXT_ROW_MASK) as usize;
+        }
+        if failed & FLAG_FAIL != 0 {
+            return Err(HpackError::Huffman("EOS inside a string"));
+        }
+        out.extend_from_slice(&buf[..pos]);
+    }
+    if row > (7 << 4) {
         return Err(HpackError::Huffman("invalid padding"));
     }
     Ok(())

@@ -16,9 +16,11 @@
 //! and body are written directly (or queued zero-copy with `app_done = true`
 //! when flow-controlled), skipping HTTP/1.1 reconstruction and task spawning.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::Arc;
 
-use super::{ChunkBytes, ClosedBy, Connection, End, OUTPUT_HIGH_WATER, PendingChunk, Stream};
+use super::{
+    ChunkBytes, ClosedBy, Connection, End, OUTPUT_HIGH_WATER, PendingChunk, PendingChunks, Stream,
+};
 use crate::{h2::frame, hpack::FieldList};
 
 /// Admission hint for dynamic HPACK response encoding.
@@ -1060,8 +1062,7 @@ impl<'a> FastH2Responder<'a> {
         let conn_window = self.conn.send_window;
         let stream_window = self.conn.peer_window;
         let runnable = stream_window > 0 && conn_window > 0;
-        let mut pending = VecDeque::with_capacity(1);
-        pending.push_back(PendingChunk {
+        let pending = PendingChunks::from_single(PendingChunk {
             data: ChunkBytes::Shared(bytes),
             start: 0,
         });
@@ -1081,7 +1082,6 @@ impl<'a> FastH2Responder<'a> {
                 content_length: None,
                 received: 0,
                 pending,
-                offset: 0,
                 end: Some(End::Plain),
                 scheduled: runnable,
                 in_blocked: !runnable,
@@ -1150,7 +1150,7 @@ impl CachedAuthority {
     #[inline]
     pub(super) fn validate(&mut self, value: &[u8]) -> bool {
         let cached_len = usize::from(self.len);
-        if cached_len != 0 && value.len() == cached_len && value == &self.bytes[..cached_len] {
+        if cached_len != 0 && cached_len <= self.bytes.len() && value == &self.bytes[..cached_len] {
             return true;
         }
         self.validate_slow(value)
@@ -1231,21 +1231,23 @@ fn valid_name(name: &[u8]) -> bool {
             return false;
         }
     }
-    tail.iter().all(|&b| LOWER_TCHAR[usize::from(b)] != 0)
+    let mut ok = 1u8;
+    for &b in tail {
+        ok &= LOWER_TCHAR[usize::from(b)];
+    }
+    ok != 0
 }
 
 #[inline]
 fn valid_value(value: &[u8]) -> bool {
     // RFC 9110 section 5.5 + RFC 9113 section 8.2.1: VCHAR, obs-text, SP and
     // HTAB (no NUL/CR/LF/controls), and never beginning or ending with SP/HTAB.
-    if let Some(&first) = value.first() {
-        if first == b' ' || first == b'\t' {
-            return false;
-        }
-        let last = *value.last().expect("non-empty");
-        if last == b' ' || last == b'\t' {
-            return false;
-        }
+    let Some(&first) = value.first() else {
+        return true;
+    };
+    let last = value[value.len() - 1];
+    if matches!(first, b' ' | b'\t') || matches!(last, b' ' | b'\t') {
+        return false;
     }
     crate::h1::head::all_field_vchar(value)
 }
@@ -1299,12 +1301,12 @@ pub(super) fn validate_fast_request_cached<'a>(
     // below is a strict subset of `valid_value` (`GET`/`HEAD`, `http`/`https`,
     // `valid_host`, or `split_canonical_origin`), avoiding redundant scans.
     for (name, value) in &mut iter {
-        if name.first() != Some(&b':') {
+        let Some((&b':', rest)) = name.split_first() else {
             first_regular = Some((name, value));
             break;
-        }
-        match name.len() {
-            5 if name == b":path" => {
+        };
+        match rest.len() {
+            4 if rest == b"path" => {
                 // RFC 9113 section 8.3.1: non-empty canonical origin-form `:path`.
                 if target.is_some() || value.len() > MAX_FAST_TARGET_BYTES {
                     return None;
@@ -1312,7 +1314,7 @@ pub(super) fn validate_fast_request_cached<'a>(
                 let (split_path, split_query) = crate::uri::split_canonical_origin(value)?;
                 target = Some((value, split_path, split_query));
             }
-            7 if name == b":method" => {
+            6 if rest == b"method" => {
                 let parsed = if value == b"GET" {
                     FastH2Method::Get
                 } else if value == b"HEAD" {
@@ -1324,12 +1326,12 @@ pub(super) fn validate_fast_request_cached<'a>(
                     return None;
                 }
             }
-            7 if name == b":scheme" => {
+            6 if rest == b"scheme" => {
                 if !(value == b"https" || value == b"http") || scheme.replace(value).is_some() {
                     return None;
                 }
             }
-            10 if name == b":authority" => {
+            9 if rest == b"authority" => {
                 if authority.is_some() || !validate_host_with_cache(value, &mut auth_cache) {
                     return None;
                 }
@@ -1375,7 +1377,8 @@ pub(super) fn validate_fast_request_cached<'a>(
     let mut h1_headers = 1usize; // synthesized `host` header line
     let mut regular_bytes = 0usize;
 
-    for (name, value) in std::iter::once(first).chain(iter) {
+    let mut next_regular = Some(first);
+    while let Some((name, value)) = next_regular {
         match name.len() {
             2 if name == b"te" => {
                 // RFC 9113 section 8.2.2: `te` is only legal with `trailers`.
@@ -1450,6 +1453,7 @@ pub(super) fn validate_fast_request_cached<'a>(
                 regular_bytes = regular_bytes.saturating_add(name.len() + 4 + value.len());
             }
         }
+        next_regular = iter.next();
     }
 
     let authority = match (authority, host) {
@@ -2867,5 +2871,98 @@ mod tests {
             assert_eq!(conn.cached_authority.cached_bytes(), b"cached.test:443");
         }
         assert!(conn.failure().is_none());
+    }
+
+    #[test]
+    fn insert_queued_shared_stream_keeps_single_chunk_inline_with_zero_rest_allocation() {
+        use std::time::Instant;
+
+        use crate::{
+            h2::{Config, PREFACE, frame::FrameHeader},
+            hpack::Encoder,
+        };
+
+        let now = Instant::now();
+        let mut conn = Connection::new(Config::default());
+        let mut enc = Encoder::new();
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        assert_eq!(conn.recv(&init, now), init.len());
+        conn.advance_output(conn.pending_output_len());
+
+        let mut req_block = Vec::new();
+        enc.encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":scheme", b"https"),
+                (b":authority", b"static.test"),
+                (b":path", b"/large.js.br"),
+            ]
+            .into_iter(),
+            &mut req_block,
+        );
+        let mut req_wire = Vec::new();
+        frame::headers(&mut req_wire, 1, &req_block, true, 16_384);
+
+        // Body exceeds default 65,535-byte window so `send_dynamic_shared` enters
+        // `insert_queued_shared_stream`.
+        let body: Arc<[u8]> = Arc::from(
+            (0..80_000usize)
+                .map(|i| ((i.wrapping_mul(19) + 3) % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            conn.recv_with_fast_path(&req_wire, now, |_req, resp| {
+                assert!(resp.send_dynamic_shared(200, &[], Some(Arc::clone(&body))));
+            }),
+            req_wire.len()
+        );
+        let stream = conn.streams.get(&1).expect("stream queued for flush");
+        assert_eq!(stream.pending.len(), 1);
+        assert_eq!(
+            stream.pending.rest_capacity(),
+            0,
+            "single queued shared stream must incur zero VecDeque heap allocation"
+        );
+
+        // Drain initial 65,535-byte window, verify partial front offset advanced inline.
+        conn.advance_output(conn.pending_output_len());
+        conn.flush_batched();
+        let stream_after_part = conn.streams.get(&1).expect("stream waiting on window");
+        assert_eq!(stream_after_part.pending.len(), 1);
+        assert_eq!(stream_after_part.pending.rest_capacity(), 0);
+        assert_eq!(stream_after_part.pending.front().unwrap().start, 65_535);
+
+        let mut received = Vec::new();
+        let drain_data = |conn: &mut Connection, out: &mut Vec<u8>| {
+            let mut wire = Vec::new();
+            while !conn.output_slice().is_empty() {
+                let n = conn.output_slice().len();
+                wire.extend_from_slice(conn.output_slice());
+                conn.advance_output(n);
+            }
+            let mut rest = wire.as_slice();
+            while rest.len() >= frame::HEADER_LEN {
+                let hdr = FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                let end = frame::HEADER_LEN + hdr.length as usize;
+                if hdr.kind == frame::DATA {
+                    out.extend_from_slice(&rest[frame::HEADER_LEN..end]);
+                }
+                rest = &rest[end..];
+            }
+            assert!(rest.is_empty());
+        };
+        drain_data(&mut conn, &mut received);
+        assert_eq!(received.len(), 65_535);
+
+        // Grant remaining window and finish cleanly.
+        let mut wu = Vec::new();
+        frame::window_update(&mut wu, 0, 32_768);
+        frame::window_update(&mut wu, 1, 32_768);
+        assert_eq!(conn.recv(&wu, now), wu.len());
+        conn.flush_batched();
+        drain_data(&mut conn, &mut received);
+        assert_eq!(received.as_slice(), body.as_ref());
+        assert_eq!(conn.active_streams(), 0);
     }
 }

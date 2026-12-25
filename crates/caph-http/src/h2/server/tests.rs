@@ -3147,15 +3147,15 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
     assert_eq!(client.conn.active_streams(), 0);
 
     // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round-robin
-    // interleaving while filling up to the 64 KiB multi-round flush target!
+    // interleaving while filling up to the 128 KiB multi-round flush target!
     client.get(3);
     client.get(5);
     client.events();
     assert!(client.conn.send_response(3, 200, std::iter::empty(), false));
     assert!(client.conn.send_response(5, 200, std::iter::empty(), false));
-    assert!(client.conn.queue_data(3, vec![b'A'; 48 * 1024]));
+    assert!(client.conn.queue_data(3, vec![b'A'; 80 * 1024]));
     assert!(client.conn.queue_end(3, std::iter::empty()));
-    assert!(client.conn.queue_data(5, vec![b'B'; 48 * 1024]));
+    assert!(client.conn.queue_data(5, vec![b'B'; 80 * 1024]));
     assert!(client.conn.queue_end(5, std::iter::empty()));
     client.output();
 
@@ -3173,8 +3173,12 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
             (5, 16 * 1024),
             (3, 16 * 1024),
             (5, 16 * 1024),
+            (3, 16 * 1024),
+            (5, 16 * 1024),
+            (3, 16 * 1024),
+            (5, 16 * 1024),
         ],
-        "multi-round flush must fill 64 KiB target while interleaving strictly at 16 KiB QUANTUM"
+        "multi-round flush must fill 128 KiB target while interleaving strictly at 16 KiB QUANTUM"
     );
     // Finish streams 3 and 5 before testing isolated blocked-queue boundedness.
     for _ in 0..4 {
@@ -3327,4 +3331,309 @@ fn indexed_field_plan_replay_and_altsvc_frame_respect_rfc_and_epochs() {
         .unwrap();
     assert_eq!(list.len(), 3);
     assert!(dec.table().is_empty());
+}
+
+#[test]
+fn fill_output_slices_capped_empty_inline_mixed_shared_and_byte_conservation() {
+    use std::io::IoSlice;
+
+    let mut client = Client::new();
+    // Drain server preface so queue starts empty.
+    client.output();
+    assert_eq!(client.conn.pending_output_len(), 0);
+
+    // 1. Empty output queue -> (0, 0).
+    {
+        let mut iov = [IoSlice::new(&[]); 8];
+        assert_eq!(
+            client.conn.fill_output_slices_capped(&mut iov, 128 * 1024),
+            (0, 0)
+        );
+        assert_eq!(
+            client.conn.fill_output_slices_capped(&mut [], 128 * 1024),
+            (0, 0)
+        );
+    }
+
+    // Raise windows for inline + shared tests.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]); // 1 MiB stream window
+    client.frame(frame::WINDOW_UPDATE, 0, 0, &(1024 * 1024u32).to_be_bytes());
+    client.output();
+
+    // 2. Pure inline single-slice fast path (uncapped, zero cap, empty dst, mid-inline cap).
+    let inline_body = vec![b'I'; 4_096];
+    let req1 = client.block(&get_fields("/inline"));
+    let mut wire1 = Vec::new();
+    frame::write_header(
+        &mut wire1,
+        req1.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        1,
+    );
+    wire1.extend_from_slice(&req1);
+    client
+        .conn
+        .recv_with_fast_path(&wire1, client.now, |_req, resp| {
+            assert!(resp.send_dynamic_headers(200, &[], Some(&inline_body)));
+        });
+    let total_inline = client.conn.pending_output_len();
+    assert!(total_inline > 4_096);
+    {
+        let mut iov = [IoSlice::new(&[]); 8];
+        assert_eq!(client.conn.fill_output_slices_capped(&mut iov, 0), (0, 0));
+        assert_eq!(
+            client.conn.fill_output_slices_capped(&mut [], total_inline),
+            (0, 0)
+        );
+        let (n_full, bytes_full) = client
+            .conn
+            .fill_output_slices_capped(&mut iov, total_inline + 64);
+        assert_eq!((n_full, bytes_full), (1, total_inline));
+        assert_eq!(iov[0].len(), total_inline);
+    }
+
+    // Drain mid-inline with uneven caps and verify exact wire conservation.
+    let mut inline_wire = Vec::new();
+    let inline_caps = [7usize, 13, 509, 1_500, 10_000];
+    let mut cap_idx = 0usize;
+    while client.conn.has_buffered_output() {
+        let cap = inline_caps[cap_idx % inline_caps.len()];
+        cap_idx += 1;
+        let expected = client.conn.pending_output_len().min(cap);
+        let got = {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (n, got) = client.conn.fill_output_slices_capped(&mut iov, cap);
+            assert_eq!(n, 1, "pure inline path must return a single IoSlice");
+            assert_eq!(got, expected);
+            assert_eq!(iov[0].len(), got);
+            inline_wire.extend_from_slice(&iov[0]);
+            got
+        };
+        client.conn.advance_output(got);
+    }
+    assert_eq!(inline_wire.len(), total_inline);
+    // Parse and verify inline response body intact.
+    let mut rest = inline_wire.as_slice();
+    let mut body_seen = Vec::new();
+    while rest.len() >= HEADER_LEN {
+        let hdr = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + hdr.length as usize;
+        if hdr.kind == frame::DATA {
+            body_seen.extend_from_slice(&rest[HEADER_LEN..end]);
+        }
+        rest = &rest[end..];
+    }
+    assert!(rest.is_empty());
+    assert_eq!(body_seen, inline_body);
+
+    // 3. Mixed inline + shared zero-copy segments capped mid-inline, mid-shared,
+    //    at exact boundaries, and by `out.len()`.
+    let shared: Arc<[u8]> = Arc::from(
+        (0..45_000usize)
+            .map(|i| ((i.wrapping_mul(37) + 11) % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let shared_base = shared.as_ptr() as usize;
+    let shared_end = shared_base + shared.len();
+
+    let req2 = client.block(&get_fields("/shared-capped"));
+    let mut wire2 = Vec::new();
+    frame::write_header(
+        &mut wire2,
+        req2.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        3,
+    );
+    wire2.extend_from_slice(&req2);
+    client
+        .conn
+        .recv_with_fast_path(&wire2, client.now, |_req, resp| {
+            assert!(resp.send_dynamic_shared(
+                200,
+                &[(b"content-type", b"application/octet-stream")],
+                Some(Arc::clone(&shared)),
+            ));
+        });
+    let total_mixed = client.conn.pending_output_len();
+    assert!(total_mixed > shared.len());
+
+    {
+        let mut iov = [IoSlice::new(&[]); 8];
+        // Cap mid-inline (inside the leading HEADERS frame before first shared segment).
+        let (n_tiny, b_tiny) = client.conn.fill_output_slices_capped(&mut iov, 5);
+        assert_eq!((n_tiny, b_tiny), (1, 5));
+        assert_eq!(iov[0].len(), 5);
+
+        // Cap mid-shared (across leading inline headers + partial first 16 KiB shared DATA).
+        let (n_mid, b_mid) = client.conn.fill_output_slices_capped(&mut iov, 1_000);
+        assert!(n_mid >= 2);
+        assert_eq!(b_mid, 1_000);
+        assert_eq!(iov[..n_mid].iter().map(|s| s.len()).sum::<usize>(), 1_000);
+        assert!(iov[..n_mid].iter().all(|s| !s.is_empty()));
+
+        // Cap by `out.len()` (2 slices) even when `max_bytes` is huge.
+        let mut small_iov = [IoSlice::new(&[]); 2];
+        let (n_two, b_two) = client
+            .conn
+            .fill_output_slices_capped(&mut small_iov, 128 * 1024);
+        assert_eq!(n_two, 2);
+        assert!(b_two > 0 && b_two < total_mixed);
+        assert_eq!(small_iov[0].len() + small_iov[1].len(), b_two);
+    }
+
+    // Drain mixed output completely with varying caps and verify zero-copy pointers
+    // and exact byte conservation against `advance_output`.
+    let mut mixed_wire = Vec::new();
+    let mut saw_zero_copy_ptr = false;
+    let mixed_caps = [5usize, 9, 1_000, 16_384, 7, 12_345, 128 * 1024];
+    let mut idx = 0usize;
+    while client.conn.has_buffered_output() {
+        let cap = mixed_caps[idx % mixed_caps.len()];
+        idx += 1;
+        let before = client.conn.pending_output_len();
+        let got = {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (n, got) = client.conn.fill_output_slices_capped(&mut iov, cap);
+            assert!(n > 0 && n <= iov.len());
+            assert!(got > 0 && got <= cap && got <= before);
+            let sum: usize = iov[..n].iter().map(|s| s.len()).sum();
+            assert_eq!(sum, got);
+            for s in &iov[..n] {
+                assert!(!s.is_empty(), "must never emit empty IoSlice");
+                let ptr = s.as_ptr() as usize;
+                if ptr >= shared_base && ptr + s.len() <= shared_end {
+                    saw_zero_copy_ptr = true;
+                }
+                mixed_wire.extend_from_slice(s);
+            }
+            got
+        };
+        client.conn.advance_output(got);
+        assert_eq!(client.conn.pending_output_len(), before - got);
+    }
+    assert!(saw_zero_copy_ptr);
+    assert_eq!(mixed_wire.len(), total_mixed);
+    {
+        let mut iov = [IoSlice::new(&[]); 8];
+        assert_eq!(
+            client.conn.fill_output_slices_capped(&mut iov, 128 * 1024),
+            (0, 0)
+        );
+    }
+
+    let mut rest2 = mixed_wire.as_slice();
+    let mut shared_out = Vec::new();
+    let mut saw_end2 = false;
+    while rest2.len() >= HEADER_LEN {
+        let hdr = FrameHeader::parse(rest2[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + hdr.length as usize;
+        if hdr.kind == frame::DATA {
+            shared_out.extend_from_slice(&rest2[HEADER_LEN..end]);
+            saw_end2 |= hdr.has(frame::END_STREAM);
+        }
+        rest2 = &rest2[end..];
+    }
+    assert!(rest2.is_empty());
+    assert!(saw_end2);
+    assert_eq!(shared_out.as_slice(), shared.as_ref());
+}
+
+#[test]
+fn has_runnable_output_tracks_ready_windows_resets_and_connection_failure() {
+    let mut client = Client::new();
+    client.output();
+    assert!(!client.conn.has_runnable_output());
+
+    // 1. Stream queued with data is runnable; peer RST_STREAM makes it non-runnable
+    //    even before `flush()` drains the stale stream ID from `ready`.
+    client.get(1);
+    client.events();
+    assert!(client.conn.send_response(1, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_data(1, vec![b'A'; 4096]));
+    assert!(client.conn.queue_end(1, std::iter::empty()));
+    assert!(client.conn.has_runnable_output());
+    client.frame(
+        frame::RST_STREAM,
+        0,
+        1,
+        &ErrorCode::Cancel.to_u32().to_be_bytes(),
+    );
+    assert!(
+        !client.conn.has_runnable_output(),
+        "reset stream left in ready must not report runnable output"
+    );
+    client.conn.app_done(1);
+    client.output();
+
+    // 2. Peer SETTINGS_INITIAL_WINDOW_SIZE shrinking stream window to 0 makes a
+    //    data-bearing stream non-runnable until WINDOW_UPDATE restores credit.
+    client.get(3);
+    client.events();
+    assert!(client.conn.send_response(3, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_data(3, vec![b'B'; 4096]));
+    assert!(client.conn.queue_end(3, std::iter::empty()));
+    assert!(client.conn.has_runnable_output());
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]); // INITIAL_WINDOW_SIZE = 0
+    assert!(
+        !client.conn.has_runnable_output(),
+        "negative stream window delta must make ready data stream non-runnable"
+    );
+    client.frame(frame::WINDOW_UPDATE, 0, 3, &4096u32.to_be_bytes());
+    assert!(client.conn.has_runnable_output());
+    client.conn.flush();
+    client.output();
+    client.conn.app_done(3);
+    assert!(!client.conn.has_runnable_output());
+
+    // 3. Exhausting connection send_window via inline bypass blocks data-bearing
+    //    streams in `ready`, while a zero-window END_STREAM stream stays runnable.
+    client.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]); // 1 MiB stream window
+    client.output();
+    client.get(5);
+    client.events();
+    assert!(client.conn.send_response(5, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_data(5, vec![b'C'; 4096]));
+    assert!(client.conn.queue_end(5, std::iter::empty()));
+    assert!(client.conn.has_runnable_output());
+
+    // Drain remaining connection send_window (65,535 - 4096 = 61,439) via inline bypass.
+    let rem_window = 65_535usize - 4096;
+    let filler = vec![b'X'; rem_window];
+    let req7 = client.block(&get_fields("/drain-win"));
+    let mut wire7 = Vec::new();
+    frame::write_header(
+        &mut wire7,
+        req7.len(),
+        frame::HEADERS,
+        frame::END_HEADERS | frame::END_STREAM,
+        7,
+    );
+    wire7.extend_from_slice(&req7);
+    let mut bypassed = false;
+    client
+        .conn
+        .recv_with_fast_path(&wire7, client.now, |_req, resp| {
+            bypassed = resp.send_dynamic_headers(200, &[], Some(&filler));
+        });
+    assert!(bypassed);
+    assert_eq!(client.conn.send_window, 0);
+    assert!(
+        !client.conn.has_runnable_output(),
+        "data-only ready stream is not runnable once connection send_window reaches 0"
+    );
+    client.output();
+
+    // A stream with empty END_STREAM requires 0 window (RFC 9113 section 6.9.1)
+    // so `has_runnable_output` becomes true again.
+    client.get(9);
+    client.events();
+    assert!(client.conn.send_response(9, 200, std::iter::empty(), false));
+    assert!(client.conn.queue_end(9, std::iter::empty()));
+    assert!(client.conn.has_runnable_output());
+
+    // 4. Connection failure always reports false.
+    client.conn.fail_connection(ErrorCode::EnhanceYourCalm);
+    assert!(!client.conn.has_runnable_output());
 }

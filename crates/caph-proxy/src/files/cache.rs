@@ -29,10 +29,10 @@ use caph_files::{
 };
 
 use super::{
-    BUFFER_COMPRESS_LIMIT, FastStaticHit, FastStaticQuery, FileCacheKey, MAIN_THREAD_CACHE_BUDGET,
-    MAX_CACHE_ENTRIES, MAX_STALE_AGE, MAX_TOMBSTONES, MAX_WORKER_CACHE_BUDGET,
-    MIN_WORKER_CACHE_BUDGET, OwnedBody, REVALIDATE_INFLIGHT_WINDOW, REVALIDATE_INTERVAL,
-    TOTAL_CACHE_BUDGET,
+    BUFFER_COMPRESS_LIMIT, FastStaticHit, FastStaticPlanHit, FastStaticQuery, FileCacheKey,
+    MAIN_THREAD_CACHE_BUDGET, MAX_CACHE_ENTRIES, MAX_STALE_AGE, MAX_TOMBSTONES,
+    MAX_WORKER_CACHE_BUDGET, MIN_WORKER_CACHE_BUDGET, OwnedBody, REVALIDATE_INFLIGHT_WINDOW,
+    REVALIDATE_INTERVAL, TOTAL_CACHE_BUDGET,
     resolve::{
         LoadedFile, SelectedRep, evaluate_sidecar, negotiate_dynamic, select_base_representation,
     },
@@ -382,6 +382,11 @@ impl PrebuiltHeads {
     #[inline]
     pub fn head_id(&self) -> u64 {
         self.0.head_id
+    }
+
+    #[cfg(test)]
+    pub(super) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 
     /// Preformatted HTTP/1.1 status line and static header lines (ending with
@@ -1962,35 +1967,53 @@ pub(super) struct FastLookupResult {
 }
 
 #[inline]
-fn project_front_hit(cached: &FastStaticHit, head_only: bool) -> Option<FastStaticHit> {
-    if head_only {
-        return Some(FastStaticHit {
-            heads: cached.heads.clone(),
-            body: None,
+fn project_front_hit_or_plan<P>(
+    cached: &FastStaticHit,
+    head_only: bool,
+    resolve_plan: &mut impl FnMut(u64, u64) -> Option<P>,
+) -> Option<FastStaticPlanHit<P>> {
+    let body = if head_only || cached.body_len == 0 {
+        None
+    } else {
+        let body = cached.body.as_ref()?;
+        if body.len() as u64 != cached.body_len {
+            return None;
+        }
+        Some(Arc::clone(body))
+    };
+    if let Some(plan) = resolve_plan(cached.head_id(), cached.body_len) {
+        return Some(FastStaticPlanHit::Planned {
+            plan,
+            body,
             body_len: cached.body_len,
         });
     }
-    if cached.body_len == 0 {
-        return Some(FastStaticHit {
-            heads: cached.heads.clone(),
-            body: None,
-            body_len: 0,
-        });
-    }
-    let body = cached.body.as_ref()?;
-    if body.len() as u64 != cached.body_len {
-        return None;
-    }
-    Some(FastStaticHit {
+    Some(FastStaticPlanHit::Full(FastStaticHit {
         heads: cached.heads.clone(),
-        body: Some(Arc::clone(body)),
+        body,
         body_len: cached.body_len,
-    })
+    }))
 }
 
 /// Lock-free worker-local static front-cache + `Accept-Encoding` memo lookup
 /// backed by the authoritative `FILE_CACHE` on miss or lease expiry.
 pub(super) fn lookup_fast_front(q: &FastStaticQuery<'_>, now: Instant) -> Option<FastStaticHit> {
+    match lookup_fast_front_or_plan(q, now, |_, _| Option::<std::convert::Infallible>::None)? {
+        FastStaticPlanHit::Full(hit) => Some(hit),
+        FastStaticPlanHit::Planned { plan, .. } => match plan {},
+    }
+}
+
+/// Lock-free worker-local static front-cache lookup that evaluates
+/// `resolve_plan(head_id, body_len)` inside the shared read only `FRONT_CACHE`
+/// borrow, avoiding an atomic `Arc<PrebuiltHeads>` clone + drop on plan hits.
+///
+/// `resolve_plan` must not re-enter `FRONT_CACHE`.
+pub(super) fn lookup_fast_front_or_plan<P>(
+    q: &FastStaticQuery<'_>,
+    now: Instant,
+    mut resolve_plan: impl FnMut(u64, u64) -> Option<P>,
+) -> Option<FastStaticPlanHit<P>> {
     let epoch = CacheEpoch::new(q.key.instance, q.key.generation);
     let front_eligible =
         q.path.len() <= MAX_FRONT_CACHE_PATH && front_site_id(q.key, q.can_stream).is_some();
@@ -2000,7 +2023,8 @@ pub(super) fn lookup_fast_front(q: &FastStaticQuery<'_>, now: Instant) -> Option
         let path_hash = hash_path(q.path);
 
         // Hot path: shared RefCell borrow, zero Mutex lock, zero SipHash,
-        // zero SystemTime::now(), and zero Accept-Encoding reparsing.
+        // zero SystemTime::now(), zero Accept-Encoding reparsing, and zero
+        // `PrebuiltHeads` Arc clone when `resolve_plan` hits.
         let hot = FRONT_CACHE.with(|cell| {
             let guard = cell.borrow();
             if guard.0.epoch() != epoch {
@@ -2009,7 +2033,7 @@ pub(super) fn lookup_fast_front(q: &FastStaticQuery<'_>, now: Instant) -> Option
             let coding = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
             let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
             let (cached, _lease) = guard.0.get_with_lease(front_key, now)?;
-            project_front_hit(cached, q.head_only)
+            project_front_hit_or_plan(cached, q.head_only, &mut resolve_plan)
         });
         if hot.is_some() {
             return hot;
@@ -2040,11 +2064,12 @@ pub(super) fn lookup_fast_front(q: &FastStaticQuery<'_>, now: Instant) -> Option
                     .insert(front_key, result.lease, result.front_hit, now);
             });
         }
-        return Some(result.hit);
+        return Some(FastStaticPlanHit::Full(result.hit));
     }
 
     let (sidecars, sidecar_n) = negotiate_sidecars_memo(q.encode, q.accept_encoding);
     with_current_cache(|cache_arc| lookup_fast_at(cache_arc, q, &sidecars[..sidecar_n], now))
+        .map(FastStaticPlanHit::Full)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

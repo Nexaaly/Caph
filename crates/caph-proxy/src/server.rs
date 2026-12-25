@@ -3771,7 +3771,7 @@ async fn read_stage1_client_hello(stream: &tokio::net::TcpStream) -> io::Result<
 /// 2. Acquires per-client and worker-wide active handshake permits from
 ///    `tls_admission` under the remaining absolute `read_header` deadline.
 /// 3. Only after acquiring the active permit, constructs and boxes
-///    `caph_tls::accept_with_prefix(...)` and races it against the same
+///    `caph_tls::accept_tcp_with_prefix(...)` and races it against the same
 ///    deadline.
 ///
 /// Both TLS admission permits drop before this function returns, strictly
@@ -3784,7 +3784,7 @@ pub(crate) async fn admit_and_handshake(
     tls_admission: Arc<TlsAdmission>,
     pending_permit: TlsPendingPermit,
     accepted_at: Instant,
-) -> Option<caph_tls::ServerTls<tokio::net::TcpStream>> {
+) -> Option<caph_tls::ServerTcpTls> {
     let _pending_permit = pending_permit;
     let limit = shared.current().config.global.timeouts.read_header;
     let deadline = deadline_after(accepted_at, limit);
@@ -3906,14 +3906,14 @@ pub(crate) async fn admit_and_handshake(
     }
 
     // Stage 3: ONLY after acquiring `_handshake_permit`, construct and box
-    // `caph_tls::accept_with_prefix(...)` so pending tasks never reserve
+    // `caph_tls::accept_tcp_with_prefix(...)` so pending tasks never reserve
     // `ServerConnection` stack/frame space.
     //
     // Cancel safety: `accept_fut` remains alive in this binding while `timer`
     // fires, so `fd` is still owned by `stream` inside `accept_fut` when
     // `record_tls_handshake_timeout` sets `SO_LINGER(1, 0)` right before
     // `accept_fut` drops.
-    let mut accept_fut = Box::pin(caph_tls::accept_with_prefix(
+    let mut accept_fut = Box::pin(caph_tls::accept_tcp_with_prefix(
         stream,
         &prefix,
         shared.tls_for_port(port),

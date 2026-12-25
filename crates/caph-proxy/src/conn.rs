@@ -109,6 +109,12 @@ impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnect
     }
 }
 
+impl Stream for caph_tls::ServerTcpTls {
+    fn raw_fd(&self) -> Option<RawFd> {
+        Some(self.get_ref().as_raw_fd())
+    }
+}
+
 /// Request bodies we answer without reading are drained up to this size so
 /// the connection can be reused; larger ones close the connection instead.
 const DRAIN_LIMIT: u64 = 64 * 1024;

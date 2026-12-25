@@ -133,12 +133,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "caph-sys"
+version = "1.3.0"
+
+[[package]]
 name = "caph-tls"
 version = "1.3.0"
 dependencies = [
  "aws-lc-rs",
  "caph-codec",
  "caph-http",
+ "caph-sys",
  "rustls",
  "tokio",
 ]

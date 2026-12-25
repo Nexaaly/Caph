@@ -14,6 +14,7 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 caph-codec.workspace = true
 caph-http.workspace = true
+caph-sys.workspace = true
 
 [lints]
 workspace = true

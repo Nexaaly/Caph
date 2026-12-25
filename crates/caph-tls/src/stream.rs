@@ -44,6 +44,8 @@ pub struct TlsStream<IO, C> {
 pub type ServerTls<IO> = TlsStream<IO, ServerConnection>;
 pub type ClientTls<IO> = TlsStream<IO, ClientConnection>;
 
+pub use crate::ktls::{ServerTcpTls, accept_tcp, accept_tcp_with_prefix};
+
 /// Completes a server handshake on `io`.
 pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(
     io: IO,

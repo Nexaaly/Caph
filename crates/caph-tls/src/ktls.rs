@@ -17,7 +17,7 @@ use caph_sys::ktls::{
     KtlsCryptoInfo, KtlsRecv, KtlsSupport, TLS_RECORD_TYPE_ALERT,
     TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC, TLS_RECORD_TYPE_DATA, TLS_RECORD_TYPE_HANDSHAKE,
     Tls12CryptoInfoAesGcm128, Tls12CryptoInfoAesGcm256, Tls12CryptoInfoChaCha20Poly1305,
-    TlsDirection, is_ebusy, is_eio,
+    TlsDirection, is_ebadmsg, is_ebusy, is_eio, is_emsgsize,
 };
 use rustls::{
     CipherSuite, ConnectionTrafficSecrets, ProtocolVersion, ServerConfig, SupportedCipherSuite,
@@ -55,8 +55,25 @@ const MAX_CLIENT_HELLO_SNI_BUF: usize = 64 * 1024;
 /// Default staging buffer cap matching rustls `DEFAULT_BUFFER_LIMIT`.
 const DEFAULT_BUFFER_LIMIT: usize = 64 * 1024;
 
+/// Maximum consecutive peer `KeyUpdate` messages without intervening
+/// application data (matches rustls `INITIAL_KEY_UPDATE_REQUESTS`).
+const MAX_CONSECUTIVE_KEY_UPDATES: u8 = 32;
+
+/// Maximum consecutive zero length application data records without progress.
+const MAX_CONSECUTIVE_EMPTY_APPDATA: u8 = 32;
+
+/// Lead window before [`KEY_UPDATE_RECORD_LIMIT`] where [`KtlsStream::near_rekey_limit`]
+/// signals HTTP/2 and HTTP/1.1 to drain gracefully when kernel rekey is unavailable.
+const REKEY_NEAR_LIMIT_HEADROOM: u64 = 65_536;
+
 /// TLS 1.3 `close_notify` alert payload: level `warning (1)`, description `close_notify (0)`.
 const CLOSE_NOTIFY_ALERT: [u8; 2] = [1, 0];
+
+/// TLS 1.3 fatal `unexpected_message` alert payload (RFC 8446 section 6.2).
+const FATAL_UNEXPECTED_MESSAGE_ALERT: [u8; 2] = [2, 10];
+
+/// TLS 1.3 fatal `decode_error` alert payload (RFC 8446 section 6.2).
+const FATAL_DECODE_ERROR_ALERT: [u8; 2] = [2, 50];
 
 /// Returns cached Linux kernel kTLS capability details probed once per process.
 pub fn support() -> KtlsSupport {
@@ -173,21 +190,19 @@ impl KtlsOps for SysKtlsOps {
 #[derive(Clone, Copy, Debug)]
 struct PendingKeyUpdate {
     msg: [u8; 5],
-    off: usize,
 }
 
 impl PendingKeyUpdate {
     const fn new(request_update: u8) -> Self {
         Self {
             msg: [24, 0, 0, 1, request_update],
-            off: 0,
         }
     }
 }
 
 /// Kernel offloaded TLS 1.3 TCP stream with full RFC 8446 control plane parity
-/// (`close_notify`, fatal alerts, `KeyUpdate` TX/RX rotation, legacy middlebox
-/// CCS filtering, and truncation checks).
+/// (`close_notify`, fatal alerts, `KeyUpdate` TX/RX rotation, strict post
+/// handshake CCS rejection, and truncation checks).
 pub struct KtlsStream<O: KtlsOps = SysKtlsOps> {
     io: TcpStream,
     conn: Box<KernelConnection<ServerConnectionData>>,
@@ -203,14 +218,13 @@ pub struct KtlsStream<O: KtlsOps = SysKtlsOps> {
     pending_tx_key_update: Option<PendingKeyUpdate>,
     alert_buf: [u8; 2],
     alert_len: u8,
-    ccs_byte: u8,
-    ccs_len: u8,
-    ccs_seen: bool,
     hs_buf: Vec<u8>,
+    consecutive_key_updates: u8,
+    consecutive_empty_appdata: u8,
     peer_closed: bool,
     tx_closed: bool,
     close_sent: bool,
-    close_notify_off: u8,
+    fatal_err: Option<io::ErrorKind>,
 }
 
 impl<O: KtlsOps> KtlsStream<O> {
@@ -239,14 +253,13 @@ impl<O: KtlsOps> KtlsStream<O> {
             pending_tx_key_update: None,
             alert_buf: [0; 2],
             alert_len: 0,
-            ccs_byte: 0,
-            ccs_len: 0,
-            ccs_seen: false,
             hs_buf: Vec::new(),
+            consecutive_key_updates: 0,
+            consecutive_empty_appdata: 0,
             peer_closed: false,
             tx_closed: false,
             close_sent: false,
-            close_notify_off: 0,
+            fatal_err: None,
         }
     }
 
@@ -266,9 +279,21 @@ impl<O: KtlsOps> KtlsStream<O> {
         self.buffer_limit = limit;
     }
 
+    /// Returns `true` when this kTLS stream cannot rekey in place and is within
+    /// `65_536` TX records of [`KEY_UPDATE_RECORD_LIMIT`], allowing HTTP/2 to
+    /// emit graceful `GOAWAY` and HTTP/1.1 to send `Connection: close` before
+    /// hitting the hard confidentiality limit.
+    #[inline]
+    pub fn near_rekey_limit(&self) -> bool {
+        !self.supports_rekey
+            && self.tx_records >= KEY_UPDATE_RECORD_LIMIT.saturating_sub(REKEY_NEAR_LIMIT_HEADROOM)
+    }
+
     #[inline]
     pub fn wants_write(&self) -> bool {
-        self.pending_tx_key_update.is_some() || self.staged_tx_off < self.staged_tx.len()
+        !self.tx_closed
+            && self.fatal_err.is_none()
+            && (self.pending_tx_key_update.is_some() || self.staged_tx_off < self.staged_tx.len())
     }
 
     #[inline]
@@ -276,7 +301,41 @@ impl<O: KtlsOps> KtlsStream<O> {
         std::mem::take(&mut self.written_to_io)
     }
 
+    #[inline]
+    fn check_fatal(&self) -> io::Result<()> {
+        if let Some(kind) = self.fatal_err {
+            return Err(io::Error::new(kind, "kTLS stream fatally closed"));
+        }
+        Ok(())
+    }
+
+    fn latch_fatal(&mut self, kind: io::ErrorKind) {
+        if self.fatal_err.is_none() {
+            self.fatal_err = Some(kind);
+        }
+        self.tx_closed = true;
+        self.staged_tx.clear();
+        self.staged_tx_off = 0;
+        self.pending_tx_key_update = None;
+    }
+
+    fn fail_protocol(&mut self, alert: Option<[u8; 2]>, msg: impl Into<String>) -> io::Error {
+        if let Some(alert_bytes) = alert
+            && !self.tx_closed
+            && !self.close_sent
+            && let Ok(n) =
+                self.ops
+                    .send_tls_record(self.io.as_raw_fd(), TLS_RECORD_TYPE_ALERT, &alert_bytes)
+        {
+            self.written_to_io = self.written_to_io.saturating_add(n);
+        }
+        self.close_sent = true;
+        self.latch_fatal(io::ErrorKind::InvalidData);
+        io::Error::new(io::ErrorKind::InvalidData, msg.into())
+    }
+
     pub fn stage_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.check_fatal()?;
         if self.tx_closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -311,6 +370,7 @@ impl<O: KtlsOps> KtlsStream<O> {
     }
 
     pub fn refresh_traffic_keys(&mut self) -> io::Result<()> {
+        self.check_fatal()?;
         if self.tx_closed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -338,6 +398,7 @@ impl<O: KtlsOps> KtlsStream<O> {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.check_fatal()?;
         if self.tx_closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -359,21 +420,34 @@ impl<O: KtlsOps> KtlsStream<O> {
     }
 
     pub fn poll_flush_tls_records(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_fatal()?;
+        if self.tx_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kTLS stream write half closed",
+            )));
+        }
         ready!(self.poll_flush_pending_key_update(cx))?;
         ready!(self.poll_flush_staged(cx))?;
         Poll::Ready(Ok(()))
     }
 
     fn poll_prepare_tx_key(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_fatal()?;
+        if self.tx_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kTLS stream write half closed",
+            )));
+        }
         if self.pending_tx_key_update.is_none() && self.tx_records >= KEY_UPDATE_RECORD_LIMIT {
             if self.supports_rekey {
                 self.pending_tx_key_update = Some(PendingKeyUpdate::new(0));
             } else {
                 self.best_effort_send_close_notify();
-                self.tx_closed = true;
-                self.close_sent = true;
+                self.latch_fatal(io::ErrorKind::ConnectionAborted);
                 return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
+                    io::ErrorKind::ConnectionAborted,
                     "kTLS TX record confidentiality limit reached without kernel rekey support",
                 )));
             }
@@ -382,6 +456,13 @@ impl<O: KtlsOps> KtlsStream<O> {
     }
 
     fn poll_flush_staged(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_fatal()?;
+        if self.tx_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kTLS stream write half closed",
+            )));
+        }
         while self.staged_tx_off < self.staged_tx.len() {
             ready!(self.poll_prepare_tx_key(cx))?;
             let slice = [IoSlice::new(&self.staged_tx[self.staged_tx_off..])];
@@ -402,42 +483,57 @@ impl<O: KtlsOps> KtlsStream<O> {
     }
 
     fn poll_flush_pending_key_update(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while let Some(mut pending) = self.pending_tx_key_update {
-            if pending.off < pending.msg.len() {
-                match self.ops.poll_send_record(
-                    &self.io,
-                    cx,
-                    TLS_RECORD_TYPE_HANDSHAKE,
-                    &pending.msg[pending.off..],
-                ) {
-                    Poll::Pending => {
-                        self.pending_tx_key_update = Some(pending);
-                        return Poll::Pending;
-                    }
-                    Poll::Ready(Err(e)) => {
-                        self.pending_tx_key_update = Some(pending);
-                        return Poll::Ready(Err(e));
-                    }
-                    Poll::Ready(Ok(0)) => {
-                        self.pending_tx_key_update = Some(pending);
-                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        pending.off += n;
+        self.check_fatal()?;
+        if self.tx_closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kTLS stream write half closed",
+            )));
+        }
+        while let Some(pending) = self.pending_tx_key_update {
+            match self
+                .ops
+                .poll_send_record(&self.io, cx, TLS_RECORD_TYPE_HANDSHAKE, &pending.msg)
+            {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) if n == pending.msg.len() => {
+                    self.written_to_io = self.written_to_io.saturating_add(n);
+                }
+                Poll::Ready(Ok(n)) => {
+                    // RFC 8446 section 5.1: never split a control message into
+                    // a second TLS record after an unexpected short write.
+                    if n > 0 {
                         self.written_to_io = self.written_to_io.saturating_add(n);
-                        if pending.off < pending.msg.len() {
-                            self.pending_tx_key_update = Some(pending);
-                            continue;
-                        }
+                        self.close_sent = true;
                     }
+                    self.latch_fatal(io::ErrorKind::WriteZero);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short kTLS KeyUpdate control record write",
+                    )));
                 }
             }
+            // The outbound KeyUpdate is now on the wire; any failure updating
+            // TX secrets leaves peer and kernel TX keys out of sync, so mark
+            // close_sent and poison the stream to block any stale key writes.
             self.pending_tx_key_update = None;
-            let (tx_seq, tx_secrets) = self
-                .conn
-                .update_tx_secret()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let tx_info = crypto_info_from_secrets(tx_seq, &tx_secrets)?;
+            let (tx_seq, tx_secrets) = match self.conn.update_tx_secret() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(io::ErrorKind::InvalidData);
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
+                }
+            };
+            let tx_info = match crypto_info_from_secrets(tx_seq, &tx_secrets) {
+                Ok(info) => info,
+                Err(e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(e.kind());
+                    return Poll::Ready(Err(e));
+                }
+            };
             match self
                 .ops
                 .set_tls_crypto(self.io.as_raw_fd(), TlsDirection::Tx, &tx_info)
@@ -446,44 +542,72 @@ impl<O: KtlsOps> KtlsStream<O> {
                     self.tx_records = tx_seq;
                 }
                 Err(e) if is_ebusy(&e) => {
-                    self.tx_closed = true;
                     self.close_sent = true;
-                    self.peer_closed = true;
+                    self.latch_fatal(io::ErrorKind::ConnectionAborted);
                     return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
+                        io::ErrorKind::ConnectionAborted,
                         "kernel rejected TLS_TX rekey with EBUSY",
                     )));
                 }
-                Err(e) => return Poll::Ready(Err(e)),
+                Err(e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(e.kind());
+                    return Poll::Ready(Err(e));
+                }
             }
         }
         Poll::Ready(Ok(()))
     }
 
     fn best_effort_send_close_notify(&mut self) {
-        if !self.close_sent && (self.close_notify_off as usize) < CLOSE_NOTIFY_ALERT.len() {
-            let _ = self.ops.send_tls_record(
-                self.io.as_raw_fd(),
-                TLS_RECORD_TYPE_ALERT,
-                &CLOSE_NOTIFY_ALERT[self.close_notify_off as usize..],
-            );
-            self.close_notify_off = CLOSE_NOTIFY_ALERT.len() as u8;
-            self.close_sent = true;
+        if self.close_sent {
+            return;
+        }
+        match self.ops.send_tls_record(
+            self.io.as_raw_fd(),
+            TLS_RECORD_TYPE_ALERT,
+            &CLOSE_NOTIFY_ALERT,
+        ) {
+            Ok(n) if n == CLOSE_NOTIFY_ALERT.len() => {
+                self.written_to_io = self.written_to_io.saturating_add(n);
+                self.close_sent = true;
+            }
+            Ok(0) | Err(_) => {
+                // Leave `close_sent = false` so `poll_shutdown` can complete it.
+            }
+            Ok(n) => {
+                // Unexpected short alert write: never send a second split
+                // alert record; poison the stream instead.
+                self.written_to_io = self.written_to_io.saturating_add(n);
+                self.close_sent = true;
+                self.latch_fatal(io::ErrorKind::WriteZero);
+            }
         }
     }
 
-    fn handle_rx_key_update(&mut self, cx: &mut Context<'_>, req: u8) -> io::Result<bool> {
+    fn handle_rx_key_update(&mut self, cx: &mut Context<'_>, req: u8) -> io::Result<()> {
         if !self.supports_rekey {
             self.best_effort_send_close_notify();
-            self.peer_closed = true;
-            self.tx_closed = true;
-            return Ok(true);
+            self.latch_fatal(io::ErrorKind::ConnectionAborted);
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "peer sent TLS KeyUpdate without kernel kTLS rekey support",
+            ));
         }
-        let (rx_seq, rx_secrets) = self
-            .conn
-            .update_rx_secret()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let rx_info = crypto_info_from_secrets(rx_seq, &rx_secrets)?;
+        let (rx_seq, rx_secrets) = match self.conn.update_rx_secret() {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.latch_fatal(io::ErrorKind::InvalidData);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        };
+        let rx_info = match crypto_info_from_secrets(rx_seq, &rx_secrets) {
+            Ok(info) => info,
+            Err(e) => {
+                self.latch_fatal(e.kind());
+                return Err(e);
+            }
+        };
         match self
             .ops
             .set_tls_crypto(self.io.as_raw_fd(), TlsDirection::Rx, &rx_info)
@@ -491,23 +615,30 @@ impl<O: KtlsOps> KtlsStream<O> {
             Ok(()) => {}
             Err(e) if is_ebusy(&e) => {
                 self.best_effort_send_close_notify();
-                self.peer_closed = true;
-                self.tx_closed = true;
-                return Ok(true);
+                self.latch_fatal(io::ErrorKind::ConnectionAborted);
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "kernel rejected TLS_RX rekey with EBUSY",
+                ));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.best_effort_send_close_notify();
+                self.latch_fatal(e.kind());
+                return Err(e);
+            }
         }
-        if req == 1 {
+        // RFC 8446 section 6.1: never queue a KeyUpdate reply on a write half
+        // that is already closed or has already sent close_notify.
+        if req == 1 && !self.tx_closed && !self.close_sent {
             if self.pending_tx_key_update.is_none() {
                 self.pending_tx_key_update = Some(PendingKeyUpdate::new(0));
             }
             match self.poll_flush_pending_key_update(cx) {
                 Poll::Ready(Ok(())) | Poll::Pending => {}
-                Poll::Ready(Err(_)) if self.peer_closed => return Ok(true),
                 Poll::Ready(Err(e)) => return Err(e),
             }
         }
-        Ok(false)
+        Ok(())
     }
 }
 
@@ -517,17 +648,17 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.check_fatal()?;
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let this = self.get_mut();
         if this.peer_closed {
             return Poll::Ready(Ok(()));
         }
-        if this.pending_tx_key_update.is_some() {
+        if !this.tx_closed && this.pending_tx_key_update.is_some() {
             match this.poll_flush_pending_key_update(cx) {
                 Poll::Ready(Ok(())) | Poll::Pending => {}
-                Poll::Ready(Err(_)) if this.peer_closed => return Poll::Ready(Ok(())),
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             }
         }
@@ -536,49 +667,79 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
             let dst = buf.initialize_unfilled();
             let rec = match ready!(this.ops.poll_recv_record(&this.io, cx, dst)) {
                 Ok(rec) => rec,
-                Err(e) if is_eio(&e) => {
+                Err(e) if is_eio(&e) || is_ebadmsg(&e) || is_emsgsize(&e) => {
+                    this.close_sent = true;
+                    this.latch_fatal(io::ErrorKind::InvalidData);
                     return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, e)));
                 }
                 Err(e) => return Poll::Ready(Err(e)),
             };
             if rec.ctrunc {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "kTLS control message truncated",
-                )));
+                return Poll::Ready(Err(
+                    this.fail_protocol(None, "kTLS control message truncated")
+                ));
             }
             if rec.len == 0 {
-                return Poll::Ready(if this.peer_closed {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "peer closed connection without TLS close_notify",
-                    ))
-                });
+                if !rec.has_record_type_cmsg {
+                    return Poll::Ready(if this.peer_closed {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "peer closed connection without TLS close_notify",
+                        ))
+                    });
+                }
+                // RFC 8446 section 5.1: zero length non ApplicationData records
+                // (such as empty Alert or Handshake records) are illegal.
+                if rec.record_type != TLS_RECORD_TYPE_DATA {
+                    return Poll::Ready(Err(this.fail_protocol(
+                        Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                        format!(
+                            "empty TLS control record received: type={}",
+                            rec.record_type
+                        ),
+                    )));
+                }
+                if this.alert_len > 0 || !this.hs_buf.is_empty() {
+                    return Poll::Ready(Err(this.fail_protocol(
+                        Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                        "interleaved TLS record during fragmented control message",
+                    )));
+                }
+                if this.consecutive_empty_appdata >= MAX_CONSECUTIVE_EMPTY_APPDATA {
+                    return Poll::Ready(Err(this.fail_protocol(
+                        Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                        "too many consecutive empty TLS application data records",
+                    )));
+                }
+                this.consecutive_empty_appdata += 1;
+                continue;
             }
 
-            // Reject interleaved TLS record types while a control record is fragmented.
+            // RFC 8446 section 5.1: reject interleaved TLS record types while a
+            // control message is fragmented across records or recvmsg calls.
             if (this.alert_len > 0 && rec.record_type != TLS_RECORD_TYPE_ALERT)
                 || (!this.hs_buf.is_empty() && rec.record_type != TLS_RECORD_TYPE_HANDSHAKE)
-                || (this.ccs_len > 0 && rec.record_type != TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC)
             {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Poll::Ready(Err(this.fail_protocol(
+                    Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
                     "interleaved TLS record during fragmented control message",
                 )));
             }
 
             match rec.record_type {
                 TLS_RECORD_TYPE_DATA => {
+                    this.consecutive_key_updates = 0;
+                    this.consecutive_empty_appdata = 0;
                     buf.advance(rec.len);
                     return Poll::Ready(Ok(()));
                 }
                 TLS_RECORD_TYPE_ALERT => {
                     let cur = this.alert_len as usize;
                     if cur + rec.len > this.alert_buf.len() {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_DECODE_ERROR_ALERT),
                             "oversized TLS alert record",
                         )));
                     }
@@ -594,61 +755,89 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
                         this.peer_closed = true;
                         return Poll::Ready(Ok(()));
                     }
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                    let reply_alert = if len != 2 {
+                        Some(FATAL_DECODE_ERROR_ALERT)
+                    } else if alert[0] == 2 {
+                        // RFC 8446 section 6.2: do not echo a fatal alert in
+                        // response to a peer fatal alert.
+                        None
+                    } else {
+                        Some(FATAL_UNEXPECTED_MESSAGE_ALERT)
+                    };
+                    return Poll::Ready(Err(this.fail_protocol(
+                        reply_alert,
                         format!("TLS alert received: len={len} alert={alert:?}"),
                     )));
                 }
                 TLS_RECORD_TYPE_HANDSHAKE => {
-                    if this.hs_buf.len() + rec.len > MAX_POST_HANDSHAKE_LEN {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
+                    if this.hs_buf.len().saturating_add(rec.len) > MAX_POST_HANDSHAKE_LEN {
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_DECODE_ERROR_ALERT),
                             "oversized post handshake TLS message",
                         )));
                     }
                     this.hs_buf.extend_from_slice(&dst[..rec.len]);
-                    if !rec.eor {
+                    if this.hs_buf.len() < 4 {
+                        // RFC 8446 section 5.1: handshake messages may span
+                        // multiple TLS records (including across MSG_EOR).
                         continue;
                     }
-                    let req = match this.hs_buf.as_slice() {
-                        [24, 0, 0, 1, req @ (0 | 1)] => *req,
-                        _ => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "unexpected post handshake TLS message",
-                            )));
-                        }
-                    };
-                    this.hs_buf.clear();
-                    let closed = this.handle_rx_key_update(cx, req)?;
-                    if closed {
-                        return Poll::Ready(Ok(()));
+                    let msg_type = this.hs_buf[0];
+                    if msg_type != 24 {
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                            "unexpected post handshake TLS message",
+                        )));
                     }
+                    let body_len = ((this.hs_buf[1] as usize) << 16)
+                        | ((this.hs_buf[2] as usize) << 8)
+                        | (this.hs_buf[3] as usize);
+                    if body_len != 1 {
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_DECODE_ERROR_ALERT),
+                            "malformed TLS KeyUpdate message length",
+                        )));
+                    }
+                    let msg_len = 4 + body_len;
+                    if this.hs_buf.len() < msg_len {
+                        continue;
+                    }
+                    // RFC 8446 section 5.1: a KeyUpdate precedes a key change
+                    // and MUST align with the TLS record boundary.
+                    if this.hs_buf.len() > msg_len || !rec.eor {
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                            "unaligned TLS KeyUpdate handshake record",
+                        )));
+                    }
+                    let req = this.hs_buf[4];
+                    this.hs_buf.clear();
+                    if req != 0 && req != 1 {
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_DECODE_ERROR_ALERT),
+                            "invalid TLS KeyUpdate request value",
+                        )));
+                    }
+                    if this.consecutive_key_updates >= MAX_CONSECUTIVE_KEY_UPDATES {
+                        return Poll::Ready(Err(this.fail_protocol(
+                            Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                            "too many consecutive TLS KeyUpdate messages",
+                        )));
+                    }
+                    this.consecutive_key_updates += 1;
+                    this.handle_rx_key_update(cx, req)?;
                 }
                 TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC => {
-                    if this.ccs_seen || (this.ccs_len as usize) + rec.len > 1 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "unexpected TLS ChangeCipherSpec record",
-                        )));
-                    }
-                    this.ccs_byte = dst[0];
-                    this.ccs_len = 1;
-                    if !rec.eor {
-                        continue;
-                    }
-                    if this.ccs_byte != 1 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid TLS ChangeCipherSpec payload",
-                        )));
-                    }
-                    this.ccs_len = 0;
-                    this.ccs_seen = true;
+                    // RFC 8446 section 5: ChangeCipherSpec is forbidden after
+                    // the peer Finished message on an established TLS 1.3 link.
+                    return Poll::Ready(Err(this.fail_protocol(
+                        Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
+                        "unexpected post handshake TLS ChangeCipherSpec record",
+                    )));
                 }
                 other => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
+                    return Poll::Ready(Err(this.fail_protocol(
+                        Some(FATAL_UNEXPECTED_MESSAGE_ALERT),
                         format!("unexpected TLS record type {other}"),
                     )));
                 }
@@ -659,6 +848,7 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
 
 impl<O: KtlsOps> caph_http::io::ReadReady for KtlsStream<O> {
     fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_fatal()?;
         if self.peer_closed {
             return Poll::Ready(Ok(()));
         }
@@ -705,35 +895,50 @@ impl<O: KtlsOps> AsyncWrite for KtlsStream<O> {
             ready!(this.poll_flush_tls_records(cx))?;
         }
         if !this.close_sent {
-            while (this.close_notify_off as usize) < CLOSE_NOTIFY_ALERT.len() {
-                match ready!(this.ops.poll_send_record(
-                    &this.io,
-                    cx,
-                    TLS_RECORD_TYPE_ALERT,
-                    &CLOSE_NOTIFY_ALERT[this.close_notify_off as usize..],
-                )) {
-                    Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                    Ok(n) => {
-                        this.close_notify_off = (this.close_notify_off as usize + n) as u8;
+            match ready!(this.ops.poll_send_record(
+                &this.io,
+                cx,
+                TLS_RECORD_TYPE_ALERT,
+                &CLOSE_NOTIFY_ALERT,
+            )) {
+                Ok(n) if n == CLOSE_NOTIFY_ALERT.len() => {
+                    this.written_to_io = this.written_to_io.saturating_add(n);
+                    this.close_sent = true;
+                    this.tx_closed = true;
+                    this.staged_tx.clear();
+                    this.staged_tx_off = 0;
+                    this.pending_tx_key_update = None;
+                }
+                Ok(n) => {
+                    // RFC 8446 section 5.1: never fragment a 2 byte alert across
+                    // separate TLS records after an unexpected short write.
+                    if n > 0 {
                         this.written_to_io = this.written_to_io.saturating_add(n);
                     }
-                    Err(e)
-                        if this.peer_closed
-                            && matches!(
-                                e.kind(),
-                                io::ErrorKind::BrokenPipe
-                                    | io::ErrorKind::ConnectionReset
-                                    | io::ErrorKind::NotConnected
-                            ) =>
-                    {
-                        this.close_notify_off = CLOSE_NOTIFY_ALERT.len() as u8;
-                        break;
-                    }
-                    Err(e) => return Poll::Ready(Err(e)),
+                    this.close_sent = true;
+                    this.latch_fatal(io::ErrorKind::WriteZero);
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short kTLS close_notify alert write",
+                    )));
                 }
+                Err(e)
+                    if this.peer_closed
+                        && matches!(
+                            e.kind(),
+                            io::ErrorKind::BrokenPipe
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::NotConnected
+                        ) =>
+                {
+                    this.close_sent = true;
+                    this.tx_closed = true;
+                    this.staged_tx.clear();
+                    this.staged_tx_off = 0;
+                    this.pending_tx_key_update = None;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
             }
-            this.close_sent = true;
-            this.tx_closed = true;
         }
         match ready!(Pin::new(&mut this.io).poll_shutdown(cx)) {
             Err(e)
@@ -752,6 +957,13 @@ impl<O: KtlsOps> AsyncWrite for KtlsStream<O> {
     }
 }
 
+enum UnbufferedAction<'a> {
+    DriveOnly,
+    Encrypt(&'a [u8]),
+    RefreshKeys,
+    CloseNotify,
+}
+
 /// Async server TLS adapter over `rustls::server::UnbufferedServerConnection`,
 /// used as a seamless zero drop fallback when a kTLS eligible handshake
 /// negotiates TLS 1.2, an unsupported cipher, or encounters a `TCP_ULP` error.
@@ -768,6 +980,7 @@ pub struct UnbufferedServerTls<IO> {
     read_eof: bool,
     peer_closed: bool,
     close_sent: bool,
+    transmit_pending: bool,
     written_to_io: usize,
 }
 
@@ -793,6 +1006,7 @@ impl<IO> UnbufferedServerTls<IO> {
             read_eof: false,
             peer_closed: false,
             close_sent: false,
+            transmit_pending: false,
             written_to_io: 0,
         }
     }
@@ -815,7 +1029,9 @@ impl<IO> UnbufferedServerTls<IO> {
 
     #[inline]
     pub fn wants_write(&self) -> bool {
-        self.outgoing_tls_off < self.outgoing_tls.len() || self.conn.wants_write()
+        self.outgoing_tls_off < self.outgoing_tls.len()
+            || self.conn.wants_write()
+            || self.transmit_pending
     }
 
     #[inline]
@@ -833,39 +1049,136 @@ impl<IO> UnbufferedServerTls<IO> {
         self.incoming_plain.len() - self.incoming_plain_off
     }
 
-    fn drain_control_records(&mut self) {
-        loop {
-            let status = self.conn.process_tls_records(&mut []);
-            match status.state {
+    /// Encodes any queued TLS alerts into `outgoing_tls` after a protocol
+    /// error, always supplying `&mut self.incoming_tls` and applying discard so
+    /// rustls's handshake deframer offsets stay strictly in bounds.
+    fn encode_pending_alerts(&mut self) {
+        while self.conn.wants_write() {
+            let mut extra_discard = 0usize;
+            let status = self.conn.process_tls_records(&mut self.incoming_tls);
+            let discard = status.discard;
+            let keep_going = match status.state {
                 Ok(ConnectionState::EncodeTlsData(mut enc)) => {
                     encode_into_vec(&mut enc, &mut self.outgoing_tls);
-                }
-                Ok(ConnectionState::TransmitTlsData(tx)) => {
-                    tx.done();
+                    true
                 }
                 Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                    while let Some(Ok(rec)) = rt.next_record() {
-                        self.incoming_plain.extend_from_slice(rec.payload);
+                    while let Some(rec) = rt.next_record() {
+                        match rec {
+                            Ok(rec) => {
+                                extra_discard += rec.discard;
+                                self.incoming_plain.extend_from_slice(rec.payload);
+                            }
+                            Err(_) => break,
+                        }
                     }
+                    true
                 }
-                Ok(ConnectionState::PeerClosed) => {
-                    self.peer_closed = true;
+                Ok(ConnectionState::ReadEarlyData(mut rt)) => {
+                    while let Some(rec) = rt.next_record() {
+                        match rec {
+                            Ok(rec) => {
+                                extra_discard += rec.discard;
+                                self.incoming_plain.extend_from_slice(rec.payload);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    true
                 }
-                Ok(ConnectionState::Closed) => {
-                    self.peer_closed = true;
-                    break;
-                }
-                Ok(_) | Err(_) => break,
+                _ => false,
+            };
+            let total_discard = (discard + extra_discard).min(self.incoming_tls.len());
+            if total_discard > 0 {
+                self.incoming_tls.drain(..total_discard);
+            }
+            if !keep_going {
+                break;
             }
         }
     }
 
-    fn pump_incoming(&mut self) -> io::Result<()> {
+    /// Unified state machine driver over `&mut self.incoming_tls`.
+    ///
+    /// Always passes the retained `incoming_tls` buffer, always drains
+    /// `status.discard + extra_discard`, propagates record errors, and defers
+    /// `TransmitTlsData::done()` until `outgoing_tls` has been flushed to `io`.
+    fn drive_unbuffered(&mut self, action: UnbufferedAction<'_>) -> io::Result<()> {
+        enum DriveStep {
+            Continue,
+            Done,
+            DriveAfterAction,
+            ReorderControl(usize),
+            TlsErr(rustls::Error),
+            IoErr(io::Error),
+            IoErrWithAlert(io::Error),
+        }
+
+        fn apply_write_traffic(
+            mut wt: rustls::unbuffered::WriteTraffic<'_, ServerConnectionData>,
+            action: &UnbufferedAction<'_>,
+            outgoing_tls: &mut Vec<u8>,
+            close_sent: &mut bool,
+        ) -> DriveStep {
+            match action {
+                UnbufferedAction::DriveOnly => DriveStep::Done,
+                UnbufferedAction::Encrypt(plain) => {
+                    let old_len = outgoing_tls.len();
+                    let mut need = plain.len() + 64;
+                    loop {
+                        outgoing_tls.resize(old_len + need, 0);
+                        match wt.encrypt(plain, &mut outgoing_tls[old_len..]) {
+                            Ok(written) => {
+                                outgoing_tls.truncate(old_len + written);
+                                return DriveStep::ReorderControl(old_len);
+                            }
+                            Err(EncryptError::InsufficientSize(err)) => {
+                                need = err.required_size;
+                            }
+                            Err(EncryptError::EncryptExhausted) => {
+                                outgoing_tls.truncate(old_len);
+                                return DriveStep::IoErrWithAlert(io::Error::other(
+                                    "TLS encrypter exhausted",
+                                ));
+                            }
+                        }
+                    }
+                }
+                UnbufferedAction::RefreshKeys => match wt.refresh_traffic_keys() {
+                    Ok(()) => DriveStep::DriveAfterAction,
+                    Err(e) => DriveStep::IoErr(io::Error::other(e)),
+                },
+                UnbufferedAction::CloseNotify => {
+                    let old_len = outgoing_tls.len();
+                    let mut need = 64usize;
+                    loop {
+                        outgoing_tls.resize(old_len + need, 0);
+                        match wt.queue_close_notify(&mut outgoing_tls[old_len..]) {
+                            Ok(written) => {
+                                outgoing_tls.truncate(old_len + written);
+                                *close_sent = true;
+                                return DriveStep::Done;
+                            }
+                            Err(EncryptError::InsufficientSize(err)) => {
+                                need = err.required_size;
+                            }
+                            Err(EncryptError::EncryptExhausted) => {
+                                outgoing_tls.truncate(old_len);
+                                *close_sent = true;
+                                return DriveStep::Done;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         loop {
             let mut extra_discard = 0usize;
+            let outgoing_empty = self.outgoing_pending_len() == 0;
             let status = self.conn.process_tls_records(&mut self.incoming_tls);
             let discard = status.discard;
-            let result = match status.state {
+            let step = match status.state {
                 Ok(ConnectionState::ReadTraffic(mut rt)) => {
                     let mut err = None;
                     while let Some(rec) = rt.next_record() {
@@ -881,42 +1194,139 @@ impl<IO> UnbufferedServerTls<IO> {
                         }
                     }
                     match err {
-                        Some(e) => Err(e),
-                        None => Ok(true),
+                        Some(e) => DriveStep::TlsErr(e),
+                        None => DriveStep::Continue,
+                    }
+                }
+                Ok(ConnectionState::ReadEarlyData(mut rt)) => {
+                    let mut err = None;
+                    while let Some(rec) = rt.next_record() {
+                        match rec {
+                            Ok(rec) => {
+                                extra_discard += rec.discard;
+                                self.incoming_plain.extend_from_slice(rec.payload);
+                            }
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    match err {
+                        Some(e) => DriveStep::TlsErr(e),
+                        None => DriveStep::Continue,
                     }
                 }
                 Ok(ConnectionState::EncodeTlsData(mut enc)) => {
                     encode_into_vec(&mut enc, &mut self.outgoing_tls);
-                    Ok(true)
+                    DriveStep::Continue
                 }
-                Ok(ConnectionState::TransmitTlsData(tx)) => {
-                    tx.done();
-                    Ok(true)
+                Ok(ConnectionState::TransmitTlsData(mut tx)) => {
+                    if outgoing_empty {
+                        tx.done();
+                        self.transmit_pending = false;
+                        DriveStep::Continue
+                    } else {
+                        self.transmit_pending = true;
+                        match action {
+                            UnbufferedAction::DriveOnly => DriveStep::Done,
+                            _ => {
+                                if let Some(wt) = tx.may_encrypt_app_data() {
+                                    apply_write_traffic(
+                                        wt,
+                                        &action,
+                                        &mut self.outgoing_tls,
+                                        &mut self.close_sent,
+                                    )
+                                } else {
+                                    match action {
+                                        UnbufferedAction::CloseNotify => {
+                                            self.close_sent = true;
+                                            DriveStep::Done
+                                        }
+                                        UnbufferedAction::RefreshKeys => DriveStep::IoErr(
+                                            io::Error::other("cannot refresh TLS traffic keys"),
+                                        ),
+                                        UnbufferedAction::Encrypt(_) => {
+                                            DriveStep::IoErr(io::Error::other(
+                                                "TLS connection cannot encrypt traffic",
+                                            ))
+                                        }
+                                        UnbufferedAction::DriveOnly => DriveStep::Done,
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Ok(ConnectionState::PeerClosed) => {
                     self.peer_closed = true;
-                    Ok(true)
+                    DriveStep::Continue
                 }
                 Ok(ConnectionState::Closed) => {
                     self.peer_closed = true;
-                    Ok(false)
+                    match action {
+                        UnbufferedAction::DriveOnly => DriveStep::Done,
+                        UnbufferedAction::CloseNotify => {
+                            self.close_sent = true;
+                            DriveStep::Done
+                        }
+                        UnbufferedAction::Encrypt(_) | UnbufferedAction::RefreshKeys => {
+                            DriveStep::IoErr(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "TLS connection is closed",
+                            ))
+                        }
+                    }
                 }
-                Ok(ConnectionState::WriteTraffic(_)) | Ok(ConnectionState::BlockedHandshake) => {
-                    Ok(false)
+                Ok(ConnectionState::WriteTraffic(wt)) => {
+                    apply_write_traffic(wt, &action, &mut self.outgoing_tls, &mut self.close_sent)
                 }
-                Ok(_) => Ok(false),
-                Err(e) => Err(e),
+                Ok(ConnectionState::BlockedHandshake) | Ok(_) => match action {
+                    UnbufferedAction::DriveOnly => DriveStep::Done,
+                    UnbufferedAction::CloseNotify => {
+                        self.close_sent = true;
+                        DriveStep::Done
+                    }
+                    UnbufferedAction::Encrypt(_) => {
+                        DriveStep::IoErr(io::Error::other("TLS connection cannot encrypt traffic"))
+                    }
+                    UnbufferedAction::RefreshKeys => {
+                        DriveStep::IoErr(io::Error::other("cannot refresh TLS traffic keys"))
+                    }
+                },
+                Err(e) => DriveStep::TlsErr(e),
             };
             let total_discard = (discard + extra_discard).min(self.incoming_tls.len());
             if total_discard > 0 {
                 self.incoming_tls.drain(..total_discard);
             }
-            match result {
-                Ok(true) => continue,
-                Ok(false) => return Ok(()),
-                Err(e) => {
-                    self.drain_control_records();
+            match step {
+                DriveStep::Continue => continue,
+                DriveStep::Done => return Ok(()),
+                DriveStep::DriveAfterAction => {
+                    return self.drive_unbuffered(UnbufferedAction::DriveOnly);
+                }
+                DriveStep::ReorderControl(old_len) => {
+                    // If rustls triggered an automatic TLS 1.3 key update
+                    // inside `WriteTraffic::encrypt`, move the newly queued
+                    // KeyUpdate ahead of the just encrypted application data.
+                    if self.conn.wants_write() {
+                        let encrypted = self.outgoing_tls.split_off(old_len);
+                        let res = self.drive_unbuffered(UnbufferedAction::DriveOnly);
+                        self.outgoing_tls.extend_from_slice(&encrypted);
+                        return res;
+                    }
+                    return Ok(());
+                }
+                DriveStep::TlsErr(e) => {
+                    self.encode_pending_alerts();
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+                DriveStep::IoErr(e) => return Err(e),
+                DriveStep::IoErrWithAlert(e) => {
+                    self.encode_pending_alerts();
+                    return Err(e);
                 }
             }
         }
@@ -926,65 +1336,11 @@ impl<IO> UnbufferedServerTls<IO> {
         if plain.is_empty() {
             return Ok(());
         }
-        loop {
-            let status = self.conn.process_tls_records(&mut []);
-            match status.state {
-                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                    encode_into_vec(&mut enc, &mut self.outgoing_tls);
-                }
-                Ok(ConnectionState::TransmitTlsData(tx)) => {
-                    tx.done();
-                }
-                Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                    while let Some(Ok(rec)) = rt.next_record() {
-                        self.incoming_plain.extend_from_slice(rec.payload);
-                    }
-                }
-                Ok(ConnectionState::PeerClosed) => {
-                    self.peer_closed = true;
-                }
-                Ok(ConnectionState::Closed) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "TLS connection is closed",
-                    ));
-                }
-                Ok(ConnectionState::WriteTraffic(mut wt)) => {
-                    let old_len = self.outgoing_tls.len();
-                    let mut need = plain.len() + 64;
-                    loop {
-                        self.outgoing_tls.resize(old_len + need, 0);
-                        match wt.encrypt(plain, &mut self.outgoing_tls[old_len..]) {
-                            Ok(written) => {
-                                self.outgoing_tls.truncate(old_len + written);
-                                break;
-                            }
-                            Err(EncryptError::InsufficientSize(err)) => {
-                                need = err.required_size;
-                            }
-                            Err(EncryptError::EncryptExhausted) => {
-                                self.outgoing_tls.truncate(old_len);
-                                self.drain_control_records();
-                                return Err(io::Error::other("TLS encrypter exhausted"));
-                            }
-                        }
-                    }
-                    self.drain_control_records();
-                    return Ok(());
-                }
-                Ok(_) => {
-                    return Err(io::Error::other("TLS connection cannot encrypt traffic"));
-                }
-                Err(e) => {
-                    self.drain_control_records();
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
-                }
-            }
-        }
+        self.drive_unbuffered(UnbufferedAction::Encrypt(plain))
     }
 
     pub fn stage_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.drain_control_records();
+        self.drive_unbuffered(UnbufferedAction::DriveOnly)?;
         let mut budget = match self.buffer_limit {
             Some(limit) => limit.saturating_sub(self.outgoing_pending_len()),
             None => usize::MAX,
@@ -1040,88 +1396,19 @@ impl<IO> UnbufferedServerTls<IO> {
     }
 
     pub fn refresh_traffic_keys(&mut self) -> io::Result<()> {
-        loop {
-            let status = self.conn.process_tls_records(&mut []);
-            match status.state {
-                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                    encode_into_vec(&mut enc, &mut self.outgoing_tls);
-                }
-                Ok(ConnectionState::TransmitTlsData(tx)) => {
-                    tx.done();
-                }
-                Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                    while let Some(Ok(rec)) = rt.next_record() {
-                        self.incoming_plain.extend_from_slice(rec.payload);
-                    }
-                }
-                Ok(ConnectionState::PeerClosed) => {
-                    self.peer_closed = true;
-                }
-                Ok(ConnectionState::WriteTraffic(wt)) => {
-                    wt.refresh_traffic_keys().map_err(io::Error::other)?;
-                    self.drain_control_records();
-                    return Ok(());
-                }
-                Ok(_) => {
-                    return Err(io::Error::other("cannot refresh TLS traffic keys"));
-                }
-                Err(e) => return Err(io::Error::other(e)),
-            }
-        }
+        self.drive_unbuffered(UnbufferedAction::RefreshKeys)
     }
 
-    fn queue_close_notify(&mut self) {
+    fn queue_close_notify(&mut self) -> io::Result<()> {
         if self.close_sent {
-            return;
+            return Ok(());
         }
-        loop {
-            let status = self.conn.process_tls_records(&mut []);
-            match status.state {
-                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
-                    encode_into_vec(&mut enc, &mut self.outgoing_tls);
-                }
-                Ok(ConnectionState::TransmitTlsData(tx)) => {
-                    tx.done();
-                }
-                Ok(ConnectionState::ReadTraffic(mut rt)) => {
-                    while let Some(Ok(rec)) = rt.next_record() {
-                        self.incoming_plain.extend_from_slice(rec.payload);
-                    }
-                }
-                Ok(ConnectionState::PeerClosed) => {
-                    self.peer_closed = true;
-                }
-                Ok(ConnectionState::WriteTraffic(mut wt)) => {
-                    let old_len = self.outgoing_tls.len();
-                    let mut need = 64usize;
-                    loop {
-                        self.outgoing_tls.resize(old_len + need, 0);
-                        match wt.queue_close_notify(&mut self.outgoing_tls[old_len..]) {
-                            Ok(written) => {
-                                self.outgoing_tls.truncate(old_len + written);
-                                break;
-                            }
-                            Err(EncryptError::InsufficientSize(err)) => {
-                                need = err.required_size;
-                            }
-                            Err(EncryptError::EncryptExhausted) => {
-                                self.outgoing_tls.truncate(old_len);
-                                break;
-                            }
-                        }
-                    }
-                    break;
-                }
-                Ok(_) | Err(_) => break,
-            }
-        }
-        self.close_sent = true;
+        self.drive_unbuffered(UnbufferedAction::CloseNotify)
     }
 }
 
 impl<IO: AsyncRead + AsyncWrite + Unpin> UnbufferedServerTls<IO> {
-    pub fn poll_flush_tls_records(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.drain_control_records();
+    fn poll_flush_outgoing_bytes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.outgoing_tls_off < self.outgoing_tls.len() {
             let n = ready!(
                 Pin::new(&mut self.io).poll_write(cx, &self.outgoing_tls[self.outgoing_tls_off..])
@@ -1139,6 +1426,22 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UnbufferedServerTls<IO> {
         Poll::Ready(Ok(()))
     }
 
+    pub fn poll_flush_tls_records(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Err(e) = self.drive_unbuffered(UnbufferedAction::DriveOnly) {
+                let _ = self.poll_flush_outgoing_bytes(cx);
+                return Poll::Ready(Err(e));
+            }
+            if self.outgoing_pending_len() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            ready!(self.poll_flush_outgoing_bytes(cx))?;
+            if !self.transmit_pending && !self.conn.wants_write() {
+                return Poll::Ready(Ok(()));
+            }
+        }
+    }
+
     fn poll_write_slices(
         &mut self,
         cx: &mut Context<'_>,
@@ -1147,7 +1450,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> UnbufferedServerTls<IO> {
         let is_empty = bufs.iter().all(|s| s.is_empty());
         let mut retried = false;
         loop {
-            let accepted = self.stage_write_vectored(bufs)?;
+            let accepted = match self.stage_write_vectored(bufs) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self.poll_flush_outgoing_bytes(cx);
+                    return Poll::Ready(Err(e));
+                }
+            };
             match self.poll_flush_tls_records(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -1188,9 +1497,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for UnbufferedServerTls<IO> {
                 return Poll::Ready(Ok(()));
             }
             if !this.incoming_tls.is_empty()
-                && let Err(e) = this.pump_incoming()
+                && let Err(e) = this.drive_unbuffered(UnbufferedAction::DriveOnly)
             {
-                let _ = this.poll_flush_tls_records(cx);
+                let _ = this.poll_flush_outgoing_bytes(cx);
                 return Poll::Ready(Err(e));
             }
             if this.incoming_plain_off < this.incoming_plain.len() {
@@ -1212,7 +1521,14 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for UnbufferedServerTls<IO> {
             }
 
             let old_len = this.incoming_tls.len();
-            this.incoming_tls.resize(old_len + 8 * 1024, 0);
+            if old_len >= MAX_HANDSHAKE_BUF {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TLS incoming buffer limit exceeded",
+                )));
+            }
+            let grow = (MAX_HANDSHAKE_BUF - old_len).min(8 * 1024);
+            this.incoming_tls.resize(old_len + grow, 0);
             let poll = {
                 let mut read_buf = ReadBuf::new(&mut this.incoming_tls[old_len..]);
                 Pin::new(&mut this.io)
@@ -1234,8 +1550,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for UnbufferedServerTls<IO> {
                 }
                 Poll::Ready(Ok(n)) => {
                     this.incoming_tls.truncate(old_len + n);
-                    if let Err(e) = this.pump_incoming() {
-                        let _ = this.poll_flush_tls_records(cx);
+                    if let Err(e) = this.drive_unbuffered(UnbufferedAction::DriveOnly) {
+                        let _ = this.poll_flush_outgoing_bytes(cx);
                         return Poll::Ready(Err(e));
                     }
                 }
@@ -1248,7 +1564,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + caph_http::io::ReadReady> caph_http::i
     for UnbufferedServerTls<IO>
 {
     fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.incoming_plain_pending_len() > 0 || self.peer_closed || self.read_eof {
+        if self.incoming_plain_pending_len() > 0
+            || self.peer_closed
+            || self.read_eof
+            || self.incoming_tls.len() >= MAX_HANDSHAKE_BUF
+        {
             if self.wants_write()
                 && let Poll::Ready(Err(e)) = self.poll_flush_tls_records(cx)
             {
@@ -1295,7 +1615,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UnbufferedServerTls<IO> 
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.queue_close_notify();
+        if let Err(e) = this.queue_close_notify() {
+            let _ = this.poll_flush_outgoing_bytes(cx);
+            return Poll::Ready(Err(e));
+        }
         let result = match ready!(this.poll_flush_tls_records(cx)) {
             Ok(()) => ready!(Pin::new(&mut this.io).poll_shutdown(cx)),
             Err(e) => Err(e),
@@ -1409,6 +1732,17 @@ impl ServerTcpTls {
     #[inline]
     pub fn is_ktls(&self) -> bool {
         matches!(self.inner, ServerTcpTlsInner::Ktls(_))
+    }
+
+    /// Returns `true` when a kTLS stream cannot rekey in place and is within
+    /// `65_536` TX records of [`KEY_UPDATE_RECORD_LIMIT`]. Always `false` for
+    /// userspace `rustls` streams, which rotate keys automatically.
+    #[inline]
+    pub fn near_rekey_limit(&self) -> bool {
+        match &self.inner {
+            ServerTcpTlsInner::Ktls(s) => s.near_rekey_limit(),
+            ServerTcpTlsInner::Rustls(_) | ServerTcpTlsInner::Unbuffered(_) => false,
+        }
     }
 
     /// Direct vectored `sendmsg` fast path on kTLS streams (updating
@@ -1574,9 +1908,13 @@ async fn accept_unbuffered_generic<O: KtlsOps>(
                 }
                 Ok(ConnectionState::TransmitTlsData(tx)) => {
                     // Flush all encoded handshake bytes (including NewSessionTickets)
-                    // before signaling done to rustls.
-                    tx.done();
-                    Step::Transmit
+                    // to `io` before signaling `done()` to rustls.
+                    if outgoing_tls.is_empty() {
+                        tx.done();
+                        Step::Continue
+                    } else {
+                        Step::Transmit
+                    }
                 }
                 Ok(ConnectionState::BlockedHandshake) => Step::NeedRecord,
                 Ok(ConnectionState::WriteTraffic(_)) => {
@@ -1652,7 +1990,13 @@ async fn accept_unbuffered_generic<O: KtlsOps>(
                     break 'handshake;
                 }
                 Step::Failed(err) => {
-                    best_effort_flush_handshake_alert(&mut io, &mut conn, &mut outgoing_tls).await;
+                    best_effort_flush_handshake_alert(
+                        &mut io,
+                        &mut conn,
+                        &mut incoming_tls,
+                        &mut outgoing_tls,
+                    )
+                    .await;
                     return Err(io::Error::new(io::ErrorKind::InvalidData, err));
                 }
             }
@@ -1670,11 +2014,14 @@ async fn accept_unbuffered_generic<O: KtlsOps>(
 
     let server_name = sni_parser.take_sni();
     let leftover_prefix = prefix_pos < prefix.len();
+    let version = conn.protocol_version();
+    let suite = conn.negotiated_cipher_suite();
     let eligible = !leftover_prefix
         && incoming_tls.is_empty()
         && incoming_plain.is_empty()
         && outgoing_tls.is_empty()
-        && suite_supported(cap, conn.protocol_version(), conn.negotiated_cipher_suite());
+        && suite_supported(cap, version, suite);
+    let cipher_supports_rekey = suite_supports_rekey(cap, version, suite);
 
     if eligible {
         let fd = io.as_raw_fd();
@@ -1693,7 +2040,7 @@ async fn accept_unbuffered_generic<O: KtlsOps>(
                 ops,
                 alpn,
                 server_name,
-                cap.supports_rekey,
+                cipher_supports_rekey,
                 secrets.tx.0,
             )));
         }
@@ -1758,19 +2105,63 @@ async fn write_all_to_io<IO: AsyncWrite + Unpin>(
 async fn best_effort_flush_handshake_alert<IO: AsyncWrite + Unpin>(
     io: &mut IO,
     conn: &mut UnbufferedServerConnection,
+    incoming_tls: &mut Vec<u8>,
     outgoing_tls: &mut Vec<u8>,
 ) {
+    enum AlertStep {
+        Continue,
+        Transmit,
+        Stop,
+    }
     loop {
-        let status = conn.process_tls_records(&mut []);
-        match status.state {
+        let mut extra_discard = 0usize;
+        let status = conn.process_tls_records(incoming_tls);
+        let discard = status.discard;
+        let step = match status.state {
             Ok(ConnectionState::EncodeTlsData(mut enc)) => {
                 encode_into_vec(&mut enc, outgoing_tls);
+                AlertStep::Continue
             }
             Ok(ConnectionState::TransmitTlsData(tx)) => {
-                tx.done();
-                let _ = write_all_to_io(io, outgoing_tls).await;
+                if outgoing_tls.is_empty() {
+                    tx.done();
+                    AlertStep::Continue
+                } else {
+                    AlertStep::Transmit
+                }
             }
-            _ => break,
+            Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                while let Some(rec) = rt.next_record() {
+                    match rec {
+                        Ok(rec) => extra_discard += rec.discard,
+                        Err(_) => break,
+                    }
+                }
+                AlertStep::Continue
+            }
+            Ok(ConnectionState::ReadEarlyData(mut rt)) => {
+                while let Some(rec) = rt.next_record() {
+                    match rec {
+                        Ok(rec) => extra_discard += rec.discard,
+                        Err(_) => break,
+                    }
+                }
+                AlertStep::Continue
+            }
+            _ => AlertStep::Stop,
+        };
+        let total_discard = (discard + extra_discard).min(incoming_tls.len());
+        if total_discard > 0 {
+            incoming_tls.drain(..total_discard);
+        }
+        match step {
+            AlertStep::Continue => continue,
+            AlertStep::Transmit => {
+                if write_all_to_io(io, outgoing_tls).await.is_err() {
+                    break;
+                }
+            }
+            AlertStep::Stop => break,
         }
     }
     if !outgoing_tls.is_empty() {
@@ -1824,6 +2215,12 @@ async fn read_one_tls_record<IO: AsyncRead + Unpin>(
     incoming_tls: &mut Vec<u8>,
     sni_parser: &mut ClientHelloSniParser,
 ) -> io::Result<()> {
+    if incoming_tls.len().saturating_add(5) > MAX_HANDSHAKE_BUF {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS handshake buffer limit exceeded",
+        ));
+    }
     let record_start = incoming_tls.len();
     read_exact_prefix_or_io(io, prefix, prefix_pos, incoming_tls, 5).await?;
     let typ = incoming_tls[record_start];
@@ -1840,14 +2237,32 @@ async fn read_one_tls_record<IO: AsyncRead + Unpin>(
             | TLS_RECORD_TYPE_HANDSHAKE
             | TLS_RECORD_TYPE_DATA
     );
-    if !valid_type
-        || ver_major != 0x03
-        || (typ != TLS_RECORD_TYPE_DATA && payload_len == 0)
-        || payload_len > MAX_TLS_RECORD_PAYLOAD
-    {
-        return Ok(());
+    if !valid_type {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported TLS record content type",
+        ));
     }
-    if incoming_tls.len() + payload_len > MAX_HANDSHAKE_BUF {
+    if ver_major != 0x03 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported TLS record version",
+        ));
+    }
+    if typ != TLS_RECORD_TYPE_DATA && payload_len == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty TLS control record during handshake",
+        ));
+    }
+    // Match rustls `read_opaque_message_header` strictly: `len >= 18432` is invalid.
+    if payload_len >= MAX_TLS_RECORD_PAYLOAD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized TLS record during handshake",
+        ));
+    }
+    if incoming_tls.len().saturating_add(payload_len) > MAX_HANDSHAKE_BUF {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "TLS handshake buffer limit exceeded",
@@ -1877,6 +2292,24 @@ pub(crate) fn suite_supported(
     }
 }
 
+pub(crate) fn suite_supports_rekey(
+    cap: KtlsSupport,
+    version: Option<ProtocolVersion>,
+    suite: Option<SupportedCipherSuite>,
+) -> bool {
+    if !cap.enabled || version != Some(ProtocolVersion::TLSv1_3) {
+        return false;
+    }
+    match suite.map(|s| s.suite()) {
+        Some(CipherSuite::TLS13_AES_128_GCM_SHA256) => cap.aes_128_gcm && cap.aes128_rekey,
+        Some(CipherSuite::TLS13_AES_256_GCM_SHA384) => cap.aes_256_gcm && cap.aes256_rekey,
+        Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256) => {
+            cap.chacha20_poly1305 && cap.chacha20_rekey
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn crypto_info_from_secrets(
     seq: u64,
     secrets: &ConnectionTrafficSecrets,
@@ -1884,41 +2317,80 @@ pub(crate) fn crypto_info_from_secrets(
     let rec_seq = seq.to_be_bytes();
     match secrets {
         ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
-            let key_bytes: [u8; 16] = key.as_ref().try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid AES 128 GCM key length")
-            })?;
-            let iv_all: [u8; 12] = iv.as_ref().try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid AES 128 GCM IV length")
-            })?;
-            let salt: [u8; 4] = iv_all[..4].try_into().unwrap();
-            let explicit_iv: [u8; 8] = iv_all[4..12].try_into().unwrap();
-            Ok(KtlsCryptoInfo::AesGcm128(
-                Tls12CryptoInfoAesGcm128::new_tls13(explicit_iv, key_bytes, salt, rec_seq),
-            ))
+            let key_slice = key.as_ref();
+            let iv_slice = iv.as_ref();
+            if key_slice.len() != 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid AES 128 GCM key length",
+                ));
+            }
+            if iv_slice.len() != 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid AES 128 GCM IV length",
+                ));
+            }
+            // Populate fields in place inside the drop zeroized UAPI struct so
+            // no temporary secret copies linger on the stack.
+            let mut out = KtlsCryptoInfo::AesGcm128(Tls12CryptoInfoAesGcm128::new_tls13(
+                [0; 8], [0; 16], [0; 4], rec_seq,
+            ));
+            if let KtlsCryptoInfo::AesGcm128(ref mut info) = out {
+                info.salt.copy_from_slice(&iv_slice[..4]);
+                info.iv.copy_from_slice(&iv_slice[4..12]);
+                info.key.copy_from_slice(key_slice);
+            }
+            Ok(out)
         }
         ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
-            let key_bytes: [u8; 32] = key.as_ref().try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid AES 256 GCM key length")
-            })?;
-            let iv_all: [u8; 12] = iv.as_ref().try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid AES 256 GCM IV length")
-            })?;
-            let salt: [u8; 4] = iv_all[..4].try_into().unwrap();
-            let explicit_iv: [u8; 8] = iv_all[4..12].try_into().unwrap();
-            Ok(KtlsCryptoInfo::AesGcm256(
-                Tls12CryptoInfoAesGcm256::new_tls13(explicit_iv, key_bytes, salt, rec_seq),
-            ))
+            let key_slice = key.as_ref();
+            let iv_slice = iv.as_ref();
+            if key_slice.len() != 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid AES 256 GCM key length",
+                ));
+            }
+            if iv_slice.len() != 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid AES 256 GCM IV length",
+                ));
+            }
+            let mut out = KtlsCryptoInfo::AesGcm256(Tls12CryptoInfoAesGcm256::new_tls13(
+                [0; 8], [0; 32], [0; 4], rec_seq,
+            ));
+            if let KtlsCryptoInfo::AesGcm256(ref mut info) = out {
+                info.salt.copy_from_slice(&iv_slice[..4]);
+                info.iv.copy_from_slice(&iv_slice[4..12]);
+                info.key.copy_from_slice(key_slice);
+            }
+            Ok(out)
         }
         ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
-            let key_bytes: [u8; 32] = key.as_ref().try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid ChaCha20 key length")
-            })?;
-            let iv_all: [u8; 12] = iv.as_ref().try_into().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid ChaCha20 IV length")
-            })?;
-            Ok(KtlsCryptoInfo::ChaCha20Poly1305(
-                Tls12CryptoInfoChaCha20Poly1305::new_tls13(iv_all, key_bytes, rec_seq),
-            ))
+            let key_slice = key.as_ref();
+            let iv_slice = iv.as_ref();
+            if key_slice.len() != 32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ChaCha20 key length",
+                ));
+            }
+            if iv_slice.len() != 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid ChaCha20 IV length",
+                ));
+            }
+            let mut out = KtlsCryptoInfo::ChaCha20Poly1305(
+                Tls12CryptoInfoChaCha20Poly1305::new_tls13([0; 12], [0; 32], rec_seq),
+            );
+            if let KtlsCryptoInfo::ChaCha20Poly1305(ref mut info) = out {
+                info.iv.copy_from_slice(iv_slice);
+                info.key.copy_from_slice(key_slice);
+            }
+            Ok(out)
         }
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -2142,9 +2614,23 @@ mod tests {
             data: Vec<u8>,
             eor: bool,
             ctrunc: bool,
+            has_record_type_cmsg: bool,
         },
+        TcpEof,
         Err(i32),
         Pending,
+    }
+
+    impl MockRxItem {
+        fn rec(record_type: u8, data: Vec<u8>, eor: bool) -> Self {
+            Self::Record {
+                record_type,
+                data,
+                eor,
+                ctrunc: false,
+                has_record_type_cmsg: true,
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2152,8 +2638,8 @@ mod tests {
         ulp_fail: bool,
         ulp_calls: usize,
         crypto_calls: Vec<(TlsDirection, u16, u16, [u8; 8])>,
-        fail_tx_rekey_ebusy: bool,
-        fail_rx_rekey_ebusy: bool,
+        fail_tx_rekey_errno: Option<i32>,
+        fail_rx_rekey_errno: Option<i32>,
         rx_queue: VecDeque<MockRxItem>,
         sent_control: Vec<(u8, Vec<u8>)>,
         sent_data: Vec<u8>,
@@ -2197,11 +2683,15 @@ mod tests {
                 .filter(|(d, _, _, _)| *d == dir)
                 .count();
             if prev_same_dir >= 1 {
-                if dir == TlsDirection::Tx && st.fail_tx_rekey_ebusy {
-                    return Err(io::Error::from_raw_os_error(16)); // EBUSY
+                if dir == TlsDirection::Tx
+                    && let Some(errno) = st.fail_tx_rekey_errno
+                {
+                    return Err(io::Error::from_raw_os_error(errno));
                 }
-                if dir == TlsDirection::Rx && st.fail_rx_rekey_ebusy {
-                    return Err(io::Error::from_raw_os_error(16)); // EBUSY
+                if dir == TlsDirection::Rx
+                    && let Some(errno) = st.fail_rx_rekey_errno
+                {
+                    return Err(io::Error::from_raw_os_error(errno));
                 }
             }
             st.crypto_calls.push((dir, ver, cipher, seq));
@@ -2235,6 +2725,7 @@ mod tests {
                     data,
                     eor,
                     ctrunc,
+                    has_record_type_cmsg,
                 }) => {
                     let take = data.len().min(buf.len());
                     buf[..take].copy_from_slice(&data[..take]);
@@ -2245,15 +2736,24 @@ mod tests {
                             data: data[take..].to_vec(),
                             eor,
                             ctrunc,
+                            has_record_type_cmsg,
                         });
                     }
                     Ok(KtlsRecv {
                         len: take,
                         record_type,
+                        has_record_type_cmsg,
                         eor: all_consumed && eor,
                         ctrunc,
                     })
                 }
+                Some(MockRxItem::TcpEof) => Ok(KtlsRecv {
+                    len: 0,
+                    record_type: TLS_RECORD_TYPE_DATA,
+                    has_record_type_cmsg: false,
+                    eor: false,
+                    ctrunc: false,
+                }),
                 Some(MockRxItem::Err(errno)) => Err(io::Error::from_raw_os_error(errno)),
                 Some(MockRxItem::Pending) | None => Err(io::ErrorKind::WouldBlock.into()),
             }
@@ -2338,6 +2838,9 @@ mod tests {
             aes_128_gcm: true,
             aes_256_gcm: true,
             chacha20_poly1305: true,
+            aes128_rekey: supports_rekey,
+            aes256_rekey: supports_rekey,
+            chacha20_rekey: supports_rekey,
             supports_rekey,
         }
     }
@@ -2632,9 +3135,19 @@ mod tests {
                 .unwrap();
             assert!(server.take_written_bytes() > 14);
 
-            // Also verify TLS 1.3 KeyUpdate refresh works on UnbufferedServerTls.
+            // Also verify TLS 1.3 KeyUpdate refresh works on UnbufferedServerTls
+            // and defers TransmitTlsData::done() until outgoing_tls is flushed.
             server.refresh_traffic_keys().unwrap();
+            if let ServerTcpTlsInner::Unbuffered(ref u) = server.inner {
+                assert!(u.transmit_pending);
+                assert!(u.outgoing_pending_len() > 0);
+            }
+            assert!(!server.near_rekey_limit());
             write_all(&mut server, b"-after-rekey").await.unwrap();
+            if let ServerTcpTlsInner::Unbuffered(ref u) = server.inner {
+                assert!(!u.transmit_pending);
+                assert_eq!(u.outgoing_pending_len(), 0);
+            }
             shutdown(&mut server).await.unwrap();
 
             let mut received = Vec::new();
@@ -2647,27 +3160,26 @@ mod tests {
     #[test]
     fn ktls_control_plane_rx_appdata_alert_ccs_truncation_eio_and_ctrunc() {
         block_on(async {
+            let mut buf = [0u8; 32];
+
+            // 1. AppData delivered directly; bare TCP EOF without close_notify
+            // returns UnexpectedEof; fragmented close_notify returns clean EOF.
             let ops = MockKtlsOps::default();
             let state = Arc::clone(&ops.state);
             let (mut ktls, _client) = mock_ktls_stream(true, ops).await;
-
-            // 1. Legacy middlebox CCS [1] ignored once; AppData delivered directly.
             {
                 let mut st = state.lock().unwrap();
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC,
-                    data: vec![1],
-                    eor: true,
-                    ctrunc: false,
-                });
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_DATA,
-                    data: b"plaintext-body".to_vec(),
-                    eor: true,
-                    ctrunc: false,
-                });
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"plaintext-body".to_vec(),
+                    true,
+                ));
+                st.rx_queue.push_back(MockRxItem::TcpEof);
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_ALERT, vec![1], false));
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_ALERT, vec![0], true));
             }
-            let mut buf = [0u8; 32];
             let n = poll_fn(|cx| {
                 let mut rb = ReadBuf::new(&mut buf);
                 ready!(Pin::new(&mut ktls).poll_read(cx, &mut rb))?;
@@ -2677,84 +3189,6 @@ mod tests {
             .unwrap();
             assert_eq!(&buf[..n], b"plaintext-body");
 
-            // 2. Second legacy CCS rejected with InvalidData.
-            state
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC,
-                    data: vec![1],
-                    eor: true,
-                    ctrunc: false,
-                });
-            let err = poll_fn(|cx| {
-                let mut rb = ReadBuf::new(&mut buf);
-                Pin::new(&mut ktls).poll_read(cx, &mut rb)
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-            // 3. EIO maps to InvalidData.
-            state.lock().unwrap().rx_queue.push_back(MockRxItem::Err(5)); // EIO
-            let err = poll_fn(|cx| {
-                let mut rb = ReadBuf::new(&mut buf);
-                Pin::new(&mut ktls).poll_read(cx, &mut rb)
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-            // 4. MSG_CTRUNC maps to InvalidData.
-            state
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_DATA,
-                    data: b"x".to_vec(),
-                    eor: true,
-                    ctrunc: true,
-                });
-            let err = poll_fn(|cx| {
-                let mut rb = ReadBuf::new(&mut buf);
-                Pin::new(&mut ktls).poll_read(cx, &mut rb)
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-            // 5. Fatal alert maps to InvalidData.
-            state
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_ALERT,
-                    data: vec![2, 40],
-                    eor: true,
-                    ctrunc: false,
-                });
-            let err = poll_fn(|cx| {
-                let mut rb = ReadBuf::new(&mut buf);
-                Pin::new(&mut ktls).poll_read(cx, &mut rb)
-            })
-            .await
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-
-            // 6. 0 bytes without peer close_notify returns UnexpectedEof (RFC 8446 section 6.1).
-            state
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_DATA,
-                    data: Vec::new(),
-                    eor: true,
-                    ctrunc: false,
-                });
             let err = poll_fn(|cx| {
                 let mut rb = ReadBuf::new(&mut buf);
                 Pin::new(&mut ktls).poll_read(cx, &mut rb)
@@ -2763,22 +3197,6 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
 
-            // 7. Fragmented close_notify [1] (eor=false) + [0] (eor=true) returns clean EOF.
-            {
-                let mut st = state.lock().unwrap();
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_ALERT,
-                    data: vec![1],
-                    eor: false,
-                    ctrunc: false,
-                });
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_ALERT,
-                    data: vec![0],
-                    eor: true,
-                    ctrunc: false,
-                });
-            }
             let n = poll_fn(|cx| {
                 let mut rb = ReadBuf::new(&mut buf);
                 ready!(Pin::new(&mut ktls).poll_read(cx, &mut rb))?;
@@ -2790,6 +3208,97 @@ mod tests {
             assert!(ktls.peer_closed);
             let mut cx = Context::from_waker(Waker::noop());
             assert!(matches!(ktls.poll_read_ready(&mut cx), Poll::Ready(Ok(()))));
+
+            // 2. Post handshake ChangeCipherSpec is rejected immediately with
+            // fatal unexpected_message alert [2, 10] and poisons the stream.
+            let ops_ccs = MockKtlsOps::default();
+            let st_ccs = Arc::clone(&ops_ccs.state);
+            let (mut ktls_ccs, _c_ccs) = mock_ktls_stream(true, ops_ccs).await;
+            st_ccs.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC,
+                vec![1],
+                true,
+            ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_ccs).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_ccs.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 10])]
+            );
+            assert_eq!(ktls_ccs.fatal_err, Some(io::ErrorKind::InvalidData));
+            assert!(!ktls_ccs.peer_closed);
+
+            // 3. EIO, EBADMSG (74), and EMSGSIZE (90) all map to InvalidData and poison.
+            for errno in [5, 74, 90] {
+                let ops_e = MockKtlsOps::default();
+                let st_e = Arc::clone(&ops_e.state);
+                let (mut ktls_e, _c_e) = mock_ktls_stream(true, ops_e).await;
+                st_e.lock()
+                    .unwrap()
+                    .rx_queue
+                    .push_back(MockRxItem::Err(errno));
+                let err = poll_fn(|cx| {
+                    let mut rb = ReadBuf::new(&mut buf);
+                    Pin::new(&mut ktls_e).poll_read(cx, &mut rb)
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(ktls_e.fatal_err, Some(io::ErrorKind::InvalidData));
+                // Poisoned stream rejects subsequent writes too.
+                let werr = match ktls_e.poll_write_vectored_ktls(&mut cx, &[IoSlice::new(b"x")]) {
+                    Poll::Ready(Err(e)) => e,
+                    other => panic!("expected InvalidData after errno {errno}, got {other:?}"),
+                };
+                assert_eq!(werr.kind(), io::ErrorKind::InvalidData);
+            }
+
+            // 4. MSG_CTRUNC maps to InvalidData and poisons.
+            let ops_ct = MockKtlsOps::default();
+            let st_ct = Arc::clone(&ops_ct.state);
+            let (mut ktls_ct, _c_ct) = mock_ktls_stream(true, ops_ct).await;
+            st_ct
+                .lock()
+                .unwrap()
+                .rx_queue
+                .push_back(MockRxItem::Record {
+                    record_type: TLS_RECORD_TYPE_DATA,
+                    data: b"x".to_vec(),
+                    eor: true,
+                    ctrunc: true,
+                    has_record_type_cmsg: true,
+                });
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_ct).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(ktls_ct.fatal_err, Some(io::ErrorKind::InvalidData));
+
+            // 5. Fatal alert from peer maps to InvalidData without echoing another fatal alert.
+            let ops_al = MockKtlsOps::default();
+            let st_al = Arc::clone(&ops_al.state);
+            let (mut ktls_al, _c_al) = mock_ktls_stream(true, ops_al).await;
+            st_al.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_ALERT,
+                vec![2, 40],
+                true,
+            ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_al).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(st_al.lock().unwrap().sent_control.is_empty());
         });
     }
 
@@ -2803,24 +3312,18 @@ mod tests {
             let (mut ktls, _client) = mock_ktls_stream(true, ops).await;
             {
                 let mut st = state.lock().unwrap();
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_HANDSHAKE,
-                    data: vec![24, 0, 0],
-                    eor: false,
-                    ctrunc: false,
-                });
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_HANDSHAKE,
-                    data: vec![1, 1],
-                    eor: true,
-                    ctrunc: false,
-                });
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_DATA,
-                    data: b"post-rekey".to_vec(),
-                    eor: true,
-                    ctrunc: false,
-                });
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0],
+                    false,
+                ));
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_HANDSHAKE, vec![1, 1], true));
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"post-rekey".to_vec(),
+                    true,
+                ));
             }
             let mut buf = [0u8; 32];
             let n = poll_fn(|cx| {
@@ -2878,8 +3381,8 @@ mod tests {
                 assert_eq!(alerts[0].1, vec![1, 0]);
             }
 
-            // Case D: Kernel without rekey support (!supports_rekey) cleanly
-            // sends close_notify and returns EOF on RX KeyUpdate.
+            // Case D: Kernel without rekey support (!supports_rekey) sends
+            // close_notify and returns terminal ConnectionAborted (never clean EOF!).
             let ops_no_rekey = MockKtlsOps::default();
             let st_no_rekey = Arc::clone(&ops_no_rekey.state);
             let (mut ktls_old, _client2) = mock_ktls_stream(false, ops_no_rekey).await;
@@ -2887,65 +3390,65 @@ mod tests {
                 .lock()
                 .unwrap()
                 .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_HANDSHAKE,
-                    data: vec![24, 0, 0, 1, 0],
-                    eor: true,
-                    ctrunc: false,
-                });
-            let n = poll_fn(|cx| {
+                .push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0, 1, 0],
+                    true,
+                ));
+            let err = poll_fn(|cx| {
                 let mut rb = ReadBuf::new(&mut buf);
-                ready!(Pin::new(&mut ktls_old).poll_read(cx, &mut rb))?;
-                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+                Pin::new(&mut ktls_old).poll_read(cx, &mut rb)
             })
             .await
-            .unwrap();
-            assert_eq!(n, 0);
-            assert!(ktls_old.peer_closed);
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(!ktls_old.peer_closed);
+            assert!(ktls_old.tx_closed);
+            assert_eq!(ktls_old.fatal_err, Some(io::ErrorKind::ConnectionAborted));
             assert_eq!(
                 st_no_rekey.lock().unwrap().sent_control,
                 vec![(TLS_RECORD_TYPE_ALERT, vec![1, 0])]
             );
+            // Subsequent poll_read and poll_write must also propagate ConnectionAborted.
+            let err2 = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_old).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err2.kind(), io::ErrorKind::ConnectionAborted);
 
             // Case E: Kernel reports supports_rekey=true but returns EBUSY on TLS_RX rekey.
             let ops_ebusy = MockKtlsOps::default();
             let st_ebusy = Arc::clone(&ops_ebusy.state);
-            st_ebusy.lock().unwrap().fail_rx_rekey_ebusy = true;
+            st_ebusy.lock().unwrap().fail_rx_rekey_errno = Some(16); // EBUSY
             let (mut ktls_ebusy, _client3) = mock_ktls_stream(true, ops_ebusy).await;
-            st_ebusy
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_HANDSHAKE,
-                    data: vec![24, 0, 0, 1, 0],
-                    eor: true,
-                    ctrunc: false,
-                });
-            let n = poll_fn(|cx| {
+            st_ebusy.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![24, 0, 0, 1, 0],
+                true,
+            ));
+            let err = poll_fn(|cx| {
                 let mut rb = ReadBuf::new(&mut buf);
-                ready!(Pin::new(&mut ktls_ebusy).poll_read(cx, &mut rb))?;
-                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+                Pin::new(&mut ktls_ebusy).poll_read(cx, &mut rb)
             })
             .await
-            .unwrap();
-            assert_eq!(n, 0);
-            assert!(ktls_ebusy.peer_closed);
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(!ktls_ebusy.peer_closed);
+            assert!(ktls_ebusy.tx_closed);
+            assert_eq!(ktls_ebusy.fatal_err, Some(io::ErrorKind::ConnectionAborted));
 
-            // Case F: Oversized (> 256 B) or invalid post handshake message fails with InvalidData.
+            // Case F: Invalid KeyUpdateRequest value sends decode_error alert [2, 50]
+            // and fails with InvalidData.
             let ops_bad = MockKtlsOps::default();
             let st_bad = Arc::clone(&ops_bad.state);
             let (mut ktls_bad, _client4) = mock_ktls_stream(true, ops_bad).await;
-            st_bad
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_HANDSHAKE,
-                    data: vec![24, 0, 0, 1, 2], // invalid KeyUpdateRequest value
-                    eor: true,
-                    ctrunc: false,
-                });
+            st_bad.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![24, 0, 0, 1, 2], // invalid KeyUpdateRequest value
+                true,
+            ));
             let err = poll_fn(|cx| {
                 let mut rb = ReadBuf::new(&mut buf);
                 Pin::new(&mut ktls_bad).poll_read(cx, &mut rb)
@@ -2953,6 +3456,10 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_bad.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 50])]
+            );
         });
     }
 
@@ -3176,12 +3683,11 @@ mod tests {
             {
                 let mut st = state.lock().unwrap();
                 st.rx_queue.push_back(MockRxItem::Pending);
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_DATA,
-                    data: b"after-pending".to_vec(),
-                    eor: true,
-                    ctrunc: false,
-                });
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"after-pending".to_vec(),
+                    true,
+                ));
             }
             let mut buf = [0u8; 32];
             {
@@ -3200,19 +3706,15 @@ mod tests {
                 assert_eq!(rb.filled(), b"after-pending");
             }
 
-            // 3. Explicit refresh_traffic_keys with partial 2 B sendmsg chunks + Pending.
+            // 3. Explicit refresh_traffic_keys retries unchanged after Pending
+            // and transmits the complete 5 byte KeyUpdate(1) in one sendmsg.
             ktls.refresh_traffic_keys().unwrap();
             assert!(ktls.wants_write());
-            {
-                let mut st = state.lock().unwrap();
-                st.tx_pending_once = true;
-                st.tx_chunk_limit = Some(2);
-            }
+            state.lock().unwrap().tx_pending_once = true;
             assert!(matches!(
                 ktls.poll_flush_tls_records(&mut cx),
                 Poll::Pending
             ));
-            // Next flush sends [24, 0], [0, 1], [1] (3 partial chunks) and updates TLS_TX once!
             assert!(matches!(
                 ktls.poll_flush_tls_records(&mut cx),
                 Poll::Ready(Ok(()))
@@ -3222,16 +3724,13 @@ mod tests {
                 let st = state.lock().unwrap();
                 assert_eq!(st.crypto_calls.len(), 3);
                 assert_eq!(st.crypto_calls[2].0, TlsDirection::Tx);
-                let combined: Vec<u8> = st
-                    .sent_control
-                    .iter()
-                    .flat_map(|(_, bytes)| bytes.iter().copied())
-                    .collect();
-                assert_eq!(combined, vec![24, 0, 0, 1, 1]);
+                assert_eq!(
+                    st.sent_control,
+                    vec![(TLS_RECORD_TYPE_HANDSHAKE, vec![24, 0, 0, 1, 1])]
+                );
             }
 
             // 4. Staged writes respect set_buffer_limit and drain cleanly.
-            state.lock().unwrap().tx_chunk_limit = None;
             ktls.set_buffer_limit(Some(4));
             assert_eq!(
                 ktls.stage_write_vectored(&[IoSlice::new(b"abcdef")])
@@ -3249,21 +3748,14 @@ mod tests {
             ));
             assert_eq!(state.lock().unwrap().sent_data, b"abcd");
 
-            // 5. Interleaved record type during fragmented alert fails with InvalidData.
+            // 5. Interleaved record type during fragmented alert sends fatal alert
+            // [2, 10] and fails with InvalidData.
             {
                 let mut st = state.lock().unwrap();
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_ALERT,
-                    data: vec![1],
-                    eor: false,
-                    ctrunc: false,
-                });
-                st.rx_queue.push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_DATA,
-                    data: b"bad".to_vec(),
-                    eor: true,
-                    ctrunc: false,
-                });
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_ALERT, vec![1], false));
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_DATA, b"bad".to_vec(), true));
             }
             let mut rb = ReadBuf::new(&mut buf);
             let err = match Pin::new(&mut ktls).poll_read(&mut cx, &mut rb) {
@@ -3271,21 +3763,20 @@ mod tests {
                 other => panic!("expected InvalidData, got {other:?}"),
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                state.lock().unwrap().sent_control.last(),
+                Some(&(TLS_RECORD_TYPE_ALERT, vec![2, 10]))
+            );
 
-            // 6. Oversized handshake (> 256 B) fails with InvalidData.
+            // 6. Oversized handshake (> 256 B) sends decode_error alert and fails.
             let ops_big = MockKtlsOps::default();
             let st_big = Arc::clone(&ops_big.state);
             let (mut ktls_big, _c2) = mock_ktls_stream(true, ops_big).await;
-            st_big
-                .lock()
-                .unwrap()
-                .rx_queue
-                .push_back(MockRxItem::Record {
-                    record_type: TLS_RECORD_TYPE_HANDSHAKE,
-                    data: vec![0u8; 300],
-                    eor: true,
-                    ctrunc: false,
-                });
+            st_big.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![0u8; 300],
+                true,
+            ));
             let mut big_buf = [0u8; 512];
             let mut rb = ReadBuf::new(&mut big_buf);
             let err = match Pin::new(&mut ktls_big).poll_read(&mut cx, &mut rb) {
@@ -3293,8 +3784,13 @@ mod tests {
                 other => panic!("expected InvalidData, got {other:?}"),
             };
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_big.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 50])]
+            );
 
-            // 7. Confidentiality limit without kernel rekey support sends close_notify and refuses write.
+            // 7. Confidentiality limit without kernel rekey support sends close_notify
+            // and latches ConnectionAborted.
             let ops_lim = MockKtlsOps::default();
             let st_lim = Arc::clone(&ops_lim.state);
             let (mut ktls_lim, _c3) = mock_ktls_stream(false, ops_lim).await;
@@ -3305,25 +3801,28 @@ mod tests {
             ktls_lim.tx_records = KEY_UPDATE_RECORD_LIMIT;
             let err = match ktls_lim.poll_write_vectored_ktls(&mut cx, &[IoSlice::new(b"x")]) {
                 Poll::Ready(Err(e)) => e,
-                other => panic!("expected BrokenPipe at limit without rekey, got {other:?}"),
+                other => panic!("expected ConnectionAborted at limit without rekey, got {other:?}"),
             };
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
             assert_eq!(
                 st_lim.lock().unwrap().sent_control,
                 vec![(TLS_RECORD_TYPE_ALERT, vec![1, 0])]
             );
 
-            // 8. TX rekey EBUSY closes TX cleanly without sending data under stale key.
+            // 8. TX rekey EBUSY poisons TX and RX without sending data or close_notify
+            // under the stale key.
             let ops_tx_ebusy = MockKtlsOps::default();
             let st_tx_ebusy = Arc::clone(&ops_tx_ebusy.state);
-            st_tx_ebusy.lock().unwrap().fail_tx_rekey_ebusy = true;
+            st_tx_ebusy.lock().unwrap().fail_tx_rekey_errno = Some(16); // EBUSY
             let (mut ktls_tx_ebusy, _c4) = mock_ktls_stream(true, ops_tx_ebusy).await;
             ktls_tx_ebusy.tx_records = KEY_UPDATE_RECORD_LIMIT;
             let err = match ktls_tx_ebusy.poll_write_vectored_ktls(&mut cx, &[IoSlice::new(b"x")]) {
                 Poll::Ready(Err(e)) => e,
-                other => panic!("expected BrokenPipe on TX EBUSY, got {other:?}"),
+                other => panic!("expected ConnectionAborted on TX EBUSY, got {other:?}"),
             };
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(!ktls_tx_ebusy.peer_closed);
+            assert!(ktls_tx_ebusy.close_sent);
             assert!(st_tx_ebusy.lock().unwrap().sent_data.is_empty());
         });
     }
@@ -3389,6 +3888,854 @@ mod tests {
             assert_eq!(got, b"prefixed-ok");
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
             client_task.await.unwrap();
+        });
+    }
+
+    fn seal_tls12_aes_gcm_record(
+        secrets: &ConnectionTrafficSecrets,
+        seq: u64,
+        content_type: u8,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        use ::aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+
+        let (alg, key_bytes, fixed_iv) = match secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+                (&aead::AES_128_GCM, key.as_ref(), &iv.as_ref()[..4])
+            }
+            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+                (&aead::AES_256_GCM, key.as_ref(), &iv.as_ref()[..4])
+            }
+            _ => panic!("unexpected TLS 1.2 cipher secrets"),
+        };
+        let explicit_nonce = seq.to_be_bytes();
+        let mut full_nonce = [0u8; 12];
+        full_nonce[..4].copy_from_slice(fixed_iv);
+        full_nonce[4..12].copy_from_slice(&explicit_nonce);
+
+        let mut aad = [0u8; 13];
+        aad[..8].copy_from_slice(&seq.to_be_bytes());
+        aad[8] = content_type;
+        aad[9] = 0x03;
+        aad[10] = 0x03;
+        aad[11..13].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
+
+        let key = LessSafeKey::new(UnboundKey::new(alg, key_bytes).unwrap());
+        let mut in_out = plaintext.to_vec();
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(full_nonce),
+            Aad::from(aad),
+            &mut in_out,
+        )
+        .unwrap();
+
+        let total_len = explicit_nonce.len() + in_out.len();
+        let mut record = Vec::with_capacity(5 + total_len);
+        record.push(content_type);
+        record.push(0x03);
+        record.push(0x03);
+        record.extend_from_slice(&(total_len as u16).to_be_bytes());
+        record.extend_from_slice(&explicit_nonce);
+        record.extend_from_slice(&in_out);
+        record
+    }
+
+    async fn establish_tls12_unbuffered_with_client_tx_secrets() -> (
+        UnbufferedServerTls<TcpStream>,
+        TcpStream,
+        u64,
+        ConnectionTrafficSecrets,
+    ) {
+        let store = Arc::new(CertStore::new());
+        let issued = selfsigned::generate(&["ktls.test"], Duration::from_secs(3600), &[]).unwrap();
+        let cert = CertificateDer::from(issued.cert_der);
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let key = certified_key(
+            vec![cert],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8)),
+        )
+        .unwrap();
+        let mut certs = Certs::default();
+        certs.insert("ktls.test", key);
+        store.replace_files(certs);
+
+        let mut server_cfg =
+            ServerConfig::builder_with_provider(Arc::new(config::server_crypto_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(store);
+        server_cfg.enable_secret_extraction = true;
+
+        let tls12_provider = rustls::crypto::CryptoProvider {
+            cipher_suites: vec![
+                aws_lc_rs::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                aws_lc_rs::cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            ],
+            ..aws_lc_rs::default_provider()
+        };
+        let mut client_cfg = ClientConfig::builder_with_provider(Arc::new(tls12_provider))
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_cfg.enable_secret_extraction = true;
+
+        let (mut client_io, server_io) = tcp_pair().await;
+        let client_task = tokio::spawn(async move {
+            let mut conn = rustls::ClientConnection::new(
+                Arc::new(client_cfg),
+                ServerName::try_from("ktls.test").unwrap(),
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            let mut inc = [0u8; 4096];
+            while conn.is_handshaking() {
+                while conn.wants_write() {
+                    out.clear();
+                    conn.write_tls(&mut out).unwrap();
+                    write_all(&mut client_io, &out).await.unwrap();
+                }
+                if !conn.is_handshaking() {
+                    break;
+                }
+                let n = poll_fn(|cx| {
+                    let mut rb = ReadBuf::new(&mut inc);
+                    ready!(Pin::new(&mut client_io).poll_read(cx, &mut rb))?;
+                    Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+                })
+                .await
+                .unwrap();
+                assert!(n > 0);
+                let mut cursor = io::Cursor::new(&inc[..n]);
+                conn.read_tls(&mut cursor).unwrap();
+                conn.process_new_packets().unwrap();
+            }
+            while conn.wants_write() {
+                out.clear();
+                conn.write_tls(&mut out).unwrap();
+                write_all(&mut client_io, &out).await.unwrap();
+            }
+            let secrets = conn.dangerous_extract_secrets().unwrap();
+            (client_io, secrets.tx.0, secrets.tx.1)
+        });
+
+        let server = match accept_unbuffered_generic(
+            server_io,
+            &[],
+            Arc::new(server_cfg),
+            all_ktls_support(true),
+            MockKtlsOps::default(),
+        )
+        .await
+        .unwrap()
+        {
+            UnbufferedHandshakeOutcome::Unbuffered(u) => u,
+            UnbufferedHandshakeOutcome::Ktls(_) => panic!("TLS 1.2 must use UnbufferedServerTls"),
+        };
+        let (client_io, tx_seq, tx_secrets) = client_task.await.unwrap();
+        (server, client_io, tx_seq, tx_secrets)
+    }
+
+    #[test]
+    fn opus_h1_trigger_a_unaligned_client_hello_trailing_byte_returns_err_without_panic() {
+        block_on(async {
+            let (server_cfg, client_cfg) = make_configs(true, false);
+            let mut client_conn = rustls::ClientConnection::new(
+                client_cfg,
+                ServerName::try_from("ktls.test").unwrap(),
+            )
+            .unwrap();
+            let mut ch_record = Vec::new();
+            client_conn.write_tls(&mut ch_record).unwrap();
+            assert_eq!(ch_record[0], TLS_RECORD_TYPE_HANDSHAKE);
+            let orig_len = u16::from_be_bytes([ch_record[3], ch_record[4]]) as usize;
+            assert_eq!(ch_record.len(), 5 + orig_len);
+            // Append 1 trailing garbage byte inside the same ClientHello TLS record.
+            let new_len = (orig_len + 1) as u16;
+            ch_record[3..5].copy_from_slice(&new_len.to_be_bytes());
+            ch_record.push(0x42);
+
+            let (mut client_io, server_io) = tcp_pair().await;
+            let writer = tokio::spawn(async move {
+                write_all(&mut client_io, &ch_record).await.unwrap();
+                let mut reply = Vec::new();
+                while read_buf(&mut client_io, &mut reply).await.unwrap_or(0) > 0 {}
+                reply
+            });
+
+            let err = accept_unbuffered_generic(
+                server_io,
+                &[],
+                server_cfg,
+                all_ktls_support(true),
+                MockKtlsOps::default(),
+            )
+            .await
+            .err()
+            .expect("unaligned ClientHello with trailing byte must fail cleanly");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            let alert_wire = writer.await.unwrap();
+            assert!(
+                alert_wire.len() >= 7 && alert_wire[0] == TLS_RECORD_TYPE_ALERT,
+                "server must transmit TLS fatal alert without panicking, got {alert_wire:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn opus_h1_trigger_b_unbuffered_tls12_partial_handshake_write_flush_shutdown_no_panic() {
+        block_on(async {
+            let (mut server, mut client_io, tx_seq, tx_secrets) =
+                establish_tls12_unbuffered_with_client_tx_secrets().await;
+
+            // Send an encrypted TLS 1.2 Handshake record holding a partial
+            // handshake message so rustls retains non zero `hs_deframer` progress.
+            let partial_hs = [0x01u8, 0x00, 0x00, 0x40, 0xAA, 0xBB];
+            let rec = seal_tls12_aes_gcm_record(
+                &tx_secrets,
+                tx_seq,
+                TLS_RECORD_TYPE_HANDSHAKE,
+                &partial_hs,
+            );
+            write_all(&mut client_io, &rec).await.unwrap();
+
+            // Drive server read until the encrypted partial handshake record is
+            // ingested into `incoming_tls` and `hs_deframer`.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut tmp = [0u8; 64];
+            loop {
+                let mut rb = ReadBuf::new(&mut tmp);
+                match Pin::new(&mut server).poll_read(&mut cx, &mut rb) {
+                    Poll::Pending if !server.incoming_tls.is_empty() => break,
+                    Poll::Pending => {
+                        assert!(tokio::time::Instant::now() < deadline);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Poll::Ready(other) => {
+                        panic!("expected Pending while partial handshake buffered, got {other:?}")
+                    }
+                }
+            }
+            assert!(!server.incoming_tls.is_empty());
+
+            // Previously, write / flush / shutdown all called `process_tls_records(&mut [])`
+            // and panicked out of bounds in rustls `process_more_input`.
+            write_all(&mut server, b"still-alive").await.unwrap();
+            flush(&mut server).await.unwrap();
+            shutdown(&mut server).await.unwrap();
+
+            // Client receives the encrypted response + close_notify cleanly.
+            let mut wire = Vec::new();
+            while read_buf(&mut client_io, &mut wire).await.unwrap() > 0 {}
+            assert!(
+                wire.len() > 20 && wire[0] == TLS_RECORD_TYPE_DATA,
+                "expected encrypted TLS 1.2 data from server"
+            );
+        });
+    }
+
+    #[test]
+    fn opus_m3_unbuffered_post_handshake_incoming_tls_cap_enforced() {
+        block_on(async {
+            let (mut server, mut client_io, mut tx_seq, tx_secrets) =
+                establish_tls12_unbuffered_with_client_tx_secrets().await;
+
+            // Stream encrypted 1024 byte fragments of a huge incomplete TLS 1.2
+            // handshake message until `incoming_tls` hits `MAX_HANDSHAKE_BUF`.
+            let sender = tokio::spawn(async move {
+                let mut first = vec![0x01u8, 0x03, 0xFF, 0xFF]; // claims ~262 KiB handshake body
+                first.resize(1024, 0xAB);
+                let rec0 = seal_tls12_aes_gcm_record(
+                    &tx_secrets,
+                    tx_seq,
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    &first,
+                );
+                tx_seq += 1;
+                if write_all(&mut client_io, &rec0).await.is_err() {
+                    return;
+                }
+                let chunk = vec![0xCDu8; 1024];
+                for _ in 0..160 {
+                    let rec = seal_tls12_aes_gcm_record(
+                        &tx_secrets,
+                        tx_seq,
+                        TLS_RECORD_TYPE_HANDSHAKE,
+                        &chunk,
+                    );
+                    tx_seq += 1;
+                    if write_all(&mut client_io, &rec).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let mut out = Vec::new();
+            let err = loop {
+                match read_buf(&mut server, &mut out).await {
+                    Ok(0) => panic!("expected InvalidData cap error, got EOF"),
+                    Ok(_) => {}
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(server.incoming_tls.len() <= MAX_HANDSHAKE_BUF);
+            drop(server);
+            let _ = sender.await;
+        });
+    }
+
+    #[test]
+    fn nexus_h1_h2_opus_l2_l3_poison_enomem_staged_clear_deferred_close_notify_and_near_limit() {
+        block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut buf = [0u8; 32];
+
+            // 1. Failed TX set_tls_crypto with ENOMEM (12) after sending KeyUpdate
+            // poisons both reads and writes, clears staged_tx, and blocks stale close_notify.
+            let ops_tx = MockKtlsOps::default();
+            let st_tx = Arc::clone(&ops_tx.state);
+            st_tx.lock().unwrap().fail_tx_rekey_errno = Some(12); // ENOMEM
+            let (mut ktls_tx, _c1) = mock_ktls_stream(true, ops_tx).await;
+            assert_eq!(
+                ktls_tx
+                    .stage_write_vectored(&[IoSlice::new(b"staged-data")])
+                    .unwrap(),
+                11
+            );
+            ktls_tx.refresh_traffic_keys().unwrap();
+            let err = match ktls_tx.poll_flush_tls_records(&mut cx) {
+                Poll::Ready(Err(e)) => e,
+                other => panic!("expected OutOfMemory on TX ENOMEM, got {other:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+            assert!(!ktls_tx.peer_closed);
+            assert!(ktls_tx.tx_closed);
+            assert!(ktls_tx.close_sent);
+            assert!(ktls_tx.staged_tx.is_empty());
+            assert!(ktls_tx.pending_tx_key_update.is_none());
+            assert!(st_tx.lock().unwrap().sent_data.is_empty());
+            // Every read, write, and flush path propagates OutOfMemory.
+            let mut rb = ReadBuf::new(&mut buf);
+            assert_eq!(
+                match Pin::new(&mut ktls_tx).poll_read(&mut cx, &mut rb) {
+                    Poll::Ready(Err(e)) => e.kind(),
+                    other => panic!("expected OutOfMemory on poll_read, got {other:?}"),
+                },
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                match Pin::new(&mut ktls_tx).poll_write(&mut cx, b"nope") {
+                    Poll::Ready(Err(e)) => e.kind(),
+                    other => panic!("expected OutOfMemory on poll_write, got {other:?}"),
+                },
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                match Pin::new(&mut ktls_tx).poll_write_vectored(&mut cx, &[IoSlice::new(b"nope")])
+                {
+                    Poll::Ready(Err(e)) => e.kind(),
+                    other => panic!("expected OutOfMemory on poll_write_vectored, got {other:?}"),
+                },
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                match Pin::new(&mut ktls_tx).poll_flush(&mut cx) {
+                    Poll::Ready(Err(e)) => e.kind(),
+                    other => panic!("expected OutOfMemory on poll_flush, got {other:?}"),
+                },
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                match ktls_tx.poll_flush_staged(&mut cx) {
+                    Poll::Ready(Err(e)) => e.kind(),
+                    other => panic!("expected OutOfMemory on poll_flush_staged, got {other:?}"),
+                },
+                io::ErrorKind::OutOfMemory
+            );
+            // poll_shutdown must NOT transmit close_notify under the stale TX key!
+            shutdown(&mut ktls_tx).await.unwrap();
+            assert_eq!(
+                st_tx.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_HANDSHAKE, vec![24, 0, 0, 1, 1])]
+            );
+
+            // 2. Failed RX set_tls_crypto with ENOMEM (12) poisons stream and clears staged_tx.
+            let ops_rx = MockKtlsOps::default();
+            let st_rx = Arc::clone(&ops_rx.state);
+            st_rx.lock().unwrap().fail_rx_rekey_errno = Some(12); // ENOMEM
+            let (mut ktls_rx, _c2) = mock_ktls_stream(true, ops_rx).await;
+            ktls_rx
+                .stage_write_vectored(&[IoSlice::new(b"never-sent")])
+                .unwrap();
+            st_rx.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![24, 0, 0, 1, 0],
+                true,
+            ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_rx).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+            assert!(!ktls_rx.peer_closed);
+            assert!(ktls_rx.tx_closed);
+            assert!(ktls_rx.staged_tx.is_empty());
+            assert_eq!(
+                match ktls_rx.poll_flush_tls_records(&mut cx) {
+                    Poll::Ready(Err(e)) => e.kind(),
+                    other => panic!("expected OutOfMemory on flush after RX ENOMEM, got {other:?}"),
+                },
+                io::ErrorKind::OutOfMemory
+            );
+            assert!(st_rx.lock().unwrap().sent_data.is_empty());
+
+            // 3. Staged TX data is cleared and never flushed when TX limit hits without rekey.
+            let ops_st = MockKtlsOps::default();
+            let st_st = Arc::clone(&ops_st.state);
+            let (mut ktls_st, _c3) = mock_ktls_stream(false, ops_st).await;
+            ktls_st
+                .stage_write_vectored(&[IoSlice::new(b"blocked")])
+                .unwrap();
+            ktls_st.tx_records = KEY_UPDATE_RECORD_LIMIT;
+            let err = match ktls_st.poll_flush_tls_records(&mut cx) {
+                Poll::Ready(Err(e)) => e,
+                other => panic!("expected ConnectionAborted at limit, got {other:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(ktls_st.staged_tx.is_empty());
+            assert!(st_st.lock().unwrap().sent_data.is_empty());
+
+            // 4. best_effort_send_close_notify leaves close_sent = false on WouldBlock
+            // so poll_shutdown finishes sending the 2 byte close_notify alert.
+            let ops_wb = MockKtlsOps::default();
+            let st_wb = Arc::clone(&ops_wb.state);
+            let (mut ktls_wb, _c4) = mock_ktls_stream(false, ops_wb).await;
+            {
+                let mut st = st_wb.lock().unwrap();
+                st.tx_pending_once = true;
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0, 1, 0],
+                    true,
+                ));
+            }
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_wb).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(
+                !ktls_wb.close_sent,
+                "WouldBlock during best_effort_send_close_notify must keep close_sent = false"
+            );
+            assert!(st_wb.lock().unwrap().sent_control.is_empty());
+            shutdown(&mut ktls_wb).await.unwrap();
+            assert!(ktls_wb.close_sent);
+            assert_eq!(
+                st_wb.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![1, 0])]
+            );
+
+            // 5. near_rekey_limit() boundary checks on KtlsStream and ServerTcpTls.
+            let (mut ktls_rekey, _c5) = mock_ktls_stream(true, MockKtlsOps::default()).await;
+            ktls_rekey.tx_records = KEY_UPDATE_RECORD_LIMIT;
+            assert!(!ktls_rekey.near_rekey_limit());
+
+            let (mut ktls_no_rekey, _c6) = mock_ktls_stream(false, MockKtlsOps::default()).await;
+            ktls_no_rekey.tx_records = KEY_UPDATE_RECORD_LIMIT - 65_537;
+            assert!(!ktls_no_rekey.near_rekey_limit());
+            ktls_no_rekey.tx_records = KEY_UPDATE_RECORD_LIMIT - 65_536;
+            assert!(ktls_no_rekey.near_rekey_limit());
+            ktls_no_rekey.tx_records = KEY_UPDATE_RECORD_LIMIT;
+            assert!(ktls_no_rekey.near_rekey_limit());
+        });
+    }
+
+    #[test]
+    fn nexus_m2_no_split_control_records_on_short_writes() {
+        block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+
+            // 1. Short positive write (2 of 5 bytes) on KeyUpdate terminates with
+            // WriteZero and never issues a second split sendmsg.
+            let ops_ku = MockKtlsOps::default();
+            let st_ku = Arc::clone(&ops_ku.state);
+            let (mut ktls_ku, _c1) = mock_ktls_stream(true, ops_ku).await;
+            st_ku.lock().unwrap().tx_chunk_limit = Some(2);
+            ktls_ku.refresh_traffic_keys().unwrap();
+            let err = match ktls_ku.poll_flush_tls_records(&mut cx) {
+                Poll::Ready(Err(e)) => e,
+                other => panic!("expected WriteZero on short KeyUpdate write, got {other:?}"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert_eq!(ktls_ku.fatal_err, Some(io::ErrorKind::WriteZero));
+            assert!(ktls_ku.tx_closed);
+            assert_eq!(
+                st_ku.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_HANDSHAKE, vec![24, 0])]
+            );
+            assert_eq!(st_ku.lock().unwrap().crypto_calls.len(), 2);
+
+            // 2. Short positive write (1 of 2 bytes) on close_notify terminates
+            // with WriteZero and never issues a second split alert record.
+            let ops_cn = MockKtlsOps::default();
+            let st_cn = Arc::clone(&ops_cn.state);
+            let (mut ktls_cn, _c2) = mock_ktls_stream(true, ops_cn).await;
+            st_cn.lock().unwrap().tx_chunk_limit = Some(1);
+            let err = shutdown(&mut ktls_cn).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert_eq!(ktls_cn.fatal_err, Some(io::ErrorKind::WriteZero));
+            assert!(ktls_cn.tx_closed);
+            assert_eq!(
+                st_cn.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![1])]
+            );
+        });
+    }
+
+    #[test]
+    fn nexus_m7_l3_fragmented_key_update_zero_len_records_half_closed_and_dos_bound() {
+        block_on(async {
+            let mut buf = [0u8; 32];
+
+            // 1. RFC 8446 section 5.1: KeyUpdate(1) fragmented across TWO distinct
+            // TLS handshake records (both with eor=true) succeeds cleanly.
+            let ops_frag = MockKtlsOps::default();
+            let st_frag = Arc::clone(&ops_frag.state);
+            let (mut ktls_frag, _c1) = mock_ktls_stream(true, ops_frag).await;
+            {
+                let mut st = st_frag.lock().unwrap();
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0],
+                    true,
+                ));
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_HANDSHAKE, vec![1, 1], true));
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"after-two-records".to_vec(),
+                    true,
+                ));
+            }
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                ready!(Pin::new(&mut ktls_frag).poll_read(cx, &mut rb))?;
+                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(&buf[..n], b"after-two-records");
+            assert_eq!(st_frag.lock().unwrap().crypto_calls.len(), 4);
+
+            // 2. Unaligned KeyUpdate (trailing byte in same TLS record) rejected
+            // with fatal unexpected_message alert [2, 10].
+            let ops_unaligned = MockKtlsOps::default();
+            let st_unaligned = Arc::clone(&ops_unaligned.state);
+            let (mut ktls_unaligned, _c2) = mock_ktls_stream(true, ops_unaligned).await;
+            st_unaligned
+                .lock()
+                .unwrap()
+                .rx_queue
+                .push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0, 1, 0, 0],
+                    true,
+                ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_unaligned).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_unaligned.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 10])]
+            );
+
+            // 3. Unexpected post handshake message type [4, 0, 0, 1, 0] rejected with [2, 10].
+            let ops_unexp = MockKtlsOps::default();
+            let st_unexp = Arc::clone(&ops_unexp.state);
+            let (mut ktls_unexp, _c3) = mock_ktls_stream(true, ops_unexp).await;
+            st_unexp.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![4, 0, 0, 1, 0],
+                true,
+            ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_unexp).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_unexp.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 10])]
+            );
+
+            // 4. Malformed KeyUpdate body length != 1 rejected with [2, 50].
+            let ops_mal = MockKtlsOps::default();
+            let st_mal = Arc::clone(&ops_mal.state);
+            let (mut ktls_mal, _c4) = mock_ktls_stream(true, ops_mal).await;
+            st_mal.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![24, 0, 0, 2, 0, 0],
+                true,
+            ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_mal).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_mal.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 50])]
+            );
+
+            // 5. Zero length non DATA control record (has_record_type_cmsg = true)
+            // fails with fatal alert [2, 10] + InvalidData (never UnexpectedEof!).
+            for ctrl_type in [TLS_RECORD_TYPE_ALERT, TLS_RECORD_TYPE_HANDSHAKE] {
+                let ops_z = MockKtlsOps::default();
+                let st_z = Arc::clone(&ops_z.state);
+                let (mut ktls_z, _cz) = mock_ktls_stream(true, ops_z).await;
+                st_z.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                    ctrl_type,
+                    Vec::new(),
+                    true,
+                ));
+                let err = poll_fn(|cx| {
+                    let mut rb = ReadBuf::new(&mut buf);
+                    Pin::new(&mut ktls_z).poll_read(cx, &mut rb)
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(
+                    st_z.lock().unwrap().sent_control,
+                    vec![(TLS_RECORD_TYPE_ALERT, vec![2, 10])]
+                );
+            }
+
+            // 6. Zero length ApplicationData record (has_record_type_cmsg = true)
+            // is skipped cleanly (not treated as EOF) until real payload arrives.
+            let ops_empty_data = MockKtlsOps::default();
+            let st_empty_data = Arc::clone(&ops_empty_data.state);
+            let (mut ktls_ed, _ced) = mock_ktls_stream(true, ops_empty_data).await;
+            {
+                let mut st = st_empty_data.lock().unwrap();
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_DATA, Vec::new(), true));
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"ok-after-empty".to_vec(),
+                    true,
+                ));
+            }
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                ready!(Pin::new(&mut ktls_ed).poll_read(cx, &mut rb))?;
+                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(&buf[..n], b"ok-after-empty");
+
+            // 7. Half closed TX (shutdown completed): RX KeyUpdate(1) still rotates
+            // RX secret and skips queuing KeyUpdate(0) onto the closed write half.
+            let ops_hc = MockKtlsOps::default();
+            let st_hc = Arc::clone(&ops_hc.state);
+            let (mut ktls_hc, _chc) = mock_ktls_stream(true, ops_hc).await;
+            shutdown(&mut ktls_hc).await.unwrap();
+            assert!(ktls_hc.tx_closed && ktls_hc.close_sent);
+            {
+                let mut st = st_hc.lock().unwrap();
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0, 1, 1],
+                    true,
+                ));
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"rx-after-half-close".to_vec(),
+                    true,
+                ));
+            }
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                ready!(Pin::new(&mut ktls_hc).poll_read(cx, &mut rb))?;
+                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(&buf[..n], b"rx-after-half-close");
+            {
+                let st = st_hc.lock().unwrap();
+                // Initial Tx+Rx (2) + Rx rekey only (1) = 3; no KeyUpdate(0) sent!
+                assert_eq!(st.crypto_calls.len(), 3);
+                assert_eq!(st.crypto_calls[2].0, TlsDirection::Rx);
+                assert_eq!(st.sent_control, vec![(TLS_RECORD_TYPE_ALERT, vec![1, 0])]);
+            }
+
+            // 8. Consecutive KeyUpdate DoS bound: 32 succeed, non empty AppData resets
+            // counter, then 32 more succeed and the 33rd fails with fatal alert [2, 10].
+            let ops_dos = MockKtlsOps::default();
+            let st_dos = Arc::clone(&ops_dos.state);
+            let (mut ktls_dos, _cdos) = mock_ktls_stream(true, ops_dos).await;
+            {
+                let mut st = st_dos.lock().unwrap();
+                for _ in 0..32 {
+                    st.rx_queue.push_back(MockRxItem::rec(
+                        TLS_RECORD_TYPE_HANDSHAKE,
+                        vec![24, 0, 0, 1, 0],
+                        true,
+                    ));
+                }
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"reset".to_vec(),
+                    true,
+                ));
+                for _ in 0..33 {
+                    st.rx_queue.push_back(MockRxItem::rec(
+                        TLS_RECORD_TYPE_HANDSHAKE,
+                        vec![24, 0, 0, 1, 0],
+                        true,
+                    ));
+                }
+            }
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                ready!(Pin::new(&mut ktls_dos).poll_read(cx, &mut rb))?;
+                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(&buf[..n], b"reset");
+            assert_eq!(ktls_dos.consecutive_key_updates, 0);
+
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_dos).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_dos.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 10])]
+            );
+        });
+    }
+
+    #[test]
+    fn nexus_m5_read_one_tls_record_rejects_bad_headers_strictly_without_stalling() {
+        block_on(async {
+            let cases: &[(&str, [u8; 5])] = &[
+                ("Heartbeat 0x18", [0x18, 0x03, 0x03, 0x00, 0x20]),
+                ("SSLv2 0x0002", [0x16, 0x00, 0x02, 0x00, 0x20]),
+                ("DTLS 0xFEFD", [0x16, 0xFE, 0xFD, 0x00, 0x20]),
+                ("Empty Handshake", [0x16, 0x03, 0x01, 0x00, 0x00]),
+                ("Exact 18432 payload", [0x16, 0x03, 0x03, 0x48, 0x00]),
+            ];
+            for (name, header) in cases {
+                // Only 5 header bytes are supplied in prefix and peer never writes
+                // payload bytes: must fail immediately without blocking on TCP!
+                let (_c, mut s) = tcp_pair().await;
+                let mut ppos = 0usize;
+                let mut inc = Vec::new();
+                let mut sni = ClientHelloSniParser::new();
+                let err = read_one_tls_record(&mut s, header, &mut ppos, &mut inc, &mut sni)
+                    .await
+                    .expect_err(name);
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}");
+            }
+
+            // MAX_HANDSHAKE_BUF cap enforced before reading even a 5 byte header.
+            let (_c, mut s) = tcp_pair().await;
+            let mut ppos = 0usize;
+            let mut inc = vec![0u8; MAX_HANDSHAKE_BUF - 2];
+            let mut sni = ClientHelloSniParser::new();
+            let err = read_one_tls_record(
+                &mut s,
+                &[0x16, 0x03, 0x01, 0x00, 0x05],
+                &mut ppos,
+                &mut inc,
+                &mut sni,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
+    fn nexus_l2_per_cipher_rekey_support_flows_into_ktls_stream() {
+        let cap = KtlsSupport {
+            enabled: true,
+            aes_128_gcm: true,
+            aes_256_gcm: true,
+            chacha20_poly1305: true,
+            aes128_rekey: false,
+            aes256_rekey: true,
+            chacha20_rekey: true,
+            supports_rekey: true,
+        };
+        assert!(!suite_supports_rekey(
+            cap,
+            Some(ProtocolVersion::TLSv1_3),
+            Some(aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256)
+        ));
+        assert!(suite_supports_rekey(
+            cap,
+            Some(ProtocolVersion::TLSv1_3),
+            Some(aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384)
+        ));
+        assert!(suite_supports_rekey(
+            cap,
+            Some(ProtocolVersion::TLSv1_3),
+            Some(aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256)
+        ));
+        assert!(!suite_supports_rekey(
+            cap,
+            Some(ProtocolVersion::TLSv1_2),
+            Some(aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384)
+        ));
+
+        // End to end handshake negotiates AES 128 GCM and must inherit
+        // `aes128_rekey == false` even though `cap.supports_rekey == true`.
+        block_on(async {
+            let (server_cfg, client_cfg) = make_configs(true, false);
+            let (client_io, server_io) = tcp_pair().await;
+            let (server_res, client_res) = join(
+                accept_unbuffered_generic(server_io, &[], server_cfg, cap, MockKtlsOps::default()),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("ktls.test").unwrap(),
+                ),
+            )
+            .await;
+            let _client = client_res.unwrap();
+            let mut ktls = match server_res.unwrap() {
+                UnbufferedHandshakeOutcome::Ktls(k) => k,
+                UnbufferedHandshakeOutcome::Unbuffered(_) => panic!("expected kTLS"),
+            };
+            assert!(!ktls.supports_rekey);
+            ktls.tx_records = KEY_UPDATE_RECORD_LIMIT - 65_536;
+            assert!(ktls.near_rekey_limit());
         });
     }
 }

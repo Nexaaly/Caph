@@ -74,6 +74,8 @@ const ENOENT: i32 = 2;
 const EINTR: i32 = 4;
 const EIO: i32 = 5;
 const EBUSY: i32 = 16;
+const EBADMSG: i32 = 74;
+const EMSGSIZE: i32 = 90;
 const ENOPROTOOPT: i32 = 92;
 const EPROTONOSUPPORT: i32 = 93;
 
@@ -255,6 +257,10 @@ pub struct KtlsRecv {
     /// TLS record content type from `TLS_GET_RECORD_TYPE`, defaulting to
     /// [`TLS_RECORD_TYPE_DATA`] when the kernel emits no `SOL_TLS` cmsg.
     pub record_type: u8,
+    /// `true` when the kernel attached a `SOL_TLS` / `TLS_GET_RECORD_TYPE`
+    /// control message (distinguishing bare TCP EOF from a zero length TLS
+    /// record).
+    pub has_record_type_cmsg: bool,
     /// `true` when the kernel set `MSG_EOR` (complete TLS record delivered).
     pub eor: bool,
     /// `true` when the kernel set `MSG_CTRUNC` (control data truncated).
@@ -269,6 +275,9 @@ pub struct KtlsSupport {
     pub aes_128_gcm: bool,
     pub aes_256_gcm: bool,
     pub chacha20_poly1305: bool,
+    pub aes128_rekey: bool,
+    pub aes256_rekey: bool,
+    pub chacha20_rekey: bool,
     pub supports_rekey: bool,
 }
 
@@ -280,6 +289,9 @@ impl KtlsSupport {
             aes_128_gcm: false,
             aes_256_gcm: false,
             chacha20_poly1305: false,
+            aes128_rekey: false,
+            aes256_rekey: false,
+            chacha20_rekey: false,
             supports_rekey: false,
         }
     }
@@ -392,15 +404,28 @@ unsafe extern "C" {
 }
 
 /// Returns `true` when `err` is Linux `EBUSY` (kernel rejected a second
-/// `TLS_TX`/`TLS_RX` `setsockopt` rekey on kernels older than 6.13).
+/// `TLS_TX`/`TLS_RX` `setsockopt` rekey on kernels without in place rekey
+/// support).
 pub fn is_ebusy(err: &io::Error) -> bool {
     err.raw_os_error() == Some(EBUSY)
 }
 
 /// Returns `true` when `err` is Linux `EIO` (kTLS record decryption or
-/// authentication failure).
+/// state abort error).
 pub fn is_eio(err: &io::Error) -> bool {
     err.raw_os_error() == Some(EIO)
+}
+
+/// Returns `true` when `err` is Linux `EBADMSG` (kTLS AEAD authentication tag
+/// failure from `net/tls`).
+pub fn is_ebadmsg(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(EBADMSG)
+}
+
+/// Returns `true` when `err` is Linux `EMSGSIZE` (oversized or invalid kTLS
+/// record length reported by `net/tls`).
+pub fn is_emsgsize(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(EMSGSIZE)
 }
 
 /// Attaches the Linux `"tls"` Upper Layer Protocol (`TCP_ULP`) to an
@@ -426,8 +451,9 @@ pub fn set_tcp_ulp_tls(fd: RawFd) -> io::Result<()> {
     }
 }
 
-/// Installs (or updates on Linux >= 6.13) kTLS symmetric traffic keys for `dir`
-/// (`TLS_TX` or `TLS_RX`) on a TCP socket with `"tls"` ULP attached.
+/// Installs (or updates on recent Linux 6.x kernels that support in place
+/// `TLS_TX`/`TLS_RX` rekey) kTLS symmetric traffic keys for `dir` (`TLS_TX` or
+/// `TLS_RX`) on a TCP socket with `"tls"` ULP attached.
 pub fn set_tls_crypto(fd: RawFd, dir: TlsDirection, info: &KtlsCryptoInfo) -> io::Result<()> {
     let (ptr, len): (*const c_void, u32) = match info {
         KtlsCryptoInfo::AesGcm128(s) => (
@@ -518,10 +544,15 @@ pub fn recv_tls_record(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsRecv> {
         let rc = unsafe { recvmsg(fd, &mut msg, MSG_DONTWAIT) };
         if rc >= 0 {
             let ctrl_len = msg.msg_controllen.min(control.bytes.len());
-            let record_type = parse_tls_record_type(&control.bytes[..ctrl_len]);
+            let (record_type, has_record_type_cmsg) =
+                match parse_tls_record_type(&control.bytes[..ctrl_len]) {
+                    Some(typ) => (typ, true),
+                    None => (TLS_RECORD_TYPE_DATA, false),
+                };
             return Ok(KtlsRecv {
                 len: rc as usize,
                 record_type,
+                has_record_type_cmsg,
                 eor: (msg.msg_flags & MSG_EOR) != 0,
                 ctrunc: (msg.msg_flags & MSG_CTRUNC) != 0,
             });
@@ -586,7 +617,7 @@ pub fn send_vectored_nonblocking(fd: RawFd, slices: &[IoSlice<'_>]) -> io::Resul
     }
 }
 
-fn parse_tls_record_type(control: &[u8]) -> u8 {
+fn parse_tls_record_type(control: &[u8]) -> Option<u8> {
     let hdr_size = size_of::<Cmsghdr>();
     let data_off = cmsg_align(hdr_size);
     let min_tls_len = cmsg_len(size_of::<u8>());
@@ -613,7 +644,7 @@ fn parse_tls_record_type(control: &[u8]) -> u8 {
             break;
         }
         if level == SOL_TLS && typ == TLS_GET_RECORD_TYPE && len >= min_tls_len {
-            return control[offset + data_off];
+            return Some(control[offset + data_off]);
         }
         let step = cmsg_align(len);
         if step == 0 {
@@ -624,7 +655,7 @@ fn parse_tls_record_type(control: &[u8]) -> u8 {
             None => break,
         }
     }
-    TLS_RECORD_TYPE_DATA
+    None
 }
 
 fn open_loopback_pair(listener: &TcpListener) -> io::Result<(TcpStream, TcpStream)> {
@@ -647,7 +678,6 @@ fn probe_cipher_and_rekey(
     listener: &TcpListener,
     first: &KtlsCryptoInfo,
     second: &KtlsCryptoInfo,
-    probe_rekey: bool,
 ) -> (bool, bool) {
     let Ok((_client, server)) = open_loopback_pair(listener) else {
         return (false, false);
@@ -661,12 +691,8 @@ fn probe_cipher_and_rekey(
     {
         return (false, false);
     }
-    let rekey = if probe_rekey {
-        set_tls_crypto(fd, TlsDirection::Tx, second).is_ok()
-            && set_tls_crypto(fd, TlsDirection::Rx, second).is_ok()
-    } else {
-        false
-    };
+    let rekey = set_tls_crypto(fd, TlsDirection::Tx, second).is_ok()
+        && set_tls_crypto(fd, TlsDirection::Rx, second).is_ok();
     (true, rekey)
 }
 
@@ -682,7 +708,7 @@ fn probe_ktls_support_uncached() -> KtlsSupport {
         return KtlsSupport::disabled();
     }
 
-    // Probe AES 128 GCM on the already opened socket, plus rekey detection.
+    // Probe AES 128 GCM on the already opened socket, plus its rekey support.
     let aes128_a = KtlsCryptoInfo::AesGcm128(Tls12CryptoInfoAesGcm128::new_tls13(
         [1u8; 8], [2u8; 16], [3u8; 4], [0u8; 8],
     ));
@@ -691,48 +717,42 @@ fn probe_ktls_support_uncached() -> KtlsSupport {
     ));
     let aes_128_gcm = set_tls_crypto(fd, TlsDirection::Tx, &aes128_a).is_ok()
         && set_tls_crypto(fd, TlsDirection::Rx, &aes128_a).is_ok();
-    let mut supports_rekey = if aes_128_gcm {
-        set_tls_crypto(fd, TlsDirection::Tx, &aes128_b).is_ok()
-            && set_tls_crypto(fd, TlsDirection::Rx, &aes128_b).is_ok()
-    } else {
-        false
-    };
+    let aes128_rekey = aes_128_gcm
+        && set_tls_crypto(fd, TlsDirection::Tx, &aes128_b).is_ok()
+        && set_tls_crypto(fd, TlsDirection::Rx, &aes128_b).is_ok();
     drop(server);
     drop(_client);
 
-    // Probe AES 256 GCM on a fresh loopback pair.
+    // Probe AES 256 GCM and its rekey support on a fresh loopback pair.
     let aes256_a = KtlsCryptoInfo::AesGcm256(Tls12CryptoInfoAesGcm256::new_tls13(
         [1u8; 8], [2u8; 32], [3u8; 4], [0u8; 8],
     ));
     let aes256_b = KtlsCryptoInfo::AesGcm256(Tls12CryptoInfoAesGcm256::new_tls13(
         [4u8; 8], [5u8; 32], [6u8; 4], [0u8; 8],
     ));
-    let (aes_256_gcm, rekey_256) =
-        probe_cipher_and_rekey(&listener, &aes256_a, &aes256_b, !aes_128_gcm);
-    supports_rekey |= rekey_256;
+    let (aes_256_gcm, aes256_rekey) = probe_cipher_and_rekey(&listener, &aes256_a, &aes256_b);
 
-    // Probe ChaCha20 Poly1305 on a fresh loopback pair.
+    // Probe ChaCha20 Poly1305 and its rekey support on a fresh loopback pair.
     let chacha_a = KtlsCryptoInfo::ChaCha20Poly1305(Tls12CryptoInfoChaCha20Poly1305::new_tls13(
         [1u8; 12], [2u8; 32], [0u8; 8],
     ));
     let chacha_b = KtlsCryptoInfo::ChaCha20Poly1305(Tls12CryptoInfoChaCha20Poly1305::new_tls13(
         [4u8; 12], [5u8; 32], [0u8; 8],
     ));
-    let (chacha20_poly1305, rekey_chacha) = probe_cipher_and_rekey(
-        &listener,
-        &chacha_a,
-        &chacha_b,
-        !aes_128_gcm && !aes_256_gcm,
-    );
-    supports_rekey |= rekey_chacha;
+    let (chacha20_poly1305, chacha20_rekey) =
+        probe_cipher_and_rekey(&listener, &chacha_a, &chacha_b);
 
     let enabled = aes_128_gcm || aes_256_gcm || chacha20_poly1305;
+    let supports_rekey = enabled && (aes128_rekey || aes256_rekey || chacha20_rekey);
     KtlsSupport {
         enabled,
         aes_128_gcm,
         aes_256_gcm,
         chacha20_poly1305,
-        supports_rekey: enabled && supports_rekey,
+        aes128_rekey,
+        aes256_rekey,
+        chacha20_rekey,
+        supports_rekey,
     }
 }
 
@@ -889,7 +909,7 @@ mod tests {
 
     #[test]
     fn parse_tls_record_type_handles_cmsg_layouts_and_malformed_inputs() {
-        assert_eq!(parse_tls_record_type(&[]), TLS_RECORD_TYPE_DATA);
+        assert_eq!(parse_tls_record_type(&[]), None);
 
         let build_cmsg = |level: c_int, typ: c_int, payload: &[u8]| -> Vec<u8> {
             let mut out = vec![0u8; cmsg_space(payload.len())];
@@ -907,9 +927,9 @@ mod tests {
             TLS_RECORD_TYPE_DATA,
         ] {
             let raw = build_cmsg(SOL_TLS, TLS_GET_RECORD_TYPE, &[expected]);
-            assert_eq!(parse_tls_record_type(&raw), expected);
+            assert_eq!(parse_tls_record_type(&raw), Some(expected));
             // Exact CMSG_LEN without trailing alignment padding also parses.
-            assert_eq!(parse_tls_record_type(&raw[..cmsg_len(1)]), expected);
+            assert_eq!(parse_tls_record_type(&raw[..cmsg_len(1)]), Some(expected));
         }
 
         // Unrelated leading cmsg followed by SOL_TLS / TLS_GET_RECORD_TYPE.
@@ -919,14 +939,17 @@ mod tests {
             TLS_GET_RECORD_TYPE,
             &[TLS_RECORD_TYPE_ALERT],
         ));
-        assert_eq!(parse_tls_record_type(&combined), TLS_RECORD_TYPE_ALERT);
+        assert_eq!(
+            parse_tls_record_type(&combined),
+            Some(TLS_RECORD_TYPE_ALERT)
+        );
 
-        // Truncated or zero cmsg_len terminates safely and defaults to DATA.
+        // Truncated or zero cmsg_len terminates safely and returns None.
         let zeroed = vec![0u8; 24];
-        assert_eq!(parse_tls_record_type(&zeroed), TLS_RECORD_TYPE_DATA);
+        assert_eq!(parse_tls_record_type(&zeroed), None);
         let mut oversized = build_cmsg(SOL_TLS, TLS_GET_RECORD_TYPE, &[TLS_RECORD_TYPE_ALERT]);
         oversized[0..8].copy_from_slice(&999usize.to_ne_bytes());
-        assert_eq!(parse_tls_record_type(&oversized), TLS_RECORD_TYPE_DATA);
+        assert_eq!(parse_tls_record_type(&oversized), None);
     }
 
     #[test]
@@ -980,6 +1003,7 @@ mod tests {
         };
         assert_eq!(&rx[..rec.len], b"ping-ktls");
         assert_eq!(rec.record_type, TLS_RECORD_TYPE_DATA);
+        assert!(!rec.has_record_type_cmsg);
         assert!(!rec.ctrunc);
 
         // Closing peer yields 0 bytes on recv and BrokenPipe/ConnectionReset
@@ -1021,12 +1045,31 @@ mod tests {
             assert_eq!(first, KtlsSupport::disabled());
         } else {
             assert!(first.aes_128_gcm || first.aes_256_gcm || first.chacha20_poly1305);
+            assert_eq!(
+                first.supports_rekey,
+                first.aes128_rekey || first.aes256_rekey || first.chacha20_rekey
+            );
+            if first.aes128_rekey {
+                assert!(first.aes_128_gcm);
+            }
+            if first.aes256_rekey {
+                assert!(first.aes_256_gcm);
+            }
+            if first.chacha20_rekey {
+                assert!(first.chacha20_poly1305);
+            }
         }
 
         assert!(is_ebusy(&io::Error::from_raw_os_error(EBUSY)));
         assert!(!is_ebusy(&io::Error::from_raw_os_error(EIO)));
         assert!(is_eio(&io::Error::from_raw_os_error(EIO)));
         assert!(!is_eio(&io::Error::from_raw_os_error(EBUSY)));
+        assert!(is_ebadmsg(&io::Error::from_raw_os_error(EBADMSG)));
+        assert!(!is_ebadmsg(&io::Error::from_raw_os_error(EIO)));
+        assert!(is_emsgsize(&io::Error::from_raw_os_error(EMSGSIZE)));
+        assert!(!is_emsgsize(&io::Error::from_raw_os_error(EBADMSG)));
+        assert_eq!(EBADMSG, 74);
+        assert_eq!(EMSGSIZE, 90);
         assert!(is_ulp_unavailable_err(&io::Error::from_raw_os_error(
             ENOENT
         )));

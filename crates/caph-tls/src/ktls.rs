@@ -69,8 +69,15 @@ const REKEY_NEAR_LIMIT_HEADROOM: u64 = 65_536;
 /// TLS 1.3 `close_notify` alert payload: level `warning (1)`, description `close_notify (0)`.
 const CLOSE_NOTIFY_ALERT: [u8; 2] = [1, 0];
 
+/// TLS 1.3 `user_canceled` alert payload: level `warning (1)`, description `user_canceled (90)`
+/// (RFC 8446 section 6.1: servers accept and ignore warning `user_canceled`).
+const USER_CANCELED_ALERT: [u8; 2] = [1, 90];
+
 /// TLS 1.3 fatal `unexpected_message` alert payload (RFC 8446 section 6.2).
 const FATAL_UNEXPECTED_MESSAGE_ALERT: [u8; 2] = [2, 10];
+
+/// TLS 1.3 fatal `illegal_parameter` alert payload (RFC 8446 section 4.6.3 / 6.2).
+const FATAL_ILLEGAL_PARAMETER_ALERT: [u8; 2] = [2, 47];
 
 /// TLS 1.3 fatal `decode_error` alert payload (RFC 8446 section 6.2).
 const FATAL_DECODE_ERROR_ALERT: [u8; 2] = [2, 50];
@@ -755,6 +762,10 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
                         this.peer_closed = true;
                         return Poll::Ready(Ok(()));
                     }
+                    if len == 2 && alert == USER_CANCELED_ALERT {
+                        // RFC 8446 section 6.1: warning user_canceled is ignored.
+                        continue;
+                    }
                     let reply_alert = if len != 2 {
                         Some(FATAL_DECODE_ERROR_ALERT)
                     } else if alert[0] == 2 {
@@ -814,7 +825,7 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
                     this.hs_buf.clear();
                     if req != 0 && req != 1 {
                         return Poll::Ready(Err(this.fail_protocol(
-                            Some(FATAL_DECODE_ERROR_ALERT),
+                            Some(FATAL_ILLEGAL_PARAMETER_ALERT),
                             "invalid TLS KeyUpdate request value",
                         )));
                     }
@@ -940,7 +951,7 @@ impl<O: KtlsOps> AsyncWrite for KtlsStream<O> {
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        match ready!(Pin::new(&mut this.io).poll_shutdown(cx)) {
+        let shutdown_res = match ready!(Pin::new(&mut this.io).poll_shutdown(cx)) {
             Err(e)
                 if this.peer_closed
                     && matches!(
@@ -950,10 +961,14 @@ impl<O: KtlsOps> AsyncWrite for KtlsStream<O> {
                             | io::ErrorKind::NotConnected
                     ) =>
             {
-                Poll::Ready(Ok(()))
+                Ok(())
             }
-            other => Poll::Ready(other),
+            other => other,
+        };
+        if let Some(kind) = this.fatal_err {
+            return Poll::Ready(Err(io::Error::new(kind, "kTLS stream fatally closed")));
         }
+        Poll::Ready(shutdown_res)
     }
 }
 
@@ -981,6 +996,7 @@ pub struct UnbufferedServerTls<IO> {
     peer_closed: bool,
     close_sent: bool,
     transmit_pending: bool,
+    fatal_err: Option<io::ErrorKind>,
     written_to_io: usize,
 }
 
@@ -1007,6 +1023,7 @@ impl<IO> UnbufferedServerTls<IO> {
             peer_closed: false,
             close_sent: false,
             transmit_pending: false,
+            fatal_err: None,
             written_to_io: 0,
         }
     }
@@ -1104,6 +1121,9 @@ impl<IO> UnbufferedServerTls<IO> {
     /// `status.discard + extra_discard`, propagates record errors, and defers
     /// `TransmitTlsData::done()` until `outgoing_tls` has been flushed to `io`.
     fn drive_unbuffered(&mut self, action: UnbufferedAction<'_>) -> io::Result<()> {
+        if let Some(kind) = self.fatal_err {
+            return Err(io::Error::new(kind, "TLS connection fatally closed"));
+        }
         enum DriveStep {
             Continue,
             Done,
@@ -1321,11 +1341,13 @@ impl<IO> UnbufferedServerTls<IO> {
                 }
                 DriveStep::TlsErr(e) => {
                     self.encode_pending_alerts();
+                    self.fatal_err = Some(io::ErrorKind::InvalidData);
                     return Err(io::Error::new(io::ErrorKind::InvalidData, e));
                 }
                 DriveStep::IoErr(e) => return Err(e),
                 DriveStep::IoErrWithAlert(e) => {
                     self.encode_pending_alerts();
+                    self.fatal_err = Some(e.kind());
                     return Err(e);
                 }
             }
@@ -1505,10 +1527,21 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for UnbufferedServerTls<IO> {
             if this.incoming_plain_off < this.incoming_plain.len() {
                 continue;
             }
-            if this.wants_write()
-                && let Poll::Ready(Err(e)) = this.poll_flush_tls_records(cx)
-            {
-                return Poll::Ready(Err(e));
+            if this.wants_write() {
+                match this.poll_flush_tls_records(cx) {
+                    Poll::Ready(Ok(())) => {
+                        if this.incoming_plain_off < this.incoming_plain.len() {
+                            continue;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    // If the peer already sent TCP FIN while a prior write was
+                    // still pending, finish flushing outgoing TLS data first so
+                    // rustls can transition from TransmitTlsData to PeerClosed
+                    // instead of throwing a spurious UnexpectedEof.
+                    Poll::Pending if this.read_eof => return Poll::Pending,
+                    Poll::Pending => {}
+                }
             }
             if this.peer_closed {
                 return Poll::Ready(Ok(()));
@@ -1615,6 +1648,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for UnbufferedServerTls<IO> 
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(kind) = this.fatal_err {
+            let _ = ready!(this.poll_flush_outgoing_bytes(cx));
+            let _ = ready!(Pin::new(&mut this.io).poll_shutdown(cx));
+            return Poll::Ready(Err(io::Error::new(kind, "TLS connection fatally closed")));
+        }
         if let Err(e) = this.queue_close_notify() {
             let _ = this.poll_flush_outgoing_bytes(cx);
             return Poll::Ready(Err(e));
@@ -2047,7 +2085,14 @@ async fn accept_unbuffered_generic<O: KtlsOps>(
     }
 
     if leftover_prefix {
-        incoming_tls.extend_from_slice(&prefix[prefix_pos..]);
+        let rest = &prefix[prefix_pos..];
+        if incoming_tls.len().saturating_add(rest.len()) > MAX_HANDSHAKE_BUF {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS incoming buffer limit exceeded",
+            ));
+        }
+        incoming_tls.extend_from_slice(rest);
     }
     Ok(UnbufferedHandshakeOutcome::Unbuffered(
         UnbufferedServerTls::new(
@@ -3458,7 +3503,7 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             assert_eq!(
                 st_bad.lock().unwrap().sent_control,
-                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 50])]
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 47])]
             );
         });
     }
@@ -4257,8 +4302,10 @@ mod tests {
                 },
                 io::ErrorKind::OutOfMemory
             );
-            // poll_shutdown must NOT transmit close_notify under the stale TX key!
-            shutdown(&mut ktls_tx).await.unwrap();
+            // poll_shutdown must NOT transmit close_notify under the stale TX key
+            // and must still surface the latched fatal error after TCP shutdown!
+            let shutdown_err = shutdown(&mut ktls_tx).await.unwrap_err();
+            assert_eq!(shutdown_err.kind(), io::ErrorKind::OutOfMemory);
             assert_eq!(
                 st_tx.lock().unwrap().sent_control,
                 vec![(TLS_RECORD_TYPE_HANDSHAKE, vec![24, 0, 0, 1, 1])]
@@ -4338,7 +4385,8 @@ mod tests {
                 "WouldBlock during best_effort_send_close_notify must keep close_sent = false"
             );
             assert!(st_wb.lock().unwrap().sent_control.is_empty());
-            shutdown(&mut ktls_wb).await.unwrap();
+            let wb_shutdown_err = shutdown(&mut ktls_wb).await.unwrap_err();
+            assert_eq!(wb_shutdown_err.kind(), io::ErrorKind::ConnectionAborted);
             assert!(ktls_wb.close_sent);
             assert_eq!(
                 st_wb.lock().unwrap().sent_control,
@@ -4736,6 +4784,246 @@ mod tests {
             assert!(!ktls.supports_rekey);
             ktls.tx_records = KEY_UPDATE_RECORD_LIMIT - 65_536;
             assert!(ktls.near_rekey_limit());
+        });
+    }
+
+    #[test]
+    fn ktls_illegal_parameter_user_canceled_prefix_cap_and_unbuffered_eof_under_backpressure() {
+        block_on(async {
+            let mut buf = [0u8; 64];
+
+            // 1. Invalid KeyUpdateRequest value (2) sends RFC 8446 section 4.6.3
+            //    illegal_parameter [2, 47] rather than decode_error [2, 50].
+            let ops_inv = MockKtlsOps::default();
+            let st_inv = Arc::clone(&ops_inv.state);
+            let (mut ktls_inv, _c1) = mock_ktls_stream(true, ops_inv).await;
+            st_inv.lock().unwrap().rx_queue.push_back(MockRxItem::rec(
+                TLS_RECORD_TYPE_HANDSHAKE,
+                vec![24, 0, 0, 1, 2],
+                true,
+            ));
+            let err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut ktls_inv).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                st_inv.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_ALERT, vec![2, 47])]
+            );
+
+            // 2. Warning user_canceled [1, 90] is ignored cleanly (RFC 8446 section 6.1)
+            //    and subsequent application data is delivered intact.
+            let ops_uc = MockKtlsOps::default();
+            let st_uc = Arc::clone(&ops_uc.state);
+            let (mut ktls_uc, _c2) = mock_ktls_stream(true, ops_uc).await;
+            {
+                let mut st = st_uc.lock().unwrap();
+                st.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_ALERT, vec![1, 90], true));
+                st.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_DATA,
+                    b"after-user-canceled".to_vec(),
+                    true,
+                ));
+            }
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                ready!(Pin::new(&mut ktls_uc).poll_read(cx, &mut rb))?;
+                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(&buf[..n], b"after-user-canceled");
+            assert!(st_uc.lock().unwrap().sent_control.is_empty());
+
+            // 3. UnbufferedServerTls (TLS 1.3) under write backpressure + peer
+            //    close_notify + TCP FIN flushes pending TX first and returns
+            //    clean EOF (Ok(0)), not UnexpectedEof.
+            let (server_cfg13, client_cfg13) = make_configs(true, false);
+            let (client_io, server_io) = tcp_pair().await;
+            let (server_res, client_res) = join(
+                accept_unbuffered_generic(
+                    server_io,
+                    &[],
+                    server_cfg13,
+                    KtlsSupport::default(),
+                    MockKtlsOps::default(),
+                ),
+                connect(
+                    client_io,
+                    client_cfg13,
+                    ServerName::try_from("ktls.test").unwrap(),
+                ),
+            )
+            .await;
+            let mut client_tls = client_res.unwrap();
+            let server = match server_res.unwrap() {
+                UnbufferedHandshakeOutcome::Unbuffered(u) => u,
+                UnbufferedHandshakeOutcome::Ktls(_) => panic!("expected UnbufferedServerTls"),
+            };
+
+            // Wrap server.io with a gated writer that blocks poll_write until released.
+            struct GatedIo<T> {
+                inner: T,
+                allow_write: bool,
+            }
+            impl<T: AsyncRead + Unpin> AsyncRead for GatedIo<T> {
+                fn poll_read(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_read(cx, buf)
+                }
+            }
+            impl<T: AsyncWrite + Unpin> AsyncWrite for GatedIo<T> {
+                fn poll_write(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                    data: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    if !self.allow_write {
+                        return Poll::Pending;
+                    }
+                    Pin::new(&mut self.inner).poll_write(cx, data)
+                }
+                fn poll_flush(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    if !self.allow_write {
+                        return Poll::Pending;
+                    }
+                    Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: Pin<&mut Self>,
+                    cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+
+            let mut gated = UnbufferedServerTls {
+                io: GatedIo {
+                    inner: server.io,
+                    allow_write: false,
+                },
+                conn: server.conn,
+                server_name: server.server_name,
+                incoming_tls: server.incoming_tls,
+                incoming_plain: server.incoming_plain,
+                incoming_plain_off: server.incoming_plain_off,
+                outgoing_tls: server.outgoing_tls,
+                outgoing_tls_off: server.outgoing_tls_off,
+                buffer_limit: server.buffer_limit,
+                read_eof: server.read_eof,
+                peer_closed: server.peer_closed,
+                close_sent: server.close_sent,
+                transmit_pending: server.transmit_pending,
+                fatal_err: server.fatal_err,
+                written_to_io: server.written_to_io,
+            };
+            // Trigger rustls TransmitTlsData pending state (TLS 1.3 KeyUpdate)
+            // while io write is blocked.
+            gated.refresh_traffic_keys().unwrap();
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(
+                gated.poll_flush_tls_records(&mut cx),
+                Poll::Pending
+            ));
+            assert!(gated.transmit_pending);
+
+            // Peer half closes its write half (sends authenticated close_notify +
+            // TCP FIN while keeping its read half open to accept the in flight KeyUpdate).
+            shutdown(&mut client_tls).await.unwrap();
+
+            // Poll read while write is blocked: must stay Pending after observing
+            // TCP FIN (NOT spurious UnexpectedEof!).
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let mut rb = ReadBuf::new(&mut buf);
+                match Pin::new(&mut gated).poll_read(&mut cx, &mut rb) {
+                    Poll::Pending if gated.read_eof => break,
+                    Poll::Pending => {
+                        assert!(tokio::time::Instant::now() < deadline);
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Poll::Ready(other) => {
+                        panic!(
+                            "expected Pending while transmit_pending blocks PeerClosed, got {other:?}"
+                        );
+                    }
+                }
+            }
+            assert!(gated.read_eof && gated.transmit_pending && !gated.peer_closed);
+
+            // Unblock writes: next poll_read flushes TransmitTlsData, reveals PeerClosed,
+            // and returns clean EOF Ok(0)!
+            gated.io.allow_write = true;
+            let n = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                ready!(Pin::new(&mut gated).poll_read(cx, &mut rb))?;
+                Poll::Ready(Ok::<usize, io::Error>(rb.filled().len()))
+            })
+            .await
+            .unwrap();
+            assert_eq!(n, 0);
+            assert!(gated.peer_closed);
+
+            // 4. UnbufferedServerTls fatal TLS error latches fatal_err so subsequent
+            //    poll_shutdown never double triggers rustls send_fatal_alert debug_assert!
+            let (mut bad_server, mut bad_client_io, _seq, _sec) =
+                establish_tls12_unbuffered_with_client_tx_secrets().await;
+            // Send a corrupted TLS 1.2 AppData record to trigger BadRecordMac.
+            let mut bad_rec = vec![TLS_RECORD_TYPE_DATA, 0x03, 0x03, 0x00, 0x20];
+            bad_rec.extend_from_slice(&[0xde; 32]);
+            write_all(&mut bad_client_io, &bad_rec).await.unwrap();
+            let bad_err = poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf);
+                Pin::new(&mut bad_server).poll_read(cx, &mut rb)
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(bad_err.kind(), io::ErrorKind::InvalidData);
+            let shut_err = shutdown(&mut bad_server).await.unwrap_err();
+            assert_eq!(shut_err.kind(), io::ErrorKind::InvalidData);
+
+            // 5. accept_unbuffered_generic rejects leftover prefix exceeding MAX_HANDSHAKE_BUF.
+            let (server_cfg, client_cfg) = make_configs(false, false);
+            let (client_io_p, server_io_p) = tcp_pair().await;
+            let mut client_tls_p = rustls::ClientConnection::new(
+                client_cfg,
+                ServerName::try_from("ktls.test").unwrap(),
+            )
+            .unwrap();
+            let mut ch = Vec::new();
+            client_tls_p.write_tls(&mut ch).unwrap();
+            let mut huge_prefix = ch;
+            huge_prefix.resize(MAX_HANDSHAKE_BUF + 1024, 0x17);
+            let (s_res, _) = join(
+                accept_unbuffered_generic(
+                    server_io_p,
+                    &huge_prefix,
+                    server_cfg,
+                    KtlsSupport::default(),
+                    MockKtlsOps::default(),
+                ),
+                async move {
+                    // Complete TLS 1.2 handshake using a real client over the same socket
+                    // isn't needed if oversized prefix causes handshake or leftover rejection;
+                    // drop client after reading ServerHello so either way we test cleanly.
+                    let mut client_io_p = client_io_p;
+                    let mut tmp = Vec::new();
+                    let _ = read_buf(&mut client_io_p, &mut tmp).await;
+                },
+            )
+            .await;
+            assert!(s_res.is_err());
         });
     }
 }

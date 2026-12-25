@@ -3008,6 +3008,7 @@ mod tests {
         write_budget: Option<usize>,
         write_waker: Option<Waker>,
         near_rekey_limit: bool,
+        flip_rekey_after_written: Option<usize>,
     }
 
     #[derive(Clone)]
@@ -3060,6 +3061,12 @@ mod tests {
                 waker.wake();
             }
         }
+
+        /// Flips `near_rekey_limit = true` inside `poll_write` / `poll_write_vectored`
+        /// once total written bytes reach `threshold`, with NO external waker call.
+        fn flip_rekey_after_written(&self, threshold: usize) {
+            self.0.lock().unwrap().flip_rekey_after_written = Some(threshold);
+        }
     }
 
     struct MockStream(Arc<Mutex<MockState>>);
@@ -3075,6 +3082,7 @@ mod tests {
             write_budget,
             write_waker: None,
             near_rekey_limit: false,
+            flip_rekey_after_written: None,
         }));
         (MockStream(Arc::clone(&state)), MockHandle(state))
     }
@@ -3121,6 +3129,11 @@ mod tests {
                 }
             };
             state.written.extend_from_slice(&buf[..allowed]);
+            if let Some(threshold) = state.flip_rekey_after_written
+                && state.written.len() >= threshold
+            {
+                state.near_rekey_limit = true;
+            }
             Poll::Ready(Ok(allowed))
         }
 
@@ -3153,6 +3166,11 @@ mod tests {
                 let take = rem.min(buf.len());
                 state.written.extend_from_slice(&buf[..take]);
                 rem -= take;
+            }
+            if let Some(threshold) = state.flip_rekey_after_written
+                && state.written.len() >= threshold
+            {
+                state.near_rekey_limit = true;
             }
             Poll::Ready(Ok(allowed))
         }
@@ -8930,6 +8948,68 @@ mod tests {
                 &[b'x'; 16],
                 "stream 1 body must be delivered intact"
             );
+
+            // Part 2: Mid write onset WITHOUT any external waker notification.
+            // `MockStream` flips `near_rekey_limit = true` inside `poll_write_vectored`
+            // while flushing stream 1's response; `Driver::poll` must still detect it
+            // autonomously via `poll_timers`, emit GOAWAY(0x7fff_ffff) + PING, and
+            // exit cleanly once the client ACKs the PING.
+            let (io2, peer2) = mock_stream(None);
+            peer2.flip_rekey_after_written(1);
+            let info2 = ConnInfo::new(
+                "127.0.0.1:12400".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard2 = ConnGuard::new(Arc::clone(&server));
+            let driver2 = tokio::spawn(serve(Arc::clone(&server), io2, info2, guard2));
+
+            let mut init2 = Vec::new();
+            init2.extend_from_slice(PREFACE);
+            frame::settings(&mut init2, &[]);
+            init2.extend_from_slice(&get_request_frame(1, "/mid-write"));
+            peer2.push_input(&init2);
+
+            let deadline2 = Instant::now() + Duration::from_secs(2);
+            let ping2 = loop {
+                let frames2 = parse_frames(&peer2.written());
+                let has_goaway = frames2.iter().any(|(kind, _, sid, payload)| {
+                    *kind == frame::GOAWAY
+                        && *sid == 0
+                        && payload.len() >= 8
+                        && u32::from_be_bytes(payload[0..4].try_into().unwrap()) == 0x7fff_ffff
+                        && u32::from_be_bytes(payload[4..8].try_into().unwrap()) == 0
+                });
+                let ping = frames2.iter().find_map(|(kind, flags, sid, payload)| {
+                    if *kind == frame::PING
+                        && (*flags & 0x1) == 0
+                        && *sid == 0
+                        && payload.len() == 8
+                    {
+                        let mut opaque = [0u8; 8];
+                        opaque.copy_from_slice(payload);
+                        Some(opaque)
+                    } else {
+                        None
+                    }
+                });
+                if has_goaway && let Some(opaque) = ping {
+                    break opaque;
+                }
+                assert!(
+                    Instant::now() < deadline2,
+                    "timed out waiting for autonomous GOAWAY + PING on mid write near_rekey_limit flip"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let mut ack2 = Vec::new();
+            frame::ping(&mut ack2, ping2, true);
+            peer2.push_input(&ack2);
+            tokio::time::timeout(Duration::from_secs(2), driver2)
+                .await
+                .expect("driver2 exits cleanly after mid write flip + PING ACK")
+                .unwrap();
         });
     }
 }

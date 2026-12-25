@@ -151,7 +151,12 @@ at one shard.
    refuses unknown names. On Linux, `caph-sys/src/ktls.rs` probes kernel kTLS support once at startup
    (`probe_ktls_support`) and `caph-tls/src/ktls.rs` installs `TCP_ULP` `"tls"` plus `TLS_TX` and
    `TLS_RX` traffic keys onto `KtlsStream` (handling `close_notify`, alerts, and TLS 1.3 `KeyUpdate`
-   rotation in safe Rust with zero `unsafe` code outside `caph-sys`). Whenever the kernel lacks kTLS,
+   rotation in safe Rust with zero `unsafe` code outside `caph-sys`). When kernel TX rekey is
+   unavailable for the negotiated cipher, `KtlsStream::near_rekey_limit` triggers 65,536 records before
+   the confidentiality cap so HTTP/2 starts a graceful two step `GOAWAY` drain and HTTP/1.1 emits
+   `Connection: close` (and declines new WebSocket upgrades with 503 before `101`), while any already
+   established tunnel or single streaming body still terminates fail closed at the hard record limit.
+   Whenever the kernel lacks kTLS,
    the handshake negotiates TLS 1.2 or an unsupported cipher, or kernel offload declines, `ServerTcpTls`
    falls back automatically to userspace `rustls` (`UnbufferedServerTls` in `caph-tls/src/ktls.rs` or
    `ServerTls` in `caph-tls/src/stream.rs`). Everything below then reads and writes through the TLS stream.

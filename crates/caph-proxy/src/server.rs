@@ -10365,7 +10365,7 @@ mod tests {
             std::fs::write(dir.join("hello.txt"), b"static-ok").unwrap();
 
             let cfg = format!(
-                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  respond /dyn \"dyn-ok\"\n  files {}\n}}\n",
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  proxy /ws http://127.0.0.1:1\n  respond /dyn \"dyn-ok\"\n  files {}\n}}\n",
                 dir.display()
             );
             let shared =
@@ -10483,6 +10483,50 @@ mod tests {
                 "general path must send Connection: close when near_rekey_limit: {gen_wire}"
             );
             assert!(gen_wire.ends_with("dyn-ok"));
+
+            // 4. HTTP/1.1 WebSocket upgrade when near_rekey_limit is declined
+            //    with 503 + Connection: close BEFORE dialing upstream (so it
+            //    does not open a long lived 101 tunnel or hit upstream 502).
+            let ws_out = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let ws_stream = NearRekeyStream {
+                incoming: concat!(
+                    "GET /ws HTTP/1.1\r\n",
+                    "Host: app.test\r\n",
+                    "Connection: Upgrade\r\n",
+                    "Upgrade: websocket\r\n",
+                    "Sec-WebSocket-Version: 13\r\n",
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                )
+                .as_bytes()
+                .to_vec(),
+                read_pos: 0,
+                out: Arc::clone(&ws_out),
+                near_rekey: true,
+            };
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                ws_stream,
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let ws_wire = String::from_utf8_lossy(&ws_out.lock().unwrap()).into_owned();
+            assert!(
+                ws_wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                "HTTP/1.1 WebSocket upgrade near rekey limit must return 503 before dialing upstream: {ws_wire}"
+            );
+            assert!(
+                ws_wire
+                    .to_ascii_lowercase()
+                    .contains("connection: close\r\n"),
+                "503 WebSocket decline must include Connection: close: {ws_wire}"
+            );
 
             let _ = std::fs::remove_dir_all(&dir);
         });

@@ -497,6 +497,9 @@ impl Connection {
 
     /// The handler consumed `n` request body bytes: their window returns.
     pub fn release(&mut self, id: u32, n: usize) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
@@ -510,6 +513,9 @@ impl Connection {
 
     /// The handler gave up on the stream (for example its upstream failed).
     pub fn reset(&mut self, id: u32, code: ErrorCode) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         if self.streams.get(&id).is_some_and(|s| !s.closed()) {
             // Our own decision, not the peer's doing: no reset token spent.
             self.out
@@ -528,6 +534,12 @@ impl Connection {
     /// reset; a request body still arriving is stopped with NO_ERROR
     /// (section 8.1), which tells the client its complete response stands.
     pub fn app_done(&mut self, id: u32) {
+        if self.phase == Phase::Failed {
+            if let Some(stream) = self.streams.remove(&id) {
+                self.finish_removed_stream(id, stream);
+            }
+            return;
+        }
         let Some(stream) = self.streams.get_mut(&id) else {
             return;
         };
@@ -546,6 +558,9 @@ impl Connection {
     }
 
     fn stop_request_body(&mut self, id: u32) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         self.out
             .inline_write(|out| frame::rst_stream(out, id, ErrorCode::NoError));
         if let Some(stream) = self.streams.get_mut(&id) {

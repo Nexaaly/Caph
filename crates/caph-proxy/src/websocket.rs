@@ -73,6 +73,9 @@ pub(crate) async fn tunnel<D: Downstream>(
     request: &Request<'_>,
     label: Option<Arc<str>>,
 ) -> io::Result<Outcome> {
+    if d.protocol() == crate::downstream::Protocol::Http11 && d.near_rekey_limit() {
+        return fail(d, request, 503, "ktls_rekey_drain", label).await;
+    }
     // RFC 9110 section 7.8 / RFC 6455 section 4.2.2: HTTP/1.0 has no 101
     // upgrade semantics, and a 101 WebSocket upgrade must name "websocket" once.
     let single_upgrade = {

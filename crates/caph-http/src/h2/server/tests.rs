@@ -3669,6 +3669,20 @@ fn has_runnable_output_tracks_ready_windows_resets_and_connection_failure() {
     assert_eq!(client.conn.take_direct_drained(), 0);
     assert!(client.events().is_empty());
 
+    // Late handler control operations after fatal connection failure must NOT
+    // append WINDOW_UPDATE or RST_STREAM behind fatal GOAWAY, while app_done
+    // still removes the stream entry cleanly.
+    let active_before = client.conn.active_streams();
+    client.conn.release(9, 1024);
+    client.conn.reset(9, ErrorCode::Cancel);
+    client.conn.app_done(9);
+    assert_eq!(
+        client.conn.pending_output_len(),
+        goaway_len,
+        "release/reset/app_done must append 0 bytes after fail_connection"
+    );
+    assert_eq!(client.conn.active_streams(), active_before - 1);
+
     // Fatal GOAWAY itself still drains cleanly through output slice APIs with
     // zero DATA frames appended behind it.
     let mut slices = [std::io::IoSlice::new(&[]); 4];

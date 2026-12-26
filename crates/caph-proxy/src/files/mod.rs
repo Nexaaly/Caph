@@ -93,6 +93,23 @@ pub(crate) const fn h1_static_chunk_size(body_len: usize) -> usize {
         H1_SINGLE_WRITE_LIMIT
     }
 }
+
+/// Maximum HTTP/1.1 TLS cached static body length sent in a single vectored
+/// write (up to 5 full 16 KiB TLS records within the 96 KiB `ServerTls` send
+/// buffer limit).
+pub(crate) const H1_TLS_SINGLE_WRITE_LIMIT: usize = 80 * 1024;
+
+/// Returns the HTTP/1.1 TLS chunk size for an in-memory static body of
+/// `body_len` bytes: bodies `<= 80 KiB` write in one shot (`body_len`), while
+/// larger bodies stream in `32 KiB` record aligned slices for slow read safety.
+#[inline]
+pub(crate) const fn h1_tls_static_chunk_size(body_len: usize) -> usize {
+    if body_len <= H1_TLS_SINGLE_WRITE_LIMIT {
+        body_len
+    } else {
+        H1_LARGE_CHUNK
+    }
+}
 /// Files up to this size are compressed in one piece, keeping Content-Length.
 const BUFFER_COMPRESS_LIMIT: u64 = 1024 * 1024;
 /// Largest file body (uncompressed or precompressed sidecar) kept in the

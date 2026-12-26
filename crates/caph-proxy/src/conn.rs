@@ -66,6 +66,15 @@ pub trait Stream: AsyncRead + AsyncWrite + ReadReady + Unpin + Send {
     /// watched flush wrapper completely.
     const NEEDS_FLUSH: bool = true;
 
+    /// True when the stream has no buffered outbound bytes waiting to drain
+    /// via `poll_flush`, allowing ready TLS writes that already drained their
+    /// ciphertext to skip redundant watched flush calls while still flushing
+    /// whenever socket backpressure leaves buffered ciphertext behind.
+    #[inline]
+    fn is_flushed(&self) -> bool {
+        !Self::NEEDS_FLUSH
+    }
+
     /// The plain TCP socket underneath, when bytes written to the stream go
     /// to it unchanged (so they may be spliced there); `None` for TLS.
     fn as_tcp(&self) -> Option<&tokio::net::TcpStream> {
@@ -114,12 +123,22 @@ impl Stream for tokio::net::TcpStream {
 }
 
 impl Stream for caph_tls::TlsStream<tokio::net::TcpStream, rustls::ServerConnection> {
+    #[inline]
+    fn is_flushed(&self) -> bool {
+        !self.wants_write()
+    }
+
     fn raw_fd(&self) -> Option<RawFd> {
         Some(self.get_ref().as_raw_fd())
     }
 }
 
 impl Stream for caph_tls::ServerTcpTls {
+    #[inline]
+    fn is_flushed(&self) -> bool {
+        !self.wants_write()
+    }
+
     fn raw_fd(&self) -> Option<RawFd> {
         Some(self.get_ref().as_raw_fd())
     }
@@ -1156,7 +1175,7 @@ impl<S: Stream> Client<S> {
         let yielded = &mut self.last_write_yielded;
         lazy_timeout(idle, yielded, async {
             write_all_vectored_watched_with_sleep(stream, parts, watch, idle, sleep).await?;
-            if S::NEEDS_FLUSH {
+            if S::NEEDS_FLUSH && !stream.is_flushed() {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
             }
             Ok(())
@@ -1171,7 +1190,7 @@ impl<S: Stream> Client<S> {
         let yielded = &mut self.last_write_yielded;
         lazy_timeout(idle, yielded, async {
             write_all_watched_with_sleep(stream, chunk, watch, idle, sleep).await?;
-            if S::NEEDS_FLUSH {
+            if S::NEEDS_FLUSH && !stream.is_flushed() {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
             }
             Ok(())
@@ -1195,7 +1214,7 @@ impl<S: Stream> Client<S> {
             if !first_body.is_empty() {
                 write_all_watched_with_sleep(stream, first_body, watch, idle, sleep).await?;
             }
-            if S::NEEDS_FLUSH {
+            if S::NEEDS_FLUSH && !stream.is_flushed() {
                 flush_watched_with_sleep(stream, watch, idle, sleep).await?;
             }
             Ok(())
@@ -1653,7 +1672,7 @@ impl<S: Stream> BodySink for Client<S> {
             };
             self.check_slow(res)?;
         }
-        if S::NEEDS_FLUSH {
+        if S::NEEDS_FLUSH && !self.stream.is_flushed() {
             let res = flush_watched_with_sleep(
                 &mut self.stream,
                 &mut self.write_watch,
@@ -1703,7 +1722,7 @@ impl<S: Stream> BodySink for Client<S> {
             .await;
             self.check_slow(res)?;
         }
-        if S::NEEDS_FLUSH {
+        if S::NEEDS_FLUSH && !self.stream.is_flushed() {
             let res = flush_watched_with_sleep(
                 &mut self.stream,
                 &mut self.write_watch,
@@ -1759,7 +1778,7 @@ impl<S: Stream> Downstream for Client<S> {
             )
             .await;
             self.check_slow(res)?;
-            if S::NEEDS_FLUSH {
+            if S::NEEDS_FLUSH && !self.stream.is_flushed() {
                 // RFC 9110 section 10.1.1: flush 100 Continue before waiting for
                 // the client's body so buffered streams (TLS) send it on the wire.
                 let res = flush_watched_with_sleep(
@@ -1796,7 +1815,7 @@ impl<S: Stream> Downstream for Client<S> {
         )
         .await;
         self.check_slow(res)?;
-        if S::NEEDS_FLUSH {
+        if S::NEEDS_FLUSH && !self.stream.is_flushed() {
             // RFC 8297 / 9110 section 15.2: interim responses must flush to the
             // client before the proxy waits for the final upstream response head.
             let res = flush_watched_with_sleep(
@@ -1850,7 +1869,7 @@ impl<S: Stream> Downstream for Client<S> {
         self.head_pending = true;
         if response.flush {
             self.write_pending_head().await?;
-            if S::NEEDS_FLUSH {
+            if S::NEEDS_FLUSH && !self.stream.is_flushed() {
                 let res = flush_watched_with_sleep(
                     &mut self.stream,
                     &mut self.write_watch,
@@ -4508,6 +4527,302 @@ mod tests {
             assert_eq!(pending.stream.async_calls, 1);
             assert_eq!(pending.stream.written.borrow().as_slice(), &wire[17..]);
             assert!(pending.is_closed());
+        });
+    }
+
+    #[test]
+    fn is_flushed_skips_redundant_flush_when_drained_and_flushes_when_wants_write() {
+        use std::sync::Arc;
+
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        };
+
+        /// Stream with `NEEDS_FLUSH = true` mimicking `TlsStream`: when
+        /// `drain_on_write` is true, writes drain immediately (`wants_write == false`),
+        /// whereas when false, bytes remain buffered (`wants_write == true`) until
+        /// `poll_flush` drains them.
+        struct FlushAwareStream {
+            drain_on_write: bool,
+            wants_write: bool,
+            buffered: Vec<u8>,
+            flushed: Vec<u8>,
+            flush_calls: usize,
+        }
+
+        impl FlushAwareStream {
+            fn new(drain_on_write: bool) -> Self {
+                Self {
+                    drain_on_write,
+                    wants_write: false,
+                    buffered: Vec::new(),
+                    flushed: Vec::new(),
+                    flush_calls: 0,
+                }
+            }
+        }
+
+        impl ReadReady for FlushAwareStream {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncRead for FlushAwareStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for FlushAwareStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.drain_on_write {
+                    self.flushed.extend_from_slice(data);
+                    self.wants_write = false;
+                } else {
+                    self.buffered.extend_from_slice(data);
+                    self.wants_write = !self.buffered.is_empty();
+                }
+                Poll::Ready(Ok(data.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let mut total = 0usize;
+                for s in bufs {
+                    if self.drain_on_write {
+                        self.flushed.extend_from_slice(s);
+                    } else {
+                        self.buffered.extend_from_slice(s);
+                    }
+                    total += s.len();
+                }
+                self.wants_write = !self.buffered.is_empty();
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flush_calls += 1;
+                let drained = std::mem::take(&mut self.buffered);
+                self.flushed.extend_from_slice(&drained);
+                self.wants_write = false;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Stream for FlushAwareStream {
+            const NEEDS_FLUSH: bool = true;
+
+            fn is_flushed(&self) -> bool {
+                !self.wants_write
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Drained stream (`is_flushed() == true`) skips redundant flushes
+            //    across contiguous, vectored static, BodySink, and Downstream paths.
+            let mut drained = Client::new(FlushAwareStream::new(true), test_info());
+            let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+            drained
+                .send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            drained
+                .send_static_head_and_body(
+                    &[b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"],
+                    b"body",
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    64 * 1024,
+                )
+                .await
+                .unwrap();
+            let mut req =
+                &b"PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n"[..];
+            drained.buf.read_from(&mut req).await.unwrap();
+            assert!(matches!(
+                drained.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            drained.continue_100().await.unwrap();
+            drained.interim(103, &|_| {}).await.unwrap();
+            drained
+                .start(
+                    &ResponseStart {
+                        status: 200,
+                        reason: b"OK",
+                        length: BodyLength::Known(3),
+                        bodiless_length: None,
+                        keep_alive: true,
+                        upgrade: None,
+                        flush: true,
+                    },
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            drained.data(b"xyz").await.unwrap();
+            drained.end(b"").await.unwrap();
+            assert_eq!(
+                drained.stream.flush_calls, 0,
+                "drained stream with is_flushed() == true must skip redundant poll_flush"
+            );
+            assert!(drained.stream.buffered.is_empty());
+            assert!(drained.stream.flushed.ends_with(b"xyz"));
+
+            // 2. Backpressured stream (`wants_write == true` -> `is_flushed() == false`)
+            //    MUST still flush so zero buffered bytes are ever stranded.
+            let mut buffered = Client::new(FlushAwareStream::new(false), test_info());
+            buffered
+                .send_contiguous_response(wire, true, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(buffered.stream.flush_calls, 1);
+            assert!(buffered.stream.buffered.is_empty());
+            assert_eq!(buffered.stream.flushed, wire);
+
+            buffered
+                .send_static_head_and_body(
+                    &[b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n"],
+                    b"body",
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                    64 * 1024,
+                )
+                .await
+                .unwrap();
+            assert_eq!(buffered.stream.flush_calls, 2);
+            assert!(buffered.stream.buffered.is_empty());
+
+            let mut req2 =
+                &b"PUT / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nExpect: 100-continue\r\n\r\n"[..];
+            buffered.buf.read_from(&mut req2).await.unwrap();
+            assert!(matches!(
+                buffered.try_buffered_head(&Limits::default()),
+                Some(HeadRead::Ready)
+            ));
+            buffered.continue_100().await.unwrap();
+            assert_eq!(buffered.stream.flush_calls, 3);
+            assert!(buffered.stream.buffered.is_empty());
+
+            buffered.interim(103, &|_| {}).await.unwrap();
+            assert_eq!(buffered.stream.flush_calls, 4);
+            assert!(buffered.stream.buffered.is_empty());
+
+            buffered
+                .start(
+                    &ResponseStart {
+                        status: 200,
+                        reason: b"OK",
+                        length: BodyLength::Known(3),
+                        bodiless_length: None,
+                        keep_alive: true,
+                        upgrade: None,
+                        flush: true,
+                    },
+                    &|_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(buffered.stream.flush_calls, 5);
+            assert!(buffered.stream.buffered.is_empty());
+
+            buffered.data(b"xyz").await.unwrap();
+            assert_eq!(buffered.stream.flush_calls, 6);
+            assert!(buffered.stream.buffered.is_empty());
+            assert!(buffered.stream.flushed.ends_with(b"xyz"));
+
+            // 3. Real `ServerTls<TcpStream>` and `ServerTcpTls` preserve
+            //    `NEEDS_FLUSH = true` and mirror `!wants_write()` via `is_flushed()`.
+            const { assert!(<caph_tls::ServerTls<tokio::net::TcpStream> as Stream>::NEEDS_FLUSH) };
+            const { assert!(<caph_tls::ServerTcpTls as Stream>::NEEDS_FLUSH) };
+
+            let issued =
+                caph_tls::selfsigned::generate(&["localhost"], Duration::from_secs(3600), &[])
+                    .unwrap();
+            let cert_key = caph_tls::store::certified_key(
+                vec![CertificateDer::from(issued.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8.clone())),
+            )
+            .unwrap();
+            let mut certs = caph_tls::Certs::default();
+            certs.insert("localhost", cert_key);
+            let store = Arc::new(caph_tls::CertStore::new());
+            store.replace_files(certs);
+            let srv_cfg = caph_tls::config::server_config(store, &[b"http/1.1"]).unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(CertificateDer::from(issued.cert_der)).unwrap();
+            let cli_cfg = caph_tls::config::client_config(roots, &[b"http/1.1"]).unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cli_task = tokio::spawn(async move {
+                let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut tls = caph_tls::connect(
+                    tcp,
+                    cli_cfg,
+                    ServerName::try_from("localhost").unwrap(),
+                )
+                .await
+                .unwrap();
+                let mut got = Vec::new();
+                while got.len() < wire.len() + 6 {
+                    let n = caph_http::io::read_buf(&mut tls, &mut got).await.unwrap();
+                    assert!(n > 0);
+                }
+                got
+            });
+            let (srv_tcp, _) = listener.accept().await.unwrap();
+            let srv_tls = caph_tls::accept(srv_tcp, srv_cfg).await.unwrap();
+            let mut tls_client = Client::new(srv_tls, test_info());
+            assert!(
+                tls_client.stream.is_flushed(),
+                "freshly handshaked ServerTls starts drained"
+            );
+            // Stage ciphertext without flushing: wants_write() becomes true and is_flushed() false.
+            let staged = tls_client
+                .stream
+                .stage_write_vectored(&[io::IoSlice::new(b"STAGED")])
+                .unwrap();
+            assert_eq!(staged, 6);
+            assert!(tls_client.stream.wants_write());
+            assert!(!tls_client.stream.is_flushed());
+            // Sending contiguous response drains both staged and new ciphertext cleanly.
+            tls_client
+                .send_contiguous_response(wire, false, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(tls_client.stream.is_flushed());
+            let got = cli_task.await.unwrap();
+            let mut expected = b"STAGED".to_vec();
+            expected.extend_from_slice(wire);
+            assert_eq!(got, expected);
         });
     }
 }

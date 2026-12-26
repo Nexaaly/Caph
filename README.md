@@ -1,8 +1,14 @@
 # Caph
 
-**A reverse proxy, load balancer, and automatic HTTPS server for Linux, written in Rust by Nexaaly.**
+[![HTTP Arena H/1.1](https://img.shields.io/endpoint?url=https://http-arena.com/badge/caph/h1.json)](https://http-arena.com/#type=infrastructure&tuned=0)
+[![HTTP Arena H/2](https://img.shields.io/endpoint?url=https://http-arena.com/badge/caph/h2.json)](https://http-arena.com/board/http2/#type=infrastructure&tuned=0)
+[![HTTP Arena H/3](https://img.shields.io/endpoint?url=https://http-arena.com/badge/caph/h3.json)](https://http-arena.com/board/http3/#type=infrastructure&tuned=0)
 
-Write a three line config file. Get HTTP/1.1, HTTP/2, and HTTP/3 with automatic TLS certificates. Serve over 126,000 HTTPS requests per second on 4 cores while using 5 MiB of idle memory.
+**Caph makes it fly securely, so you can enjoy your flight.**
+
+Caph is a reverse proxy, load balancer, static file server, and automatic HTTPS server for Linux, written in Rust by Nexaaly ([caphserver.com](https://caphserver.com)).
+
+Write a three line config file. Get HTTP/1.1, HTTP/2, and HTTP/3 with automatic TLS certificates, `401 / 401` protocol compliance, and `25 / 25` survival under adversarial load tests on [HttpArena](https://http-arena.com/).
 
 Every protocol inside Caph is our own Rust code on `std`: HTTP/1.1, HTTP/2, HPACK, QUIC, HTTP/3, QPACK, ACME, DNS, caching, and gzip/zstd/Brotli compression. Only **three pinned runtime crates** ship in the binary: `tokio`, `rustls`, and `aws-lc-rs`.
 
@@ -47,9 +53,24 @@ Point your domain DNS at the server. Open TCP ports `80` and `443`, plus UDP por
 
 ---
 
-## Measured performance
+## Independent benchmarks and verification
 
-Benchmarked on the same 4 dedicated CPU cores, same origin, and same TLS stack with every proxy returning only `2xx` responses. Full methodology and hardware notes live in [bench/README.md](bench/README.md).
+### HttpArena 64 core infrastructure league
+
+Measured independently on a 64 core AMD Threadripper PRO 3995WX (Linux 6.17) in the [HttpArena infrastructure league](https://http-arena.com/#type=infrastructure&tuned=0) (entry `caph`, Rust, zero external crates beyond the three pinned runtime crates):
+
+| Protocol family | Rank (default) | Composite score | Rank (with memory bonus) | Key throughput and memory |
+| --- | --- | ---: | --- | --- |
+| **HTTP/1.1** | **#1 of 11 (Gold)** | **4000.0 / 4000** | **#1 of 11 (Gold)** | `4.04M` req/s `baseline` (`141 MiB`), `2.80M` `limited-conn` (`150 MiB`), `1.91M` `json-tls` (`179 MiB`), `1.25M` `static-tls` (`161 MiB`) |
+| **HTTP/2** | **#2 of 10 (Silver)** | **1867.2 / 2000** | **#1 of 10 (Gold)** | `15.55M` / `15.37M` req/s `baseline-h2` (`90` / `124 MiB`), `1.59M` / `1.57M` `static-h2` (`198` / `409 MiB`) |
+| **HTTP/3** | **#1 of 8 (Gold)** | **1833.5 / 2000** | **#1 of 8 (Gold)** | `8.33M` req/s `baseline-h3` (`93 MiB`), `1.11M` `static-h3` (`336 MiB`) |
+
+* **100% protocol compliance (`401 / 401`, 0 failed):** `http11probe` `170 / 170`, `h2spec` `146 / 146`, and `h3spec` `85 / 85`, plus `tls_check` passing live certificate rotation, SNI, session resumption, and clean `close_notify`.
+* **100% adversarial resilience (`25 / 25` survived):** `0%` liveness drop and `0s` recovery inside a 4 GiB / 2 CPU container across all 25 applicable attacks, including Slowloris (`slow-headers`), R.U.D.Y. (`slow-body`), `slow-read`, `pipelining-flood`, `tls-handshake-flood`, `dheat`, `abort-storm`, `fd-exhaustion`, `header-bomb`, `redos-headers`, and `range-bomb`.
+
+### 4 core reverse proxy comparison
+
+Benchmarked locally on the same 4 dedicated CPU cores, same origin, and same TLS stack with every proxy returning only `2xx` responses. Full methodology and hardware notes live in [bench/README.md](bench/README.md).
 
 | Metric (4 cores, open loop) | Caph | nginx | HAProxy | Pingora | rpxy | Caddy |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -61,7 +82,7 @@ Benchmarked on the same 4 dedicated CPU cores, same origin, and same TLS stack w
 | **Memory per idle TLS socket** | **15.2 KiB** | 32.2 KiB | 32.0 KiB | 51.5 KiB | 16.1 KiB | 18.7 KiB |
 | **Peak memory (HTTPS keep alive)** | **32 to 39 MiB** | 55 MiB | 73 MiB | 132 MiB | 144 MiB | 104 MiB |
 
-**Honest trade offs:** Caph runs on Linux only. Plain idle HTTP/1.1 sockets take 6.5 to 6.9 KiB (compared to 3.9 KiB in nginx), and there is no plugin marketplace. In return, you get one audited binary on three pinned runtime crates with fast HTTPS and HTTP/2, low memory use, and built in automatic certificates.
+**Honest trade offs:** Caph runs on Linux only. Plain idle HTTP/1.1 sockets take 6.5 to 6.9 KiB (compared to 3.9 KiB in nginx), and there is no third party plugin marketplace (extensions compile in cleanly via `caph::main_with_modules`). In return, you get one audited binary on three pinned runtime crates with fast HTTP/1.1, HTTP/2, and HTTP/3, low memory use, built in slow attack defense, and automatic certificates.
 
 ---
 
@@ -89,9 +110,26 @@ example.com {
 
 Supported load balancing policies: `roundRobin`, `leastBusy`, `weighted`, `adaptive` (peak EWMA latency), `ipHash`, `uriHash`, `byHeader`, and `random`. Every upstream also has a passive circuit breaker and automatic retry when connecting fails.
 
+### Local Unix domain socket upstreams and per visitor rate limits
+
+Talk to local apps over Unix sockets without opening loopback TCP ports, and protect sensitive routes with per client rate limits:
+
+```caphfile
+app.example.com {
+    rateLimit /api/login 5/m
+    rateLimit /api/* 60/m
+    rateLimit 300/m
+
+    reverseProxy /api/* unix:/run/app.sock
+    reverseProxy /grpc/* h2c+unix:/run/grpc.sock
+}
+```
+
+Every `rateLimit` rule runs on the canonical request path so percent encoding and dot segments cannot slip past a tighter rule.
+
 ### Full website: static files, API proxy, compression, caching, and headers
 
-Serve your frontend files, proxy `/api/*` to a backend with an in memory RFC 9111 cache, compress responses with zstd and gzip, and add security headers:
+Serve your frontend files, proxy `/api/*` to a backend with an in memory RFC 9111 cache, compress responses with zstd, Brotli, and gzip, and add security headers:
 
 ```caphfile
 example.com {
@@ -116,7 +154,7 @@ www.example.com {
 }
 ```
 
-`serveFiles` serves precompressed `.zst`, `.br`, and `.gz` sidecar files when present. It supports `ETag`, `If-None-Match`, and byte ranges, and blocks symlink escapes above the site root.
+`serveFiles` serves ready packed `.zst`, `.br`, and `.gz` sidecar files when accepted by the client, keeps a bounded per worker file cache that revalidates on disk every second, supports `ETag`, `If-None-Match`, and byte ranges, and blocks symlink escapes above the site root.
 
 ### gRPC and HTTP/2 upstreams
 
@@ -209,12 +247,14 @@ Unsupported directives stop with line and column numbers instead of silently gue
 
 ## What ships inside
 
-* **Own protocol stack:** HTTP/1.1, HTTP/2 with HPACK (`h2spec` 145/145), QUIC and HTTP/3 with QPACK, and WebSockets over all three. Pooled HTTP/2 upstreams pass the gRPC interop suite.
-* **Modern TLS and automatic HTTPS:** TLS 1.3 and 1.2 on `rustls` and `aws-lc-rs`, with post quantum `X25519MLKEM768` on by default. Includes Let's Encrypt HTTP and delegated DNS wildcards, ARI renewals (RFC 9773), and CAA checks.
-* **Caching and compression:** Shared RFC 9111 response cache with collapsed misses, `stale-while-revalidate`, and `stale-if-error`. Ships built in `zstd`, `br`, `gzip`, and `deflate` encoders plus `splice(2)` transfers.
-* **Built for Linux operations:** Fail closed request parsing and path checks. Private Unix socket admin API (no open TCP admin port). Thread per core workers, supervised tasks with systemd watchdog, flight recorder failure traces, and live binary upgrades.
+* **Own protocol stack:** HTTP/1.1 (`http11probe` 170/170), HTTP/2 with dynamic HPACK (`h2spec` 146/146), QUIC and HTTP/3 with QPACK (`h3spec` 85/85), and WebSockets over all three. Pooled HTTP/2 upstreams pass the gRPC interop suite.
+* **Fast Linux data paths:** Thread per core `SO_REUSEPORT` workers with admission time one hop TCP balancing, a dedicated per worker plain HTTP/1.1 epoll slab reactor (`PlainH1Reactor`), ALPN gated Linux kernel TLS (`kTLS`) offload for HTTP/2 with automatic `rustls` fallback, scalar coalesced buffered TLS for HTTP/1.1, and `recvmmsg` / `sendmmsg` / `UDP_SEGMENT` GSO QUIC reactors for HTTP/3.
+* **Modern TLS and automatic HTTPS:** TLS 1.3 and 1.2 on `rustls` and `aws-lc-rs`, with post quantum `X25519MLKEM768` on by default, Let's Encrypt HTTP and delegated DNS wildcards, ARI renewals (RFC 9773), and CAA checks.
+* **Hardened against real attacks:** Fail closed request parsing, path canonicalization, per client `rateLimit`, per client connection caps, two stage per worker TLS admission control, minimum byte rate guards against Slowloris, R.U.D.Y., Slow Read, and Sockstress, and a private Unix socket admin API (no open TCP admin port).
+* **Caching, static files, and compression:** Shared RFC 9111 response cache with collapsed misses, `stale-while-revalidate`, and `stale-if-error`, ready packed `.zst` / `.br` / `.gz` static sidecars with bounded per worker revalidating cache, built in `zstd`, `br`, `gzip`, and `deflate` encoders, plus `splice(2)` transfers.
+* **Built for Linux operations:** Supervised tasks with systemd watchdog, flight recorder failure traces, zero downtime config reloads, live binary upgrades, and an in process Rust `Module` API (`caph::main_with_modules`).
 * **Three runtime crates only:** Only `tokio`, `rustls`, and `aws-lc-rs` may ship in the binary. Exact versions are pinned and checked by [deps_allowlist.rs](crates/caph/tests/deps_allowlist.rs).
-* **Grounded in the RFCs:** `python3 tools/rfcs.py --check` checks all 131 RFCs in [docs/rfcs.md](docs/rfcs.md) against the RFC Editor index. It fails if any spec Caph relies on is obsoleted.
+* **Grounded in the RFCs:** `python3 tools/rfcs.py --check` checks all 133 RFCs in [docs/rfcs.md](docs/rfcs.md) against the RFC Editor index. It fails if any spec Caph relies on is obsoleted.
 
 ---
 
@@ -249,6 +289,7 @@ Ready to run Caph as a hardened systemd service? Follow [deploy/README.md](deplo
 
 ## Documentation
 
+* [Website](https://caphserver.com): overview, guides, and quick starts
 * [Getting started](docs/getting-started.md): short walkthroughs and plain explanations
 * [Write your Caphfile](docs/configuration.md): practical layouts and multi site files
 * [Caphfile reference](docs/caphfile.md): every directive, option, and default

@@ -11485,7 +11485,7 @@ mod tests {
             assert!(tls_vec_parsed[4].close);
 
             // 4. Pipelined non-yielding static GET hits (> MAX_BATCH_REUSE = 16)
-            //    keep serving cleanly after removing `bytes_out > 0` batch clear.
+            //    keep serving cleanly while clearing `batch_now` on static writes.
             let warm_tel = Arc::new(std::sync::Mutex::new(WriteTelemetry::default()));
             serve_connection_with_shutdown(
                 Arc::clone(&shared),

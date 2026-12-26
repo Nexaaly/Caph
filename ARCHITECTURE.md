@@ -223,48 +223,67 @@ at one shard.
 
 ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cleartext HTTP/2 (h2c).
 
-1. `caph-proxy/src/h2/mod.rs` runs one driver task per connection: a hand written poll loop with a bounded
-   cooperative budget (`H2_SERVICE_BUDGET = 8`) that applies commands from active stream tasks (skipping
-   `commands.poll_recv` while no slow path streams are active), flushes queued response data up to the
-   256 KiB output watermark (`FLUSH_TARGET_BYTES = 256 KiB` for multi stream bursts; `SINGLE_STREAM_FLUSH_BUDGET = 128 KiB`
-   so a solo stream keeps watermark headroom for new requests),
-   dispatches protocol events, writes, then reads. All wire rules live in `caph-http/src/h2/server/`
-   (sans IO: bytes in, events and bytes out). On Linux kTLS connections (`ServerTcpTls::is_ktls()`),
-   `h2::serve` sets `H2_KTLS_TCP_NOTSENT_LOWAT = 128 KiB` (keeping `H2_TCP_NOTSENT_LOWAT = 64 KiB` on non
-   kTLS sockets), `Driver::poll` reads via zero `memset` `ServerTcpTls::poll_read_vec_ktls`
-   (`recv_tls_record_spare`) directly into bounded spare input capacity, and `flush_output_ktls` gathers
-   up to 64 slices (`KTLS_OUTPUT_IOV_LIMIT = 64`) and `256 KiB` (`H2_KTLS_PLAINTEXT_BATCH`) per vectored
-   kernel send, trimming any non final batch at or above `16 KiB` down to an exact `16 KiB` multiple while
-   never holding a final response tail across polls. On `rustls` and `UnbufferedServerTls` fallback
-   connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` to `144 KiB` (eight full `16,406` byte TLS records
-   plus framing headroom) and `flush_output_tls` applies record aligned `128 KiB` staging over 32 slices:
-   while `Connection::has_runnable_output()` is true and more service passes remain in the same poll wake,
-   each gathered batch at or above `16 KiB` (`H2_TLS_RECORD_LEN`) rounds down to an exact multiple of
-   `16 KiB` and sub record tails wait for the next `flush_batched` pass in that same wake, reducing mid
-   burst stub TLS records (short records can still occur on final passes, kTLS final tails, or tiny slice
-   gathers below `16 KiB`); on the final pass or once runnable output ends, `flush_output_tls` attempts to
-   flush all remaining buffered bytes without holding a tail, leaving any socket `WouldBlock` remainder
-   queued with a registered wakeup so nothing stalls across a poll yield.
-2. A complete request field section is HPACK decoded and validated (RFC 9113 sections 8.2 and 8.3,
-   `caph-http/src/fields.rs`). Before allocating a `MuxStream` or spawning a task, `Driver::poll` drives
-   `Connection::recv_with_fast_path`: connection local `RouteMemo` resolves repeated and rotating URIs
-   without clobbering L0 on L1 hits, and eligible cached static `GET` or `HEAD` hits use
-   `FastStaticQuery::try_fast_plan_inline` with XOR folded `StaticPlanCache` to replay `IndexedFieldPlan`
-   directly without cloning `Arc<PrebuiltHeads>` on plan hits. On warm front cache indexed plan hits with
-   small cached static bodies up to `4 KiB` (`H2_INLINE_BODY_MAX = 4096`), `HEADERS` and `DATA(END_STREAM)`
-   copy directly from the front cache slice into `OutputQueue::inline` in one fused contiguous write (zero
-   `Arc::clone` on the body, zero shared output segment, single iovec), falling back cleanly to zero copy
-   `Arc<[u8]>` segments whenever the body exceeds `4 KiB`, a plan misses, or flow control windows are tight. Plan misses fall back to dynamic encoding from
+1. Established Linux kTLS HTTP/2 sockets enroll directly from `handshake_then_serve` into each worker's
+   dedicated `H2KtlsReactor` (`caph-proxy/src/h2/reactor.rs`) via `ServerTcpTls::into_raw_ktls`
+   (`caph-tls/src/ktls.rs`, which deregisters the socket from Tokio before `epoll_ctl(ADD)` and shares the
+   full RFC 8446 control plane with `KtlsStream`). `H2KtlsReactor` manages a generation tagged slab
+   (`(gen << 32) | idx`) with lazily boxed `H2ConnSlot` entries (zero slot heap RSS when idle), a
+   deduplicated FIFO `deferred` queue, conditional `EPOLLOUT` (armed only after real `WouldBlock` and
+   disarmed immediately once output drains), a per tick `BatchClock`, and an adaptive bounded `15 us`
+   active `epoll_wait(0)` window gated on live slots, an empty `deferred` queue, low byte ticks under
+   `64 KiB` TX, no shutdown, and no pending accept or timer work (suppressing active polling automatically
+   on bulk ticks and sleeping at `0%` CPU when idle). Whenever a connection hits an async `MuxStream` slow
+   path (`reverseProxy`, request body, cache miss, or `access_log`), level stuck backpressured `EPOLLIN`,
+   or half closed blocked EOF drain, the reactor deregisters the fd from epoll strictly before calling
+   `RawKtlsStream::into_tokio_ktls` and hands the live `H2ConnCore` (`caph-proxy/src/h2/drive.rs`) plus
+   guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs`); non kTLS sockets (userspace `rustls`)
+   run directly on Tokio `Driver`. Both engines share `H2ConnCore` and a bounded cooperative budget
+   (`H2_SERVICE_BUDGET = 8`), applying commands from active stream tasks (skipping `commands.poll_recv`
+   while no slow path streams are active), flushing queued response data up to the `256 KiB` output
+   watermark (`FLUSH_TARGET_BYTES = 256 KiB` for multi stream bursts; `SINGLE_STREAM_FLUSH_BUDGET = 128 KiB`
+   so a solo stream keeps watermark headroom for new requests), dispatching protocol events, writing, then
+   reading (skipping redundant `recvmsg` calls while complete buffered frames or runnable output remain
+   within budget). All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes
+   out). On Linux kTLS connections, `H2_KTLS_TCP_NOTSENT_LOWAT = 128 KiB` applies (keeping
+   `H2_TCP_NOTSENT_LOWAT = 64 KiB` on non kTLS sockets), reads fill spare buffer capacity without `memset`
+   (`recv_tls_record_spare`), pure inline output submits directly via single slice `send(2)` using
+   `Connection::inline_output_slice` without initializing `[IoSlice; 64]` on the stack, and segmented
+   output gathers up to 64 slices (`KTLS_OUTPUT_IOV_LIMIT = 64`) and `256 KiB` (`H2_KTLS_PLAINTEXT_BATCH`).
+   While more buffered frames or runnable output remain within `H2_SERVICE_BUDGET`, `allow_tail_hold` trims
+   `>= 16 KiB` batches backward in one single pass (`plan_backward_trim`) to exact `16 KiB` TLS record
+   multiples; a strict liveness guard unconditionally forces `allow_tail_hold = false` on zero byte parses,
+   stalls, shutdowns, or the final service pass so no tail can stall across a yield. On `rustls` and
+   `UnbufferedServerTls` fallback connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` to `144 KiB` (eight
+   full `16,406` byte TLS records plus framing headroom) and `flush_output_tls` applies record aligned
+   `128 KiB` staging over 32 slices using the same single pass `plan_backward_trim` and final pass flush
+   guarantee.
+2. A complete request field section is HPACK decoded via a compile time 512 byte 8 bit `FAST_BYTE_LUT`
+   plus 1 KiB binary trie fallback (`caph-http/src/hpack/huffman.rs`, preserving strict RFC 7541 section
+   5.2 padding and EOS checks) and validated (RFC 9113 sections 8.2 and 8.3, `caph-http/src/fields.rs`).
+   `DynamicEntry` caches immutable RFC 9113 validation metadata on insertion so single frame `HEADERS`
+   requests run through a fused fast decode and validation pass (`caph-http/src/h2/server/fast.rs`) while
+   keeping HPACK dynamic table lockstep identical to the slow path. Before allocating a `MuxStream` or
+   spawning a task, `H2ConnCore` drives `Connection::recv_with_fast_path`: connection local `RouteMemo`
+   checks its lazily allocated 16x4 associative L1 first once promoted (keeping L0 untouched on single URI
+   connections) and carries precomputed `hash_path`, while `CodingKeyMemo` caches the connection's last
+   raw `accept-encoding` bytes per `(instance, generation, site)` so eligible cached static `GET` or `HEAD`
+   hits resolve through `FastStaticQuery::try_fast_plan_inline_memo` and XOR folded `StaticPlanCache`
+   with full epoch, lease, and exact byte verification without cloning `Arc<PrebuiltHeads>`. On warm front
+   cache indexed plan hits with small cached static bodies up to `4 KiB` (`H2_INLINE_BODY_MAX = 4096`),
+   `HEADERS` and `DATA(END_STREAM)` copy directly from the front cache slice into `OutputQueue::inline` in
+   one fused contiguous write (zero `Arc::clone`, zero shared output segment, single iovec); larger shared
+   static bodies emit `OutputSegment::SharedDataRun` with one `Arc<[u8]>` owner and lazy 9 byte `DATA`
+   frame header slices (zero per frame `Arc::clone`). Plan misses fall back to dynamic encoding from
    `PrebuiltHeads` or stateless `FastH2Responder::send_preencoded` with `http_date_hpack_field` and per
    connection `Alt-Svc`, recording `last_fast_activity` so active connections do not idle out. Fast
    handled requests return inline inside `recv_with_fast_path` without rebuilding an HTTP/1.1 head; every
    miss, gated request, or non fast stream converts via `request::to_http1` into an HTTP/1.1 head that
    the strict HTTP/1.1 parser checks again before emitting `Event::Request` into the slow path below, so
-   full routing and header handling share one code path. Frame intake pauses at frame boundaries once
-   pending output reaches `OUTPUT_HIGH_WATER` (256 KiB); once `output_paused` is set, half water intake
-   hysteresis holds reads paused until writes drain to `OUTPUT_HIGH_WATER / 2` (128 KiB), with
-   `Driver::poll` tracking `buffered_input_ready` to drain remaining buffered frames without waiting for
-   another socket read.
+   full routing and header handling share one code path. Frame intake bounds work per turn at
+   `H2_TURN_FRAME_BUDGET = 128` decoded frames (without splitting `CONTINUATION` blocks), pauses new
+   `HEADERS` intake proactively at `INTAKE_PAUSE_WATER` (`192 KiB`), and pauses all frame intake at
+   `OUTPUT_HIGH_WATER` (`256 KiB`) with half water hysteresis (`128 KiB`), with `H2ConnCore` tracking
+   `buffered_input_ready` to drain remaining buffered frames without waiting for another socket read.
 3. Each request runs as its own task over `caph-proxy/src/mux.rs::MuxStream`, which implements
    `Downstream`; `serve_request` and every handler are the HTTP/1.1 ones. Request body chunks reach the task
    through a shared queue, and their flow-control window returns as the handler consumes them. Response data
@@ -477,10 +496,14 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   timeout writes. Post read `fstat` mismatches on buffered reads (up to 512 KiB for direct files and
   sidecars, and up to 1 MiB for buffered dynamic compression) retry up to 3 times and otherwise invalidate
   fail closed without publishing stale metadata; larger streamed files and cold `206` range slices stream
-  straight from disk after metadata selection. After 1 second, entries revalidate `FileIdentity` (`dev`,
-  `ino`, `len`, `mtime`, `ctime`) under a bounded 250 ms revalidation lease with a drop guard that releases
-  the slot on cancellation; stale hits serve for at most 2 seconds while revalidation runs, and disk errors
-  remove the cached entry fail closed. Base, dynamically compressed, and sidecar variants derive 128 bit
+  straight from disk after metadata selection. After 1 second (jittered up to `REVALIDATE_JITTER_MS = 150 ms`
+  per worker to prevent synchronized stat storms), entries revalidate `FileIdentity` (`dev`, `ino`, `len`,
+  `mtime`, `ctime`) asynchronously via nonblocking stale while revalidate (`BgRefreshGuard`, keeping fast
+  path requests warm without blocking the connection turn) and a 16 shard cross worker `StatOracle`
+  (`ORACLE_SHARDS = 16`, bounded `50 ms` `ORACLE_WAIT_WINDOW`) that shares confirmed unchanged metadata probes
+  across workers under a bounded 250 ms revalidation lease with a drop guard releasing the slot on
+  cancellation; stale hits serve for at most 2 seconds (`MAX_STALE_AGE`) while revalidation runs, and disk
+  errors remove the cached entry fail closed. Base, dynamically compressed, and sidecar variants derive 128 bit
   strong entity tags from full local `FileIdentity` (`Validators::from_identity`,
   `Validators::for_identity_encoded`, `Validators::for_sidecar_identity`, `evaluate_representation`), with
   `HEAD` and `GET` agreeing on dynamic compression headers and validators; redeploys, metadata changes, or
@@ -556,18 +579,24 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
 
 ## Concurrency model
 
-- **Thread-per-core workers** (`caph-proxy/src/workers.rs`): one thread per core, each with a single-threaded
-  tokio runtime and its own `SO_REUSEPORT` socket per port (`listeners.rs`). The kernel spreads new connections
-  over them; a connection, its HTTP/2 or HTTP/3 streams, its per worker QUIC reactor (`h3/reactor.rs`),
-  and its pooled upstream connections (`upstream.rs` keeps the idle pool per worker) stay on one thread,
-  so no request wakes another thread. A preliminary plain bind precedes the reuseport group best effort,
-  so a port another process already listens on fails loudly instead of being shared. Control work (ACME,
-  admin socket, watchdog, upstream refresh) runs on the main multi thread runtime.
-- Active TCP connections start on a compact Tokio task, and proven plain HTTP/1.1 keep alive connections
+- **Thread per core workers** (`caph-proxy/src/workers.rs`): one thread per core, each with a single threaded
+  tokio runtime (`event_interval(16)` so worker accept roots and reactors run promptly ahead of task queues),
+  cpuset CPU affinity (`caph_sys::allowed_cpus` and `pin_current_thread_to_cpu` when worker count matches the
+  allowed CPU set), and its own `SO_REUSEPORT` socket per port (`listeners.rs`). `WorkerBalance` spreads
+  burst TLS accepts using combined load `(active_conns + in_flight_pending, in_flight_pending)` with strided
+  per worker peer probes so early handshake finishers cannot hoard established sockets. A connection, its
+  HTTP/2 or HTTP/3 streams, its per worker QUIC reactor (`h3/reactor.rs`), and its pooled upstream connections
+  (`upstream.rs` keeps the idle pool per worker) stay on one thread, so no request wakes another thread. A
+  preliminary plain bind precedes the reuseport group best effort, so a port another process already listens
+  on fails loudly instead of being shared. Control work (ACME, admin socket, watchdog, upstream refresh) runs
+  on the main multi thread runtime.
+- Active TCP connections start on a compact Tokio task, proven plain HTTP/1.1 keep alive connections
   promote after `REACTOR_PROMOTE_AFTER_REQS` requests into each worker's `PlainH1Reactor` (`h1_reactor.rs`),
-  driven inside the worker accept root alongside listeners with bounded budgets, backoff on persistent
-  epoll or rebuild errors, and seamless quiet window handoff to `idle.rs` (HTTP/3 connections instead run
-  inside each worker's single task QUIC reactor, spawning tasks only for slow path request streams). After each response a plain HTTP/1.x keep alive connection
+  and established Linux kTLS HTTP/2 connections enroll into each worker's `H2KtlsReactor` (`h2/reactor.rs`),
+  both driven inside the worker accept root alongside listeners with bounded budgets, panic isolation,
+  backoff on persistent epoll or rebuild errors, shutdown drain, and seamless handoff to Tokio or `idle.rs`
+  (HTTP/3 connections instead run inside each worker's single task QUIC reactor, spawning tasks only for slow
+  path request streams). After each response a plain HTTP/1.x keep alive connection
   stays active for a quiet window that follows its rhythm (`server.rs::quiet_window`): 10 ms for a new
   connection or a pipelined head, three times its last pause for pauses up to 1 s, so a steady client never
   pays a park and a wake per request; a slower one parks at once. The window only sheds the task: bytes

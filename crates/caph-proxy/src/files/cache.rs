@@ -2715,6 +2715,18 @@ pub(super) fn lookup_fast_front_or_plan<P>(
 fn lookup_fast_front_plan_inline<P>(
     q: &FastStaticQuery<'_>,
     now: Instant,
+    on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+) -> Option<Option<FastStaticPlanHit<P>>> {
+    let mut ignored = None;
+    lookup_fast_front_plan_inline_memo(q, now, None, None, &mut ignored, on_front_hit)
+}
+
+fn lookup_fast_front_plan_inline_memo<P>(
+    q: &FastStaticQuery<'_>,
+    now: Instant,
+    precomputed_path_hash: Option<u64>,
+    cached_coding: Option<CodingKey>,
+    resolved_coding: &mut Option<CodingKey>,
     mut on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
 ) -> Option<Option<FastStaticPlanHit<P>>> {
     let epoch = CacheEpoch::new(q.key.instance, q.key.generation);
@@ -2723,21 +2735,33 @@ fn lookup_fast_front_plan_inline<P>(
 
     if front_eligible {
         let site_id = front_site_id(q.key, q.can_stream).expect("checked");
-        let path_hash = hash_path(q.path);
+        let path_hash = precomputed_path_hash.unwrap_or_else(|| hash_path(q.path));
+        debug_assert_eq!(path_hash, hash_path(q.path));
 
         // Hot path: shared RefCell borrow, zero Mutex lock, zero SipHash,
         // zero SystemTime::now(), zero Accept-Encoding reparsing, and zero
         // `PrebuiltHeads` or small body `Arc` clone when `on_front_hit` inlines.
+        let mut hot_coding = None;
         let hot = FRONT_CACHE.with(|cell| {
             let guard = cell.borrow();
             if guard.0.epoch() != epoch {
                 return None;
             }
-            let coding = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
+            let coding = match cached_coding {
+                Some(c) => c,
+                None => {
+                    let c = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
+                    hot_coding = Some(c);
+                    c
+                }
+            };
             let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
             let (cached, _lease) = guard.0.get_with_lease(front_key, now)?;
             project_front_hit_inline(cached, q.head_only, &mut on_front_hit)
         });
+        if let Some(c) = hot_coding {
+            *resolved_coding = Some(c);
+        }
         if hot.is_some() {
             return hot;
         }
@@ -2751,6 +2775,7 @@ fn lookup_fast_front_plan_inline<P>(
                 resolve_coding_key_and_sidecars(&mut guard.1, q.encode, q.accept_encoding);
             (epoch_ok, coding, sidecars, n)
         });
+        *resolved_coding = Some(coding);
         if !epoch_ok {
             return None;
         }
@@ -2788,6 +2813,7 @@ impl FastStaticQuery<'_> {
     /// * `Some(None)` when `on_front_hit` wrote the response inline directly
     ///   from `&[u8]` inside `FRONT_CACHE.with` (zero `Arc` clones).
     /// * `Some(Some(hit))` when the caller must emit `hit` (`Planned` or `Full`).
+    #[cfg(test)]
     pub(crate) fn try_fast_plan_inline<P>(
         &self,
         now: Instant,
@@ -2797,6 +2823,32 @@ impl FastStaticQuery<'_> {
             return None;
         }
         lookup_fast_front_plan_inline(self, now, on_front_hit)
+    }
+
+    /// Connection memoized variant of [`Self::try_fast_plan_inline`] that
+    /// reuses a caller precomputed `path_hash` (`caph_files::front::hash_path`)
+    /// and optional connection cached [`CodingKey`] while keeping full `epoch`,
+    /// `site_id`, `path_hash`, `coding`, exact `path` byte, and `Lease`
+    /// verification inside `StaticFrontCache::get_with_lease`.
+    pub(crate) fn try_fast_plan_inline_memo<P>(
+        &self,
+        now: Instant,
+        path_hash: u64,
+        cached_coding: Option<CodingKey>,
+        resolved_coding: &mut Option<CodingKey>,
+        on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+    ) -> Option<Option<FastStaticPlanHit<P>>> {
+        if !headers::is_static_response_rules(self.rules) {
+            return None;
+        }
+        lookup_fast_front_plan_inline_memo(
+            self,
+            now,
+            Some(path_hash),
+            cached_coding,
+            resolved_coding,
+            on_front_hit,
+        )
     }
 }
 

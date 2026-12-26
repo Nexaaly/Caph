@@ -492,13 +492,13 @@ fn spawn_admitted(
     // neither admission, worker load accounting, nor shutdown drain leaks.
     if let Some((tls_admission, pending_permit, accepted_at)) = tls {
         tokio::spawn(async move {
-            let _admitted = admitted;
             handshake_then_serve(
                 shared,
                 stream,
                 peer,
                 port,
                 local_port,
+                admitted,
                 conn,
                 tls_admission,
                 pending_permit,
@@ -997,6 +997,117 @@ fn drive_or_rebuild_h1_reactor(
     more_ready
 }
 
+#[allow(clippy::too_many_arguments)]
+fn drive_or_rebuild_h2_reactor(
+    worker_index: usize,
+    h2_reactor: &mut Option<crate::h2::reactor::H2KtlsReactor>,
+    reactor_rebuild_at: &mut Option<tokio::time::Instant>,
+    mut reactor_timer: Pin<&mut tokio::time::Sleep>,
+    reactor_timer_armed: &mut Option<tokio::time::Instant>,
+    cx: &mut std::task::Context<'_>,
+    backoff: Duration,
+    no_accept_or_timer_due: bool,
+    build: impl FnOnce() -> io::Result<crate::h2::reactor::H2KtlsReactor>,
+) -> bool {
+    let mut more_ready = false;
+    if h2_reactor.is_none() {
+        if let Some(retry_at) = *reactor_rebuild_at {
+            let now = tokio::time::Instant::now();
+            if now >= retry_at {
+                *reactor_timer_armed = None;
+                match build() {
+                    Ok(fresh) => {
+                        *h2_reactor = Some(fresh);
+                        *reactor_rebuild_at = None;
+                        more_ready = true;
+                    }
+                    Err(e) => {
+                        caph_obs::warn!(
+                            "worker {worker_index} H2 kTLS reactor rebuild failed: {e}"
+                        );
+                        let next = now + backoff;
+                        *reactor_rebuild_at = Some(next);
+                        reactor_timer.as_mut().reset(next);
+                        *reactor_timer_armed = Some(next);
+                        if reactor_timer.as_mut().poll(cx).is_ready() {
+                            *reactor_timer_armed = None;
+                            more_ready = true;
+                        }
+                    }
+                }
+            } else {
+                let need_reset = match *reactor_timer_armed {
+                    None => true,
+                    Some(armed) => retry_at < armed,
+                };
+                if need_reset {
+                    reactor_timer.as_mut().reset(retry_at);
+                    *reactor_timer_armed = Some(retry_at);
+                }
+                if reactor_timer.as_mut().poll(cx).is_ready() {
+                    *reactor_timer_armed = None;
+                    more_ready = true;
+                }
+            }
+        }
+        return more_ready;
+    }
+
+    if let Some(reactor) = h2_reactor.as_mut() {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reactor.poll_drive(
+                cx,
+                reactor_timer.as_mut(),
+                reactor_timer_armed,
+                no_accept_or_timer_due,
+            )
+        })) {
+            Ok(true) => more_ready = true,
+            Ok(false) => {}
+            Err(payload) => {
+                let message = panic_payload_message(payload);
+                caph_obs::trace::anomaly(
+                    caph_obs::trace::Blame::Ours,
+                    &format!("task crashed: h2_reactor w{worker_index}"),
+                    &message,
+                    None,
+                );
+                *reactor_timer_armed = None;
+                if let Some(mut old) = h2_reactor.take()
+                    && let Err(nested) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            old.shutdown_drain();
+                            drop(old);
+                        }))
+                {
+                    std::mem::forget(nested);
+                }
+                match build() {
+                    Ok(fresh) => {
+                        *h2_reactor = Some(fresh);
+                        *reactor_rebuild_at = None;
+                        more_ready = true;
+                    }
+                    Err(e) => {
+                        caph_obs::warn!(
+                            "worker {worker_index} H2 kTLS reactor rebuild failed: {e}"
+                        );
+                        let retry_at = tokio::time::Instant::now() + backoff;
+                        *reactor_rebuild_at = Some(retry_at);
+                        reactor_timer.as_mut().reset(retry_at);
+                        *reactor_timer_armed = Some(retry_at);
+                        if reactor_timer.as_mut().poll(cx).is_ready() {
+                            *reactor_timer_armed = None;
+                            more_ready = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    more_ready
+}
+
 async fn run_worker_accept_root_with_tick(
     worker_index: usize,
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
@@ -1033,10 +1144,25 @@ async fn run_worker_accept_root_with_tick(
     };
     let mut reactor_timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     let mut reactor_timer_armed: Option<tokio::time::Instant> = None;
+    let mut h2_reactor_rebuild_at: Option<tokio::time::Instant> = None;
+    let mut h2_reactor = match crate::h2::reactor::H2KtlsReactor::new() {
+        Ok(reactor) => Some(reactor),
+        Err(e) => {
+            caph_obs::warn!("worker {worker_index} H2 kTLS reactor creation failed: {e}");
+            h2_reactor_rebuild_at = Some(tokio::time::Instant::now() + REACTOR_REBUILD_BACKOFF);
+            None
+        }
+    };
+    let mut h2_reactor_timer =
+        std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
+    let mut h2_reactor_timer_armed: Option<tokio::time::Instant> = None;
 
     std::future::poll_fn(|cx| {
         if stopped.as_mut().poll(cx).is_ready() {
             if let Some(reactor) = h1_reactor.as_mut() {
+                reactor.shutdown_drain();
+            }
+            if let Some(reactor) = h2_reactor.as_mut() {
                 reactor.shutdown_drain();
             }
             tls_gate.clear();
@@ -1465,6 +1591,20 @@ async fn run_worker_accept_root_with_tick(
             cx,
             REACTOR_REBUILD_BACKOFF,
             crate::h1_reactor::PlainH1Reactor::new,
+        ) {
+            more_ready = true;
+        }
+
+        if drive_or_rebuild_h2_reactor(
+            worker_index,
+            &mut h2_reactor,
+            &mut h2_reactor_rebuild_at,
+            h2_reactor_timer.as_mut(),
+            &mut h2_reactor_timer_armed,
+            cx,
+            REACTOR_REBUILD_BACKOFF,
+            !more_ready,
+            crate::h2::reactor::H2KtlsReactor::new,
         ) {
             more_ready = true;
         }
@@ -3953,6 +4093,7 @@ async fn handshake_then_serve(
     peer: SocketAddr,
     port: u16,
     local_port: u16,
+    admitted: Admitted,
     conn: ConnGuard,
     tls_admission: Arc<TlsAdmission>,
     pending_permit: TlsPendingPermit,
@@ -3984,8 +4125,13 @@ async fn handshake_then_serve(
             .with_local_port(local_port)
             .with_leaf_cert_der(leaf_cert_der);
         info.alt_svc = shared.alt_svc(port);
-        Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
+        if let Some((tls, info, _admitted, conn)) =
+            crate::h2::reactor::try_enroll(Arc::clone(&shared), tls, info, admitted, conn)
+        {
+            Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
+        }
     } else {
+        let _admitted = admitted;
         match tls.into_buffered() {
             Ok(mut buffered) => {
                 buffered.set_buffer_limit(Some(H1_TLS_BUFFER_LIMIT));

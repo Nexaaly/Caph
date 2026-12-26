@@ -149,10 +149,10 @@ pub struct TlsStream<IO, C> {
     /// The peer sent close_notify: our own may fail to arrive, harmlessly.
     peer_closed: bool,
     close_sent: bool,
-    /// True while accepted application plaintext remains buffered inside
-    /// `rustls` and has not yet been completely flushed to `io`, so
-    /// `poll_shutdown` drains it without `peer_closed` suppression before
-    /// sending `close_notify`.
+    /// True while accepted application plaintext has not yet been flushed
+    /// through both `rustls` and the underlying `io`, so `poll_shutdown`
+    /// flushes it without `peer_closed` suppression before sending
+    /// `close_notify`.
     app_data_unflushed: bool,
     /// Latched transport write error from a flush after plaintext bytes were
     /// already accepted into `rustls`, surfaced on the next write or flush so
@@ -396,7 +396,6 @@ where
                 Err(e) => return Poll::Ready(Err(e)),
             }
         }
-        self.app_data_unflushed = false;
         Poll::Ready(Ok(()))
     }
 
@@ -554,19 +553,19 @@ where
         let mut retried = false;
         loop {
             let accepted = write(&mut self.conn.writer())?;
+            if accepted > 0 {
+                self.app_data_unflushed = true;
+            }
             match self.poll_flush_tls(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) if accepted > 0 => {
-                    self.app_data_unflushed = true;
                     self.pending_write_err = Some(e.kind());
                     return Poll::Ready(Ok(accepted));
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 // The socket is full; plaintext already accepted stays buffered.
                 Poll::Pending if accepted == 0 => return Poll::Pending,
-                Poll::Pending => {
-                    self.app_data_unflushed = true;
-                }
+                Poll::Pending => {}
             }
             if accepted > 0 || is_empty {
                 return Poll::Ready(Ok(accepted));
@@ -617,7 +616,9 @@ where
         }
         this.conn.writer().flush()?;
         ready!(this.poll_flush_tls(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+        this.app_data_unflushed = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -632,12 +633,15 @@ where
         }
         if !this.close_sent {
             if this.app_data_unflushed {
-                // Drain buffered application records before queueing
-                // `close_notify` so a failed application write is never
-                // suppressed by `peer_closed` grace (which applies only to
-                // the reciprocal `close_notify` and final socket shutdown).
+                // Flush buffered application records through both `rustls` and
+                // `io` before queueing `close_notify` so a failed application
+                // write is never suppressed by `peer_closed` grace (which
+                // applies only to the reciprocal `close_notify` and final
+                // socket shutdown).
                 this.conn.writer().flush()?;
                 ready!(this.poll_flush_tls(cx))?;
+                ready!(Pin::new(&mut this.io).poll_flush(cx))?;
+                this.app_data_unflushed = false;
             }
             this.conn.send_close_notify();
             this.close_sent = true;
@@ -774,6 +778,7 @@ mod tests {
         reads: Arc<AtomicUsize>,
         writes: Arc<AtomicUsize>,
         fail_tx_broken_pipe: bool,
+        fail_flush_broken_pipe: bool,
         pending_shutdown_once: bool,
     }
 
@@ -790,6 +795,7 @@ mod tests {
                 reads: Arc::new(AtomicUsize::new(0)),
                 writes: Arc::new(AtomicUsize::new(0)),
                 fail_tx_broken_pipe: false,
+                fail_flush_broken_pipe: false,
                 pending_shutdown_once: false,
             },
             MemSide {
@@ -798,6 +804,7 @@ mod tests {
                 reads: Arc::new(AtomicUsize::new(0)),
                 writes: Arc::new(AtomicUsize::new(0)),
                 fail_tx_broken_pipe: false,
+                fail_flush_broken_pipe: false,
                 pending_shutdown_once: false,
             },
         )
@@ -897,6 +904,9 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.fail_flush_broken_pipe {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
             Poll::Ready(Ok(()))
         }
 
@@ -1763,10 +1773,10 @@ mod tests {
             // close_sent, then transport breaks -> next poll_shutdown MUST fail.
             let (server_io, client_io) = mem_pair(Some(8192));
             let (server_tls, client_tls) = join(
-                accept(server_io, server_cfg),
+                accept(server_io, Arc::clone(&server_cfg)),
                 connect(
                     client_io,
-                    client_cfg,
+                    Arc::clone(&client_cfg),
                     ServerName::try_from("unit.test").unwrap(),
                 ),
             )
@@ -1802,6 +1812,52 @@ mod tests {
                 other => panic!("expected Ready(Err(BrokenPipe)), got {other:?}"),
             };
             assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+            // Case 3: generic buffered IO where ciphertext drained out of
+            // rustls into the transport buffer (`!conn.wants_write()`) but
+            // `io.poll_flush` fails with BrokenPipe during `poll_shutdown`
+            // under `peer_closed` -> MUST surface BrokenPipe (not Ok(())),
+            // whereas once `poll_flush` succeeds, subsequent `close_notify`
+            // BrokenPipe still honors `peer_closed` grace.
+            let (server_io, client_io) = mem_pair(None);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+
+            shutdown(&mut client_tls).await.unwrap();
+            let mut sink = Vec::new();
+            assert_eq!(read_buf(&mut server_tls, &mut sink).await.unwrap(), 0);
+            assert!(server_tls.peer_closed);
+
+            let n = poll_fn(|cx| Pin::new(&mut server_tls).poll_write(cx, b"buffered-io"))
+                .await
+                .unwrap();
+            assert_eq!(n, 11);
+            assert!(!server_tls.conn.wants_write());
+            assert!(server_tls.pending_write_err.is_none());
+            assert!(server_tls.app_data_unflushed);
+
+            server_tls.io.fail_flush_broken_pipe = true;
+            let err = shutdown(&mut server_tls).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            assert!(!server_tls.close_sent);
+
+            // Once transport flush succeeds, app_data_unflushed clears and
+            // reciprocal close_notify failure still gets peer_closed grace.
+            server_tls.io.fail_flush_broken_pipe = false;
+            poll_fn(|cx| Pin::new(&mut server_tls).poll_flush(cx))
+                .await
+                .unwrap();
+            assert!(!server_tls.app_data_unflushed);
+            server_tls.io.fail_tx_broken_pipe = true;
+            shutdown(&mut server_tls).await.unwrap();
         });
     }
 }

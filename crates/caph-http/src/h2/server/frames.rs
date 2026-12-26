@@ -6,7 +6,10 @@ use std::time::Instant;
 use super::{
     CLOSED_MEMORY, ClosedBy, Connection, Continuation, Event, MAX_CONTINUATION_FRAMES,
     PendingChunks, Phase, Stream,
-    fast::{FastH2Responder, FastHook, validate_fast_request_cached},
+    fast::{
+        FastDecodeOutcome, FastH2Responder, FastHook, decode_fast_request,
+        validate_fast_request_cached,
+    },
 };
 use crate::{
     fields as request,
@@ -202,6 +205,45 @@ impl Connection {
         fast_path: &mut H,
     ) {
         let mut fields = std::mem::take(&mut self.fields);
+        if H::ENABLED
+            && end_stream
+            && !self_dependent
+            && !id.is_multiple_of(2)
+            && !self.goaway.is_some_and(|last| id > last)
+            && id > self.highest
+            && !self.peer_gone
+            && self.streams.len() < self.config.max_concurrent_streams as usize
+        {
+            let decoded = decode_fast_request(
+                &mut self.decoder,
+                block,
+                self.config.max_header_list,
+                &mut self.cached_authority,
+                &mut fields,
+            );
+            match decoded {
+                Err(HpackError::Malformed(_) | HpackError::Huffman(_)) => {
+                    self.connection_error(ErrorCode::Compression);
+                }
+                Err(HpackError::TooLarge) => self.headers_too_large(id, end_stream, now),
+                Ok(FastDecodeOutcome::Fast(parsed)) => {
+                    self.highest = id;
+                    let req = parsed.as_request(id, &fields);
+                    let mut responder = FastH2Responder::new(self, id, req.method);
+                    fast_path.call(&req, &mut responder);
+                    if !responder.is_handled() {
+                        parsed.materialize_into(&mut fields);
+                        self.open_slow_stream(id, end_stream, &fields, now);
+                    }
+                }
+                Ok(FastDecodeOutcome::Slow) => {
+                    self.highest = id;
+                    self.open_slow_stream(id, end_stream, &fields, now);
+                }
+            }
+            self.fields = fields;
+            return;
+        }
         let decoded = self
             .decoder
             .decode(block, self.config.max_header_list, &mut fields);
@@ -293,6 +335,10 @@ impl Connection {
                 return;
             }
         }
+        self.open_slow_stream(id, end_stream, fields, now);
+    }
+
+    fn open_slow_stream(&mut self, id: u32, end_stream: bool, fields: &FieldList, now: Instant) {
         match request::to_http1(fields, end_stream, true, &mut self.scratch) {
             Err(_) => self.stream_error(id, ErrorCode::Protocol, now),
             Ok(request) => {

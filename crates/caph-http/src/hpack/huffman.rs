@@ -1,12 +1,15 @@
 //! The static Huffman code of RFC 7541 section 5.2 and Appendix B, shared by
 //! HPACK and QPACK.
 //!
-//! Decoding uses a compile-time generated 256-state × 16-nibble DFA (16 KiB,
-//! L1-resident). Because the shortest RFC 7541 Huffman code is 5 bits, every
-//! 4-bit nibble transition emits at most one byte symbol. States `0..=7` are
-//! numbered along the all-ones EOS prefix spine (0 to 7 leading `1` bits), so
-//! RFC 7541 section 5.2's strict padding check (`< 8` bits, all ones, no EOS
-//! symbol) reduces to `state <= 7` at end-of-input.
+//! Decoding uses a compile-time 256-entry (`[u16; 256]` = 512 B, L1d-resident)
+//! fast-path lookup table [`FAST_BYTE_LUT`] derived directly from
+//! `tables::HUFFMAN`. Every 8-bit prefix whose leading RFC 7541 Huffman code
+//! has `5 <= len <= 8` (`0x00..=0xfd`, covering all common ASCII URI and header
+//! bytes) decodes one full symbol per lookup in a tight `u64` bit accumulator
+//! loop. Longer codes (`0xfe`/`0xff`, `10..=30` bits) and `EOS` fall back
+//! seamlessly to the compile-time 256-node binary trie [`TRIE`] (1 KiB), and
+//! final `< 8`-bit remainders strictly enforce RFC 7541 section 5.2 padding
+//! rules (`0..=7` trailing `1` bits, no `EOS` symbol).
 
 use super::{HpackError, tables::HUFFMAN};
 
@@ -16,24 +19,61 @@ const EOS: u16 = 256;
 const LEAF_BIT: u16 = 0x8000;
 const UNASSIGNED: u16 = u16::MAX;
 
-/// DFA entry bit layout (packed into `u32`):
-/// - bits `4..12`: next DFA row offset (`next_state << 4`, `0..=4080`)
-/// - bits `16..24`: emitted byte when `FLAG_EMIT` is set
-/// - bit `30`: `FLAG_FAIL` (nibble completed `EOS`, always an error)
-/// - bit `31`: `FLAG_EMIT` (nibble completed a symbol `0..=255`)
-const NEXT_ROW_MASK: u32 = 0x0ff0;
-const FLAG_FAIL: u32 = 1 << 30;
-const FLAG_EMIT: u32 = 1 << 31;
+/// Compile-time 256-entry (`512` B, L1d-resident) fast-path Huffman LUT
+/// derived directly from RFC 7541 Appendix B (`tables::HUFFMAN`).
+///
+/// For every 8-bit prefix whose leading Huffman code has `5 <= len <= 8`,
+/// stores `((symbol as u16) << 8) | (len as u16)`; otherwise `0` (slow path).
+static FAST_BYTE_LUT: [u16; 256] = build_fast_byte_lut();
 
-/// Compile-time flat 256-state × 16-nibble decoding automaton (16 KiB,
-/// L1-resident) derived directly from RFC 7541 Appendix B (`tables::HUFFMAN`).
-static NIBBLE_DFA: [u32; 4096] = build_nibble_dfa();
+/// Compile-time full binary trie (256 internal nodes, 1 KiB) for slow-path
+/// codes `> 8` bits (`0xfe`/`0xff`) and `EOS` detection.
+static TRIE: [[u16; 2]; 256] = build_trie();
 
-const fn build_nibble_dfa() -> [u32; 4096] {
+/// Trie node reached from root after consuming the 8-bit slow-path prefix
+/// `0xfe` (index 0) or `0xff` (index 1).
+const SLOW_PREFIX_NODE: [u16; 2] = build_slow_prefix_nodes();
+
+const fn build_fast_byte_lut() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut sym = 0usize;
+    while sym < 256 {
+        let (code, len) = HUFFMAN[sym];
+        if len <= 8 {
+            assert!(len >= 5, "RFC 7541 shortest Huffman code is 5 bits");
+            let shift = 8 - len;
+            let base = (code as usize) << shift;
+            let count = 1usize << shift;
+            let entry = ((sym as u16) << 8) | (len as u16);
+            let mut k = 0usize;
+            while k < count {
+                assert!(lut[base + k] == 0, "overlapping 8-bit Huffman prefix");
+                lut[base + k] = entry;
+                k += 1;
+            }
+        }
+        sym += 1;
+    }
+    let mut prefix = 0usize;
+    while prefix < 254 {
+        assert!(
+            lut[prefix] != 0,
+            "expected fast LUT entry for prefix < 0xfe"
+        );
+        prefix += 1;
+    }
+    assert!(
+        lut[0xfe] == 0 && lut[0xff] == 0,
+        "0xfe and 0xff prefixes must take slow path"
+    );
+    lut
+}
+
+const fn build_trie() -> [[u16; 2]; 256] {
     // A full binary trie for 257 symbols (0..=255 plus EOS) has exactly 256
     // internal nodes. Pre-assign states 0..=7 to the all-ones spine (0..=7
-    // trailing 1-bits from root) so end-of-input padding validation is simply
-    // `row <= (7 << 4)`.
+    // trailing 1-bits from root) so NIBBLE_DFA end-of-input padding validation
+    // is simply `row <= (7 << 4)`.
     let mut children = [[UNASSIGNED; 2]; 256];
     let mut s = 0usize;
     while s < 7 {
@@ -82,8 +122,50 @@ const fn build_nibble_dfa() -> [u32; 4096] {
         assert!(children[n][0] != UNASSIGNED && children[n][1] != UNASSIGNED);
         n += 1;
     }
+    children
+}
 
-    // Compile 4-bit nibble transitions for every (state, nibble).
+const fn build_slow_prefix_nodes() -> [u16; 2] {
+    let children = build_trie();
+    let mut nodes = [0u16; 2];
+    let mut i = 0usize;
+    while i < 2 {
+        let prefix = 0xfeu8 + (i as u8);
+        let mut node = 0usize;
+        let mut shift = 8usize;
+        while shift > 0 {
+            shift -= 1;
+            let bit = ((prefix >> shift) & 1) as usize;
+            let next = children[node][bit];
+            assert!(
+                next & LEAF_BIT == 0,
+                "slow prefix must not terminate within 8 bits"
+            );
+            node = next as usize;
+        }
+        nodes[i] = node as u16;
+        i += 1;
+    }
+    nodes
+}
+
+/// DFA entry bit layout (packed into `u32`), retained for differential testing
+/// against the 8-bit fast-path LUT decoder.
+#[cfg(test)]
+const NEXT_ROW_MASK: u32 = 0x0ff0;
+#[cfg(test)]
+const FLAG_FAIL: u32 = 1 << 30;
+#[cfg(test)]
+const FLAG_EMIT: u32 = 1 << 31;
+
+/// Compile-time flat 256-state × 16-nibble decoding automaton (16 KiB) used
+/// as a differential verification oracle in tests.
+#[cfg(test)]
+static NIBBLE_DFA: [u32; 4096] = build_nibble_dfa();
+
+#[cfg(test)]
+const fn build_nibble_dfa() -> [u32; 4096] {
+    let children = build_trie();
     let mut dfa = [0u32; 4096];
     let mut state = 0usize;
     while state < 256 {
@@ -105,7 +187,6 @@ const fn build_nibble_dfa() -> [u32; 4096] {
                         failed = true;
                         break;
                     }
-                    // Shortest code is 5 bits, so at most one symbol per nibble.
                     assert!(!emitted, "two symbols cannot finish in one 4-bit nibble");
                     emitted = true;
                     out_byte = symbol as u8;
@@ -187,37 +268,110 @@ pub fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
     if input.is_empty() {
         return Ok(());
     }
-    // Chunk into 31-byte slices (<= 62 nibbles <= 62 emitted bytes + 1 scratch
-    // slot < 64) so every nibble transition emits branchlessly into a small
-    // stack buffer before appending once per chunk.
     if input.len() > 31 {
         out.reserve(input.len().saturating_add(input.len() >> 1));
     }
-    let mut row = 0usize;
+    let mut idx = 0usize;
+    let mut acc: u64 = 0;
+    let mut bits = 0u32;
     let mut buf = [0u8; 64];
-    for chunk in input.chunks(31) {
-        let mut pos = 0usize;
-        let mut failed = 0u32;
-        for &byte in chunk {
-            let hi = NIBBLE_DFA[(row | usize::from(byte >> 4)) & 0xfff];
-            buf[pos & 0x3f] = (hi >> 16) as u8;
-            pos += (hi >> 31) as usize;
-            failed |= hi;
-            row = (hi & NEXT_ROW_MASK) as usize;
+    let mut pos = 0usize;
 
-            let lo = NIBBLE_DFA[(row | usize::from(byte & 0x0f)) & 0xfff];
-            buf[pos & 0x3f] = (lo >> 16) as u8;
-            pos += (lo >> 31) as usize;
-            failed |= lo;
-            row = (lo & NEXT_ROW_MASK) as usize;
+    loop {
+        if pos >= 48 {
+            out.extend_from_slice(&buf[..pos]);
+            pos = 0;
         }
-        if failed & FLAG_FAIL != 0 {
-            return Err(HpackError::Huffman("EOS inside a string"));
+        if bits <= 32 && idx + 4 <= input.len() {
+            let word =
+                u32::from_be_bytes([input[idx], input[idx + 1], input[idx + 2], input[idx + 3]]);
+            acc = (acc << 32) | u64::from(word);
+            bits += 32;
+            idx += 4;
         }
-        out.extend_from_slice(&buf[..pos]);
+        while bits <= 56 && idx < input.len() {
+            acc = (acc << 8) | u64::from(input[idx]);
+            bits += 8;
+            idx += 1;
+        }
+
+        // Fast path: 8-bit prefix lookup resolves every 5..=8-bit Huffman code
+        // (prefixes 0x00..=0xfd) in one L1d lookup + shift with zero unsafe.
+        while bits >= 8 {
+            let top = ((acc >> (bits - 8)) & 0xff) as usize;
+            let entry = FAST_BYTE_LUT[top];
+            if entry == 0 {
+                break;
+            }
+            buf[pos & 0x3f] = (entry >> 8) as u8;
+            pos += 1;
+            bits -= u32::from(entry & 0xff);
+        }
+
+        if bits >= 8 {
+            // Slow path: leading 8 bits are 0xfe or 0xff (code length >= 10,
+            // EOS, or invalid >= 8-bit padding at end of input).
+            while bits <= 56 && idx < input.len() {
+                acc = (acc << 8) | u64::from(input[idx]);
+                bits += 8;
+                idx += 1;
+            }
+            let top = ((acc >> (bits - 8)) & 0xff) as usize;
+            debug_assert!(top == 0xfe || top == 0xff);
+            let mut node = usize::from(SLOW_PREFIX_NODE[top & 1]);
+            let mut consumed = 8u32;
+            let mut emitted = false;
+            while consumed < bits {
+                consumed += 1;
+                let bit = ((acc >> (bits - consumed)) & 1) as usize;
+                let next = TRIE[node][bit];
+                if next & LEAF_BIT != 0 {
+                    let sym = next & !LEAF_BIT;
+                    if sym == EOS {
+                        return Err(HpackError::Huffman("EOS inside a string"));
+                    }
+                    buf[pos & 0x3f] = sym as u8;
+                    pos += 1;
+                    bits -= consumed;
+                    emitted = true;
+                    break;
+                }
+                node = next as usize;
+            }
+            if !emitted {
+                // Reached end of input with >= 8 uncompleted bits (RFC 7541
+                // section 5.2 strictly requires < 8 bits of all-ones padding).
+                return Err(HpackError::Huffman("invalid padding"));
+            }
+            continue;
+        }
+
+        if idx == input.len() {
+            break;
+        }
     }
-    if row > (7 << 4) {
-        return Err(HpackError::Huffman("invalid padding"));
+
+    // End of input with `0 <= bits <= 7` remaining bits from trie root.
+    if bits >= 5 {
+        let pad_len = 8 - bits;
+        let padded = (((acc << pad_len) | ((1u64 << pad_len) - 1)) & 0xff) as usize;
+        let entry = FAST_BYTE_LUT[padded];
+        let len = u32::from(entry & 0xff);
+        if len != 0 && len <= bits {
+            buf[pos & 0x3f] = (entry >> 8) as u8;
+            pos += 1;
+            bits -= len;
+        }
+    }
+    if bits > 0 {
+        let mask = (1u64 << bits) - 1;
+        if (acc & mask) != mask {
+            return Err(HpackError::Huffman("invalid padding"));
+        }
+    }
+    debug_assert!(pos < buf.len());
+    if pos > 0 {
+        out.extend_from_slice(&buf[..pos]);
     }
     Ok(())
 }
@@ -290,23 +444,75 @@ mod tests {
         Ok(())
     }
 
+    /// Previous 4-bit nibble DFA decoder retained as a differential oracle.
+    fn decode_nibble_dfa(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        let mut row = 0usize;
+        let mut buf = [0u8; 64];
+        for chunk in input.chunks(31) {
+            let mut pos = 0usize;
+            let mut failed = 0u32;
+            for &byte in chunk {
+                let hi = NIBBLE_DFA[(row | usize::from(byte >> 4)) & 0xfff];
+                buf[pos & 0x3f] = (hi >> 16) as u8;
+                pos += (hi >> 31) as usize;
+                failed |= hi;
+                row = (hi & NEXT_ROW_MASK) as usize;
+
+                let lo = NIBBLE_DFA[(row | usize::from(byte & 0x0f)) & 0xfff];
+                buf[pos & 0x3f] = (lo >> 16) as u8;
+                pos += (lo >> 31) as usize;
+                failed |= lo;
+                row = (lo & NEXT_ROW_MASK) as usize;
+            }
+            if failed & FLAG_FAIL != 0 {
+                return Err(HpackError::Huffman("EOS inside a string"));
+            }
+            out.extend_from_slice(&buf[..pos]);
+        }
+        if row > (7 << 4) {
+            return Err(HpackError::Huffman("invalid padding"));
+        }
+        Ok(())
+    }
+
     fn assert_matches_reference(input: &[u8]) {
+        let mut fast_out = Vec::new();
         let mut dfa_out = Vec::new();
         let mut ref_out = Vec::new();
-        let dfa_res = decode(input, &mut dfa_out);
+        let fast_res = decode(input, &mut fast_out);
+        let dfa_res = decode_nibble_dfa(input, &mut dfa_out);
         let ref_res = decode_reference(input, &mut ref_out);
-        assert_eq!(dfa_res, ref_res, "result mismatch on input {:02x?}", input);
-        if dfa_res.is_ok() {
+        assert_eq!(
+            fast_res, dfa_res,
+            "FAST_BYTE_LUT vs NIBBLE_DFA result mismatch on input {:02x?}",
+            input
+        );
+        assert_eq!(
+            fast_res, ref_res,
+            "FAST_BYTE_LUT vs reference result mismatch on input {:02x?}",
+            input
+        );
+        if fast_res.is_ok() {
             assert_eq!(
-                dfa_out, ref_out,
-                "decoded bytes mismatch on input {:02x?}",
+                fast_out, dfa_out,
+                "FAST_BYTE_LUT vs NIBBLE_DFA bytes mismatch on input {:02x?}",
+                input
+            );
+            assert_eq!(
+                fast_out, ref_out,
+                "FAST_BYTE_LUT vs reference bytes mismatch on input {:02x?}",
                 input
             );
         }
     }
 
     #[test]
-    fn nibble_dfa_fits_in_16_kib() {
+    fn fast_byte_lut_fits_in_512_bytes_and_nibble_dfa_fits_in_16_kib() {
+        assert_eq!(std::mem::size_of_val(&FAST_BYTE_LUT), 512);
+        assert_eq!(std::mem::size_of_val(&TRIE), 1024);
         assert_eq!(std::mem::size_of_val(&NIBBLE_DFA), 16 * 1024);
     }
 
@@ -488,5 +694,46 @@ mod tests {
             }
             assert_matches_reference(&buf);
         }
+
+        // Targeted 3-byte and 4-byte boundary, slow-prefix (0xfe/0xff), EOS,
+        // and bad-padding parity cases against both NIBBLE_DFA and bit reference.
+        let edge_bytes: [u8; 16] = [
+            0x00, 0x01, 0x1f, 0x3f, 0x7f, 0x80, 0xc0, 0xe0, 0xf0, 0xf7, 0xf8, 0xfc, 0xfd, 0xfe,
+            0xff, 0x55,
+        ];
+        for &a in &edge_bytes {
+            for &b in &edge_bytes {
+                for &c in &edge_bytes {
+                    assert_matches_reference(&[a, b, c]);
+                }
+            }
+        }
+        // Exhaustive 3-byte strings starting with slow prefixes 0xfe and 0xff.
+        for a in [0xfeu8, 0xffu8] {
+            for b in 0..=255u8 {
+                for c in [0x00u8, 0x01, 0x3f, 0x7f, 0x80, 0xc0, 0xfc, 0xfe, 0xff] {
+                    assert_matches_reference(&[a, b, c]);
+                }
+            }
+        }
+        // Exhaustive 4-byte EOS boundary cases around 30 ones.
+        for tail in 0..=255u8 {
+            assert_matches_reference(&[0xff, 0xff, 0xff, tail]);
+            assert_matches_reference(&[0xfe, 0xff, 0xff, tail]);
+            assert_matches_reference(&[0x1f, 0xff, 0xff, tail]);
+        }
+        // Long strings crossing multiple 48-byte stack-buffer flush boundaries
+        // mixing fast 5..=8-bit symbols and slow 10..=30-bit symbols.
+        let mut mixed = Vec::new();
+        for i in 0..256usize {
+            mixed.push(i as u8);
+            mixed.extend_from_slice(b"/baseline2/static/vendor.js.br?a=1&b=\"quoted\"");
+        }
+        let mut mixed_enc = Vec::new();
+        encode(&mixed, &mut mixed_enc);
+        assert_matches_reference(&mixed_enc);
+        let mut mixed_dec = Vec::new();
+        decode(&mixed_enc, &mut mixed_dec).unwrap();
+        assert_eq!(mixed_dec, mixed);
     }
 }

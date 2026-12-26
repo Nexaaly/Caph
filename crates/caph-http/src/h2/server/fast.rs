@@ -21,7 +21,18 @@ use std::sync::Arc;
 use super::{
     ChunkBytes, ClosedBy, Connection, End, OUTPUT_HIGH_WATER, PendingChunk, PendingChunks, Stream,
 };
-use crate::{h2::frame, hpack::FieldList};
+use crate::{
+    h2::frame,
+    hpack::{
+        Decoder, FieldEntry, FieldList, HpackError, STATIC, decode_int, decode_str,
+        table::{
+            ENTRY_OVERHEAD, EntryMeta, FLAG_CANONICAL_PATH, FLAG_CL_ZERO, FLAG_METHOD_GET,
+            FLAG_METHOD_HEAD, FLAG_SCHEME_OK, FLAG_TE_TRAILERS, FLAG_VALID_HOST, FLAG_VALID_VALUE,
+            FieldKind, MAX_FAST_TARGET_BYTES, STATIC_META, classify_name, classify_value_for_kind,
+            find_static, valid_field_name, valid_field_value,
+        },
+    },
+};
 
 /// Admission hint for dynamic HPACK response encoding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -159,6 +170,11 @@ pub struct FastH2Request<'a> {
     pub scheme: &'a [u8],
     pub accept_encoding: Option<&'a [u8]>,
     /// Borrowed decoded HPACK field list for zero-copy inline header access.
+    ///
+    /// On the single-frame HPACK fast path, pseudo-headers and `host` are
+    /// extracted directly into the typed fields above (avoiding redundant
+    /// copies into `FieldList::data`), while all regular non-`host` headers
+    /// remain present in exact wire order.
     pub fields: &'a FieldList,
     /// True when the request carried more than one `cookie` field (which
     /// RFC 9113 section 8.2.3 joins with `"; "` on the HTTP/1.1 slow path).
@@ -1177,79 +1193,20 @@ impl CachedAuthority {
 
 /// Mirror of `crate::h1::Limits::default()` so requests that `RequestHead::parse`
 /// would reject (414 / 431 -> `Protocol`) always bail to the slow path.
-const MAX_FAST_TARGET_BYTES: usize = 8 * 1024;
 const MAX_FAST_HEADERS: usize = 128;
 const MAX_FAST_HEAD_BYTES: usize = 64 * 1024;
 
-/// Lookup table equal to `crate::h1::head::is_tchar(b) && !b.is_ascii_uppercase()`
-/// (`1` when allowed, `0` otherwise) for branchless 4-byte-at-a-time checking.
-const LOWER_TCHAR: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        if b.is_ascii_lowercase()
-            || b.is_ascii_digit()
-            || matches!(
-                b,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-            )
-        {
-            table[i] = 1;
-        }
-        i += 1;
-    }
-    table
-};
+#[cfg(test)]
+use crate::hpack::table::LOWER_TCHAR;
 
 #[inline]
 fn valid_name(name: &[u8]) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    let (chunks, tail) = name.as_chunks::<4>();
-    for &[a, b, c, d] in chunks {
-        if (LOWER_TCHAR[usize::from(a)]
-            & LOWER_TCHAR[usize::from(b)]
-            & LOWER_TCHAR[usize::from(c)]
-            & LOWER_TCHAR[usize::from(d)])
-            == 0
-        {
-            return false;
-        }
-    }
-    let mut ok = 1u8;
-    for &b in tail {
-        ok &= LOWER_TCHAR[usize::from(b)];
-    }
-    ok != 0
+    valid_field_name(name)
 }
 
 #[inline]
 fn valid_value(value: &[u8]) -> bool {
-    // RFC 9110 section 5.5 + RFC 9113 section 8.2.1: VCHAR, obs-text, SP and
-    // HTAB (no NUL/CR/LF/controls), and never beginning or ending with SP/HTAB.
-    let Some(&first) = value.first() else {
-        return true;
-    };
-    let last = value[value.len() - 1];
-    if matches!(first, b' ' | b'\t') || matches!(last, b' ' | b'\t') {
-        return false;
-    }
-    crate::h1::head::all_field_vchar(value)
+    valid_field_value(value)
 }
 
 #[inline]
@@ -1258,6 +1215,1041 @@ fn validate_host_with_cache(value: &[u8], auth_cache: &mut Option<&mut CachedAut
         Some(cache) => cache.validate(value),
         None => crate::h1::head::valid_host(value),
     }
+}
+
+/// Compact reference to a decoded field value living either in [`STATIC`]
+/// (zero copy) or inside `FieldList::data`.
+#[derive(Clone, Copy, Debug)]
+enum ValRef {
+    /// 1-based index into [`STATIC`] (`STATIC[idx - 1].1`).
+    Static(u8),
+    /// Byte slice `start..end` inside `FieldList::data`.
+    Data(u32, u32),
+}
+
+impl ValRef {
+    #[inline]
+    fn slice(self, data: &[u8]) -> &[u8] {
+        match self {
+            ValRef::Static(idx) => STATIC[usize::from(idx) - 1].1.as_bytes(),
+            ValRef::Data(start, end) => &data[start as usize..end as usize],
+        }
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            ValRef::Static(idx) => STATIC[usize::from(idx) - 1].1.len(),
+            ValRef::Data(start, end) => (end - start) as usize,
+        }
+    }
+
+    #[inline]
+    fn to_field_entry(self, static_name_idx: u8) -> FieldEntry {
+        match self {
+            ValRef::Static(exact_idx) => FieldEntry::StaticExact(exact_idx),
+            ValRef::Data(val_start, val_end) => FieldEntry::StaticName {
+                name_idx: static_name_idx,
+                val_start,
+                val_end,
+            },
+        }
+    }
+}
+
+/// Validated metadata produced by [`decode_fast_request`] with zero borrows of
+/// `Connection` or `Decoder`, so [`FastH2Request`] borrows only the local
+/// `FieldList` while [`FastH2Responder`] holds `&mut Connection`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ParsedFastRequest {
+    method: FastH2Method,
+    scheme_https: bool,
+    target: ValRef,
+    path_len: u16,
+    authority: ValRef,
+    raw_authority: Option<ValRef>,
+    raw_host: Option<ValRef>,
+    accept_encoding: Option<ValRef>,
+    has_multi_cookie: bool,
+}
+
+impl ParsedFastRequest {
+    #[inline]
+    pub(super) fn as_request<'a>(
+        &self,
+        stream_id: u32,
+        fields: &'a FieldList,
+    ) -> FastH2Request<'a> {
+        let data = fields.data();
+        let raw_target = self.target.slice(data);
+        let path_len = usize::from(self.path_len);
+        let path = &raw_target[..path_len];
+        let query = if path_len < raw_target.len() {
+            &raw_target[path_len + 1..]
+        } else {
+            b""
+        };
+        let authority = self.authority.slice(data);
+        let scheme: &'static [u8] = if self.scheme_https { b"https" } else { b"http" };
+        let accept_encoding = self.accept_encoding.map(|v| v.slice(data));
+        FastH2Request {
+            stream_id,
+            method: self.method,
+            raw_target,
+            path,
+            query,
+            authority,
+            scheme,
+            accept_encoding,
+            fields,
+            has_multi_cookie: self.has_multi_cookie,
+        }
+    }
+
+    /// Materializes pseudo-headers and optional `host` into `fields` when the
+    /// fast-path hook declines so `fields::to_http1` sees the full field list.
+    #[cold]
+    pub(super) fn materialize_into(&self, fields: &mut FieldList) {
+        materialize_partial(
+            fields,
+            Some(self.method),
+            Some(self.scheme_https),
+            self.raw_authority,
+            Some(self.target),
+            self.raw_host,
+        );
+    }
+}
+
+pub(super) enum FastDecodeOutcome {
+    Fast(ParsedFastRequest),
+    Slow,
+}
+
+/// Prepends previously parsed pseudo-headers ahead of any regular fields in
+/// `fields` and appends any seen `host` field (used only on cold bail/decline).
+#[cold]
+fn materialize_partial(
+    fields: &mut FieldList,
+    method: Option<FastH2Method>,
+    scheme_https: Option<bool>,
+    authority: Option<ValRef>,
+    target: Option<ValRef>,
+    host: Option<ValRef>,
+) {
+    let mut prefix = [FieldEntry::StaticExact(1); 4];
+    let mut count = 0usize;
+    if let Some(m) = method {
+        prefix[count] = match m {
+            FastH2Method::Get => FieldEntry::StaticExact(2),
+            FastH2Method::Head => {
+                let (val_start, val_end) = fields.push_data_bytes(b"HEAD");
+                FieldEntry::StaticName {
+                    name_idx: 2,
+                    val_start,
+                    val_end,
+                }
+            }
+        };
+        count += 1;
+    }
+    if let Some(is_https) = scheme_https {
+        prefix[count] = FieldEntry::StaticExact(if is_https { 7 } else { 6 });
+        count += 1;
+    }
+    if let Some(auth) = authority {
+        prefix[count] = auth.to_field_entry(1);
+        count += 1;
+    }
+    if let Some(tgt) = target {
+        prefix[count] = tgt.to_field_entry(4);
+        count += 1;
+    }
+    fields.prepend_entries(&prefix[..count]);
+    if let Some(h) = host {
+        fields.push_entry(h.to_field_entry(38));
+    }
+}
+
+/// Fused single-pass zero-copy HPACK decoder and RFC 9113 sections 8.2/8.3
+/// fast-request validator for single-frame `HEADERS(END_HEADERS | END_STREAM)`.
+///
+/// Always parses the request's HPACK wire bytes from scratch, keeps the
+/// connection's dynamic table in exact RFC 7541 lockstep (including on
+/// oversized or malformed blocks), uses immutable pre-validated `DynamicEntry`
+/// metadata to avoid re-scanning indexed dynamic headers, and avoids copying
+/// static entries or pseudo-header names into `FieldList::data`.
+pub(super) fn decode_fast_request(
+    decoder: &mut Decoder,
+    block: &[u8],
+    max_list: usize,
+    auth_cache: &mut CachedAuthority,
+    fields: &mut FieldList,
+) -> Result<FastDecodeOutcome, HpackError> {
+    fields.clear();
+    const HARD_LIST_FLOOR: usize = 256 * 1024;
+    let hard_limit = max_list.saturating_mul(4).max(HARD_LIST_FLOOR);
+
+    let mut pos = 0usize;
+    let mut list_size = 0usize;
+    let mut fields_started = false;
+
+    let mut method: Option<FastH2Method> = None;
+    let mut scheme_https: Option<bool> = None;
+    let mut target: Option<(ValRef, u16)> = None;
+    let mut authority: Option<ValRef> = None;
+    let mut host: Option<ValRef> = None;
+    let mut accept_encoding: Option<ValRef> = None;
+
+    let mut saw_regular = false;
+    let mut saw_cookie = false;
+    let mut has_multi_cookie = false;
+    let mut saw_cl = false;
+    let mut h1_headers = 1usize; // synthesized `host` header line
+    let mut regular_bytes = 0usize;
+
+    macro_rules! finish_too_large {
+        ($mark:expr) => {{
+            fields.data_mut().truncate($mark);
+            decoder.decode_remainder(
+                block, pos, max_list, hard_limit, list_size, true, true, fields,
+            )?;
+            unreachable!("too_large=true always returns Err")
+        }};
+    }
+
+    macro_rules! bail_with_entry {
+        ($entry:expr) => {{
+            materialize_partial(
+                fields,
+                method,
+                scheme_https,
+                authority,
+                target.map(|(v, _)| v),
+                host,
+            );
+            fields.push_entry($entry);
+            decoder.decode_remainder(
+                block, pos, max_list, hard_limit, list_size, false, true, fields,
+            )?;
+            return Ok(FastDecodeOutcome::Slow);
+        }};
+    }
+
+    while pos < block.len() {
+        let byte = block[pos];
+        let mark = fields.data().len();
+
+        if byte & 0x80 != 0 {
+            // Indexed Header Field Representation (RFC 7541 section 6.1).
+            let low = byte & 0x7f;
+            let index = if low < 0x7f {
+                pos += 1;
+                usize::from(low)
+            } else {
+                let (v, used) = decode_int(&block[pos..], 7)?;
+                pos += used;
+                v as usize
+            };
+            if index == 0 {
+                fields.clear();
+                return Err(HpackError::Malformed("index out of range"));
+            }
+            fields_started = true;
+
+            if index <= STATIC.len() {
+                match index {
+                    2 => {
+                        // Static #2: `:method: GET`
+                        list_size = list_size.saturating_add(7 + 3 + ENTRY_OVERHEAD);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        if saw_regular || method.is_some() {
+                            bail_with_entry!(FieldEntry::StaticExact(2));
+                        }
+                        method = Some(FastH2Method::Get);
+                    }
+                    7 => {
+                        // Static #7: `:scheme: https`
+                        list_size = list_size.saturating_add(7 + 5 + ENTRY_OVERHEAD);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        if saw_regular || scheme_https.is_some() {
+                            bail_with_entry!(FieldEntry::StaticExact(7));
+                        }
+                        scheme_https = Some(true);
+                    }
+                    6 => {
+                        // Static #6: `:scheme: http`
+                        list_size = list_size.saturating_add(7 + 4 + ENTRY_OVERHEAD);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        if saw_regular || scheme_https.is_some() {
+                            bail_with_entry!(FieldEntry::StaticExact(6));
+                        }
+                        scheme_https = Some(false);
+                    }
+                    4 => {
+                        // Static #4: `:path: /`
+                        list_size = list_size.saturating_add(5 + 1 + ENTRY_OVERHEAD);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        if saw_regular || target.is_some() {
+                            bail_with_entry!(FieldEntry::StaticExact(4));
+                        }
+                        target = Some((ValRef::Static(4), 1));
+                    }
+                    5 => {
+                        // Static #5: `:path: /index.html`
+                        list_size = list_size.saturating_add(5 + 11 + ENTRY_OVERHEAD);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        if saw_regular || target.is_some() {
+                            bail_with_entry!(FieldEntry::StaticExact(5));
+                        }
+                        target = Some((ValRef::Static(5), 11));
+                    }
+                    16 => {
+                        // Static #16: `accept-encoding: gzip, deflate`
+                        list_size = list_size.saturating_add(15 + 13 + ENTRY_OVERHEAD);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        if accept_encoding.is_some() {
+                            bail_with_entry!(FieldEntry::StaticExact(16));
+                        }
+                        saw_regular = true;
+                        accept_encoding = Some(ValRef::Static(16));
+                        h1_headers += 1;
+                        regular_bytes = regular_bytes.saturating_add(15 + 4 + 13);
+                        fields.push_static_exact(16);
+                    }
+                    _ => {
+                        let (n, v) = STATIC[index - 1];
+                        let entry_size = n.len() + v.len() + ENTRY_OVERHEAD;
+                        list_size = list_size.saturating_add(entry_size);
+                        if list_size > hard_limit {
+                            fields.clear();
+                            return Err(HpackError::Malformed("header list amplification"));
+                        }
+                        if list_size > max_list {
+                            finish_too_large!(mark);
+                        }
+                        let meta = STATIC_META[index - 1];
+                        let idx_u8 = index as u8;
+                        match meta.kind {
+                            FieldKind::Regular => {
+                                saw_regular = true;
+                                h1_headers += 1;
+                                regular_bytes = regular_bytes.saturating_add(n.len() + 4 + v.len());
+                                fields.push_static_exact(idx_u8);
+                            }
+                            FieldKind::Cookie => {
+                                saw_regular = true;
+                                if !saw_cookie {
+                                    saw_cookie = true;
+                                    h1_headers += 1;
+                                    regular_bytes = regular_bytes.saturating_add(6 + 4 + v.len());
+                                } else {
+                                    has_multi_cookie = true;
+                                    regular_bytes = regular_bytes.saturating_add(2 + v.len());
+                                }
+                                fields.push_static_exact(idx_u8);
+                            }
+                            _ => {
+                                bail_with_entry!(FieldEntry::StaticExact(idx_u8));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Indexed Dynamic Table entry (index >= 62): consume immutable
+            // pre-validated `EntryMeta` computed once at insertion time.
+            let Some((n, v, meta)) = decoder.table().get_with_meta(index - STATIC.len() - 1) else {
+                fields.clear();
+                return Err(HpackError::Malformed("index out of range"));
+            };
+            let n_len = n.len();
+            let v_len = v.len();
+            list_size = list_size.saturating_add(n_len + v_len + ENTRY_OVERHEAD);
+            if list_size > hard_limit {
+                fields.clear();
+                return Err(HpackError::Malformed("header list amplification"));
+            }
+            if list_size > max_list {
+                finish_too_large!(mark);
+            }
+
+            match meta.kind {
+                FieldKind::PseudoAuthority => {
+                    if saw_regular || authority.is_some() || (meta.flags & FLAG_VALID_HOST) == 0 {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 1,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    let (s, e) = fields.push_data_bytes(v);
+                    authority = Some(ValRef::Data(s, e));
+                }
+                FieldKind::AcceptEncoding => {
+                    if (meta.flags & FLAG_VALID_VALUE) == 0 || accept_encoding.is_some() {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 16,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    saw_regular = true;
+                    let (s, e) = fields.push_static_name_bytes(16, v);
+                    accept_encoding = Some(ValRef::Data(s, e));
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(15 + 4 + v_len);
+                }
+                FieldKind::Regular => {
+                    if (meta.flags & FLAG_VALID_VALUE) == 0 {
+                        materialize_partial(
+                            fields,
+                            method,
+                            scheme_https,
+                            authority,
+                            target.map(|(v, _)| v),
+                            host,
+                        );
+                        fields.push_dynamic_bytes(n, v, meta.static_name_idx);
+                        decoder.decode_remainder(
+                            block, pos, max_list, hard_limit, list_size, false, true, fields,
+                        )?;
+                        return Ok(FastDecodeOutcome::Slow);
+                    }
+                    saw_regular = true;
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(n_len + 4 + v_len);
+                    fields.push_dynamic_bytes(n, v, meta.static_name_idx);
+                }
+                FieldKind::PseudoMethod => {
+                    let parsed = if (meta.flags & FLAG_METHOD_GET) != 0 {
+                        Some(FastH2Method::Get)
+                    } else if (meta.flags & FLAG_METHOD_HEAD) != 0 {
+                        Some(FastH2Method::Head)
+                    } else {
+                        None
+                    };
+                    let Some(m) = parsed.filter(|_| !saw_regular && method.is_none()) else {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 2,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    };
+                    method = Some(m);
+                }
+                FieldKind::PseudoScheme => {
+                    if saw_regular || scheme_https.is_some() || (meta.flags & FLAG_SCHEME_OK) == 0 {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 6,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    scheme_https = Some(v_len == 5);
+                }
+                FieldKind::PseudoPath => {
+                    if saw_regular || target.is_some() || (meta.flags & FLAG_CANONICAL_PATH) == 0 {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 4,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    let (s, e) = fields.push_data_bytes(v);
+                    target = Some((ValRef::Data(s, e), meta.path_len));
+                }
+                FieldKind::Host => {
+                    if host.is_some() || (meta.flags & FLAG_VALID_HOST) == 0 {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 38,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    saw_regular = true;
+                    let (s, e) = fields.push_data_bytes(v);
+                    host = Some(ValRef::Data(s, e));
+                }
+                FieldKind::Te => {
+                    if (meta.flags & FLAG_TE_TRAILERS) == 0 {
+                        materialize_partial(
+                            fields,
+                            method,
+                            scheme_https,
+                            authority,
+                            target.map(|(v, _)| v),
+                            host,
+                        );
+                        fields.push(n, v);
+                        decoder.decode_remainder(
+                            block, pos, max_list, hard_limit, list_size, false, true, fields,
+                        )?;
+                        return Ok(FastDecodeOutcome::Slow);
+                    }
+                    saw_regular = true;
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(2 + 4 + v_len);
+                    fields.push(n, v);
+                }
+                FieldKind::Cookie => {
+                    if (meta.flags & FLAG_VALID_VALUE) == 0 {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 32,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    saw_regular = true;
+                    if !saw_cookie {
+                        saw_cookie = true;
+                        h1_headers += 1;
+                        regular_bytes = regular_bytes.saturating_add(6 + 4 + v_len);
+                    } else {
+                        has_multi_cookie = true;
+                        regular_bytes = regular_bytes.saturating_add(2 + v_len);
+                    }
+                    let _ = fields.push_static_name_bytes(32, v);
+                }
+                FieldKind::ContentLength => {
+                    if (meta.flags & FLAG_CL_ZERO) == 0 {
+                        let (s, e) = fields.push_data_bytes(v);
+                        bail_with_entry!(FieldEntry::StaticName {
+                            name_idx: 28,
+                            val_start: s,
+                            val_end: e,
+                        });
+                    }
+                    saw_regular = true;
+                    if !saw_cl {
+                        saw_cl = true;
+                        h1_headers += 1;
+                        regular_bytes = regular_bytes.saturating_add(14 + 4 + v_len);
+                    }
+                    let _ = fields.push_static_name_bytes(28, v);
+                }
+                FieldKind::PseudoOther | FieldKind::FastDisallowed => {
+                    materialize_partial(
+                        fields,
+                        method,
+                        scheme_https,
+                        authority,
+                        target.map(|(v, _)| v),
+                        host,
+                    );
+                    fields.push_dynamic_bytes(n, v, meta.static_name_idx);
+                    decoder.decode_remainder(
+                        block, pos, max_list, hard_limit, list_size, false, true, fields,
+                    )?;
+                    return Ok(FastDecodeOutcome::Slow);
+                }
+            }
+            continue;
+        }
+
+        if byte & 0xe0 == 0x20 {
+            // Dynamic Table Size Update (RFC 7541 section 6.3).
+            if fields_started {
+                return Err(HpackError::Malformed("table size update after a field"));
+            }
+            let (size, used) = decode_int(&block[pos..], 5)?;
+            pos += used;
+            if size as usize > decoder.max_allowed() {
+                return Err(HpackError::Malformed(
+                    "table size above the advertised limit",
+                ));
+            }
+            decoder.table_mut().set_max(size as usize);
+            continue;
+        }
+
+        // Literal Header Field (sections 6.2.1-6.2.3).
+        let (index, index_it) = if byte & 0xc0 == 0x40 {
+            let low = byte & 0x3f;
+            if low < 0x3f {
+                pos += 1;
+                (usize::from(low), true)
+            } else {
+                let (v, used) = decode_int(&block[pos..], 6)?;
+                pos += used;
+                (v as usize, true)
+            }
+        } else {
+            let low = byte & 0x0f;
+            if low < 0x0f {
+                pos += 1;
+                (usize::from(low), false)
+            } else {
+                let (v, used) = decode_int(&block[pos..], 4)?;
+                pos += used;
+                (v as usize, false)
+            }
+        };
+
+        // Dedicated ultra-hot fast path for literal without indexing, static
+        // name #4 (`:path`, wire byte `0x04`): h2load's steady-state encoding.
+        if !index_it && index == 4 {
+            let val_start = fields.data().len();
+            pos += decode_str(&block[pos..], 7, fields.data_mut())?;
+            let val_end = fields.data().len();
+            let val_len = val_end - val_start;
+            fields_started = true;
+            list_size = list_size.saturating_add(5 + val_len + ENTRY_OVERHEAD);
+            if list_size > hard_limit {
+                fields.clear();
+                return Err(HpackError::Malformed("header list amplification"));
+            }
+            if list_size > max_list {
+                finish_too_large!(mark);
+            }
+            if !saw_regular && target.is_none() && val_len <= MAX_FAST_TARGET_BYTES {
+                let val = &fields.data()[val_start..val_end];
+                if let Some((split_path, _)) = crate::uri::split_canonical_origin(val) {
+                    target = Some((
+                        ValRef::Data(val_start as u32, val_end as u32),
+                        split_path.len() as u16,
+                    ));
+                    continue;
+                }
+            }
+            bail_with_entry!(FieldEntry::StaticName {
+                name_idx: 4,
+                val_start: val_start as u32,
+                val_end: val_end as u32,
+            });
+        }
+
+        // General literal field: resolve name (new literal, static, or dynamic).
+        let (kind, static_name_idx, name_range, name_len) = if index == 0 {
+            let start = fields.data().len();
+            pos += decode_str(&block[pos..], 7, fields.data_mut())?;
+            let end = fields.data().len();
+            let name_bytes = &fields.data()[start..end];
+            let k = classify_name(name_bytes);
+            let s_idx = if index_it {
+                find_static(name_bytes, b"").1.unwrap_or(0) as u8
+            } else {
+                0
+            };
+            (k, s_idx, start..end, end - start)
+        } else if index <= STATIC.len() {
+            let meta = STATIC_META[index - 1];
+            (
+                meta.kind,
+                meta.static_name_idx,
+                mark..mark,
+                STATIC[index - 1].0.len(),
+            )
+        } else {
+            let Some((n, k, s_idx)) = decoder.table().get_name_meta(index - STATIC.len() - 1)
+            else {
+                fields.clear();
+                return Err(HpackError::Malformed("index out of range"));
+            };
+            let len = n.len();
+            if s_idx != 0 {
+                (k, s_idx, mark..mark, len)
+            } else {
+                let start = fields.data().len();
+                fields.data_mut().extend_from_slice(n);
+                let end = fields.data().len();
+                (k, 0, start..end, len)
+            }
+        };
+
+        let val_start = fields.data().len();
+        pos += decode_str(&block[pos..], 7, fields.data_mut())?;
+        let val_end = fields.data().len();
+        let val_len = val_end - val_start;
+        fields_started = true;
+
+        list_size = list_size.saturating_add(name_len + val_len + ENTRY_OVERHEAD);
+        if list_size > hard_limit {
+            fields.clear();
+            return Err(HpackError::Malformed("header list amplification"));
+        }
+
+        let entry_for_fields = if static_name_idx != 0 {
+            FieldEntry::StaticName {
+                name_idx: static_name_idx,
+                val_start: val_start as u32,
+                val_end: val_end as u32,
+            }
+        } else {
+            FieldEntry::Owned {
+                name_start: name_range.start as u32,
+                name_end: name_range.end as u32,
+                val_start: val_start as u32,
+                val_end: val_end as u32,
+            }
+        };
+
+        // Pre-compute `EntryMeta` once when inserting into the dynamic table,
+        // reusing `auth_cache` on `:authority` so valid_host runs once and
+        // `cached_authority` stays warm.
+        let inserted_meta = if index_it {
+            let val = &fields.data()[val_start..val_end];
+            let meta = if kind == FieldKind::PseudoAuthority && auth_cache.validate(val) {
+                EntryMeta {
+                    kind,
+                    flags: FLAG_VALID_VALUE | FLAG_VALID_HOST,
+                    static_name_idx,
+                    path_len: 0,
+                }
+            } else {
+                classify_value_for_kind(kind, static_name_idx, val)
+            };
+            if static_name_idx != 0 {
+                let n = STATIC[usize::from(static_name_idx) - 1].0.as_bytes();
+                decoder.table_mut().insert_with_meta(n, val, meta);
+            } else {
+                let n = &fields.data()[name_range.clone()];
+                decoder.table_mut().insert_with_meta(n, val, meta);
+            }
+            Some(meta)
+        } else {
+            None
+        };
+
+        if list_size > max_list {
+            finish_too_large!(mark);
+        }
+
+        let val = &fields.data()[val_start..val_end];
+        match kind {
+            FieldKind::PseudoPath => {
+                if saw_regular || target.is_some() || val_len > MAX_FAST_TARGET_BYTES {
+                    bail_with_entry!(entry_for_fields);
+                }
+                let path_len = if let Some(m) = inserted_meta {
+                    if (m.flags & FLAG_CANONICAL_PATH) == 0 {
+                        bail_with_entry!(entry_for_fields);
+                    }
+                    m.path_len
+                } else {
+                    let Some((split_path, _)) = crate::uri::split_canonical_origin(val) else {
+                        bail_with_entry!(entry_for_fields);
+                    };
+                    split_path.len() as u16
+                };
+                target = Some((ValRef::Data(val_start as u32, val_end as u32), path_len));
+            }
+            FieldKind::PseudoMethod => {
+                let parsed = if let Some(m) = inserted_meta {
+                    if (m.flags & FLAG_METHOD_GET) != 0 {
+                        Some(FastH2Method::Get)
+                    } else if (m.flags & FLAG_METHOD_HEAD) != 0 {
+                        Some(FastH2Method::Head)
+                    } else {
+                        None
+                    }
+                } else if val == b"GET" {
+                    Some(FastH2Method::Get)
+                } else if val == b"HEAD" {
+                    Some(FastH2Method::Head)
+                } else {
+                    None
+                };
+                let Some(m) = parsed.filter(|_| !saw_regular && method.is_none()) else {
+                    bail_with_entry!(entry_for_fields);
+                };
+                method = Some(m);
+            }
+            FieldKind::PseudoScheme => {
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_SCHEME_OK) != 0
+                } else {
+                    val == b"https" || val == b"http"
+                };
+                if !ok || saw_regular || scheme_https.is_some() {
+                    bail_with_entry!(entry_for_fields);
+                }
+                scheme_https = Some(val_len == 5);
+            }
+            FieldKind::PseudoAuthority => {
+                if saw_regular || authority.is_some() {
+                    bail_with_entry!(entry_for_fields);
+                }
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_VALID_HOST) != 0
+                } else {
+                    auth_cache.validate(val)
+                };
+                if !ok {
+                    bail_with_entry!(entry_for_fields);
+                }
+                authority = Some(ValRef::Data(val_start as u32, val_end as u32));
+            }
+            FieldKind::Host => {
+                if host.is_some() {
+                    bail_with_entry!(entry_for_fields);
+                }
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_VALID_HOST) != 0
+                } else {
+                    match authority {
+                        Some(auth_ref) if val == auth_ref.slice(fields.data()) => true,
+                        Some(_) => crate::h1::head::valid_host(val),
+                        None => auth_cache.validate(val),
+                    }
+                };
+                if !ok {
+                    bail_with_entry!(entry_for_fields);
+                }
+                saw_regular = true;
+                host = Some(ValRef::Data(val_start as u32, val_end as u32));
+            }
+            FieldKind::Te => {
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_TE_TRAILERS) != 0
+                } else {
+                    val.eq_ignore_ascii_case(b"trailers")
+                };
+                if !ok {
+                    bail_with_entry!(entry_for_fields);
+                }
+                saw_regular = true;
+                h1_headers += 1;
+                regular_bytes = regular_bytes.saturating_add(2 + 4 + val_len);
+                fields.push_entry(entry_for_fields);
+            }
+            FieldKind::Cookie => {
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_VALID_VALUE) != 0
+                } else {
+                    valid_field_value(val)
+                };
+                if !ok {
+                    bail_with_entry!(entry_for_fields);
+                }
+                saw_regular = true;
+                if !saw_cookie {
+                    saw_cookie = true;
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(6 + 4 + val_len);
+                } else {
+                    has_multi_cookie = true;
+                    regular_bytes = regular_bytes.saturating_add(2 + val_len);
+                }
+                fields.push_entry(entry_for_fields);
+            }
+            FieldKind::ContentLength => {
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_CL_ZERO) != 0
+                } else {
+                    crate::h1::head::parse_decimal(val) == Some(0)
+                };
+                if !ok {
+                    bail_with_entry!(entry_for_fields);
+                }
+                saw_regular = true;
+                if !saw_cl {
+                    saw_cl = true;
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(14 + 4 + val_len);
+                }
+                fields.push_entry(entry_for_fields);
+            }
+            FieldKind::AcceptEncoding => {
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_VALID_VALUE) != 0
+                } else {
+                    valid_field_value(val)
+                };
+                if !ok || accept_encoding.is_some() {
+                    bail_with_entry!(entry_for_fields);
+                }
+                saw_regular = true;
+                accept_encoding = Some(ValRef::Data(val_start as u32, val_end as u32));
+                h1_headers += 1;
+                regular_bytes = regular_bytes.saturating_add(15 + 4 + val_len);
+                fields.push_entry(entry_for_fields);
+            }
+            FieldKind::Regular => {
+                let ok = if let Some(m) = inserted_meta {
+                    (m.flags & FLAG_VALID_VALUE) != 0
+                } else {
+                    valid_field_value(val)
+                };
+                if !ok {
+                    bail_with_entry!(entry_for_fields);
+                }
+                saw_regular = true;
+                h1_headers += 1;
+                regular_bytes = regular_bytes.saturating_add(name_len + 4 + val_len);
+                fields.push_entry(entry_for_fields);
+            }
+            FieldKind::PseudoOther | FieldKind::FastDisallowed => {
+                bail_with_entry!(entry_for_fields);
+            }
+        }
+    }
+
+    // End of HPACK block: verify required pseudo-headers, authority/host match,
+    // and HTTP/1.1 head limits.
+    let (Some(method), Some(scheme_https), Some((target_ref, path_len))) =
+        (method, scheme_https, target)
+    else {
+        materialize_partial(
+            fields,
+            method,
+            scheme_https,
+            authority,
+            target.map(|(v, _)| v),
+            host,
+        );
+        return Ok(FastDecodeOutcome::Slow);
+    };
+
+    if !saw_regular {
+        let Some(auth_ref) = authority else {
+            materialize_partial(
+                fields,
+                Some(method),
+                Some(scheme_https),
+                None,
+                Some(target_ref),
+                None,
+            );
+            return Ok(FastDecodeOutcome::Slow);
+        };
+        return Ok(FastDecodeOutcome::Fast(ParsedFastRequest {
+            method,
+            scheme_https,
+            target: target_ref,
+            path_len,
+            authority: auth_ref,
+            raw_authority: Some(auth_ref),
+            raw_host: None,
+            accept_encoding: None,
+            has_multi_cookie: false,
+        }));
+    }
+
+    let scheme_bytes: &'static [u8] = if scheme_https { b"https" } else { b"http" };
+    let final_authority = match (authority, host) {
+        (Some(auth_ref), Some(host_ref)) => {
+            let auth_slice = auth_ref.slice(fields.data());
+            let host_slice = host_ref.slice(fields.data());
+            if host_slice != auth_slice
+                && !crate::h1::head::same_authority(host_slice, auth_slice, Some(scheme_bytes))
+            {
+                materialize_partial(
+                    fields,
+                    Some(method),
+                    Some(scheme_https),
+                    authority,
+                    Some(target_ref),
+                    host,
+                );
+                return Ok(FastDecodeOutcome::Slow);
+            }
+            auth_ref
+        }
+        (Some(auth_ref), None) => auth_ref,
+        (None, Some(host_ref)) => host_ref,
+        (None, None) => {
+            materialize_partial(
+                fields,
+                Some(method),
+                Some(scheme_https),
+                None,
+                Some(target_ref),
+                None,
+            );
+            return Ok(FastDecodeOutcome::Slow);
+        }
+    };
+
+    if h1_headers > MAX_FAST_HEADERS {
+        materialize_partial(
+            fields,
+            Some(method),
+            Some(scheme_https),
+            authority,
+            Some(target_ref),
+            host,
+        );
+        return Ok(FastDecodeOutcome::Slow);
+    }
+
+    let head_bytes = method
+        .as_bytes()
+        .len()
+        .saturating_add(1)
+        .saturating_add(target_ref.len())
+        .saturating_add(11)
+        .saturating_add(8)
+        .saturating_add(final_authority.len())
+        .saturating_add(regular_bytes)
+        .saturating_add(2);
+    if head_bytes >= MAX_FAST_HEAD_BYTES {
+        materialize_partial(
+            fields,
+            Some(method),
+            Some(scheme_https),
+            authority,
+            Some(target_ref),
+            host,
+        );
+        return Ok(FastDecodeOutcome::Slow);
+    }
+
+    Ok(FastDecodeOutcome::Fast(ParsedFastRequest {
+        method,
+        scheme_https,
+        target: target_ref,
+        path_len,
+        authority: final_authority,
+        raw_authority: authority,
+        raw_host: host,
+        accept_encoding,
+        has_multi_cookie,
+    }))
 }
 
 /// Validates a decoded request `FieldList` (with `end_stream == true`) in one
@@ -1292,17 +2284,60 @@ pub(super) fn validate_fast_request_cached<'a>(
     let mut scheme: Option<&'a [u8]> = None;
     let mut authority: Option<&'a [u8]> = None;
     let mut target: Option<(&'a [u8], &'a [u8], &'a [u8])> = None;
-    let mut first_regular: Option<(&'a [u8], &'a [u8])> = None;
+    let mut first_regular: Option<(Option<u8>, &'a [u8], &'a [u8])> = None;
 
-    let mut iter = fields.iter();
+    let mut iter = fields.iter_classified();
 
     // Phase 1: Pseudo-header prefix (RFC 9113 section 8.3: all pseudo-headers
     // MUST appear before any regular field). Every accepted pseudo-header value
     // below is a strict subset of `valid_value` (`GET`/`HEAD`, `http`/`https`,
     // `valid_host`, or `split_canonical_origin`), avoiding redundant scans.
-    for (name, value) in &mut iter {
+    for (static_idx, name, value) in &mut iter {
+        if let Some(idx) = static_idx {
+            match idx {
+                1 => {
+                    if authority.is_some() || !validate_host_with_cache(value, &mut auth_cache) {
+                        return None;
+                    }
+                    authority = Some(value);
+                    continue;
+                }
+                2 | 3 => {
+                    let parsed = if value == b"GET" {
+                        FastH2Method::Get
+                    } else if value == b"HEAD" {
+                        FastH2Method::Head
+                    } else {
+                        return None;
+                    };
+                    if method.replace(parsed).is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                4 | 5 => {
+                    if target.is_some() || value.len() > MAX_FAST_TARGET_BYTES {
+                        return None;
+                    }
+                    let (split_path, split_query) = crate::uri::split_canonical_origin(value)?;
+                    target = Some((value, split_path, split_query));
+                    continue;
+                }
+                6 | 7 => {
+                    if !(value == b"https" || value == b"http") || scheme.replace(value).is_some() {
+                        return None;
+                    }
+                    continue;
+                }
+                8..=14 => return None,
+                _ => {
+                    first_regular = Some((Some(idx), name, value));
+                    break;
+                }
+            }
+        }
         let Some((&b':', rest)) = name.split_first() else {
-            first_regular = Some((name, value));
+            first_regular = Some((None, name, value));
             break;
         };
         match rest.len() {
@@ -1378,7 +2413,67 @@ pub(super) fn validate_fast_request_cached<'a>(
     let mut regular_bytes = 0usize;
 
     let mut next_regular = Some(first);
-    while let Some((name, value)) = next_regular {
+    while let Some((static_idx, name, value)) = next_regular {
+        if let Some(idx) = static_idx {
+            let meta = STATIC_META[usize::from(idx) - 1];
+            match meta.kind {
+                FieldKind::Host => {
+                    if host.is_some() {
+                        return None;
+                    }
+                    let valid = match authority {
+                        Some(auth) if value == auth => true,
+                        Some(_) => crate::h1::head::valid_host(value),
+                        None => validate_host_with_cache(value, &mut auth_cache),
+                    };
+                    if !valid {
+                        return None;
+                    }
+                    host = Some(value);
+                }
+                FieldKind::Cookie => {
+                    if !valid_value(value) {
+                        return None;
+                    }
+                    if !saw_cookie {
+                        saw_cookie = true;
+                        h1_headers += 1;
+                        regular_bytes = regular_bytes.saturating_add(6 + 4 + value.len());
+                    } else {
+                        has_multi_cookie = true;
+                        regular_bytes = regular_bytes.saturating_add(2 + value.len());
+                    }
+                }
+                FieldKind::ContentLength => {
+                    let n = crate::h1::head::parse_decimal(value)?;
+                    if n != 0 {
+                        return None;
+                    }
+                    if !saw_cl {
+                        saw_cl = true;
+                        h1_headers += 1;
+                        regular_bytes = regular_bytes.saturating_add(14 + 4 + value.len());
+                    }
+                }
+                FieldKind::AcceptEncoding => {
+                    if !valid_value(value) || accept_encoding.replace(value).is_some() {
+                        return None;
+                    }
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(15 + 4 + value.len());
+                }
+                FieldKind::Regular => {
+                    if !valid_value(value) {
+                        return None;
+                    }
+                    h1_headers += 1;
+                    regular_bytes = regular_bytes.saturating_add(name.len() + 4 + value.len());
+                }
+                _ => return None,
+            }
+            next_regular = iter.next();
+            continue;
+        }
         match name.len() {
             2 if name == b"te" => {
                 // RFC 9113 section 8.2.2: `te` is only legal with `trailers`.
@@ -2474,9 +3569,32 @@ mod tests {
         assert_eq!(conn.pending_output_len(), fill_to);
 
         let w_tight = make_req(&mut client_enc, 9);
-        let mut accepted = true;
+        // Because `fill_to >= INTAKE_PAUSE_WATER`, `recv_with_fast_path`
+        // proactively pauses before decoding the incoming HEADERS frame
+        // (zero HPACK mutation, zero output bytes added).
+        let mut called_when_paused = false;
         assert_eq!(
-            conn.recv_with_fast_path(&w_tight, now, |_req, resp| {
+            conn.recv_with_fast_path(&w_tight, now, |_req, _resp| {
+                called_when_paused = true;
+            }),
+            0,
+            "proactive HEADERS intake pause must stop before decoding above 192 KiB"
+        );
+        assert!(!called_when_paused);
+        assert_eq!(conn.pending_output_len(), fill_to);
+
+        // Also directly exercise `send_dynamic_shared_with_date_hint_bound`'s
+        // internal `OUTPUT_HIGH_WATER` safety net on the exact tight boundary:
+        // must decline with zero bytes written and zero encoder mutation.
+        let tight_block = &w_tight[frame::HEADER_LEN..];
+        let mut accepted = true;
+        conn.field_block(
+            9,
+            true,
+            false,
+            tight_block,
+            now,
+            &mut WithFastPath(|_req: &FastH2Request<'_>, resp: &mut FastH2Responder<'_>| {
                 let mut plan = None;
                 accepted = resp.send_dynamic_shared_with_date_hint_bound(
                     200,
@@ -2488,7 +3606,6 @@ mod tests {
                     &mut plan,
                 );
             }),
-            w_tight.len()
         );
         assert!(
             !accepted,
@@ -2964,5 +4081,286 @@ mod tests {
         drain_data(&mut conn, &mut received);
         assert_eq!(received.as_slice(), body.as_ref());
         assert_eq!(conn.active_streams(), 0);
+    }
+
+    #[test]
+    fn fused_decode_fast_request_matches_standard_decoder_and_to_http1_across_wire_encodings() {
+        use std::time::Instant;
+
+        use crate::{
+            fields::to_http1,
+            h2::{Config, ErrorCode, Event, PREFACE, frame::FrameHeader},
+            hpack::{Decoder, Encoder, FieldList, encode_int, encode_str},
+        };
+
+        let now = Instant::now();
+        let mut conn_fast = Connection::new(Config::default());
+        let mut dec_ref = Decoder::new(4096);
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        assert_eq!(conn_fast.recv(&init, now), init.len());
+        conn_fast.advance_output(conn_fast.pending_output_len());
+
+        let mut scratch_ref = Vec::new();
+        let mut auth_cache_ref = CachedAuthority::default();
+
+        // Build raw HPACK blocks exercising static indexed, dynamic indexed,
+        // literal with/without indexing, Huffman :path (0x04), intra-block
+        // dynamic eviction, table size updates, and both accepted/declined/
+        // malformed cases.
+        let mut b1 = Vec::new();
+        b1.push(0x82); // :method GET (static 2)
+        b1.push(0x87); // :scheme https (static 7)
+        b1.push(0x41); // literal incremental index static name 1 (:authority)
+        encode_str(&mut b1, 0, 7, b"bench.local:8443");
+        b1.push(0x04); // literal without indexing static name 4 (:path)
+        encode_str(&mut b1, 0, 7, b"/baseline2");
+        b1.push(0x50); // literal incremental index static name 16 (accept-encoding)
+        encode_str(&mut b1, 0, 7, b"br, gzip");
+        b1.push(0x40); // literal incremental index new custom header
+        encode_str(&mut b1, 0, 7, b"x-custom");
+        encode_str(&mut b1, 0, 7, b"val-1");
+
+        // Request 2: steady-state indexed dynamic :authority (64), accept-encoding (63),
+        // x-custom (62), static :method/:scheme, literal Huffman :path.
+        let mut b2 = Vec::new();
+        b2.extend_from_slice(&[0x82, 0x87, 0x04]);
+        encode_str(&mut b2, 0, 7, b"/static/vendor.js.br?v=42");
+        b2.push(0x80 | 64); // dynamic :authority
+        b2.push(0x80 | 63); // dynamic accept-encoding
+        b2.push(0x80 | 62); // dynamic x-custom
+
+        // Request 3: intra-block eviction! Reference dynamic :authority (64)
+        // first, then incrementally index a ~3.9 KiB header that evicts :authority!
+        let mut b3 = Vec::new();
+        b3.extend_from_slice(&[0x82, 0x87, 0x84, 0x80 | 64]); // GET https / dynamic :authority
+        b3.push(0x40);
+        encode_str(&mut b3, 0, 7, b"x-big-evict");
+        let big_val = vec![b'E'; 3900];
+        encode_str(&mut b3, 0, 7, &big_val);
+
+        // Request 4: table size update + HEAD + http + host-only + te: Trailers +
+        // duplicate cookie + duplicate content-length: 0.
+        let mut b4 = Vec::new();
+        encode_int(&mut b4, 0x20, 5, 2048); // shrink table to 2048
+        b4.push(0x42); // :method HEAD (incremental)
+        encode_str(&mut b4, 0, 7, b"HEAD");
+        b4.push(0x86); // :scheme http
+        b4.push(0x85); // :path /index.html
+        b4.push(0x40 | 38); // host (incremental)
+        encode_str(&mut b4, 0, 7, b"host-only.test:80");
+        b4.push(0x40); // te: Trailers (incremental)
+        encode_str(&mut b4, 0, 7, b"te");
+        encode_str(&mut b4, 0, 7, b"Trailers");
+        b4.push(0x40 | 32); // cookie (incremental)
+        encode_str(&mut b4, 0, 7, b"a=1");
+        b4.push(0x0f); // literal without indexing static name 32 (cookie): 15 + 17
+        b4.push(32 - 15);
+        encode_str(&mut b4, 0, 7, b"b=2");
+        b4.push(0x40 | 28); // content-length: 0 (incremental)
+        encode_str(&mut b4, 0, 7, b"0");
+        b4.push(0x80 | 62); // dynamic content-length: 0 again
+
+        // Request 5: reuses dynamic HEAD (66), host (65), te (64), cookie (63), cl (62)!
+        let b5 = vec![
+            0x80 | 66,
+            0x86,
+            0x84,
+            0x80 | 65,
+            0x80 | 64,
+            0x80 | 63,
+            0x80 | 62,
+        ];
+
+        // Request 6: mid-block bail with trailing incremental indexing (`x-after-bail`)
+        // to prove dynamic table stays in 100% RFC lockstep across mid-block bail!
+        let mut b6 = Vec::new();
+        b6.extend_from_slice(&[0x82, 0x87, 0x84]); // GET https /
+        b6.push(0x01); // :authority
+        encode_str(&mut b6, 0, 7, b"bail.test");
+        b6.push(0x00); // connection: close (triggers mid-block bail!)
+        encode_str(&mut b6, 0, 7, b"connection");
+        encode_str(&mut b6, 0, 7, b"close");
+        b6.push(0x40); // trailing incremental indexing after bail!
+        encode_str(&mut b6, 0, 7, b"x-after-bail");
+        encode_str(&mut b6, 0, 7, b"kept-in-sync");
+
+        // Request 7: uses dynamic `x-after-bail` (index 62) to prove lockstep!
+        let mut b7 = Vec::new();
+        b7.extend_from_slice(&[0x82, 0x87, 0x84]);
+        b7.push(0x01);
+        encode_str(&mut b7, 0, 7, b"sync.test");
+        b7.push(0x80 | 62); // x-after-bail: kept-in-sync
+
+        // Request 8: valid request (indices shifted +1 after b6 inserted x-after-bail)
+        // where fast hook DECLINES -> materializes full FieldList and produces
+        // bit-identical RequestHead via to_http1!
+        let b8 = vec![
+            0x80 | 67, // :method HEAD
+            0x86,      // :scheme http
+            0x84,      // :path /
+            0x80 | 66, // host: host-only.test:80
+            0x80 | 65, // te: Trailers
+            0x80 | 64, // cookie: a=1
+            0x80 | 63, // content-length: 0
+            0x80 | 62, // x-after-bail: kept-in-sync
+        ];
+
+        let blocks: &[(&str, &[u8], bool)] = &[
+            ("warmup incremental", &b1, true),
+            ("steady dynamic + huffman path", &b2, true),
+            ("intra-block eviction", &b3, true),
+            ("size update + HEAD + host + te + cookies + cl0", &b4, true),
+            ("all-dynamic reuse", &b5, true),
+            ("mid-block bail + trailing dynamic insert", &b6, true),
+            ("post-bail dynamic lockstep check", &b7, true),
+            ("fast hook decline materialization", &b8, false),
+        ];
+
+        for (i, &(label, blk, accept_fast)) in blocks.iter().enumerate() {
+            let sid = 1 + (i as u32) * 2;
+            let mut ref_fields = FieldList::default();
+            dec_ref.decode(blk, 64 * 1024, &mut ref_fields).unwrap();
+            let ref_fast =
+                validate_fast_request_cached(sid, &ref_fields, Some(&mut auth_cache_ref));
+
+            let mut wire = Vec::new();
+            frame::headers(&mut wire, sid, blk, true, 16_384);
+
+            #[derive(Debug)]
+            struct CapturedFast {
+                method: FastH2Method,
+                raw_target: Vec<u8>,
+                path: Vec<u8>,
+                query: Vec<u8>,
+                authority: Vec<u8>,
+                scheme: Vec<u8>,
+                accept_encoding: Option<Vec<u8>>,
+                has_multi_cookie: bool,
+                regular: Vec<(Vec<u8>, Vec<u8>)>,
+            }
+            let mut got_fast: Option<CapturedFast> = None;
+            assert_eq!(
+                conn_fast.recv_with_fast_path(&wire, now, |req, resp| {
+                    let regular: Vec<(Vec<u8>, Vec<u8>)> = req
+                        .fields
+                        .iter()
+                        .filter(|(n, _)| !n.starts_with(b":") && *n != b"host")
+                        .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                        .collect();
+                    got_fast = Some(CapturedFast {
+                        method: req.method,
+                        raw_target: req.raw_target.to_vec(),
+                        path: req.path.to_vec(),
+                        query: req.query.to_vec(),
+                        authority: req.authority.to_vec(),
+                        scheme: req.scheme.to_vec(),
+                        accept_encoding: req.accept_encoding.map(|v| v.to_vec()),
+                        has_multi_cookie: req.has_multi_cookie,
+                        regular,
+                    });
+                    if accept_fast {
+                        assert!(resp.send_dynamic_headers(200, &[], Some(b"ok")));
+                    }
+                }),
+                wire.len(),
+                "case {label}"
+            );
+
+            assert_eq!(
+                got_fast.is_some(),
+                ref_fast.is_some(),
+                "fast eligibility mismatch on {label}"
+            );
+            if let (Some(g), Some(r)) = (got_fast, ref_fast) {
+                assert_eq!(g.method, r.method, "{label}");
+                assert_eq!(g.raw_target, r.raw_target, "{label}");
+                assert_eq!(g.path, r.path, "{label}");
+                assert_eq!(g.query, r.query, "{label}");
+                assert_eq!(g.authority, r.authority, "{label}");
+                assert_eq!(g.scheme, r.scheme, "{label}");
+                assert_eq!(g.accept_encoding.as_deref(), r.accept_encoding, "{label}");
+                assert_eq!(g.has_multi_cookie, r.has_multi_cookie, "{label}");
+                let ref_regular: Vec<(Vec<u8>, Vec<u8>)> = r
+                    .fields
+                    .iter()
+                    .filter(|(n, _)| !n.starts_with(b":") && *n != b"host")
+                    .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                    .collect();
+                assert_eq!(g.regular, ref_regular, "regular fields mismatch on {label}");
+            }
+
+            if !accept_fast {
+                // Declined fast request MUST emit Event::Request identical to ref to_http1!
+                let ev = conn_fast.poll_event().expect("expected Event::Request");
+                let Event::Request {
+                    stream, request, ..
+                } = ev
+                else {
+                    panic!("expected Event::Request on {label}, got {ev:?}");
+                };
+                assert_eq!(stream, sid);
+                let ref_req = to_http1(&ref_fields, true, true, &mut scratch_ref).unwrap();
+                assert_eq!(request.head.method(), ref_req.head.method(), "{label}");
+                assert_eq!(request.head.target(), ref_req.head.target(), "{label}");
+                assert_eq!(request.head.host(), ref_req.head.host(), "{label}");
+                assert_eq!(
+                    request.head.headers().collect::<Vec<_>>(),
+                    ref_req.head.headers().collect::<Vec<_>>(),
+                    "materialized slow headers mismatch on {label}"
+                );
+                assert!(conn_fast.send_response(sid, 200, std::iter::empty(), true));
+                conn_fast.app_done(sid);
+            } else if ref_fast.is_none() {
+                // Malformed case (b6: connection: close) must RST_STREAM(Protocol).
+                let out = conn_fast.output_slice();
+                let hdr = FrameHeader::parse(out[..frame::HEADER_LEN].try_into().unwrap());
+                assert_eq!(hdr.kind, frame::RST_STREAM, "{label}");
+                let code = ErrorCode::from_u32(u32::from_be_bytes(
+                    out[frame::HEADER_LEN..frame::HEADER_LEN + 4]
+                        .try_into()
+                        .unwrap(),
+                ));
+                assert_eq!(code, ErrorCode::Protocol, "{label}");
+            }
+
+            // Dynamic table MUST remain in exact lockstep with reference Decoder!
+            assert_eq!(
+                conn_fast.decoder.table().size(),
+                dec_ref.table().size(),
+                "dynamic table size drift on {label}"
+            );
+            assert_eq!(
+                conn_fast.decoder.table().iter().collect::<Vec<_>>(),
+                dec_ref.table().iter().collect::<Vec<_>>(),
+                "dynamic table contents drift on {label}"
+            );
+            conn_fast.advance_output(conn_fast.pending_output_len());
+        }
+
+        // Verify Encoder-generated standard requests also hit fast path cleanly.
+        let mut std_enc = Encoder::new();
+        let mut blk = Vec::new();
+        std_enc.encode(
+            [
+                (&b":method"[..], &b"GET"[..]),
+                (b":scheme", b"https"),
+                (b":authority", b"enc.test"),
+                (b":path", b"/ok"),
+            ]
+            .into_iter(),
+            &mut blk,
+        );
+        let mut w = Vec::new();
+        frame::headers(&mut w, 19, &blk, true, 16_384);
+        let mut hit = false;
+        assert_eq!(
+            conn_fast.recv_with_fast_path(&w, now, |req, resp| {
+                assert_eq!(req.authority, b"enc.test");
+                hit = resp.send_dynamic_headers(200, &[], Some(b"ok"));
+            }),
+            w.len()
+        );
+        assert!(hit);
     }
 }

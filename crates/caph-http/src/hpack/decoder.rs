@@ -6,19 +6,48 @@
 //! the block is still decoded, so the dynamic table stays in step with the
 //! peer's, and the caller answers that one stream with 431.
 
-use std::ops::Range;
-
 use super::{
     HpackError, decode_int, decode_str,
-    table::{DynamicTable, ENTRY_OVERHEAD, lookup},
+    table::{DynamicTable, ENTRY_OVERHEAD},
+    tables::STATIC,
 };
 
+/// Compact decoded field descriptor inside [`FieldList`]: static entries and
+/// static field names reference [`STATIC`] directly with zero copies into
+/// `FieldList::data`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FieldEntry {
+    /// Both name and value come from `STATIC[idx - 1]` (`1..=61`).
+    StaticExact(u8),
+    /// Name comes from `STATIC[name_idx - 1]` (`1..=61`), value in `data`.
+    StaticName {
+        name_idx: u8,
+        val_start: u32,
+        val_end: u32,
+    },
+    /// Both name and value live in `data`.
+    Owned {
+        name_start: u32,
+        name_end: u32,
+        val_start: u32,
+        val_end: u32,
+    },
+}
+
 /// Decoded fields in one reusable buffer.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct FieldList {
     data: Vec<u8>,
-    fields: Vec<(Range<usize>, Range<usize>)>,
+    fields: Vec<FieldEntry>,
 }
+
+impl PartialEq for FieldList {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields.len() == other.fields.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for FieldList {}
 
 impl FieldList {
     pub fn clear(&mut self) {
@@ -35,17 +64,145 @@ impl FieldList {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
-        self.fields
-            .iter()
-            .map(|(n, v)| (&self.data[n.clone()], &self.data[v.clone()]))
+        self.fields.iter().map(|entry| match *entry {
+            FieldEntry::StaticExact(idx) => {
+                let (n, v) = STATIC[usize::from(idx) - 1];
+                (n.as_bytes(), v.as_bytes())
+            }
+            FieldEntry::StaticName {
+                name_idx,
+                val_start,
+                val_end,
+            } => (
+                STATIC[usize::from(name_idx) - 1].0.as_bytes(),
+                &self.data[val_start as usize..val_end as usize],
+            ),
+            FieldEntry::Owned {
+                name_start,
+                name_end,
+                val_start,
+                val_end,
+            } => (
+                &self.data[name_start as usize..name_end as usize],
+                &self.data[val_start as usize..val_end as usize],
+            ),
+        })
+    }
+
+    /// Iterates decoded entries along with optional 1-based RFC 7541 static
+    /// index info (`Some((static_idx, exact_value))`) so validators can
+    /// dispatch known fields without redundant `memcmp`s.
+    #[inline]
+    pub(crate) fn iter_classified(
+        &self,
+    ) -> impl Iterator<Item = (Option<u8>, &[u8], &[u8])> + Clone {
+        self.fields.iter().map(|entry| match *entry {
+            FieldEntry::StaticExact(idx) => {
+                let (n, v) = STATIC[usize::from(idx) - 1];
+                (Some(idx), n.as_bytes(), v.as_bytes())
+            }
+            FieldEntry::StaticName {
+                name_idx,
+                val_start,
+                val_end,
+            } => (
+                Some(name_idx),
+                STATIC[usize::from(name_idx) - 1].0.as_bytes(),
+                &self.data[val_start as usize..val_end as usize],
+            ),
+            FieldEntry::Owned {
+                name_start,
+                name_end,
+                val_start,
+                val_end,
+            } => (
+                None,
+                &self.data[name_start as usize..name_end as usize],
+                &self.data[val_start as usize..val_end as usize],
+            ),
+        })
     }
 
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        let n = self.data.len()..self.data.len() + name.len();
+        let name_start = self.data.len() as u32;
         self.data.extend_from_slice(name);
-        let v = self.data.len()..self.data.len() + value.len();
+        let name_end = self.data.len() as u32;
+        let val_start = name_end;
         self.data.extend_from_slice(value);
-        self.fields.push((n, v));
+        let val_end = self.data.len() as u32;
+        self.fields.push(FieldEntry::Owned {
+            name_start,
+            name_end,
+            val_start,
+            val_end,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    #[inline]
+    pub(crate) fn data_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.data
+    }
+
+    #[inline]
+    pub(crate) fn push_entry(&mut self, entry: FieldEntry) {
+        self.fields.push(entry);
+    }
+
+    #[inline]
+    pub(crate) fn push_static_exact(&mut self, idx: u8) {
+        self.fields.push(FieldEntry::StaticExact(idx));
+    }
+
+    #[inline]
+    pub(crate) fn push_data_bytes(&mut self, bytes: &[u8]) -> (u32, u32) {
+        let start = self.data.len() as u32;
+        self.data.extend_from_slice(bytes);
+        let end = self.data.len() as u32;
+        (start, end)
+    }
+
+    #[inline]
+    pub(crate) fn push_static_name_bytes(&mut self, name_idx: u8, value: &[u8]) -> (u32, u32) {
+        let (val_start, val_end) = self.push_data_bytes(value);
+        self.fields.push(FieldEntry::StaticName {
+            name_idx,
+            val_start,
+            val_end,
+        });
+        (val_start, val_end)
+    }
+
+    #[inline]
+    pub(crate) fn push_dynamic_bytes(&mut self, name: &[u8], value: &[u8], static_name_idx: u8) {
+        if static_name_idx != 0 {
+            let _ = self.push_static_name_bytes(static_name_idx, value);
+        } else {
+            self.push(name, value);
+        }
+    }
+
+    /// Prepends `prefix` entries ahead of any regular entries already stored,
+    /// used only on cold bail/fallback paths.
+    #[cold]
+    pub(crate) fn prepend_entries(&mut self, prefix: &[FieldEntry]) {
+        if prefix.is_empty() {
+            return;
+        }
+        if self.fields.is_empty() {
+            self.fields.extend_from_slice(prefix);
+            return;
+        }
+        let old_len = self.fields.len();
+        let add = prefix.len();
+        self.fields
+            .resize(old_len + add, FieldEntry::StaticExact(1));
+        self.fields.copy_within(0..old_len, add);
+        self.fields[..add].copy_from_slice(prefix);
     }
 }
 
@@ -68,6 +225,16 @@ impl Decoder {
         &self.table
     }
 
+    #[inline]
+    pub(crate) fn table_mut(&mut self) -> &mut DynamicTable {
+        &mut self.table
+    }
+
+    #[inline]
+    pub(crate) fn max_allowed(&self) -> usize {
+        self.max_allowed
+    }
+
     /// Decodes one complete header block into `out` (cleared first).
     pub fn decode(
         &mut self,
@@ -81,29 +248,80 @@ impl Decoder {
         // hundreds of megabytes of memcpy on a single-threaded worker.
         const HARD_LIST_FLOOR: usize = 256 * 1024;
         let hard_limit = max_list.saturating_mul(4).max(HARD_LIST_FLOOR);
-        let mut pos = 0;
-        let mut list_size = 0usize;
-        let mut too_large = false;
-        let mut fields_started = false;
+        self.decode_remainder(block, 0, max_list, hard_limit, 0, false, false, out)
+    }
+
+    /// Decodes HPACK instructions from `&block[start_pos..]` into `out`,
+    /// preserving `list_size`, `too_large`, and `fields_started` state (also
+    /// used to finish decoding cleanly when the fused single-frame request
+    /// fast path bails mid-block).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_remainder(
+        &mut self,
+        block: &[u8],
+        mut pos: usize,
+        max_list: usize,
+        hard_limit: usize,
+        mut list_size: usize,
+        mut too_large: bool,
+        mut fields_started: bool,
+        out: &mut FieldList,
+    ) -> Result<(), HpackError> {
         while pos < block.len() {
             let byte = block[pos];
             let mark = out.data.len();
-            // (name range, value range, field byte size, insert into the table)
-            let (name, value, entry_size, index_it) = if byte & 0x80 != 0 {
+            if byte & 0x80 != 0 {
                 // Indexed field (section 6.1).
-                let (index, used) = decode_int(&block[pos..], 7)?;
-                pos += used;
-                let (n, v) = lookup(&self.table, index as usize)
-                    .ok_or(HpackError::Malformed("index out of range"))?;
-                let size = n.len() + v.len() + ENTRY_OVERHEAD;
-                if too_large {
-                    (mark..mark, mark..mark, size, false)
+                let low = byte & 0x7f;
+                let index = if low < 0x7f {
+                    pos += 1;
+                    usize::from(low)
                 } else {
-                    let name = push(&mut out.data, n);
-                    let value = push(&mut out.data, v);
-                    (name, value, size, false)
+                    let (v, used) = decode_int(&block[pos..], 7)?;
+                    pos += used;
+                    v as usize
+                };
+                if index == 0 {
+                    out.clear();
+                    return Err(HpackError::Malformed("index out of range"));
                 }
-            } else if byte & 0xe0 == 0x20 {
+                fields_started = true;
+                if index <= STATIC.len() {
+                    let (n, v) = STATIC[index - 1];
+                    let entry_size = n.len() + v.len() + ENTRY_OVERHEAD;
+                    list_size = list_size.saturating_add(entry_size);
+                    if list_size > hard_limit {
+                        out.clear();
+                        return Err(HpackError::Malformed("header list amplification"));
+                    }
+                    if list_size > max_list {
+                        too_large = true;
+                    }
+                    if !too_large {
+                        out.fields.push(FieldEntry::StaticExact(index as u8));
+                    }
+                } else {
+                    let Some((n, v, meta)) = self.table.get_with_meta(index - STATIC.len() - 1)
+                    else {
+                        out.clear();
+                        return Err(HpackError::Malformed("index out of range"));
+                    };
+                    let entry_size = n.len() + v.len() + ENTRY_OVERHEAD;
+                    list_size = list_size.saturating_add(entry_size);
+                    if list_size > hard_limit {
+                        out.clear();
+                        return Err(HpackError::Malformed("header list amplification"));
+                    }
+                    if list_size > max_list {
+                        too_large = true;
+                    }
+                    if !too_large {
+                        out.push_dynamic_bytes(n, v, meta.static_name_idx);
+                    }
+                }
+                continue;
+            }
+            if byte & 0xe0 == 0x20 {
                 // Dynamic table size update (section 6.3).
                 if fields_started {
                     return Err(HpackError::Malformed("table size update after a field"));
@@ -117,38 +335,58 @@ impl Decoder {
                 }
                 self.table.set_max(size as usize);
                 continue;
+            }
+            // Literal (sections 6.2.1-6.2.3): with incremental indexing
+            // (01), without indexing (0000) or never indexed (0001).
+            let (index, index_it) = if byte & 0xc0 == 0x40 {
+                let low = byte & 0x3f;
+                if low < 0x3f {
+                    pos += 1;
+                    (usize::from(low), true)
+                } else {
+                    let (v, used) = decode_int(&block[pos..], 6)?;
+                    pos += used;
+                    (v as usize, true)
+                }
             } else {
-                // Literal (sections 6.2.1-6.2.3): with incremental indexing
-                // (01), without indexing (0000) or never indexed (0001).
-                let (prefix, index_it) = if byte & 0xc0 == 0x40 {
-                    (6, true)
+                let low = byte & 0x0f;
+                if low < 0x0f {
+                    pos += 1;
+                    (usize::from(low), false)
                 } else {
-                    (4, false)
-                };
-                let (index, used) = decode_int(&block[pos..], prefix)?;
-                pos += used;
-                let (name, name_len) = if index == 0 {
-                    let start = out.data.len();
-                    pos += decode_str(&block[pos..], 7, &mut out.data)?;
-                    let range = start..out.data.len();
-                    let len = range.len();
-                    (range, len)
-                } else {
-                    let (n, _) = lookup(&self.table, index as usize)
-                        .ok_or(HpackError::Malformed("index out of range"))?;
-                    let len = n.len();
-                    if too_large && !index_it {
-                        (mark..mark, len)
-                    } else {
-                        (push(&mut out.data, n), len)
-                    }
-                };
+                    let (v, used) = decode_int(&block[pos..], 4)?;
+                    pos += used;
+                    (v as usize, false)
+                }
+            };
+            let (static_name_idx, name_range, name_len) = if index == 0 {
                 let start = out.data.len();
                 pos += decode_str(&block[pos..], 7, &mut out.data)?;
-                let value = start..out.data.len();
-                let size = name_len + value.len() + ENTRY_OVERHEAD;
-                (name, value, size, index_it)
+                let end = out.data.len();
+                (0u8, start..end, end - start)
+            } else if index <= STATIC.len() {
+                let len = STATIC[index - 1].0.len();
+                (index as u8, mark..mark, len)
+            } else {
+                let Some((n, _, s_idx)) = self.table.get_name_meta(index - STATIC.len() - 1) else {
+                    out.clear();
+                    return Err(HpackError::Malformed("index out of range"));
+                };
+                let len = n.len();
+                if s_idx != 0 {
+                    (s_idx, mark..mark, len)
+                } else if too_large && !index_it {
+                    (0u8, mark..mark, len)
+                } else {
+                    let start = out.data.len();
+                    out.data.extend_from_slice(n);
+                    (0u8, start..out.data.len(), len)
+                }
             };
+            let val_start = out.data.len();
+            pos += decode_str(&block[pos..], 7, &mut out.data)?;
+            let val_end = out.data.len();
+            let entry_size = name_len + (val_end - val_start) + ENTRY_OVERHEAD;
             fields_started = true;
             list_size = list_size.saturating_add(entry_size);
             if list_size > hard_limit {
@@ -156,16 +394,36 @@ impl Decoder {
                 return Err(HpackError::Malformed("header list amplification"));
             }
             if index_it {
-                self.table
-                    .insert(&out.data[name.clone()], &out.data[value.clone()]);
+                if static_name_idx != 0 {
+                    let n = STATIC[usize::from(static_name_idx) - 1].0.as_bytes();
+                    self.table
+                        .insert_classified(n, &out.data[val_start..val_end], static_name_idx);
+                } else {
+                    self.table.insert_classified(
+                        &out.data[name_range.clone()],
+                        &out.data[val_start..val_end],
+                        0,
+                    );
+                }
             }
             if list_size > max_list {
                 too_large = true;
             }
             if too_large {
                 out.data.truncate(mark); // keep decoding, stop storing
+            } else if static_name_idx != 0 {
+                out.fields.push(FieldEntry::StaticName {
+                    name_idx: static_name_idx,
+                    val_start: val_start as u32,
+                    val_end: val_end as u32,
+                });
             } else {
-                out.fields.push((name, value));
+                out.fields.push(FieldEntry::Owned {
+                    name_start: name_range.start as u32,
+                    name_end: name_range.end as u32,
+                    val_start: val_start as u32,
+                    val_end: val_end as u32,
+                });
             }
         }
         if too_large {
@@ -174,12 +432,6 @@ impl Decoder {
         }
         Ok(())
     }
-}
-
-fn push(data: &mut Vec<u8>, bytes: &[u8]) -> Range<usize> {
-    let start = data.len();
-    data.extend_from_slice(bytes);
-    start..data.len()
 }
 
 #[cfg(test)]

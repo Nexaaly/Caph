@@ -15,6 +15,7 @@
 //!   truncation (RFC 8446 section 6.1).
 
 use std::{
+    cell::RefCell,
     future::poll_fn,
     io::{self, BufRead, IoSlice, Read, Write},
     ops::DerefMut,
@@ -22,6 +23,91 @@ use std::{
     sync::Arc,
     task::{Context, Poll, ready},
 };
+
+/// Maximum TLS record plaintext payload packed into thread local scratch so
+/// small headers and leading body slices coalesce into one TLS record without
+/// `rustls::Writer::write_vectored`'s per call heap `Vec<&[u8]>` allocation.
+const TLS_RECORD_SCRATCH_CAP: usize = 16_384;
+
+thread_local! {
+    static TLS_RECORD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn write_vectored_coalesced(
+    writer: &mut rustls::Writer<'_>,
+    bufs: &[IoSlice<'_>],
+) -> io::Result<usize> {
+    if bufs.is_empty() {
+        return Ok(0);
+    }
+    if bufs.len() == 1 {
+        return writer.write(&bufs[0]);
+    }
+
+    // Borrow the thread local scratch strictly synchronously around scalar
+    // `writer.write(...)` so it is never held across `.await` or `poll_flush_tls`.
+    let (accepted_first, filled, next_idx, next_off) = TLS_RECORD_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        if scratch.capacity() < TLS_RECORD_SCRATCH_CAP {
+            scratch.reserve(TLS_RECORD_SCRATCH_CAP);
+        }
+        let mut idx = 0usize;
+        let mut off = 0usize;
+        while idx < bufs.len() && scratch.len() < TLS_RECORD_SCRATCH_CAP {
+            let slice = &bufs[idx][off..];
+            if slice.is_empty() {
+                idx += 1;
+                off = 0;
+                continue;
+            }
+            let room = TLS_RECORD_SCRATCH_CAP - scratch.len();
+            let take = slice.len().min(room);
+            scratch.extend_from_slice(&slice[..take]);
+            off += take;
+            if off == bufs[idx].len() {
+                idx += 1;
+                off = 0;
+            }
+        }
+        let filled = scratch.len();
+        if filled == 0 {
+            return Ok::<_, io::Error>((0, 0, idx, off));
+        }
+        let n = writer.write(&scratch[..filled])?;
+        Ok((n, filled, idx, off))
+    })?;
+
+    if filled == 0 || accepted_first < filled {
+        return Ok(accepted_first);
+    }
+
+    let mut total = accepted_first;
+    let mut idx = next_idx;
+    let mut off = next_off;
+    while idx < bufs.len() {
+        let tail = &bufs[idx][off..];
+        if tail.is_empty() {
+            idx += 1;
+            off = 0;
+            continue;
+        }
+        match writer.write(tail) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if n < tail.len() {
+                    break;
+                }
+                idx += 1;
+                off = 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+        }
+    }
+    Ok(total)
+}
 
 use rustls::{
     ClientConfig, ClientConnection, ConnectionCommon, ServerConfig, ServerConnection, SideData,
@@ -214,7 +300,7 @@ where
     /// before flushing once via [`TlsStream::poll_flush_tls_records`] or
     /// [`AsyncWrite::poll_flush`].
     pub fn stage_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.conn.writer().write_vectored(bufs)
+        write_vectored_coalesced(&mut self.conn.writer(), bufs)
     }
 
     /// Flushes all pending encrypted TLS records from rustls to the underlying
@@ -447,9 +533,10 @@ where
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let is_empty = bufs.iter().all(|s| s.is_empty());
-        self.get_mut()
-            .poll_write_with(cx, is_empty, |writer| writer.write_vectored(bufs))
+        let is_empty = bufs.is_empty() || (bufs[0].is_empty() && bufs.iter().all(|s| s.is_empty()));
+        self.get_mut().poll_write_with(cx, is_empty, |writer| {
+            write_vectored_coalesced(writer, bufs)
+        })
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -521,6 +608,9 @@ impl<IO: AsyncWrite + Unpin> Write for SyncIo<'_, '_, IO> {
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        if bufs.len() == 1 {
+            return self.write(&bufs[0]);
+        }
         match Pin::new(&mut *self.io).poll_write_vectored(self.cx, bufs) {
             Poll::Ready(result) => result,
             Poll::Pending => Err(io::ErrorKind::WouldBlock.into()),
@@ -1102,6 +1192,68 @@ mod tests {
                     reads.load(Ordering::Relaxed),
                     0,
                     "invalid prefix must fast-fail without reading from transport"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn multi_slice_vectored_write_matches_plaintext_under_normal_and_tight_buffer_limits() {
+        block_on(async {
+            let head1 = b"HTTP/1.1 200 OK\r\nContent-Length: 24576\r\n".to_vec();
+            let head2 = b"Content-Type: application/octet-stream\r\n\r\n".to_vec();
+            let body_24k: Vec<u8> = (0..24 * 1024usize)
+                .map(|i| ((i * 31 + 17) % 251) as u8)
+                .collect();
+            let mut expected = Vec::with_capacity(head1.len() + head2.len() + body_24k.len());
+            expected.extend_from_slice(&head1);
+            expected.extend_from_slice(&head2);
+            expected.extend_from_slice(&body_24k);
+
+            // Test normal default limit (None), tight 4 KiB (partial within scratch),
+            // and tight 20 KiB (full 16 KiB scratch + partial tail), both with
+            // unblocked and tight transport backpressure.
+            for (buf_limit, tx_cap) in [
+                (None, None),
+                (Some(4 * 1024), Some(1024)),
+                (Some(20 * 1024), Some(2048)),
+                (Some(4 * 1024), None),
+                (Some(20 * 1024), None),
+            ] {
+                let (server_cfg, client_cfg) = tls_configs();
+                let (server_io, client_io) = mem_pair(tx_cap);
+                let (server_tls, client_tls) = join(
+                    accept(server_io, server_cfg),
+                    connect(
+                        client_io,
+                        client_cfg,
+                        ServerName::try_from("unit.test").unwrap(),
+                    ),
+                )
+                .await;
+                let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+                if let Some(lim) = buf_limit {
+                    server_tls.set_buffer_limit(Some(lim));
+                }
+
+                let h1 = head1.clone();
+                let h2 = head2.clone();
+                let body = body_24k.clone();
+                let writer = async move {
+                    write_all_vectored(&mut server_tls, &[&h1, &h2, &body])
+                        .await
+                        .unwrap();
+                    shutdown(&mut server_tls).await.unwrap();
+                };
+                let reader = async move {
+                    let mut got = Vec::with_capacity(25 * 1024);
+                    while read_buf(&mut client_tls, &mut got).await.unwrap() > 0 {}
+                    got
+                };
+                let ((), got) = join(writer, reader).await;
+                assert_eq!(
+                    got, expected,
+                    "plaintext mismatch for buf_limit={buf_limit:?} tx_cap={tx_cap:?}"
                 );
             }
         });

@@ -55,7 +55,8 @@ fn build_server_config(
         .with_no_client_auth()
         .with_cert_resolver(store);
     config.ignore_client_order = true;
-    config.enable_secret_extraction = crate::ktls::support().enabled;
+    config.enable_secret_extraction =
+        alpn.iter().any(|p| *p == b"h2") && crate::ktls::support().enabled;
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.ticketer = ticketer;
     config.session_storage = ServerSessionMemoryCache::new(32 * 1024);
@@ -316,6 +317,18 @@ mod tests {
             tcp_cfg.enable_secret_extraction,
             crate::ktls::support().enabled
         );
+
+        let h2_only_cfg = super::server_config(Arc::clone(&store), &[b"h2"]).unwrap();
+        assert_eq!(
+            h2_only_cfg.enable_secret_extraction,
+            crate::ktls::support().enabled
+        );
+
+        let h1_only_cfg = super::server_config(Arc::clone(&store), &[b"http/1.1"]).unwrap();
+        assert!(!h1_only_cfg.enable_secret_extraction);
+
+        let no_alpn_cfg = super::server_config(Arc::clone(&store), &[]).unwrap();
+        assert!(!no_alpn_cfg.enable_secret_extraction);
 
         let quic_cfg = super::quic_server_config(Arc::clone(&store)).unwrap();
         assert!(quic_cfg.ignore_client_order);

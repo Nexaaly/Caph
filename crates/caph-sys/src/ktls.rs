@@ -13,7 +13,7 @@ use std::{
     ffi::{c_int, c_void},
     fmt,
     io::{self, IoSlice},
-    mem::size_of,
+    mem::{MaybeUninit, size_of},
     net::{TcpListener, TcpStream},
     os::fd::{AsRawFd, RawFd},
     sync::{
@@ -314,13 +314,6 @@ struct Iovec {
     iov_len: usize,
 }
 
-impl Iovec {
-    const ZERO: Self = Self {
-        iov_base: std::ptr::null_mut(),
-        iov_len: 0,
-    };
-}
-
 /// `struct msghdr` (56 bytes, align 8 on LP64 little endian Linux).
 ///
 /// Mirrors `crates/caph-sys/src/udp/ffi.rs` so glibc and musl LP64 layouts
@@ -399,6 +392,7 @@ impl AlignedControlBuf {
 
 unsafe extern "C" {
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+    fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
     fn sendmsg(fd: c_int, msg: *const Msghdr, flags: c_int) -> isize;
     fn recvmsg(fd: c_int, msg: *mut Msghdr, flags: c_int) -> isize;
 }
@@ -515,13 +509,15 @@ pub fn send_tls_record(fd: RawFd, record_type: u8, payload: &[u8]) -> io::Result
     }
 }
 
-/// Receives decrypted bytes and TLS record metadata using `recvmsg(2)` with
-/// `MSG_DONTWAIT`, retrying on `EINTR`.
+/// Receives decrypted bytes and TLS record metadata directly into an
+/// uninitialized buffer using `recvmsg(2)` with `MSG_DONTWAIT`, retrying on
+/// `EINTR` without any prior zero fill.
 ///
-/// Defaults `record_type` to [`TLS_RECORD_TYPE_DATA`] when no `SOL_TLS` /
-/// `TLS_GET_RECORD_TYPE` control message is present, and reports `MSG_EOR` and
-/// `MSG_CTRUNC`.
-pub fn recv_tls_record(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsRecv> {
+/// The kernel initializes `buf[..rec.len]` on success; the caller must only
+/// read up to `rec.len` bytes. Defaults `record_type` to
+/// [`TLS_RECORD_TYPE_DATA`] when no `SOL_TLS` / `TLS_GET_RECORD_TYPE` control
+/// message is present, and reports `MSG_EOR` and `MSG_CTRUNC`.
+pub fn recv_tls_record_uninit(fd: RawFd, buf: &mut [MaybeUninit<u8>]) -> io::Result<KtlsRecv> {
     let mut iov = Iovec {
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
@@ -539,8 +535,9 @@ pub fn recv_tls_record(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsRecv> {
         };
         // SAFETY: `msg`, `iov`, `buf`, and `control` are valid, aligned,
         // disjoint writable buffers that outlive the synchronous `recvmsg(2)`
-        // call. On `EINTR`, zero bytes were consumed so resetting `msg` and
-        // retrying is sound.
+        // call. `recvmsg(2)` writes at most `buf.len()` initialized bytes into
+        // `buf` without reading uninitialized memory. On `EINTR`, zero bytes
+        // were consumed so resetting `msg` and retrying is sound.
         let rc = unsafe { recvmsg(fd, &mut msg, MSG_DONTWAIT) };
         if rc >= 0 {
             let ctrl_len = msg.msg_controllen.min(control.bytes.len());
@@ -565,25 +562,129 @@ pub fn recv_tls_record(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsRecv> {
     }
 }
 
-/// Sends vectored application data slices without blocking using `sendmsg(2)`
-/// with zero ancillary data and `MSG_DONTWAIT | MSG_NOSIGNAL`, retrying on
-/// `EINTR`.
+/// Receives decrypted bytes and TLS record metadata directly into `buf`'s spare
+/// capacity using `recvmsg(2)` with `MSG_DONTWAIT` and zero prior zero fill.
 ///
-/// Using `sendmsg` with `MSG_NOSIGNAL` avoids `SIGPIPE` on closed sockets
-/// (unlike raw `writev(2)`) while keeping zero heap allocation via a bounded
-/// stack `iovec` array.
+/// When `rec.ctrunc` is false and `rec.record_type == TLS_RECORD_TYPE_DATA`
+/// with `rec.len > 0`, extends `buf` in place by `rec.len` bytes. When a non
+/// application data control record arrives (and `rec.ctrunc` is false), leaves
+/// `buf.len()` unchanged and copies `rec.len.min(ctrl_buf.len())` initialized
+/// bytes into `ctrl_buf` while returning the full `rec.len` so the caller can
+/// fail closed on oversized control records.
+pub fn recv_tls_record_spare(
+    fd: RawFd,
+    buf: &mut Vec<u8>,
+    ctrl_buf: &mut [u8],
+) -> io::Result<KtlsRecv> {
+    let old_len = buf.len();
+    let spare = buf.spare_capacity_mut();
+    let spare_len = spare.len();
+    let rec = recv_tls_record_uninit(fd, spare)?;
+    assert!(
+        rec.len <= spare_len,
+        "kernel recvmsg returned {} bytes exceeding spare capacity {}",
+        rec.len,
+        spare_len
+    );
+    if !rec.ctrunc {
+        if rec.record_type == TLS_RECORD_TYPE_DATA {
+            if rec.len > 0 {
+                // SAFETY: `recv_tls_record_uninit` initialized `rec.len <= spare_len`
+                // bytes starting at `old_len`, so `old_len + rec.len <= buf.capacity()`
+                // and every byte up to `old_len + rec.len` is initialized.
+                unsafe { buf.set_len(old_len + rec.len) };
+            }
+        } else if rec.len > 0 {
+            let copy_len = rec.len.min(ctrl_buf.len());
+            if copy_len > 0 {
+                // SAFETY: `recv_tls_record_uninit` initialized `spare[..rec.len]`,
+                // `copy_len <= rec.len <= spare_len`, `copy_len <= ctrl_buf.len()`,
+                // and `spare` and `ctrl_buf` are disjoint mutable borrows.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        spare.as_ptr().cast::<u8>(),
+                        ctrl_buf.as_mut_ptr(),
+                        copy_len,
+                    );
+                }
+            }
+        }
+    }
+    Ok(rec)
+}
+
+/// Receives decrypted bytes and TLS record metadata using `recvmsg(2)` with
+/// `MSG_DONTWAIT`, retrying on `EINTR`.
+///
+/// Defaults `record_type` to [`TLS_RECORD_TYPE_DATA`] when no `SOL_TLS` /
+/// `TLS_GET_RECORD_TYPE` control message is present, and reports `MSG_EOR` and
+/// `MSG_CTRUNC`.
+pub fn recv_tls_record(fd: RawFd, buf: &mut [u8]) -> io::Result<KtlsRecv> {
+    // SAFETY: `MaybeUninit<u8>` has identical size and alignment to `u8`, and
+    // `recv_tls_record_uninit` only writes initialized kernel bytes into the
+    // slice and never writes uninitialized bytes.
+    let uninit = unsafe {
+        std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<MaybeUninit<u8>>(), buf.len())
+    };
+    recv_tls_record_uninit(fd, uninit)
+}
+
+#[inline]
+fn send_single_nonblocking(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `data.as_ptr()` is valid for `data.len()` readable bytes for
+        // the duration of the synchronous `send(2)` call. `MSG_NOSIGNAL`
+        // suppresses `SIGPIPE`. On `EINTR`, zero bytes were sent so retry is
+        // sound.
+        let rc = unsafe {
+            send(
+                fd,
+                data.as_ptr().cast(),
+                data.len(),
+                MSG_DONTWAIT | MSG_NOSIGNAL,
+            )
+        };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Sends vectored application data slices without blocking using direct
+/// `send(2)` for a single non empty slice or `sendmsg(2)` with zero ancillary
+/// data for multiple slices, always passing `MSG_DONTWAIT | MSG_NOSIGNAL` and
+/// retrying on `EINTR`.
+///
+/// Passing `MSG_NOSIGNAL` avoids `SIGPIPE` on closed sockets (unlike raw
+/// `writev(2)`) while keeping zero heap allocation and zero stack zeroing via
+/// an uninitialized bounded stack `iovec` array.
 pub fn send_vectored_nonblocking(fd: RawFd, slices: &[IoSlice<'_>]) -> io::Result<usize> {
-    let mut iovs = [Iovec::ZERO; MAX_SEND_IOV];
+    if let [only] = slices {
+        if only.is_empty() {
+            return Ok(0);
+        }
+        return send_single_nonblocking(fd, only);
+    }
+    let mut iovs: [MaybeUninit<Iovec>; MAX_SEND_IOV] = [MaybeUninit::uninit(); MAX_SEND_IOV];
     let mut count = 0usize;
+    let mut first_slice: &[u8] = &[];
     for slice in slices {
         if slice.is_empty() {
             continue;
         }
-        iovs[count] = Iovec {
+        if count == 0 {
+            first_slice = slice;
+        }
+        iovs[count].write(Iovec {
             // `struct iovec` uses `*mut c_void`, but `sendmsg` only reads from it.
             iov_base: slice.as_ptr().cast_mut().cast(),
             iov_len: slice.len(),
-        };
+        });
         count += 1;
         if count == MAX_SEND_IOV {
             break;
@@ -592,19 +693,23 @@ pub fn send_vectored_nonblocking(fd: RawFd, slices: &[IoSlice<'_>]) -> io::Resul
     if count == 0 {
         return Ok(0);
     }
+    if count == 1 {
+        return send_single_nonblocking(fd, first_slice);
+    }
     let msg = Msghdr {
         msg_name: std::ptr::null_mut(),
         msg_namelen: 0,
-        msg_iov: iovs.as_mut_ptr(),
+        msg_iov: iovs.as_mut_ptr().cast::<Iovec>(),
         msg_iovlen: count,
         msg_control: std::ptr::null_mut(),
         msg_controllen: 0,
         msg_flags: 0,
     };
     loop {
-        // SAFETY: `iovs[..count]` holds valid read only pointers into `slices`,
-        // and `msg` and `iovs` outlive the synchronous `sendmsg(2)` call.
-        // `MSG_NOSIGNAL` suppresses `SIGPIPE`. On `EINTR`, zero bytes were sent.
+        // SAFETY: `iovs[..count]` was initialized above with valid read only
+        // pointers into `slices`, `msg_iovlen == count`, and `msg` and `iovs`
+        // outlive the synchronous `sendmsg(2)` call. `MSG_NOSIGNAL` suppresses
+        // `SIGPIPE`. On `EINTR`, zero bytes were sent so retry is sound.
         let rc = unsafe { sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) };
         if rc >= 0 {
             return Ok(rc as usize);
@@ -1082,5 +1187,231 @@ mod tests {
         assert!(!is_ulp_unavailable_err(&io::Error::from_raw_os_error(
             EBUSY
         )));
+    }
+
+    #[test]
+    fn send_vectored_single_fast_path_and_multi_slice_uninit_iovec() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        // Direct single slice fast path (`slices.len() == 1`).
+        let n1 =
+            send_vectored_nonblocking(server.as_raw_fd(), &[IoSlice::new(b"single-fast")]).unwrap();
+        assert_eq!(n1, 11);
+        let mut got1 = [0u8; 11];
+        client.read_exact(&mut got1).unwrap();
+        assert_eq!(&got1, b"single-fast");
+
+        // Single non empty slice surrounded by empty slices also hits `count == 1`.
+        let n2 = send_vectored_nonblocking(
+            server.as_raw_fd(),
+            &[
+                IoSlice::new(b""),
+                IoSlice::new(b"padded"),
+                IoSlice::new(b""),
+            ],
+        )
+        .unwrap();
+        assert_eq!(n2, 6);
+        let mut got2 = [0u8; 6];
+        client.read_exact(&mut got2).unwrap();
+        assert_eq!(&got2, b"padded");
+
+        // More than `MAX_SEND_IOV` non empty slices cap cleanly at `MAX_SEND_IOV`.
+        let chunks: Vec<[u8; 2]> = (0..MAX_SEND_IOV + 8)
+            .map(|i| [b'a' + (i % 26) as u8, b'0' + (i % 10) as u8])
+            .collect();
+        let io_slices: Vec<IoSlice<'_>> = chunks.iter().map(|c| IoSlice::new(c)).collect();
+        let sent = send_vectored_nonblocking(server.as_raw_fd(), &io_slices).unwrap();
+        assert_eq!(sent, MAX_SEND_IOV * 2);
+        let mut got_many = vec![0u8; sent];
+        client.read_exact(&mut got_many).unwrap();
+        let expected: Vec<u8> = chunks[..MAX_SEND_IOV]
+            .iter()
+            .flat_map(|c| c.iter().copied())
+            .collect();
+        assert_eq!(got_many, expected);
+    }
+
+    #[test]
+    fn recv_tls_record_uninit_and_spare_handle_data_eof_and_ktls_control_records() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        // `recv_tls_record_uninit`: WouldBlock on empty socket, then reads into
+        // uninitialized stack storage without zero fill.
+        let mut uninit_buf = [MaybeUninit::<u8>::uninit(); 32];
+        assert_eq!(
+            recv_tls_record_uninit(server.as_raw_fd(), &mut uninit_buf)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        client.write_all(b"uninit-ok").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rec = loop {
+            match recv_tls_record_uninit(server.as_raw_fd(), &mut uninit_buf) {
+                Ok(rec) => break rec,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("unexpected recv_tls_record_uninit error: {e}"),
+            }
+        };
+        assert_eq!(rec.len, 9);
+        assert_eq!(rec.record_type, TLS_RECORD_TYPE_DATA);
+        assert!(!rec.has_record_type_cmsg);
+        // SAFETY: `recv_tls_record_uninit` initialized `uninit_buf[..rec.len]`.
+        let got_uninit: Vec<u8> = uninit_buf[..rec.len]
+            .iter()
+            .map(|b| unsafe { b.assume_init() })
+            .collect();
+        assert_eq!(got_uninit, b"uninit-ok");
+
+        // `recv_tls_record_spare`: preserves existing prefix and appends into spare capacity.
+        let mut vec_buf = Vec::with_capacity(64);
+        vec_buf.extend_from_slice(b"keep:");
+        let mut ctrl = [0xEEu8; 16];
+        assert_eq!(
+            recv_tls_record_spare(server.as_raw_fd(), &mut vec_buf, &mut ctrl)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(vec_buf, b"keep:");
+        client.write_all(b"spare-data").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let rec2 = loop {
+            match recv_tls_record_spare(server.as_raw_fd(), &mut vec_buf, &mut ctrl) {
+                Ok(rec) => break rec,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("unexpected recv_tls_record_spare error: {e}"),
+            }
+        };
+        assert_eq!(rec2.len, 10);
+        assert_eq!(vec_buf, b"keep:spare-data");
+        assert_eq!(ctrl, [0xEEu8; 16]);
+
+        // Zero spare capacity reads 0 bytes safely without growing or corrupting `vec_buf`.
+        let mut full_buf = b"exact".to_vec();
+        full_buf.shrink_to_fit();
+        if full_buf.len() == full_buf.capacity() {
+            match recv_tls_record_spare(server.as_raw_fd(), &mut full_buf, &mut ctrl) {
+                Ok(z) => assert_eq!(z.len, 0),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+            }
+            assert_eq!(full_buf, b"exact");
+        }
+
+        // Peer close yields 0 bytes without altering `vec_buf`.
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let eof = loop {
+            match recv_tls_record_spare(server.as_raw_fd(), &mut vec_buf, &mut ctrl) {
+                Ok(rec) => break rec,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("unexpected EOF recv error: {e}"),
+            }
+        };
+        assert_eq!(eof.len, 0);
+        assert!(!eof.has_record_type_cmsg);
+        assert_eq!(vec_buf, b"keep:spare-data");
+
+        assert!(recv_tls_record_uninit(-1, &mut uninit_buf).is_err());
+        assert!(recv_tls_record_spare(-1, &mut vec_buf, &mut ctrl).is_err());
+
+        // On Linux kernels with AES 128 GCM kTLS enabled, exercise real kernel
+        // control records through `recv_tls_record_spare`, including an
+        // oversized control record larger than `ctrl_buf`.
+        if probe_ktls_support().aes_128_gcm {
+            let (tx_sock, rx_sock) = open_loopback_pair(&listener).unwrap();
+            set_tcp_ulp_tls(tx_sock.as_raw_fd()).unwrap();
+            set_tcp_ulp_tls(rx_sock.as_raw_fd()).unwrap();
+            let crypto = KtlsCryptoInfo::AesGcm128(Tls12CryptoInfoAesGcm128::new_tls13(
+                [0x11; 8], [0x22; 16], [0x33; 4], [0; 8],
+            ));
+            set_tls_crypto(tx_sock.as_raw_fd(), TlsDirection::Tx, &crypto).unwrap();
+            set_tls_crypto(rx_sock.as_raw_fd(), TlsDirection::Rx, &crypto).unwrap();
+
+            let mut rx_vec = Vec::with_capacity(256);
+            rx_vec.extend_from_slice(b"pfx:");
+            let mut ctrl64 = [0u8; 64];
+
+            // 1. Application data record advances `rx_vec.len()`.
+            assert_eq!(
+                send_vectored_nonblocking(tx_sock.as_raw_fd(), &[IoSlice::new(b"app-ok")]).unwrap(),
+                6
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let app = loop {
+                match recv_tls_record_spare(rx_sock.as_raw_fd(), &mut rx_vec, &mut ctrl64) {
+                    Ok(rec) => break rec,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("kTLS app recv failed: {e}"),
+                }
+            };
+            assert_eq!(app.record_type, TLS_RECORD_TYPE_DATA);
+            assert_eq!(app.len, 6);
+            assert_eq!(rx_vec, b"pfx:app-ok");
+
+            // 2. Alert control record leaves `rx_vec` untouched and copies bytes into `ctrl64`.
+            assert_eq!(
+                send_tls_record(tx_sock.as_raw_fd(), TLS_RECORD_TYPE_ALERT, &[1, 90]).unwrap(),
+                2
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let alert = loop {
+                match recv_tls_record_spare(rx_sock.as_raw_fd(), &mut rx_vec, &mut ctrl64) {
+                    Ok(rec) => break rec,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("kTLS alert recv failed: {e}"),
+                }
+            };
+            assert_eq!(alert.record_type, TLS_RECORD_TYPE_ALERT);
+            assert!(alert.has_record_type_cmsg);
+            assert_eq!(alert.len, 2);
+            assert_eq!(&ctrl64[..2], &[1, 90]);
+            assert_eq!(rx_vec, b"pfx:app-ok");
+
+            // 3. Oversized 100 byte Handshake control record (> 64 B `ctrl64`):
+            // leaves `rx_vec` untouched, copies first 64 bytes into `ctrl64`,
+            // and still reports full `rec.len == 100`.
+            let big_hs: Vec<u8> = (0u8..100).collect();
+            assert_eq!(
+                send_tls_record(tx_sock.as_raw_fd(), TLS_RECORD_TYPE_HANDSHAKE, &big_hs).unwrap(),
+                100
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let hs = loop {
+                match recv_tls_record_spare(rx_sock.as_raw_fd(), &mut rx_vec, &mut ctrl64) {
+                    Ok(rec) => break rec,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("kTLS handshake recv failed: {e}"),
+                }
+            };
+            assert_eq!(hs.record_type, TLS_RECORD_TYPE_HANDSHAKE);
+            assert!(hs.has_record_type_cmsg);
+            assert_eq!(hs.len, 100);
+            assert_eq!(&ctrl64[..], &big_hs[..64]);
+            assert_eq!(rx_vec, b"pfx:app-ok");
+        }
     }
 }

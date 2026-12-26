@@ -46,67 +46,85 @@ fn write_vectored_coalesced(
 
     // Borrow the thread local scratch strictly synchronously around scalar
     // `writer.write(...)` so it is never held across `.await` or `poll_flush_tls`.
-    let (accepted_first, filled, next_idx, next_off) = TLS_RECORD_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        scratch.clear();
+    // Loop across ALL remaining small slices (e.g. HTTP/2 9 B headers + 4 KiB
+    // bodies on non kTLS fallback) so every consecutive run packs into full
+    // 16 KiB TLS records instead of emitting tiny per header stub records.
+    let mut run = |scratch: &mut Vec<u8>| -> io::Result<usize> {
         if scratch.capacity() < TLS_RECORD_SCRATCH_CAP {
             scratch.reserve(TLS_RECORD_SCRATCH_CAP);
         }
+        let mut total = 0usize;
         let mut idx = 0usize;
         let mut off = 0usize;
-        while idx < bufs.len() && scratch.len() < TLS_RECORD_SCRATCH_CAP {
+        loop {
+            while idx < bufs.len() && off >= bufs[idx].len() {
+                idx += 1;
+                off = 0;
+            }
+            if idx >= bufs.len() {
+                break;
+            }
             let slice = &bufs[idx][off..];
-            if slice.is_empty() {
-                idx += 1;
-                off = 0;
-                continue;
-            }
-            let room = TLS_RECORD_SCRATCH_CAP - scratch.len();
-            let take = slice.len().min(room);
-            scratch.extend_from_slice(&slice[..take]);
-            off += take;
-            if off == bufs[idx].len() {
-                idx += 1;
-                off = 0;
-            }
-        }
-        let filled = scratch.len();
-        if filled == 0 {
-            return Ok::<_, io::Error>((0, 0, idx, off));
-        }
-        let n = writer.write(&scratch[..filled])?;
-        Ok((n, filled, idx, off))
-    })?;
-
-    if filled == 0 || accepted_first < filled {
-        return Ok(accepted_first);
-    }
-
-    let mut total = accepted_first;
-    let mut idx = next_idx;
-    let mut off = next_off;
-    while idx < bufs.len() {
-        let tail = &bufs[idx][off..];
-        if tail.is_empty() {
-            idx += 1;
-            off = 0;
-            continue;
-        }
-        match writer.write(tail) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n;
-                if n < tail.len() {
-                    break;
+            // Zero copy scalar write when a slice is already at least one full
+            // TLS record or is the final remaining slice.
+            if slice.len() >= TLS_RECORD_SCRATCH_CAP || idx + 1 == bufs.len() {
+                match writer.write(slice) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n;
+                        off += n;
+                        if n < slice.len() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) if total > 0 => break,
+                    Err(e) => return Err(e),
                 }
-                idx += 1;
-                off = 0;
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
+            scratch.clear();
+            while idx < bufs.len() && scratch.len() < TLS_RECORD_SCRATCH_CAP {
+                let cur = &bufs[idx][off..];
+                if cur.is_empty() {
+                    idx += 1;
+                    off = 0;
+                    continue;
+                }
+                let room = TLS_RECORD_SCRATCH_CAP - scratch.len();
+                let take = cur.len().min(room);
+                scratch.extend_from_slice(&cur[..take]);
+                off += take;
+                if off == bufs[idx].len() {
+                    idx += 1;
+                    off = 0;
+                }
+            }
+            if scratch.is_empty() {
+                break;
+            }
+            match writer.write(scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if n < scratch.len() {
+                        break;
+                    }
+                }
+                Err(_) if total > 0 => break,
+                Err(e) => return Err(e),
+            }
         }
-    }
-    Ok(total)
+        Ok(total)
+    };
+
+    TLS_RECORD_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            run(&mut scratch)
+        } else {
+            let mut fallback = Vec::new();
+            run(&mut fallback)
+        }
+    })
 }
 
 use rustls::{
@@ -122,6 +140,10 @@ pub struct TlsStream<IO, C> {
     /// The peer sent close_notify: our own may fail to arrive, harmlessly.
     peer_closed: bool,
     close_sent: bool,
+    /// Latched transport write error from a flush after plaintext bytes were
+    /// already accepted into `rustls`, surfaced on the next write or flush so
+    /// partial acceptance is never hidden from callers.
+    pending_write_err: Option<io::ErrorKind>,
     /// Exact encrypted bytes accepted by the underlying transport `io` since
     /// the last [`TlsStream::take_written_bytes`] call.
     written_to_io: usize,
@@ -232,6 +254,7 @@ where
             read_eof: false,
             peer_closed: false,
             close_sent: false,
+            pending_write_err: None,
             written_to_io: 0,
         };
         poll_fn(|cx| stream.poll_handshake_with_prefix(cx, &mut prefix)).await?;
@@ -491,11 +514,18 @@ where
         is_empty: bool,
         mut write: impl FnMut(&mut rustls::Writer<'_>) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
+        if let Some(kind) = self.pending_write_err.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "TLS transport write failed")));
+        }
         let mut retried = false;
         loop {
             let accepted = write(&mut self.conn.writer())?;
             match self.poll_flush_tls(cx) {
                 Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) if accepted > 0 => {
+                    self.pending_write_err = Some(e.kind());
+                    return Poll::Ready(Ok(accepted));
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 // The socket is full; plaintext already accepted stays buffered.
                 Poll::Pending if accepted == 0 => return Poll::Pending,
@@ -545,6 +575,9 @@ where
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(kind) = this.pending_write_err.take() {
+            return Poll::Ready(Err(io::Error::new(kind, "TLS transport write failed")));
+        }
         this.conn.writer().flush()?;
         ready!(this.poll_flush_tls(cx))?;
         Pin::new(&mut this.io).poll_flush(cx)
@@ -552,6 +585,20 @@ where
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if let Some(kind) = this.pending_write_err.take() {
+            let _ = ready!(Pin::new(&mut this.io).poll_shutdown(cx));
+            if this.peer_closed
+                && matches!(
+                    kind,
+                    io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::NotConnected
+                )
+            {
+                return Poll::Ready(Ok(()));
+            }
+            return Poll::Ready(Err(io::Error::new(kind, "TLS transport write failed")));
+        }
         if !this.close_sent {
             this.conn.send_close_notify();
             this.close_sent = true;
@@ -1256,6 +1303,110 @@ mod tests {
                     "plaintext mismatch for buf_limit={buf_limit:?} tx_cap={tx_cap:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn multi_slice_h2_pattern_packs_all_records_without_tiny_header_stubs() {
+        block_on(async {
+            // 20 alternating [9 B H2 DATA header, 4096 B body] slices = 82,100 B.
+            // Looping TLS_RECORD_SCRATCH must pack ALL 20 headers into 5 full
+            // 16 KiB TLS records plus 1 final 180 B tail (6 records total, ZERO
+            // tiny 26 B stub records!).
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let (server_tls, client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let (mut server_tls, mut client_tls) = (server_tls.unwrap(), client_tls.unwrap());
+            server_tls.set_buffer_limit(Some(144 * 1024));
+
+            let headers: Vec<[u8; 9]> = (0..20u8).map(|i| [i; 9]).collect();
+            let bodies: Vec<Vec<u8>> = (0..20u8).map(|i| vec![b'a' + i; 4096]).collect();
+            let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(40);
+            let mut expected = Vec::with_capacity(20 * 4105);
+            for i in 0..20 {
+                slices.push(IoSlice::new(&headers[i]));
+                slices.push(IoSlice::new(&bodies[i]));
+                expected.extend_from_slice(&headers[i]);
+                expected.extend_from_slice(&bodies[i]);
+            }
+
+            let before_len = server_tls.io.tx.lock().unwrap().buf.len();
+            let written = poll_fn(|cx| Pin::new(&mut server_tls).poll_write_vectored(cx, &slices))
+                .await
+                .unwrap();
+            assert_eq!(written, expected.len());
+            // Count raw TLS records emitted on the wire for this vectored write
+            // (excluding any prior handshake NewSessionTicket already queued).
+            let raw: Vec<u8> = server_tls
+                .io
+                .tx
+                .lock()
+                .unwrap()
+                .buf
+                .iter()
+                .copied()
+                .skip(before_len)
+                .collect();
+            let mut pos = 0usize;
+            let mut record_lens = Vec::new();
+            while pos + 5 <= raw.len() {
+                let len = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+                record_lens.push(len);
+                pos += 5 + len;
+            }
+            assert_eq!(pos, raw.len());
+            assert_eq!(
+                record_lens.len(),
+                6,
+                "expected 5 full 16 KiB records + 1 tail (got {record_lens:?})"
+            );
+            assert!(
+                record_lens[..5].iter().all(|&l| l >= 16_384),
+                "first 5 TLS records must be full 16 KiB records: {record_lens:?}"
+            );
+
+            shutdown(&mut server_tls).await.unwrap();
+            let mut got = Vec::with_capacity(expected.len());
+            while read_buf(&mut client_tls, &mut got).await.unwrap() > 0 {}
+            assert_eq!(got, expected);
+        });
+    }
+
+    #[test]
+    fn poll_write_returns_accepted_prefix_and_surfaces_latched_flush_error_next() {
+        block_on(async {
+            let (server_cfg, client_cfg) = tls_configs();
+            let (server_io, client_io) = mem_pair(None);
+            let (server_tls, _client_tls) = join(
+                accept(server_io, server_cfg),
+                connect(
+                    client_io,
+                    client_cfg,
+                    ServerName::try_from("unit.test").unwrap(),
+                ),
+            )
+            .await;
+            let mut server_tls = server_tls.unwrap();
+            // Break underlying transport write path with BrokenPipe.
+            server_tls.io.fail_tx_broken_pipe = true;
+
+            let n = poll_fn(|cx| Pin::new(&mut server_tls).poll_write(cx, b"accepted-prefix"))
+                .await
+                .expect("accepted prefix must be reported before transport error");
+            assert_eq!(n, b"accepted-prefix".len());
+
+            let err = poll_fn(|cx| Pin::new(&mut server_tls).poll_flush(cx))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
         });
     }
 }

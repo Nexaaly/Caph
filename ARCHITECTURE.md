@@ -156,12 +156,14 @@ at one shard.
    reads directly into spare buffer capacity without `memset` (`recv_tls_record_spare`) and handles
    `close_notify`, alerts, and TLS 1.3 `KeyUpdate` rotation in safe Rust with zero `unsafe` code outside
    `caph-sys`. HTTP/1.1 TLS connections unwrap straight to buffered `ServerTls<TcpStream>`
-   (`caph-tls/src/stream.rs`) with a 96 KiB buffer limit and thread local scalar record coalescing so
-   vectored writes avoid per call heap allocations. When kernel TX rekey is
-   unavailable for the negotiated cipher, `KtlsStream::near_rekey_limit` triggers 65,536 records before
-   the confidentiality cap so HTTP/2 starts a graceful two step `GOAWAY` drain and HTTP/1.1 emits
-   `Connection: close` (and declines new WebSocket upgrades with 503 before `101`), while any already
-   established tunnel or single streaming body still terminates fail closed at the hard record limit.
+   (`caph-tls/src/stream.rs`) with a 96 KiB buffer limit on that unwrapped path (defensive non buffered
+   fallback variants keep their default limit) and thread local scalar record coalescing (allocated once
+   per worker thread, avoiding per call heap allocations after warmup). When kernel TX rekey is
+   unavailable for the negotiated cipher on an HTTP/2 kTLS stream, `KtlsStream::near_rekey_limit` triggers
+   65,536 records before the confidentiality cap so HTTP/2 starts a graceful two step `GOAWAY` drain
+   (while defensive HTTP/1.1 `Connection: close` and WebSocket 503 guards remain in place if kTLS were
+   ever enabled on HTTP/1.1), and any single long streaming body still terminates fail closed at the hard
+   record limit.
    Whenever the kernel lacks kTLS,
    the handshake negotiates TLS 1.2 or an unsupported cipher, or kernel offload declines, `ServerTcpTls`
    falls back automatically to userspace `rustls` (`UnbufferedServerTls` in `caph-tls/src/ktls.rs` or
@@ -248,11 +250,11 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    `Connection::recv_with_fast_path`: connection local `RouteMemo` resolves repeated and rotating URIs
    without clobbering L0 on L1 hits, and eligible cached static `GET` or `HEAD` hits use
    `FastStaticQuery::try_fast_plan_inline` with XOR folded `StaticPlanCache` to replay `IndexedFieldPlan`
-   directly without cloning `Arc<PrebuiltHeads>` on plan hits. For small cached static bodies up to `4 KiB`
-   (`H2_INLINE_BODY_MAX = 4096`), `HEADERS` and `DATA(END_STREAM)` copy directly from the front cache slice
-   into `OutputQueue::inline` in one contiguous write (zero `Arc::clone` on the body, zero shared output
-   segment, single iovec), falling back cleanly to zero copy `Arc<[u8]>` segments whenever the body exceeds
-   `4 KiB` or flow control windows are tight. Plan misses fall back to dynamic encoding from
+   directly without cloning `Arc<PrebuiltHeads>` on plan hits. On warm front cache indexed plan hits with
+   small cached static bodies up to `4 KiB` (`H2_INLINE_BODY_MAX = 4096`), `HEADERS` and `DATA(END_STREAM)`
+   copy directly from the front cache slice into `OutputQueue::inline` in one fused contiguous write (zero
+   `Arc::clone` on the body, zero shared output segment, single iovec), falling back cleanly to zero copy
+   `Arc<[u8]>` segments whenever the body exceeds `4 KiB`, a plan misses, or flow control windows are tight. Plan misses fall back to dynamic encoding from
    `PrebuiltHeads` or stateless `FastH2Responder::send_preencoded` with `http_date_hpack_field` and per
    connection `Alt-Svc`, recording `last_fast_activity` so active connections do not idle out. Fast
    handled requests return inline inside `recv_with_fast_path` without rebuilding an HTTP/1.1 head; every

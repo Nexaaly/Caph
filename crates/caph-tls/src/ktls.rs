@@ -209,6 +209,41 @@ pub trait KtlsOps: Send + Sync + Unpin {
             ready!(io.poll_write_ready(cx))?;
         }
     }
+
+    /// Opportunistic non blocking record send that never calls
+    /// `poll_write_ready(cx)` so read side control flushes never overwrite a
+    /// separate writer task's Tokio waker slot.
+    fn try_send_record_nonblocking(
+        &self,
+        io: &TcpStream,
+        record_type: u8,
+        payload: &[u8],
+    ) -> io::Result<Option<usize>> {
+        let fd = io.as_raw_fd();
+        match io.try_io(Interest::WRITABLE, || {
+            self.send_tls_record(fd, record_type, payload)
+        }) {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Opportunistic non blocking vectored send without registering a write waker.
+    fn try_send_vectored_nonblocking(
+        &self,
+        io: &TcpStream,
+        slices: &[IoSlice<'_>],
+    ) -> io::Result<Option<usize>> {
+        let fd = io.as_raw_fd();
+        match io.try_io(Interest::WRITABLE, || {
+            self.send_vectored_nonblocking(fd, slices)
+        }) {
+            Ok(n) => Ok(Some(n)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Real Linux kTLS syscall implementation backed by `caph-sys`.
@@ -632,6 +667,128 @@ impl<O: KtlsOps> KtlsStream<O> {
         Poll::Ready(Ok(()))
     }
 
+    /// Opportunistic read side flush of any queued `KeyUpdate` control record
+    /// without registering the reader's waker on Tokio's writer slot.
+    fn try_flush_pending_key_update_nonblocking(&mut self) -> io::Result<()> {
+        self.check_fatal()?;
+        if self.tx_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kTLS stream write half closed",
+            ));
+        }
+        while let Some(pending) = self.pending_tx_key_update {
+            match self.ops.try_send_record_nonblocking(
+                &self.io,
+                TLS_RECORD_TYPE_HANDSHAKE,
+                &pending.msg,
+            )? {
+                None => return Ok(()),
+                Some(n) if n == pending.msg.len() => {
+                    self.written_to_io = self.written_to_io.saturating_add(n);
+                }
+                Some(n) => {
+                    if n > 0 {
+                        self.written_to_io = self.written_to_io.saturating_add(n);
+                        self.close_sent = true;
+                    }
+                    self.latch_fatal(io::ErrorKind::WriteZero);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short kTLS KeyUpdate control record write",
+                    ));
+                }
+            }
+            self.pending_tx_key_update = None;
+            let (tx_seq, tx_secrets) = match self.conn.update_tx_secret() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(io::ErrorKind::InvalidData);
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+                }
+            };
+            let tx_info = match crypto_info_from_secrets(tx_seq, &tx_secrets) {
+                Ok(info) => info,
+                Err(e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(e.kind());
+                    return Err(e);
+                }
+            };
+            match self
+                .ops
+                .set_tls_crypto(self.io.as_raw_fd(), TlsDirection::Tx, &tx_info)
+            {
+                Ok(()) => {
+                    self.tx_records = tx_seq;
+                }
+                Err(e) if is_ebusy(&e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(io::ErrorKind::ConnectionAborted);
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "kernel rejected TLS_TX rekey with EBUSY",
+                    ));
+                }
+                Err(e) => {
+                    self.close_sent = true;
+                    self.latch_fatal(e.kind());
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_flush_tls_records_nonblocking(&mut self) -> io::Result<()> {
+        self.check_fatal()?;
+        if self.tx_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "kTLS stream write half closed",
+            ));
+        }
+        self.try_flush_pending_key_update_nonblocking()?;
+        if self.pending_tx_key_update.is_some() {
+            return Ok(());
+        }
+        while self.staged_tx_off < self.staged_tx.len() {
+            if self.tx_records >= KEY_UPDATE_RECORD_LIMIT {
+                if self.supports_rekey {
+                    self.pending_tx_key_update = Some(PendingKeyUpdate::new(0));
+                    self.try_flush_pending_key_update_nonblocking()?;
+                    if self.pending_tx_key_update.is_some() {
+                        return Ok(());
+                    }
+                } else {
+                    self.best_effort_send_close_notify();
+                    self.latch_fatal(io::ErrorKind::ConnectionAborted);
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "kTLS TX record confidentiality limit reached without kernel rekey support",
+                    ));
+                }
+            }
+            let slice = [IoSlice::new(&self.staged_tx[self.staged_tx_off..])];
+            let Some(n) = self.ops.try_send_vectored_nonblocking(&self.io, &slice)? else {
+                return Ok(());
+            };
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.staged_tx_off += n;
+            self.written_to_io = self.written_to_io.saturating_add(n);
+            let recs = (n as u64).div_ceil(TLS_MAX_RECORD_PAYLOAD as u64).max(1);
+            self.tx_records = self.tx_records.saturating_add(recs);
+        }
+        if !self.staged_tx.is_empty() {
+            self.staged_tx.clear();
+            self.staged_tx_off = 0;
+        }
+        Ok(())
+    }
+
     fn best_effort_send_close_notify(&mut self) {
         if self.close_sent {
             return;
@@ -700,30 +857,26 @@ impl<O: KtlsOps> KtlsStream<O> {
                 return Err(e);
             }
         }
-        // RFC 8446 section 6.1: never queue a KeyUpdate reply on a write half
-        // that is already closed or has already sent close_notify.
+        // RFC 8446 section 4.6.3 / 6.1: never queue a KeyUpdate reply on a
+        // write half that is already closed or has sent close_notify. When the
+        // peer requested an update (`req == 1`), normalize any unsent self
+        // initiated `KeyUpdate(1)` to `update_not_requested (0)` so we fulfill
+        // the peer's request cleanly without triggering an extra ping pong.
         if req == 1 && !self.tx_closed && !self.close_sent {
-            if self.pending_tx_key_update.is_none() {
-                self.pending_tx_key_update = Some(PendingKeyUpdate::new(0));
-            }
-            match self.poll_flush_pending_key_update(cx) {
-                Poll::Ready(Ok(())) | Poll::Pending => {}
-                Poll::Ready(Err(e)) => return Err(e),
-            }
+            self.pending_tx_key_update = Some(PendingKeyUpdate::new(0));
+            let _ = cx;
+            self.try_flush_pending_key_update_nonblocking()?;
         }
         Ok(())
     }
 
     #[inline]
-    fn prepare_read(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+    fn prepare_read(&mut self, _cx: &mut Context<'_>) -> io::Result<bool> {
         if self.peer_closed {
             return Ok(true);
         }
         if !self.tx_closed && self.pending_tx_key_update.is_some() {
-            match self.poll_flush_pending_key_update(cx) {
-                Poll::Ready(Ok(())) | Poll::Pending => {}
-                Poll::Ready(Err(e)) => return Err(e),
-            }
+            self.try_flush_pending_key_update_nonblocking()?;
         }
         Ok(false)
     }
@@ -822,7 +975,7 @@ impl<O: KtlsOps> KtlsStream<O> {
                 let alert = self.alert_buf;
                 let len = self.alert_len;
                 self.alert_len = 0;
-                if len == 2 && alert == CLOSE_NOTIFY_ALERT {
+                if len == 2 && (alert == CLOSE_NOTIFY_ALERT || alert == [2, 0]) {
                     self.peer_closed = true;
                     return Ok(KtlsRxAction::Eof);
                 }
@@ -1055,25 +1208,33 @@ impl<O: KtlsOps> AsyncRead for KtlsStream<O> {
         loop {
             let mut ctrl_buf = [0u8; KTLS_CTRL_BUF_LEN];
             let rec_poll = KTLS_RX_SCRATCH.with(|cell| {
-                let mut scratch = cell.borrow_mut();
-                if scratch.len() < want {
-                    scratch.resize(TLS_MAX_RECORD_PAYLOAD, 0);
-                }
-                let dst = &mut scratch[..want];
-                match this.ops.poll_recv_record(&this.io, cx, dst) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(rec)) => {
-                        if !rec.ctrunc && rec.record_type == TLS_RECORD_TYPE_DATA && rec.len > 0 {
-                            if this.alert_len == 0 && this.hs_buf.is_empty() {
-                                buf.put_slice(&dst[..rec.len]);
-                            }
-                        } else if !rec.ctrunc && rec.len > 0 {
-                            let copy_len = rec.len.min(ctrl_buf.len());
-                            ctrl_buf[..copy_len].copy_from_slice(&dst[..copy_len]);
-                        }
-                        Poll::Ready(Ok(rec))
+                let mut run = |scratch: &mut Vec<u8>| {
+                    if scratch.len() < want {
+                        scratch.resize(TLS_MAX_RECORD_PAYLOAD, 0);
                     }
+                    let dst = &mut scratch[..want];
+                    match this.ops.poll_recv_record(&this.io, cx, dst) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(rec)) => {
+                            if !rec.ctrunc && rec.record_type == TLS_RECORD_TYPE_DATA && rec.len > 0
+                            {
+                                if this.alert_len == 0 && this.hs_buf.is_empty() {
+                                    buf.put_slice(&dst[..rec.len]);
+                                }
+                            } else if !rec.ctrunc && rec.len > 0 {
+                                let copy_len = rec.len.min(ctrl_buf.len());
+                                ctrl_buf[..copy_len].copy_from_slice(&dst[..copy_len]);
+                            }
+                            Poll::Ready(Ok(rec))
+                        }
+                    }
+                };
+                if let Ok(mut scratch) = cell.try_borrow_mut() {
+                    run(&mut scratch)
+                } else {
+                    let mut fallback = Vec::new();
+                    run(&mut fallback)
                 }
             });
             let rec = match ready!(rec_poll) {
@@ -1099,10 +1260,8 @@ impl<O: KtlsOps> caph_http::io::ReadReady for KtlsStream<O> {
         if self.peer_closed {
             return Poll::Ready(Ok(()));
         }
-        if self.wants_write()
-            && let Poll::Ready(Err(e)) = self.poll_flush_tls_records(cx)
-        {
-            return Poll::Ready(Err(e));
+        if self.wants_write() {
+            self.try_flush_tls_records_nonblocking()?;
         }
         self.ops.poll_read_ready(&self.io, cx)
     }
@@ -2359,6 +2518,12 @@ fn predict_h2_alpn_inner(prefix: &[u8], server_alpn: &[Vec<u8>]) -> Option<bool>
         }
     }
 
+    // Reject trailing garbage inside the same final ClientHello TLS record
+    // while still permitting subsequent framed TLS records in `cursor.rest`.
+    if !cursor.frag.is_empty() {
+        return Some(false);
+    }
+
     Some(best_server_rank.is_some_and(|rank| server_alpn[rank].as_slice() == b"h2"))
 }
 
@@ -3445,6 +3610,31 @@ mod tests {
                 Ok(n) => Poll::Ready(Ok(n)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
                 Err(e) => Poll::Ready(Err(e)),
+            }
+        }
+
+        fn try_send_record_nonblocking(
+            &self,
+            io: &TcpStream,
+            record_type: u8,
+            payload: &[u8],
+        ) -> io::Result<Option<usize>> {
+            match self.send_tls_record(io.as_raw_fd(), record_type, payload) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        fn try_send_vectored_nonblocking(
+            &self,
+            io: &TcpStream,
+            slices: &[IoSlice<'_>],
+        ) -> io::Result<Option<usize>> {
+            match self.send_vectored_nonblocking(io.as_raw_fd(), slices) {
+                Ok(n) => Ok(Some(n)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+                Err(e) => Err(e),
             }
         }
     }
@@ -6102,7 +6292,7 @@ mod tests {
             .await;
             let mut srv = srv_res.unwrap();
             let mut cli = cli_res.unwrap();
-            if support().enabled {
+            if support().enabled && support().aes_128_gcm {
                 assert!(srv.is_ktls());
                 srv = srv.into_buffered().err().expect("kTLS must return Err");
             }
@@ -6271,6 +6461,54 @@ mod tests {
             assert_eq!(uout, b"uninit-read-buf");
             assert_eq!(read_buf(&mut ktls_u, &mut uout).await.unwrap(), 0);
             assert!(ktls_u.peer_closed);
+
+            // 6. CloseNotify at fatal alert level [2, 0] is accepted as clean EOF
+            //    (matching rustls 0.23.45), and peer KeyUpdate(1) normalizes any
+            //    unsent self initiated KeyUpdate(1) to update_not_requested (0).
+            let ops_cn2 = MockKtlsOps::default();
+            let st_cn2 = Arc::clone(&ops_cn2.state);
+            let (mut ktls_cn2, _ccn2) = mock_ktls_stream(true, ops_cn2).await;
+            ktls_cn2.refresh_traffic_keys().unwrap(); // queues PendingKeyUpdate(1)
+            {
+                let mut q = st_cn2.lock().unwrap();
+                // Block prepare_read's initial flush so PendingKeyUpdate(1) is
+                // still unsent when peer KeyUpdate(1) arrives and normalizes it to 0.
+                q.tx_pending_once = true;
+                q.rx_queue.push_back(MockRxItem::rec(
+                    TLS_RECORD_TYPE_HANDSHAKE,
+                    vec![24, 0, 0, 1, 1],
+                    true,
+                ));
+                q.rx_queue
+                    .push_back(MockRxItem::rec(TLS_RECORD_TYPE_ALERT, vec![2, 0], true));
+            }
+            let mut cn2_out = Vec::new();
+            assert_eq!(read_buf(&mut ktls_cn2, &mut cn2_out).await.unwrap(), 0);
+            assert!(ktls_cn2.peer_closed);
+            assert_eq!(
+                st_cn2.lock().unwrap().sent_control,
+                vec![(TLS_RECORD_TYPE_HANDSHAKE, vec![24, 0, 0, 1, 0])]
+            );
+
+            // 7. predict_h2_alpn rejects trailing garbage inside the same final
+            //    ClientHello TLS record while allowing a subsequent framed record.
+            let h2_alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            let mut ch_rec = build_synthetic_client_hello(
+                0x0301,
+                &[(0x0010, encode_alpn_ext(&[b"h2", b"http/1.1"]))],
+                &[],
+                &[],
+            );
+            assert!(predict_h2_alpn(&ch_rec, &h2_alpn));
+            // Trailing framed record after exact ClientHello still predicts true.
+            let mut with_next_rec = ch_rec.clone();
+            with_next_rec.extend_from_slice(&[TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]);
+            assert!(predict_h2_alpn(&with_next_rec, &h2_alpn));
+            // Extending the SAME ClientHello TLS record payload by 1 trailing byte must return false.
+            let rec_len = u16::from_be_bytes([ch_rec[3], ch_rec[4]]) + 1;
+            ch_rec[3..5].copy_from_slice(&rec_len.to_be_bytes());
+            ch_rec.push(0x00);
+            assert!(!predict_h2_alpn(&ch_rec, &h2_alpn));
         });
     }
 }

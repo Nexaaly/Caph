@@ -4135,7 +4135,6 @@ async fn serve_connection_with_shutdown<S: Stream>(
         .unwrap_or_default();
     let mut client = Client::new(stream, info);
     let mut runtime = shared.current();
-    let mut runtime_fresh = true;
     let mut shutdown_rx = shared.shutdown_signal();
     let mut shutting_down = *shutdown_rx.borrow_and_update();
     let limits = Limits::default();
@@ -4153,7 +4152,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                     hoisted_scratch = None;
                     batch_now = None;
                     batch_count = 0;
-                    if !runtime_fresh && runtime.generation != shared.generation() {
+                    if runtime.generation != shared.generation() {
                         runtime = shared.current();
                     }
                     let timeouts = runtime.config.global.timeouts;
@@ -4164,7 +4163,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
             hoisted_scratch = None;
             batch_now = None;
             batch_count = 0;
-            if !runtime_fresh && runtime.generation != shared.generation() {
+            if runtime.generation != shared.generation() {
                 runtime = shared.current();
             }
             let timeouts = runtime.config.global.timeouts;
@@ -4196,7 +4195,6 @@ async fn serve_connection_with_shutdown<S: Stream>(
         if runtime.generation != shared.generation() {
             runtime = shared.current();
         }
-        runtime_fresh = true;
         let timeouts = runtime.config.global.timeouts;
         client.configure_write_watch_for_generation(runtime.generation, &timeouts);
         if !shutting_down && shutdown_rx.has_changed().unwrap_or(true) {
@@ -4226,7 +4224,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 if batch_now.is_some() {
                     batch_count = if prev_batch { batch_count + 1 } else { 1 };
                 }
-                if send_h1_fast_static(
+                let Ok(bytes_out) = send_h1_fast_static(
                     &mut client,
                     &hit,
                     &alt_svc_h1,
@@ -4235,14 +4233,12 @@ async fn serve_connection_with_shutdown<S: Stream>(
                     timeouts.body_idle,
                 )
                 .await
-                .is_err()
-                {
+                else {
                     break;
-                }
-                if client.last_write_yielded() {
+                };
+                if bytes_out > 0 || client.last_write_yielded() {
                     batch_now = None;
                     batch_count = 0;
-                    runtime_fresh = false;
                 }
                 keep_alive
             }
@@ -4258,12 +4254,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 )
                 .await
                 {
-                    Ok((keep_alive, async_started)) => {
-                        if async_started.is_some() || client.last_write_yielded() {
-                            runtime_fresh = false;
-                        }
-                        keep_alive
-                    }
+                    Ok((keep_alive, _async_started)) => keep_alive,
                     Err(_) => break,
                 }
             }
@@ -4283,7 +4274,6 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 hoisted_scratch = None;
                 batch_now = None;
                 batch_count = 0;
-                runtime_fresh = false;
                 let started = (runtime.config.global.access_log && caph_obs::log::access_enabled())
                     .then(Instant::now);
                 let outcome = match serve_request_boxed(&shared, &runtime, &mut client).await {

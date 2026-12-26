@@ -51,6 +51,13 @@ pub fn rate_grace(body_idle: Duration) -> Duration {
     bounded.min(MAX_RATE_GRACE).min(body_idle)
 }
 
+/// High bit of `grace_ns`: set whenever `credit == max_credit` OR `min_rate == 0`
+/// (disabled), so `credit_bytes` returns immediately in one branch before any
+/// `u128` multiply on unstalled writes. Safe because
+/// `grace_ns <= MAX_RATE_GRACE.as_nanos() = 6_000_000_000 < (1 << 33)`.
+const CREDIT_FULL_BIT: u64 = 1 << 63;
+const GRACE_NS_MASK: u64 = !CREDIT_FULL_BIT;
+
 /// Zero-allocation, integer-only sustained throughput meter (32 bytes, `Copy`).
 ///
 /// Credit is tracked in `byte * nanosecond` units:
@@ -61,7 +68,9 @@ pub fn rate_grace(body_idle: Duration) -> Duration {
 pub struct RateWatch {
     credit: u128,
     min_rate: u64,
-    /// Grace window in nanoseconds, always `<= MAX_RATE_GRACE.as_nanos()`.
+    /// Grace window in nanoseconds (`<= MAX_RATE_GRACE.as_nanos()`) in the low
+    /// 63 bits, with [`CREDIT_FULL_BIT`] set in bit 63 iff `min_rate == 0` or
+    /// `credit == max_credit()`.
     grace_ns: u64,
 }
 
@@ -77,7 +86,7 @@ impl RateWatch {
         Self {
             credit: 0,
             min_rate: 0,
-            grace_ns: 0,
+            grace_ns: CREDIT_FULL_BIT,
         }
     }
 
@@ -98,7 +107,7 @@ impl RateWatch {
         Self {
             credit: max_credit,
             min_rate: rate,
-            grace_ns,
+            grace_ns: grace_ns | CREDIT_FULL_BIT,
         }
     }
 
@@ -120,7 +129,7 @@ impl RateWatch {
 
     #[inline]
     const fn max_credit(&self) -> u128 {
-        (self.grace_ns as u128) * (self.min_rate as u128)
+        ((self.grace_ns & GRACE_NS_MASK) as u128) * (self.min_rate as u128)
     }
 
     /// Restores credit to the full grace window (for example, at the start of
@@ -128,6 +137,7 @@ impl RateWatch {
     #[inline]
     pub fn reset(&mut self) {
         self.credit = self.max_credit();
+        self.grace_ns |= CREDIT_FULL_BIT;
     }
 
     /// Remaining wait time before credit runs out, capped by `idle`.
@@ -159,9 +169,13 @@ impl RateWatch {
         let cost = dt.as_nanos().saturating_mul(u128::from(self.min_rate));
         if cost >= self.credit {
             self.credit = 0;
+            self.grace_ns &= GRACE_NS_MASK;
             false
         } else {
-            self.credit -= cost;
+            if cost > 0 {
+                self.credit -= cost;
+                self.grace_ns &= GRACE_NS_MASK;
+            }
             true
         }
     }
@@ -169,11 +183,18 @@ impl RateWatch {
     /// Credits `bytes` of actual payload progress, capped at `max_credit`.
     #[inline]
     pub fn credit_bytes(&mut self, bytes: usize) {
-        if self.min_rate == 0 || bytes == 0 {
+        if (self.grace_ns & CREDIT_FULL_BIT) != 0 || bytes == 0 {
             return;
         }
         let earned = (bytes as u128).saturating_mul(NS_PER_SEC);
-        self.credit = self.credit.saturating_add(earned).min(self.max_credit());
+        let max = self.max_credit();
+        let updated = self.credit.saturating_add(earned);
+        if updated >= max {
+            self.credit = max;
+            self.grace_ns |= CREDIT_FULL_BIT;
+        } else {
+            self.credit = updated;
+        }
     }
 
     /// Accounts for `bytes` of actual payload progress delivered after waiting
@@ -191,18 +212,27 @@ impl RateWatch {
         let earned = (bytes as u128).saturating_mul(NS_PER_SEC);
         let cost = dt.as_nanos().saturating_mul(u128::from(self.min_rate));
         if earned >= cost {
-            self.credit = self
-                .credit
-                .saturating_add(earned - cost)
-                .min(self.max_credit());
+            if (self.grace_ns & CREDIT_FULL_BIT) != 0 {
+                return true;
+            }
+            let max = self.max_credit();
+            let updated = self.credit.saturating_add(earned - cost);
+            if updated >= max {
+                self.credit = max;
+                self.grace_ns |= CREDIT_FULL_BIT;
+            } else {
+                self.credit = updated;
+            }
             true
         } else {
             let deficit = cost - earned;
             if deficit >= self.credit {
                 self.credit = 0;
+                self.grace_ns &= GRACE_NS_MASK;
                 false
             } else {
                 self.credit -= deficit;
+                self.grace_ns &= GRACE_NS_MASK;
                 true
             }
         }
@@ -982,5 +1012,105 @@ mod tests {
                 "upstream pauses between fast writes must not drain client credit"
             );
         });
+    }
+
+    #[test]
+    fn credit_bytes_full_and_disabled_fast_path_preserves_exact_arithmetic() {
+        let assert_invariant = |w: &RateWatch| {
+            let full_bit = (w.grace_ns & CREDIT_FULL_BIT) != 0;
+            let expected_full = w.min_rate == 0 || w.credit == w.max_credit();
+            assert_eq!(
+                full_bit, expected_full,
+                "CREDIT_FULL_BIT invariant broken for {w:?}"
+            );
+        };
+
+        // 1. Disabled watches always hold CREDIT_FULL_BIT and credit_bytes is a no-op.
+        for mut disabled in [
+            RateWatch::disabled(),
+            RateWatch::new(None, Duration::from_secs(5)),
+            RateWatch::new(Some(0), Duration::from_secs(5)),
+            RateWatch::new(Some(4096), Duration::ZERO),
+        ] {
+            assert_invariant(&disabled);
+            disabled.credit_bytes(65_536);
+            assert_invariant(&disabled);
+            assert_eq!(disabled, RateWatch::disabled());
+        }
+
+        // 2. Full credit starts with CREDIT_FULL_BIT set; credit_bytes and charge(0)
+        //    stay exact and preserve the full bit.
+        let fresh = RateWatch::new(Some(4096), Duration::from_secs(6));
+        let mut watch = fresh;
+        assert_invariant(&watch);
+        watch.credit_bytes(1024 * 1024);
+        assert_invariant(&watch);
+        assert_eq!(watch, fresh);
+        assert!(watch.charge(Duration::ZERO));
+        assert_invariant(&watch);
+        assert_eq!(watch, fresh);
+
+        // 3. Charging clears CREDIT_FULL_BIT; partial credit_bytes preserves exact
+        //    arithmetic against naive reference formula; refilling restores equality.
+        let mut ref_credit = u128::from(6_000_000_000u64) * u128::from(4096u64);
+        let max_credit = ref_credit;
+        for (dt_ms, bytes) in [
+            (250u64, 512usize),
+            (500, 1024),
+            (1000, 4096),
+            (1500, 0),
+            (10, 2000),
+            (500, 32_768),
+            (100, 64),
+        ] {
+            let cost = u128::from(dt_ms) * 1_000_000 * 4096;
+            let ref_ok = cost < ref_credit;
+            ref_credit = ref_credit.saturating_sub(cost);
+            assert_eq!(watch.charge(Duration::from_millis(dt_ms)), ref_ok);
+            assert_eq!(watch.credit, ref_credit);
+            assert_invariant(&watch);
+
+            if bytes > 0 {
+                ref_credit = ref_credit
+                    .saturating_add(u128::from(bytes as u64) * NS_PER_SEC)
+                    .min(max_credit);
+            }
+            watch.credit_bytes(bytes);
+            assert_eq!(watch.credit, ref_credit);
+            assert_invariant(&watch);
+        }
+
+        // Refilling past max_credit restores the exact fresh RateWatch value.
+        watch.credit_bytes(1024 * 1024);
+        assert_invariant(&watch);
+        assert_eq!(watch, fresh);
+
+        // 4. Exhaustion clears bit; account_progress maintains bit across both
+        //    surplus (full and partial) and deficit transitions.
+        assert!(!watch.charge(Duration::from_secs(10)));
+        assert_eq!(watch.credit, 0);
+        assert_invariant(&watch);
+        assert!(!watch.charge(Duration::ZERO));
+        assert_invariant(&watch);
+
+        assert!(watch.account_progress(Duration::from_millis(500), 4096));
+        assert_invariant(&watch);
+        assert!(watch.credit < max_credit);
+        assert!(watch.account_progress(Duration::from_millis(100), 100_000));
+        assert_invariant(&watch);
+        assert_eq!(watch, fresh);
+
+        // Surplus while already full stays full.
+        assert!(watch.account_progress(Duration::from_millis(10), 4096));
+        assert_invariant(&watch);
+        assert_eq!(watch, fresh);
+
+        // Deficit clears full bit; reset restores it.
+        assert!(watch.account_progress(Duration::from_secs(1), 100));
+        assert_invariant(&watch);
+        assert!(watch.credit < max_credit);
+        watch.reset();
+        assert_invariant(&watch);
+        assert_eq!(watch, fresh);
     }
 }

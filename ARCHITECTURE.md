@@ -144,18 +144,26 @@ at one shard.
    and takes a snapshot of the
    current `Arc<Runtime>` (config plus resolved upstream handles, `runtime.rs`) for this connection.
    On a TLS port, `caph-tls/src/config.rs` orders server cipher suites with `ignore_client_order` so TCP
-   and QUIC listeners prefer `TLS_AES_128_GCM_SHA256` ahead of 256 bit and ChaCha20 suites.
+   and QUIC listeners prefer `TLS_AES_128_GCM_SHA256` ahead of 256 bit and ChaCha20 suites, and enables
+   secret extraction only on listeners advertising `h2` with kernel kTLS available.
    `handshake_then_serve` runs the admitted handshake through `caph_tls::accept_tcp_with_prefix`
    (`caph-tls/src/ktls.rs`) under the header read timeout, returning a unified `ServerTcpTls`;
    `caph-tls/src/store.rs` picks the certificate from the SNI (exact, then single label wildcard) and
    refuses unknown names. On Linux, `caph-sys/src/ktls.rs` probes kernel kTLS support once at startup
-   (`probe_ktls_support`) and `caph-tls/src/ktls.rs` installs `TCP_ULP` `"tls"` plus `TLS_TX` and
-   `TLS_RX` traffic keys onto `KtlsStream` (handling `close_notify`, alerts, and TLS 1.3 `KeyUpdate`
-   rotation in safe Rust with zero `unsafe` code outside `caph-sys`). When kernel TX rekey is
-   unavailable for the negotiated cipher, `KtlsStream::near_rekey_limit` triggers 65,536 records before
-   the confidentiality cap so HTTP/2 starts a graceful two step `GOAWAY` drain and HTTP/1.1 emits
-   `Connection: close` (and declines new WebSocket upgrades with 503 before `101`), while any already
-   established tunnel or single streaming body still terminates fail closed at the hard record limit.
+   (`probe_ktls_support`), and kTLS offload is strictly ALPN gated to `h2` (both via a bounded pre scan
+   of the `ClientHello` ALPN list and a mandatory post handshake `alpn_protocol() == Some(b"h2")` guard
+   before installing `TCP_ULP` `"tls"` plus `TLS_TX` and `TLS_RX` keys onto `KtlsStream`). `KtlsStream`
+   reads directly into spare buffer capacity without `memset` (`recv_tls_record_spare`) and handles
+   `close_notify`, alerts, and TLS 1.3 `KeyUpdate` rotation in safe Rust with zero `unsafe` code outside
+   `caph-sys`. HTTP/1.1 TLS connections unwrap straight to buffered `ServerTls<TcpStream>`
+   (`caph-tls/src/stream.rs`) with a 96 KiB buffer limit on that unwrapped path (defensive non buffered
+   fallback variants keep their default limit) and thread local scalar record coalescing (allocated once
+   per worker thread, avoiding per call heap allocations after warmup). When kernel TX rekey is
+   unavailable for the negotiated cipher on an HTTP/2 kTLS stream, `KtlsStream::near_rekey_limit` triggers
+   65,536 records before the confidentiality cap so HTTP/2 starts a graceful two step `GOAWAY` drain
+   (while defensive HTTP/1.1 `Connection: close` and WebSocket 503 guards remain in place if kTLS were
+   ever enabled on HTTP/1.1), and any single long streaming body still terminates fail closed at the hard
+   record limit.
    Whenever the kernel lacks kTLS,
    the handshake negotiates TLS 1.2 or an unsupported cipher, or kernel offload declines, `ServerTcpTls`
    falls back automatically to userspace `rustls` (`UnbufferedServerTls` in `caph-tls/src/ktls.rs` or
@@ -216,18 +224,24 @@ at one shard.
 ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cleartext HTTP/2 (h2c).
 
 1. `caph-proxy/src/h2/mod.rs` runs one driver task per connection: a hand written poll loop with a bounded
-   cooperative budget (`H2_SERVICE_BUDGET = 8`) and `H2_TCP_NOTSENT_LOWAT = 64 KiB` that applies commands
-   from stream tasks, flushes queued response data, dispatches protocol events, writes, then reads. All wire
-   rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes out). On Linux kTLS
-   connections (`ServerTcpTls::is_ktls()`), `flush_output_ktls` bypasses userspace TLS staging completely
-   and writes vectored slices from `Connection::fill_output_slices_capped` (up to `128 KiB` per call)
-   straight to the kernel via `poll_write_vectored_ktls`. On `rustls` and `UnbufferedServerTls` fallback
+   cooperative budget (`H2_SERVICE_BUDGET = 8`) that applies commands from active stream tasks (skipping
+   `commands.poll_recv` while no slow path streams are active), flushes queued response data up to the
+   256 KiB output watermark (`FLUSH_TARGET_BYTES = 256 KiB` for multi stream bursts; `SINGLE_STREAM_FLUSH_BUDGET = 128 KiB`
+   so a solo stream keeps watermark headroom for new requests),
+   dispatches protocol events, writes, then reads. All wire rules live in `caph-http/src/h2/server/`
+   (sans IO: bytes in, events and bytes out). On Linux kTLS connections (`ServerTcpTls::is_ktls()`),
+   `h2::serve` sets `H2_KTLS_TCP_NOTSENT_LOWAT = 128 KiB` (keeping `H2_TCP_NOTSENT_LOWAT = 64 KiB` on non
+   kTLS sockets), `Driver::poll` reads via zero `memset` `ServerTcpTls::poll_read_vec_ktls`
+   (`recv_tls_record_spare`) directly into bounded spare input capacity, and `flush_output_ktls` gathers
+   up to 64 slices (`KTLS_OUTPUT_IOV_LIMIT = 64`) and `256 KiB` (`H2_KTLS_PLAINTEXT_BATCH`) per vectored
+   kernel send, trimming any non final batch at or above `16 KiB` down to an exact `16 KiB` multiple while
+   never holding a final response tail across polls. On `rustls` and `UnbufferedServerTls` fallback
    connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` to `144 KiB` (eight full `16,406` byte TLS records
-   plus framing headroom) and `flush_output_tls` applies record aligned `128 KiB` staging: while
-   `Connection::has_runnable_output()` is true and more service passes remain in the same poll wake, each
-   gathered batch at or above `16 KiB` (`H2_TLS_RECORD_LEN`) rounds down to an exact multiple of `16 KiB`
-   and sub record tails wait for the next `flush_batched` pass in that same wake, reducing mid burst stub
-   TLS records (short records can still occur on final passes, kTLS direct writes, or tiny 32 slice
+   plus framing headroom) and `flush_output_tls` applies record aligned `128 KiB` staging over 32 slices:
+   while `Connection::has_runnable_output()` is true and more service passes remain in the same poll wake,
+   each gathered batch at or above `16 KiB` (`H2_TLS_RECORD_LEN`) rounds down to an exact multiple of
+   `16 KiB` and sub record tails wait for the next `flush_batched` pass in that same wake, reducing mid
+   burst stub TLS records (short records can still occur on final passes, kTLS final tails, or tiny slice
    gathers below `16 KiB`); on the final pass or once runnable output ends, `flush_output_tls` attempts to
    flush all remaining buffered bytes without holding a tail, leaving any socket `WouldBlock` remainder
    queued with a registered wakeup so nothing stalls across a poll yield.
@@ -235,8 +249,12 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    `caph-http/src/fields.rs`). Before allocating a `MuxStream` or spawning a task, `Driver::poll` drives
    `Connection::recv_with_fast_path`: connection local `RouteMemo` resolves repeated and rotating URIs
    without clobbering L0 on L1 hits, and eligible cached static `GET` or `HEAD` hits use
-   `files::try_fast_static_hit_or_plan` with XOR folded `StaticPlanCache` to replay `IndexedFieldPlan`
-   directly without cloning `Arc<PrebuiltHeads>` on plan hits, falling back to dynamic encoding from
+   `FastStaticQuery::try_fast_plan_inline` with XOR folded `StaticPlanCache` to replay `IndexedFieldPlan`
+   directly without cloning `Arc<PrebuiltHeads>` on plan hits. On warm front cache indexed plan hits with
+   small cached static bodies up to `4 KiB` (`H2_INLINE_BODY_MAX = 4096`), `HEADERS` and `DATA(END_STREAM)`
+   copy directly from the front cache slice into `OutputQueue::inline` in one fused contiguous write (zero
+   `Arc::clone` on the body, zero shared output segment, single iovec), falling back cleanly to zero copy
+   `Arc<[u8]>` segments whenever the body exceeds `4 KiB`, a plan misses, or flow control windows are tight. Plan misses fall back to dynamic encoding from
    `PrebuiltHeads` or stateless `FastH2Responder::send_preencoded` with `http_date_hpack_field` and per
    connection `Alt-Svc`, recording `last_fast_activity` so active connections do not idle out. Fast
    handled requests return inline inside `recv_with_fast_path` without rebuilding an HTTP/1.1 head; every

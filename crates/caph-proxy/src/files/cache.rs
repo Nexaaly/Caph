@@ -1966,33 +1966,48 @@ pub(super) struct FastLookupResult {
     pub(super) standard_timeouts: bool,
 }
 
+/// Maximum cached static body length copied directly into HTTP/2's contiguous
+/// inline output buffer inside `FRONT_CACHE.with` with zero `Arc::clone`.
+pub(crate) const H2_INLINE_BODY_MAX: usize = 4096;
+
 #[inline]
-fn project_front_hit_or_plan<P>(
+fn project_front_hit_inline<P>(
     cached: &FastStaticHit,
     head_only: bool,
-    resolve_plan: &mut impl FnMut(u64, u64) -> Option<P>,
-) -> Option<FastStaticPlanHit<P>> {
-    let body = if head_only || cached.body_len == 0 {
+    on_front_hit: &mut impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+) -> Option<Option<FastStaticPlanHit<P>>> {
+    let body_arc: Option<&Arc<[u8]>> = if head_only || cached.body_len == 0 {
         None
     } else {
         let body = cached.body.as_ref()?;
         if body.len() as u64 != cached.body_len {
             return None;
         }
-        Some(Arc::clone(body))
+        Some(body)
     };
-    if let Some(plan) = resolve_plan(cached.head_id(), cached.body_len) {
-        return Some(FastStaticPlanHit::Planned {
+    let inline_body: Option<&[u8]> = match body_arc {
+        None => Some(&[]),
+        Some(arc) if arc.len() <= H2_INLINE_BODY_MAX => Some(&arc[..]),
+        Some(_) => None,
+    };
+    match on_front_hit(cached.head_id(), cached.body_len, inline_body) {
+        // Caller wrote the complete response inline straight from `&[u8]`
+        // inside `FRONT_CACHE.with` with zero `Arc::clone` on heads or body.
+        Some(None) => Some(None),
+        // Plan hit, but caller needs the shared zero copy `Arc<[u8]>` path
+        // (body > H2_INLINE_BODY_MAX or insufficient flow control / output cap).
+        Some(Some(plan)) => Some(Some(FastStaticPlanHit::Planned {
             plan,
-            body,
+            body: body_arc.map(Arc::clone),
             body_len: cached.body_len,
-        });
+        })),
+        // Plan miss: caller receives the full `FastStaticHit`.
+        None => Some(Some(FastStaticPlanHit::Full(FastStaticHit {
+            heads: cached.heads.clone(),
+            body: body_arc.map(Arc::clone),
+            body_len: cached.body_len,
+        }))),
     }
-    Some(FastStaticPlanHit::Full(FastStaticHit {
-        heads: cached.heads.clone(),
-        body,
-        body_len: cached.body_len,
-    }))
 }
 
 /// Lock-free worker-local static front-cache + `Accept-Encoding` memo lookup
@@ -2014,6 +2029,28 @@ pub(super) fn lookup_fast_front_or_plan<P>(
     now: Instant,
     mut resolve_plan: impl FnMut(u64, u64) -> Option<P>,
 ) -> Option<FastStaticPlanHit<P>> {
+    lookup_fast_front_plan_inline(q, now, |head_id, body_len, _inline_body| {
+        resolve_plan(head_id, body_len).map(Some)
+    })
+    .flatten()
+}
+
+/// Lock free worker local static front cache lookup that invokes
+/// `on_front_hit(head_id, body_len, inline_body)` inside the shared read only
+/// `FRONT_CACHE` borrow. When the entry is `HEAD`, 0 byte, or has
+/// `body.len() <= H2_INLINE_BODY_MAX`, `inline_body` is `Some(&[u8])` so the
+/// caller can write directly into HTTP/2's inline output buffer and return
+/// `Some(None)` with zero `Arc::clone` on either `PrebuiltHeads` or `body`.
+/// Returning `Some(Some(plan))` falls back to cloning `Arc<[u8]>` into
+/// [`FastStaticPlanHit::Planned`], and returning `None` falls back to
+/// [`FastStaticPlanHit::Full`].
+///
+/// `on_front_hit` must not re enter `FRONT_CACHE`.
+fn lookup_fast_front_plan_inline<P>(
+    q: &FastStaticQuery<'_>,
+    now: Instant,
+    mut on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+) -> Option<Option<FastStaticPlanHit<P>>> {
     let epoch = CacheEpoch::new(q.key.instance, q.key.generation);
     let front_eligible =
         q.path.len() <= MAX_FRONT_CACHE_PATH && front_site_id(q.key, q.can_stream).is_some();
@@ -2024,7 +2061,7 @@ pub(super) fn lookup_fast_front_or_plan<P>(
 
         // Hot path: shared RefCell borrow, zero Mutex lock, zero SipHash,
         // zero SystemTime::now(), zero Accept-Encoding reparsing, and zero
-        // `PrebuiltHeads` Arc clone when `resolve_plan` hits.
+        // `PrebuiltHeads` or small body `Arc` clone when `on_front_hit` inlines.
         let hot = FRONT_CACHE.with(|cell| {
             let guard = cell.borrow();
             if guard.0.epoch() != epoch {
@@ -2033,7 +2070,7 @@ pub(super) fn lookup_fast_front_or_plan<P>(
             let coding = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
             let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
             let (cached, _lease) = guard.0.get_with_lease(front_key, now)?;
-            project_front_hit_or_plan(cached, q.head_only, &mut resolve_plan)
+            project_front_hit_inline(cached, q.head_only, &mut on_front_hit)
         });
         if hot.is_some() {
             return hot;
@@ -2064,12 +2101,37 @@ pub(super) fn lookup_fast_front_or_plan<P>(
                     .insert(front_key, result.lease, result.front_hit, now);
             });
         }
-        return Some(FastStaticPlanHit::Full(result.hit));
+        return Some(Some(FastStaticPlanHit::Full(result.hit)));
     }
 
     let (sidecars, sidecar_n) = negotiate_sidecars_memo(q.encode, q.accept_encoding);
     with_current_cache(|cache_arc| lookup_fast_at(cache_arc, q, &sidecars[..sidecar_n], now))
-        .map(FastStaticPlanHit::Full)
+        .map(|hit| Some(FastStaticPlanHit::Full(hit)))
+}
+
+impl FastStaticQuery<'_> {
+    /// Maximum cached static body length written inline directly into HTTP/2's
+    /// contiguous output buffer inside `FRONT_CACHE.with` with zero `Arc::clone`.
+    pub(crate) const H2_INLINE_BODY_MAX: usize = H2_INLINE_BODY_MAX;
+
+    /// Warm front cache lookup with zero `Arc::clone` small body inlining for
+    /// HTTP/2 plan hits (`<= H2_INLINE_BODY_MAX`, `HEAD`, and 0 byte files).
+    ///
+    /// Returns:
+    /// * `None` on cache miss or non static response header rules.
+    /// * `Some(None)` when `on_front_hit` wrote the response inline directly
+    ///   from `&[u8]` inside `FRONT_CACHE.with` (zero `Arc` clones).
+    /// * `Some(Some(hit))` when the caller must emit `hit` (`Planned` or `Full`).
+    pub(crate) fn try_fast_plan_inline<P>(
+        &self,
+        now: Instant,
+        on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+    ) -> Option<Option<FastStaticPlanHit<P>>> {
+        if !headers::is_static_response_rules(self.rules) {
+            return None;
+        }
+        lookup_fast_front_plan_inline(self, now, on_front_hit)
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3047,5 +3109,173 @@ mod h2_gold_tests {
             1 + expected_half_max + half + 1
         );
         assert_eq!(h2_dyn_field_upper_bound(usize::MAX, usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn fast_plan_inline_avoids_body_arc_clone_up_to_4k_and_clones_only_on_fallback_or_large() {
+        let dir = std::env::temp_dir().join(format!("caph-inline-body-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small_bytes = vec![b'S'; H2_INLINE_BODY_MAX];
+        let large_bytes = vec![b'L'; H2_INLINE_BODY_MAX + 1];
+        let small_file = dir.join("small.bin");
+        let large_file = dir.join("large.bin");
+        std::fs::write(&small_file, &small_bytes).unwrap();
+        std::fs::write(&large_file, &large_bytes).unwrap();
+
+        let key = FileCacheKey {
+            instance: 702,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let t0 = Instant::now();
+        let cache = current_cache();
+        front_cache_clear();
+
+        for (path, file, body, seq) in [
+            (&b"/small.bin"[..], &small_file, &small_bytes, 1u64),
+            (&b"/large.bin"[..], &large_file, &large_bytes, 3u64),
+        ] {
+            let id = FileIdentity::from_metadata(&std::fs::metadata(file).unwrap()).unwrap();
+            let validators = Validators::from_identity(&id);
+            let loaded = LoadedFile {
+                checked_at: t0,
+                start_seq: seq,
+                done_seq: seq + 1,
+                rewritten: false,
+                base_id: id,
+                base_path: file.clone(),
+                content_type: mime::content_type(file),
+                base_body: OwnedBody::Memory(Arc::from(body.as_slice())),
+                base_cacheable: true,
+                rep: SelectedRep::Identity {
+                    etag: validators.etag(),
+                    last_modified: validators.last_modified(),
+                },
+                outcome: FileOutcome::Full,
+                missing_sidecars: 0,
+            };
+            update_cache(&cache, key, path, &loaded, &[], &[], None);
+        }
+
+        let q_small = FastStaticQuery {
+            key,
+            path: b"/small.bin",
+            head_only: false,
+            can_stream: true,
+            accept_encoding: None,
+            encode: None,
+            rules: &[],
+        };
+        let q_large = FastStaticQuery {
+            key,
+            path: b"/large.bin",
+            head_only: false,
+            can_stream: true,
+            accept_encoding: None,
+            encode: None,
+            rules: &[],
+        };
+
+        let now = t0 + Duration::from_millis(10);
+        // Warm FRONT_CACHE and capture baseline Arc handles to inspect refcounts.
+        let base_small = super::super::try_fast_static_hit(&q_small, now).expect("warm small");
+        let base_large = super::super::try_fast_static_hit(&q_large, now).expect("warm large");
+        let small_head_base = base_small.heads_strong_count();
+        let small_body_base = Arc::strong_count(base_small.body.as_ref().unwrap());
+        let large_head_base = base_large.heads_strong_count();
+        let large_body_base = Arc::strong_count(base_large.body.as_ref().unwrap());
+
+        // 1. Small body (exact 4096 B) inlined inside FRONT_CACHE.with:
+        //    ZERO Arc::clone on BOTH heads and body!
+        let mut observed_len = 0usize;
+        let inlined = q_small.try_fast_plan_inline::<u32>(now, |hid, len, inline_body| {
+            assert_eq!(hid, base_small.head_id());
+            assert_eq!(len, H2_INLINE_BODY_MAX as u64);
+            let slice = inline_body.expect("4096 B body must be inline eligible");
+            assert_eq!(slice, small_bytes.as_slice());
+            observed_len = slice.len();
+            assert_eq!(
+                base_small.heads_strong_count(),
+                small_head_base,
+                "heads Arc must not be cloned on inline hit"
+            );
+            assert_eq!(
+                Arc::strong_count(base_small.body.as_ref().unwrap()),
+                small_body_base,
+                "body Arc must not be cloned on inline hit"
+            );
+            Some(None)
+        });
+        assert!(matches!(inlined, Some(None)));
+        assert_eq!(observed_len, H2_INLINE_BODY_MAX);
+        assert_eq!(base_small.heads_strong_count(), small_head_base);
+        assert_eq!(
+            Arc::strong_count(base_small.body.as_ref().unwrap()),
+            small_body_base
+        );
+
+        // 2. Small body when caller declines inline (e.g. insufficient window):
+        //    clones ONLY body Arc for Planned fallback (heads still uncloned).
+        let fallback = q_small.try_fast_plan_inline(now, |_hid, _len, inline_body| {
+            assert!(inline_body.is_some());
+            Some(Some(77u32))
+        });
+        match fallback {
+            Some(Some(FastStaticPlanHit::Planned {
+                plan,
+                body,
+                body_len,
+            })) => {
+                assert_eq!(plan, 77);
+                assert_eq!(body_len, H2_INLINE_BODY_MAX as u64);
+                assert_eq!(base_small.heads_strong_count(), small_head_base);
+                assert_eq!(
+                    Arc::strong_count(base_small.body.as_ref().unwrap()),
+                    small_body_base + 1
+                );
+                assert_eq!(body.as_deref(), Some(small_bytes.as_slice()));
+            }
+            _ => panic!("expected Planned fallback"),
+        }
+        assert_eq!(
+            Arc::strong_count(base_small.body.as_ref().unwrap()),
+            small_body_base
+        );
+
+        // 3. Large body (4097 B > H2_INLINE_BODY_MAX): `inline_body` is None,
+        //    returns Planned with cloned Arc<[u8]> (heads still uncloned).
+        let large_hit = q_large.try_fast_plan_inline(now, |hid, len, inline_body| {
+            assert_eq!(hid, base_large.head_id());
+            assert_eq!(len, (H2_INLINE_BODY_MAX + 1) as u64);
+            assert!(
+                inline_body.is_none(),
+                "4097 B body must stay zero copy shared"
+            );
+            Some(Some(88u32))
+        });
+        match large_hit {
+            Some(Some(FastStaticPlanHit::Planned {
+                plan,
+                body,
+                body_len,
+            })) => {
+                assert_eq!(plan, 88);
+                assert_eq!(body_len, (H2_INLINE_BODY_MAX + 1) as u64);
+                assert_eq!(base_large.heads_strong_count(), large_head_base);
+                assert_eq!(
+                    Arc::strong_count(base_large.body.as_ref().unwrap()),
+                    large_body_base + 1
+                );
+                assert_eq!(body.as_deref(), Some(large_bytes.as_slice()));
+            }
+            _ => panic!("expected Planned for > 4 KiB body"),
+        }
+
+        drop(base_small);
+        drop(base_large);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

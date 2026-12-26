@@ -3934,6 +3934,11 @@ pub(crate) async fn admit_and_handshake(
     }
 }
 
+/// Outgoing TLS ciphertext buffer limit for established HTTP/1.1 buffered
+/// `ServerTls<TcpStream>` connections (bounded for slow read memory safety
+/// while letting responses up to 80 KiB flush in a single vectored write).
+const H1_TLS_BUFFER_LIMIT: usize = 96 * 1024;
+
 /// Completes the two-stage admitted TLS handshake (bounded by a single
 /// absolute `read_header` deadline from accept) and then serves HTTP over it.
 #[allow(clippy::too_many_arguments)]
@@ -3976,19 +3981,41 @@ async fn handshake_then_serve(
         info.alt_svc = shared.alt_svc(port);
         Box::pin(crate::h2::serve(shared, tls, info, conn)).await;
     } else {
-        Box::pin(serve_connection_with_shutdown(
-            shared,
-            tls,
-            peer,
-            port,
-            local_port,
-            true,
-            sni,
-            leaf_cert_der,
-            conn,
-            SHUTDOWN_TIMEOUT,
-        ))
-        .await;
+        match tls.into_buffered() {
+            Ok(mut buffered) => {
+                buffered.set_buffer_limit(Some(H1_TLS_BUFFER_LIMIT));
+                Box::pin(serve_connection_with_shutdown::<
+                    caph_tls::ServerTls<tokio::net::TcpStream>,
+                >(
+                    shared,
+                    buffered,
+                    peer,
+                    port,
+                    local_port,
+                    true,
+                    sni,
+                    leaf_cert_der,
+                    conn,
+                    SHUTDOWN_TIMEOUT,
+                ))
+                .await;
+            }
+            Err(other) => {
+                Box::pin(serve_connection_with_shutdown::<caph_tls::ServerTcpTls>(
+                    shared,
+                    other,
+                    peer,
+                    port,
+                    local_port,
+                    true,
+                    sni,
+                    leaf_cert_der,
+                    conn,
+                    SHUTDOWN_TIMEOUT,
+                ))
+                .await;
+            }
+        }
     }
 }
 
@@ -4113,45 +4140,53 @@ async fn serve_connection_with_shutdown<S: Stream>(
     let limits = Limits::default();
     let mut served = false;
     let mut last_host = LastFastHost::empty();
+    let mut hoisted_scratch: Option<PooledModuleScratch> = None;
     const MAX_BATCH_REUSE: u8 = 16;
     let mut batch_now: Option<Instant> = None;
     let mut batch_count: u8 = 0;
     loop {
-        client.leave_active();
-        if runtime.generation != shared.generation() {
-            runtime = shared.current();
-        }
-        let timeouts = runtime.config.global.timeouts;
         let head = if !client.buf.is_empty() {
             match client.try_buffered_head(&limits) {
                 Some(head) => head,
                 None => {
+                    hoisted_scratch = None;
                     batch_now = None;
                     batch_count = 0;
+                    if runtime.generation != shared.generation() {
+                        runtime = shared.current();
+                    }
+                    let timeouts = runtime.config.global.timeouts;
                     client.read_head(&timeouts, &limits).await
                 }
             }
-        } else if !served {
-            batch_now = None;
-            batch_count = 0;
-            let limit = timeouts.read_header.min(timeouts.idle);
-            client
-                .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
-                .await
         } else {
+            hoisted_scratch = None;
             batch_now = None;
             batch_count = 0;
-            client.read_head(&timeouts, &limits).await
+            if runtime.generation != shared.generation() {
+                runtime = shared.current();
+            }
+            let timeouts = runtime.config.global.timeouts;
+            if !served {
+                let limit = timeouts.read_header.min(timeouts.idle);
+                client
+                    .read_head_until(&timeouts, &limits, deadline_after(Instant::now(), limit))
+                    .await
+            } else {
+                client.read_head(&timeouts, &limits).await
+            }
         };
         match head {
             HeadRead::Ready => {}
             HeadRead::Park => unreachable!("TLS does not park"),
             HeadRead::Closed => break,
             HeadRead::Timeout => {
+                drop(hoisted_scratch.take());
                 Box::pin(handle_head_timeout(&mut client, shutdown_limit)).await;
                 break;
             }
             HeadRead::Invalid(e) => {
+                drop(hoisted_scratch.take());
                 Box::pin(handle_invalid_head(&mut client, e, shutdown_limit)).await;
                 break;
             }
@@ -4185,6 +4220,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 head_only,
                 keep_alive,
             }) => {
+                hoisted_scratch = None;
                 if batch_now.is_some() {
                     batch_count = if prev_batch { batch_count + 1 } else { 1 };
                 }
@@ -4209,12 +4245,21 @@ async fn serve_connection_with_shutdown<S: Stream>(
             Some(H1FastDispatch::Module(fast_mod)) => {
                 batch_now = None;
                 batch_count = 0;
-                match serve_h1_fast_module(&mut client, fast_mod, &alt_svc_h1, &timeouts).await {
-                    Ok((keep_alive, _async_body)) => keep_alive,
+                match serve_h1_fast_module_with_scratch(
+                    &mut client,
+                    fast_mod,
+                    &alt_svc_h1,
+                    &timeouts,
+                    &mut hoisted_scratch,
+                )
+                .await
+                {
+                    Ok((keep_alive, _async_started)) => keep_alive,
                     Err(_) => break,
                 }
             }
             Some(H1FastDispatch::ModulePanicked { site_headers }) => {
+                drop(hoisted_scratch.take());
                 let _ = send_fast_module_error(
                     &mut client,
                     500,
@@ -4226,6 +4271,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
                 break;
             }
             None => {
+                hoisted_scratch = None;
                 batch_now = None;
                 batch_count = 0;
                 let started = (runtime.config.global.access_log && caph_obs::log::access_enabled())
@@ -4243,6 +4289,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
         client.leave_active();
         served = true;
         if client.buf.is_empty() {
+            hoisted_scratch = None;
             batch_now = None;
             batch_count = 0;
         }
@@ -4254,6 +4301,7 @@ async fn serve_connection_with_shutdown<S: Stream>(
             break;
         }
     }
+    drop(hoisted_scratch);
     client.leave_active();
     finish_connection_stream(&mut client, shutdown_limit).await;
 }
@@ -5480,15 +5528,13 @@ async fn send_h1_fast_static<S: Stream>(
     };
     let head_slices: [&[u8]; 4] = [hit.h1_head(), &date_line, alt_svc_h1, tail];
     let body = hit.body.as_deref().unwrap_or(&[]);
+    let chunk_size = if client.info.tls {
+        files::h1_tls_static_chunk_size(body.len())
+    } else {
+        files::h1_static_chunk_size(body.len())
+    };
     client
-        .send_static_head_and_body(
-            &head_slices,
-            body,
-            head_only,
-            keep_alive,
-            idle,
-            files::h1_static_chunk_size(body.len()),
-        )
+        .send_static_head_and_body(&head_slices, body, head_only, keep_alive, idle, chunk_size)
         .await
 }
 
@@ -5682,10 +5728,18 @@ async fn read_module_body<D: Downstream>(
 }
 
 /// Maximum effective module response body size coalesced directly onto
-/// `scratch.wire` for a single scalar watched write (avoiding `writev`).
+/// `scratch.wire` for a single scalar watched write on plain TCP (avoiding `writev`).
 const H1_COALESCE_BODY_MAX: usize = crate::h1_turn::H1_COALESCE_BODY_MAX;
-/// Maximum total coalesced HTTP/1.1 module wire size (head + body).
+/// Maximum total coalesced plain HTTP/1.1 module wire size (head + body).
 const H1_COALESCE_WIRE_MAX: usize = crate::h1_turn::H1_COALESCE_WIRE_MAX;
+/// Maximum effective HTTP/1.1 TLS (`S::NEEDS_FLUSH`) module response body size
+/// coalesced onto `scratch.wire` (1 full TLS 1.3 plaintext record = 16 KiB) so
+/// single-record TLS module responses issue one scalar `write_all` with zero
+/// `rustls` vectored slice heap allocation.
+const H1_TLS_COALESCE_BODY_MAX: usize = 16 * 1024;
+/// Maximum total coalesced HTTP/1.1 TLS module wire size (16 KiB body plus up
+/// to 4 KiB head).
+const H1_TLS_COALESCE_WIRE_MAX: usize = H1_TLS_COALESCE_BODY_MAX + H1_COALESCE_WIRE_MAX;
 
 enum FastModulePrepared {
     /// Complete response (head + optional small body) coalesced in `scratch.wire`.
@@ -5705,6 +5759,7 @@ fn finalize_h1_fast_module_wire(
     matched: &H1FastModuleMatch<'_>,
     alt_svc_h1: &[u8],
     scratch: &mut module::ModuleScratch,
+    tls_coalesce: bool,
 ) -> FastModulePrepared {
     let status = module::sanitize_status(scratch.resp.status);
     let no_content_status = matches!(status, 204 | 304);
@@ -5729,8 +5784,13 @@ fn finalize_h1_fast_module_wire(
     } else {
         &scratch.resp.body
     };
-    if effective_body.len() <= H1_COALESCE_BODY_MAX
-        && scratch.wire.len().saturating_add(effective_body.len()) <= H1_COALESCE_WIRE_MAX
+    let (body_max, wire_max) = if tls_coalesce {
+        (H1_TLS_COALESCE_BODY_MAX, H1_TLS_COALESCE_WIRE_MAX)
+    } else {
+        (H1_COALESCE_BODY_MAX, H1_COALESCE_WIRE_MAX)
+    };
+    if effective_body.len() <= body_max
+        && scratch.wire.len().saturating_add(effective_body.len()) <= wire_max
     {
         if !effective_body.is_empty() {
             scratch.wire.extend_from_slice(effective_body);
@@ -5841,7 +5901,7 @@ fn prepare_h1_fast_module_sync<S: Stream>(
         }
     }
 
-    finalize_h1_fast_module_wire(matched, alt_svc_h1, scratch)
+    finalize_h1_fast_module_wire(matched, alt_svc_h1, scratch, S::NEEDS_FLUSH)
 }
 
 #[cold]
@@ -5954,7 +6014,7 @@ async fn finish_h1_fast_module_cold<S: Stream>(
                 if scratch.req_body.capacity() > module::MAX_RETAINED_CAPACITY {
                     scratch.req_body.shrink_to(module::MAX_RETAINED_CAPACITY);
                 }
-                finalize_h1_fast_module_wire(&matched, alt_svc_h1, scratch)
+                finalize_h1_fast_module_wire(&matched, alt_svc_h1, scratch, S::NEEDS_FLUSH)
             }
         }
         other => other,
@@ -5979,6 +6039,11 @@ async fn finish_h1_fast_module_cold<S: Stream>(
             } else {
                 &scratch.resp.body
             };
+            let chunk_size = if client.info.tls {
+                files::h1_tls_static_chunk_size(body.len())
+            } else {
+                files::h1_static_chunk_size(body.len())
+            };
             client
                 .send_static_head_and_body(
                     &[&scratch.wire],
@@ -5986,7 +6051,7 @@ async fn finish_h1_fast_module_cold<S: Stream>(
                     matched.head_only || suppress_body,
                     matched.keep_alive,
                     timeouts.body_idle,
-                    files::h1_static_chunk_size(body.len()),
+                    chunk_size,
                 )
                 .await?;
             Ok((matched.keep_alive, async_started))
@@ -6021,8 +6086,9 @@ async fn finish_h1_fast_module_cold<S: Stream>(
 }
 
 /// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
-/// worker-local scratch buffers, coalescing small responses onto `scratch.wire`
-/// for a single scalar watched write and outlining cold async/vectored/error
+/// worker-local scratch buffers, coalescing single-record responses onto
+/// `scratch.wire` for a single scalar watched write, handling larger vectored
+/// responses inline, and outlining only cold async-body/error/panic
 /// continuations. Returns `(keep_alive, async_body_started)`.
 async fn serve_h1_fast_module_with_scratch<S: Stream>(
     client: &mut Client<S>,
@@ -6046,6 +6112,30 @@ async fn serve_h1_fast_module_with_scratch<S: Stream>(
                 .await?;
             Ok((matched.keep_alive, None))
         }
+        FastModulePrepared::Vectored { suppress_body } => {
+            let scratch = scratch_slot.as_ref().expect("scratch alive");
+            let body: &[u8] = if suppress_body {
+                &[]
+            } else {
+                &scratch.resp.body
+            };
+            let chunk_size = if client.info.tls {
+                files::h1_tls_static_chunk_size(body.len())
+            } else {
+                files::h1_static_chunk_size(body.len())
+            };
+            client
+                .send_static_head_and_body(
+                    &[&scratch.wire],
+                    body,
+                    matched.head_only || suppress_body,
+                    matched.keep_alive,
+                    timeouts.body_idle,
+                    chunk_size,
+                )
+                .await?;
+            Ok((matched.keep_alive, None))
+        }
         other => {
             Box::pin(finish_h1_fast_module_cold(
                 client,
@@ -6058,20 +6148,6 @@ async fn serve_h1_fast_module_with_scratch<S: Stream>(
             .await
         }
     }
-}
-
-/// Runs an eligible HTTP/1.1 `Handler::Module` request inline on pooled
-/// worker-local scratch buffers (wrapper for non-parking TLS connections).
-async fn serve_h1_fast_module<S: Stream>(
-    client: &mut Client<S>,
-    matched: H1FastModuleMatch<'_>,
-    alt_svc_h1: &[u8],
-    timeouts: &ServerTimeouts,
-) -> io::Result<(bool, bool)> {
-    let mut slot = None;
-    let (keep_alive, async_started) =
-        serve_h1_fast_module_with_scratch(client, matched, alt_svc_h1, timeouts, &mut slot).await?;
-    Ok((keep_alive, async_started.is_some()))
 }
 
 /// General `Handler::Module` execution path for `serve_request` (covers
@@ -10527,6 +10603,944 @@ mod tests {
                     .contains("connection: close\r\n"),
                 "503 WebSocket decline must include Connection: close: {ws_wire}"
             );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn h1_tls_static_chunk_size_boundary_and_send_dispatch() {
+        use std::collections::VecDeque;
+
+        use crate::{
+            conn::Client,
+            downstream::ConnInfo,
+            files::{
+                FastStaticQuery, FileCacheKey, FileRequest, H1_LARGE_CHUNK, H1_SINGLE_WRITE_LIMIT,
+                H1_TLS_SINGLE_WRITE_LIMIT, h1_static_chunk_size, h1_tls_static_chunk_size,
+            },
+        };
+
+        // 1. Exact boundary checks: plain stays 64 KiB, TLS is 80 KiB -> 32 KiB.
+        assert_eq!(h1_static_chunk_size(0), H1_SINGLE_WRITE_LIMIT);
+        assert_eq!(
+            h1_static_chunk_size(H1_SINGLE_WRITE_LIMIT),
+            H1_SINGLE_WRITE_LIMIT
+        );
+        assert_eq!(
+            h1_static_chunk_size(H1_SINGLE_WRITE_LIMIT + 1),
+            H1_LARGE_CHUNK
+        );
+
+        assert_eq!(h1_tls_static_chunk_size(0), 0);
+        assert_eq!(h1_tls_static_chunk_size(735), 735);
+        assert_eq!(h1_tls_static_chunk_size(67_294), 67_294);
+        assert_eq!(
+            h1_tls_static_chunk_size(H1_TLS_SINGLE_WRITE_LIMIT),
+            H1_TLS_SINGLE_WRITE_LIMIT
+        );
+        assert_eq!(
+            h1_tls_static_chunk_size(H1_TLS_SINGLE_WRITE_LIMIT + 1),
+            H1_LARGE_CHUNK
+        );
+        assert_eq!(h1_tls_static_chunk_size(256 * 1024), H1_LARGE_CHUNK);
+
+        // 2. Verify `send_h1_fast_static` uses `h1_tls_static_chunk_size` when
+        //    `client.info.tls` is true and keeps `h1_static_chunk_size` on plain TCP.
+        struct WriteCountStream {
+            write_calls: usize,
+            written: Vec<u8>,
+        }
+        impl ReadReady for WriteCountStream {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncRead for WriteCountStream {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for WriteCountStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.write_calls += 1;
+                self.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.write_calls += 1;
+                let mut total = 0usize;
+                for s in bufs {
+                    self.written.extend_from_slice(s);
+                    total += s.len();
+                }
+                Poll::Ready(Ok(total))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl Stream for WriteCountStream {
+            const NEEDS_FLUSH: bool = false;
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir()
+                .join(format!("caph-tls-chunk-boundary-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let vendor_body = vec![b'v'; 67_294];
+            let exact_80k = vec![b'e'; H1_TLS_SINGLE_WRITE_LIMIT];
+            let over_80k = vec![b'o'; H1_TLS_SINGLE_WRITE_LIMIT + 1];
+            std::fs::write(dir.join("vendor.js"), &vendor_body).unwrap();
+            std::fs::write(dir.join("exact80k.bin"), &exact_80k).unwrap();
+            std::fs::write(dir.join("over80k.bin"), &over_80k).unwrap();
+
+            let cfg = format!(
+                "{{\n  access_log off\n}}\nhttp://app.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let shared =
+                Shared::new(caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap()).unwrap();
+            let runtime = shared.current();
+            let caph_config::Handler::Files(spec) = &runtime.config.sites[0].routes[0].handler
+            else {
+                panic!("expected Files handler");
+            };
+            let peer: std::net::SocketAddr = "127.0.0.1:4444".parse().unwrap();
+            let key = FileCacheKey {
+                instance: runtime.instance,
+                generation: runtime.generation,
+                site: 0,
+                route: 0,
+            };
+
+            // Warm cache for all three files via `files::serve`.
+            for name in ["/vendor.js", "/exact80k.bin", "/over80k.bin"] {
+                let mut warm = Client::new(
+                    WriteCountStream {
+                        write_calls: 0,
+                        written: Vec::new(),
+                    },
+                    ConnInfo::new(peer, 8080, false, None),
+                );
+                let raw = format!("GET {name} HTTP/1.1\r\nHost: app.test\r\n\r\n");
+                let mut slice = raw.as_bytes();
+                warm.buf.read_from(&mut slice).await.unwrap();
+                assert!(matches!(
+                    warm.try_buffered_head(&caph_http::h1::Limits::default()),
+                    Some(crate::conn::HeadRead::Ready)
+                ));
+                let vars = caph_config::RequestVars {
+                    path: name,
+                    query: None,
+                    host: "app.test",
+                    scheme: "http",
+                    remote_host: "127.0.0.1",
+                };
+                crate::files::serve(
+                    &mut warm,
+                    &FileRequest {
+                        spec,
+                        path: name.as_bytes(),
+                        encoded: name,
+                        query: None,
+                        rules: &[],
+                        vars: &vars,
+                        keep_alive: true,
+                        idle: Duration::from_secs(5),
+                        encode: None,
+                        cache_key: Some(key),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+
+            let now = std::time::Instant::now();
+            let mut hits = VecDeque::new();
+            for name in [b"/vendor.js".as_slice(), b"/exact80k.bin", b"/over80k.bin"] {
+                let hit = crate::files::try_fast_static_hit(
+                    &FastStaticQuery {
+                        key,
+                        path: name,
+                        head_only: false,
+                        can_stream: true,
+                        accept_encoding: None,
+                        encode: None,
+                        rules: &[],
+                    },
+                    now,
+                )
+                .expect("warmed file must hit fast static cache");
+                hits.push_back(hit);
+            }
+            let hit_vendor = hits.pop_front().unwrap();
+            let hit_80k = hits.pop_front().unwrap();
+            let hit_over_80k = hits.pop_front().unwrap();
+
+            // TLS: 67,294 B (`vendor.js.br` size) and exact 80 KiB both go in ONE vectored write.
+            for (label, hit, body) in [
+                ("tls-vendor-67294", &hit_vendor, &vendor_body),
+                ("tls-exact-80k", &hit_80k, &exact_80k),
+            ] {
+                let mut c = Client::new(
+                    WriteCountStream {
+                        write_calls: 0,
+                        written: Vec::new(),
+                    },
+                    ConnInfo::new(peer, 8443, true, Some("app.test".into())),
+                );
+                let sent = super::send_h1_fast_static(
+                    &mut c,
+                    hit,
+                    &[],
+                    false,
+                    true,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                assert_eq!(sent, body.len() as u64);
+                assert_eq!(
+                    c.stream.write_calls, 1,
+                    "{label} must write in one vectored call"
+                );
+                assert!(c.stream.written.ends_with(body));
+            }
+
+            // TLS: 80 KiB + 1 splits into 32 KiB chunks (3 writes: head+32K, 32K, 16K+1).
+            let mut c_over = Client::new(
+                WriteCountStream {
+                    write_calls: 0,
+                    written: Vec::new(),
+                },
+                ConnInfo::new(peer, 8443, true, Some("app.test".into())),
+            );
+            let sent = super::send_h1_fast_static(
+                &mut c_over,
+                &hit_over_80k,
+                &[],
+                false,
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, over_80k.len() as u64);
+            assert_eq!(
+                c_over.stream.write_calls, 3,
+                "80 KiB + 1 over TLS must stream in 32 KiB chunks"
+            );
+            assert!(c_over.stream.written.ends_with(&over_80k));
+
+            // Plain HTTP/1.1: 67,294 B (> 64 KiB) keeps 32 KiB chunking untouched.
+            let mut c_plain = Client::new(
+                WriteCountStream {
+                    write_calls: 0,
+                    written: Vec::new(),
+                },
+                ConnInfo::new(peer, 8080, false, None),
+            );
+            let sent = super::send_h1_fast_static(
+                &mut c_plain,
+                &hit_vendor,
+                &[],
+                false,
+                true,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent, vendor_body.len() as u64);
+            assert_eq!(
+                c_plain.stream.write_calls, 3,
+                "plain HTTP/1.1 67,294 B must keep 64 KiB -> 32 KiB chunking"
+            );
+            assert!(c_plain.stream.written.ends_with(&vendor_body));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn h1_tls_unwraps_buffered_server_tls_with_96k_limit_and_serves_end_to_end() {
+        use caph_codec::base64::pem;
+        use caph_http::{
+            h1::{Limits, ResponseHead},
+            io::{read_buf, write_all},
+        };
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        };
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::{
+            listeners::Listeners,
+            module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse},
+            workers::Workers,
+        };
+
+        struct SizedJsonModule;
+        impl Module for SizedJsonModule {
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                let len = req
+                    .query
+                    .strip_prefix(b"n=")
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(4096);
+                resp.set_status(200);
+                resp.set_content_type(b"application/json");
+                resp.push_header(b"X-Json-Len", len.to_string().as_bytes());
+                resp.body_mut().resize(len, b'j');
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let issued =
+                caph_tls::selfsigned::generate(&["localhost"], Duration::from_secs(3600), &[])
+                    .unwrap();
+            let cert_key = caph_tls::store::certified_key(
+                vec![CertificateDer::from(issued.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8.clone())),
+            )
+            .unwrap();
+            let mut certs = caph_tls::Certs::default();
+            certs.insert("localhost", cert_key);
+            let store = Arc::new(caph_tls::CertStore::new());
+            store.replace_files(certs);
+            let srv_cfg = caph_tls::config::server_config(store, &[b"h2", b"http/1.1"]).unwrap();
+
+            let mut roots_no_alpn = RootCertStore::empty();
+            roots_no_alpn
+                .add(CertificateDer::from(issued.cert_der.clone()))
+                .unwrap();
+            let cli_no_alpn = caph_tls::config::client_config(roots_no_alpn, &[]).unwrap();
+
+            let mut roots_h1 = RootCertStore::empty();
+            roots_h1
+                .add(CertificateDer::from(issued.cert_der.clone()))
+                .unwrap();
+            let cli_h1 = caph_tls::config::client_config(roots_h1, &[b"http/1.1"]).unwrap();
+
+            // 1. Direct `accept_tcp_with_prefix` on both no-ALPN (wrk-style) and
+            //    `http/1.1` ALPN clients unwraps to concrete `ServerTls<TcpStream>`
+            //    and honors `H1_TLS_BUFFER_LIMIT` (96 KiB) for a full 80 KiB stage.
+            for cli_cfg in [Arc::clone(&cli_no_alpn), Arc::clone(&cli_h1)] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let payload_80k = vec![0x5a_u8; 80 * 1024];
+                let expected_len = payload_80k.len();
+                let cli_task = tokio::spawn(async move {
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    let mut tls = caph_tls::connect(
+                        tcp,
+                        cli_cfg,
+                        ServerName::try_from("localhost").unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                    let mut got = Vec::with_capacity(expected_len);
+                    while got.len() < expected_len {
+                        let n = read_buf(&mut tls, &mut got).await.unwrap();
+                        assert!(n > 0);
+                    }
+                    got
+                });
+                let (mut srv_tcp, _) = listener.accept().await.unwrap();
+                let mut prefix = Vec::new();
+                while super::stage1_client_hello_status(&prefix) == super::Stage1Need::More {
+                    let n = read_buf(&mut srv_tcp, &mut prefix).await.unwrap();
+                    assert!(n > 0);
+                }
+                let tls = caph_tls::accept_tcp_with_prefix(srv_tcp, &prefix, Arc::clone(&srv_cfg))
+                    .await
+                    .unwrap();
+                assert_ne!(tls.alpn_protocol(), Some(b"h2".as_slice()));
+                let mut buffered: caph_tls::ServerTls<TcpStream> = tls
+                    .into_buffered()
+                    .ok()
+                    .expect("non-h2 ClientHello must unwrap directly to buffered ServerTls");
+                buffered.set_buffer_limit(Some(super::H1_TLS_BUFFER_LIMIT));
+                let staged = buffered
+                    .stage_write_vectored(&[io::IoSlice::new(&payload_80k)])
+                    .unwrap();
+                assert_eq!(
+                    staged,
+                    80 * 1024,
+                    "96 KiB ServerTls buffer limit must accept full 80 KiB static payload in one shot"
+                );
+                caph_http::io::flush(&mut buffered).await.unwrap();
+                let got = cli_task.await.unwrap();
+                assert_eq!(got, payload_80k);
+            }
+
+            // 2. End-to-end `handshake_then_serve` through `Listeners`: serve
+            //    67,294 B static asset, 80 KiB + 1 static asset, and json-tls
+            //    module responses (<= 16 KiB coalesced & > 16 KiB inline vectored)
+            //    over keep-alive TLS, then reload config across an idle wait.
+            let dir = std::env::temp_dir().join(format!(
+                "caph-server-h1-tls-e2e-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("cert.pem"), pem("CERTIFICATE", &issued.cert_der)).unwrap();
+            std::fs::write(dir.join("key.pem"), pem("PRIVATE KEY", &issued.key_pkcs8)).unwrap();
+            let vendor_bytes = vec![b'V'; 67_294];
+            let big_bytes = vec![b'B'; 80 * 1024 + 1];
+            std::fs::write(dir.join("vendor.js"), &vendor_bytes).unwrap();
+            std::fs::write(dir.join("big.bin"), &big_bytes).unwrap();
+
+            let tls_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let http_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            let make_cfg = |gen_header: &str| {
+                caph_config::load_str(
+                    "Caphfile",
+                    &format!(
+                        "{{\n  access_log off\n  http_port {http_port}\n  max_connections_per_ip off\n}}\n\
+                         https://localhost:{tls_port} {{\n  \
+                           tls {}/cert.pem {}/key.pem\n  \
+                           header X-Gen \"{gen_header}\"\n  \
+                           module /json sized_json\n  \
+                           files {}\n\
+                         }}\n",
+                        dir.display(),
+                        dir.display(),
+                        dir.display()
+                    ),
+                    &|_| None,
+                )
+                .unwrap()
+            };
+            let mut reg = ModuleRegistry::new();
+            reg.register("sized_json", Arc::new(SizedJsonModule));
+            let shared = Shared::new_with_modules(make_cfg("gen1"), reg).unwrap();
+            let workers = Arc::new(Workers::start(1).unwrap());
+            let mut listeners = Listeners::with_workers(Arc::clone(&workers));
+            listeners.reconcile(&shared).await.unwrap();
+
+            let tcp = TcpStream::connect(("127.0.0.1", tls_port)).await.unwrap();
+            let mut client = caph_tls::connect(
+                tcp,
+                cli_no_alpn,
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .await
+            .unwrap();
+
+            async fn read_resp(
+                client: &mut caph_tls::ClientTls<TcpStream>,
+                rx: &mut Vec<u8>,
+            ) -> (ResponseHead, Vec<u8>) {
+                let mut head = ResponseHead::new();
+                let consumed = loop {
+                    if let Some(n) = head.parse(rx, &Limits::default()).unwrap() {
+                        break n;
+                    }
+                    let n = read_buf(client, rx).await.unwrap();
+                    assert!(n > 0, "unexpected TLS EOF");
+                };
+                rx.drain(..consumed);
+                let cl = head.content_length().unwrap() as usize;
+                while rx.len() < cl {
+                    let n = read_buf(client, rx).await.unwrap();
+                    assert!(n > 0);
+                }
+                let body: Vec<u8> = rx.drain(..cl).collect();
+                (head, body)
+            }
+            let mut rx = Vec::new();
+
+            // Warm & hit 67,294 B static file, 80 KiB + 1 static file, and
+            // 6 KiB (coalesced) + 20 KiB (inline vectored) JSON module responses.
+            for (req, expected_body) in [
+                ("GET /vendor.js HTTP/1.1\r\nHost: localhost\r\n\r\n", &vendor_bytes),
+                ("GET /vendor.js HTTP/1.1\r\nHost: localhost\r\n\r\n", &vendor_bytes),
+                ("GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n", &big_bytes),
+                ("GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n", &big_bytes),
+            ] {
+                write_all(&mut client, req.as_bytes()).await.unwrap();
+                let (head, body) = read_resp(&mut client, &mut rx).await;
+                assert_eq!(head.status(), 200);
+                assert_eq!(head.header(b"x-gen"), Some(b"gen1".as_slice()));
+                assert_eq!(&body, expected_body);
+            }
+            for size in [6 * 1024usize, 16 * 1024, 20 * 1024] {
+                let req = format!("GET /json?n={size} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                write_all(&mut client, req.as_bytes()).await.unwrap();
+                let (head, body) = read_resp(&mut client, &mut rx).await;
+                assert_eq!(head.status(), 200);
+                assert_eq!(head.header(b"x-gen"), Some(b"gen1".as_slice()));
+                assert_eq!(
+                    head.header(b"x-json-len"),
+                    Some(size.to_string().as_bytes())
+                );
+                assert_eq!(body.len(), size);
+                assert!(body.iter().all(|&b| b == b'j'));
+            }
+
+            // Reload config while the TLS connection sits idle in `read_head`;
+            // the very next request must observe `gen2`.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            shared.reload(make_cfg("gen2")).unwrap();
+            write_all(
+                &mut client,
+                b"GET /json?n=512 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let (head, body) = read_resp(&mut client, &mut rx).await;
+            assert_eq!(head.status(), 200);
+            assert_eq!(
+                head.header(b"x-gen"),
+                Some(b"gen2".as_slice()),
+                "reload across idle TLS read_head must refresh runtime generation"
+            );
+            assert_eq!(body.len(), 512);
+
+            drop(client);
+            listeners.stop_all();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn h1_fast_module_tls_coalesce_16k_inline_vectored_parity_and_static_batch_reuse() {
+        use caph_http::h1::{Limits, ResponseHead};
+
+        use crate::module::{Module, ModuleRegistry, ModuleRequest, ModuleResponse};
+
+        struct JsonParityModule;
+        impl Module for JsonParityModule {
+            fn handle(&self, req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                if req.path == b"/no-content" {
+                    resp.set_status(204);
+                    resp.body_mut().extend_from_slice(b"must-be-suppressed");
+                    return;
+                }
+                if req.path == b"/reset-content" {
+                    resp.set_status(205);
+                    resp.body_mut().extend_from_slice(b"must-be-suppressed");
+                    return;
+                }
+                let len = req
+                    .query
+                    .strip_prefix(b"n=")
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(512);
+                resp.set_status(200);
+                resp.set_content_type(b"application/json");
+                resp.push_header(b"X-Payload-Len", len.to_string().as_bytes());
+                resp.body_mut().reserve(len);
+                for i in 0..len {
+                    resp.body_mut().push(b'a' + (i % 26) as u8);
+                }
+            }
+        }
+
+        #[derive(Default)]
+        struct WriteTelemetry {
+            wire: Vec<u8>,
+            scalar_writes: usize,
+            vectored_writes: usize,
+            flush_calls: usize,
+        }
+
+        struct TelemetryStream<const FLUSH: bool> {
+            incoming: Vec<u8>,
+            read_pos: usize,
+            telemetry: Arc<std::sync::Mutex<WriteTelemetry>>,
+        }
+        impl<const FLUSH: bool> ReadReady for TelemetryStream<FLUSH> {
+            fn poll_read_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl<const FLUSH: bool> AsyncRead for TelemetryStream<FLUSH> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.read_pos < self.incoming.len() {
+                    let avail = &self.incoming[self.read_pos..];
+                    let n = avail.len().min(buf.remaining());
+                    buf.put_slice(&avail[..n]);
+                    self.read_pos += n;
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl<const FLUSH: bool> AsyncWrite for TelemetryStream<FLUSH> {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut t = self.telemetry.lock().unwrap();
+                t.scalar_writes += 1;
+                t.wire.extend_from_slice(bytes);
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn poll_write_vectored(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                let mut t = self.telemetry.lock().unwrap();
+                t.vectored_writes += 1;
+                let mut total = 0usize;
+                for s in bufs {
+                    t.wire.extend_from_slice(s);
+                    total += s.len();
+                }
+                Poll::Ready(Ok(total))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.telemetry.lock().unwrap().flush_calls += 1;
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl<const FLUSH: bool> Stream for TelemetryStream<FLUSH> {
+            const NEEDS_FLUSH: bool = FLUSH;
+
+            fn is_flushed(&self) -> bool {
+                true
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct ParsedResp {
+            status: u16,
+            x_len: Option<String>,
+            cl: Option<u64>,
+            close: bool,
+            body: Vec<u8>,
+        }
+
+        let parse_all_responses = |mut raw: Vec<u8>, methods: &[&str]| -> Vec<ParsedResp> {
+            let mut out = Vec::new();
+            for &method in methods {
+                let mut head = ResponseHead::new();
+                let consumed = head
+                    .parse(&raw, &Limits::default())
+                    .unwrap()
+                    .expect("complete response head");
+                raw.drain(..consumed);
+                let status = head.status();
+                let x_len = head
+                    .header(b"x-payload-len")
+                    .map(|v| String::from_utf8_lossy(v).into_owned());
+                let cl = head.content_length();
+                let has_close = head
+                    .header(b"connection")
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"close"));
+                let body_len = if method == "HEAD" || matches!(status, 204 | 304) {
+                    0
+                } else {
+                    cl.unwrap_or(0) as usize
+                };
+                assert!(
+                    raw.len() >= body_len,
+                    "truncated body for status={status}, expected {body_len}, remaining {}",
+                    raw.len()
+                );
+                let body: Vec<u8> = raw.drain(..body_len).collect();
+                out.push(ParsedResp {
+                    status,
+                    x_len,
+                    cl,
+                    close: has_close,
+                    body,
+                });
+            }
+            assert!(
+                raw.is_empty(),
+                "unexpected trailing wire bytes: {}",
+                raw.len()
+            );
+            out
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir()
+                .join(format!("caph-server-tls-mod-parity-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("static.txt"), b"hello-static-tls").unwrap();
+
+            let mut reg = ModuleRegistry::new();
+            reg.register("json_mod", Arc::new(JsonParityModule));
+            let cfg = format!(
+                "{{\n  access_log off\n}}\n\
+                 http://app.test:8080 {{\n  \
+                   header X-Site \"parity\"\n  \
+                   module /json json_mod\n  \
+                   module /no-content json_mod\n  \
+                   module /reset-content json_mod\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let shared = Shared::new_with_modules(
+                caph_config::load_str("Caphfile", &cfg, &|_| None).unwrap(),
+                reg,
+            )
+            .unwrap();
+            let peer: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+
+            // 1. <= 16 KiB on TLS (`NEEDS_FLUSH = true`) coalesces into single scalar
+            //    write (`vectored_writes == 0`, `flush_calls == 0` when drained).
+            let tls_coalesce_reqs = concat!(
+                "GET /json?n=512 HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /json?n=4096 HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /json?n=16384 HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+                "GET /json?n=1 HTTP/1.1\r\nHost: app.test\r\n\r\n"
+            );
+            let tls_coal_tel = Arc::new(std::sync::Mutex::new(WriteTelemetry::default()));
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                TelemetryStream::<true> {
+                    incoming: tls_coalesce_reqs.as_bytes().to_vec(),
+                    read_pos: 0,
+                    telemetry: Arc::clone(&tls_coal_tel),
+                },
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let tls_coal_wire = {
+                let t = tls_coal_tel.lock().unwrap();
+                assert_eq!(
+                    t.scalar_writes, 3,
+                    "512 B, 4 KiB, and 16 KiB over TLS must each emit one scalar write"
+                );
+                assert_eq!(
+                    t.vectored_writes, 0,
+                    "<= 16 KiB TLS responses must coalesce without vectored writes"
+                );
+                assert_eq!(
+                    t.flush_calls, 0,
+                    "drained TLS stream must skip redundant flush"
+                );
+                t.wire.clone()
+            };
+            let tls_coal_parsed = parse_all_responses(tls_coal_wire, &["GET", "GET", "GET"]);
+            assert_eq!(tls_coal_parsed[0].cl, Some(512));
+            assert!(!tls_coal_parsed[0].close);
+            assert_eq!(tls_coal_parsed[1].cl, Some(4096));
+            assert!(!tls_coal_parsed[1].close);
+            assert_eq!(tls_coal_parsed[2].cl, Some(16_384));
+            assert!(
+                tls_coal_parsed[2].close,
+                "Connection: close must close cleanly before 4th pipelined request"
+            );
+
+            // 2. Plain TCP (`NEEDS_FLUSH = false`) keeps `H1_COALESCE_BODY_MAX = 1024`:
+            //    512 B is scalar, while 4 KiB and 16 KiB use inline `Vectored` with
+            //    byte-for-byte identical response content.
+            let plain_tel = Arc::new(std::sync::Mutex::new(WriteTelemetry::default()));
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                TelemetryStream::<false> {
+                    incoming: tls_coalesce_reqs.as_bytes().to_vec(),
+                    read_pos: 0,
+                    telemetry: Arc::clone(&plain_tel),
+                },
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let plain_wire = {
+                let t = plain_tel.lock().unwrap();
+                assert_eq!(t.scalar_writes, 1, "plain TCP coalesces only <= 1024 B");
+                assert_eq!(
+                    t.vectored_writes, 2,
+                    "plain TCP 4 KiB and 16 KiB stay on inline Vectored path"
+                );
+                t.wire.clone()
+            };
+            let plain_parsed = parse_all_responses(plain_wire, &["GET", "GET", "GET"]);
+            assert_eq!(
+                tls_coal_parsed, plain_parsed,
+                "TLS coalesced and plain vectored module responses must have exact parity"
+            );
+
+            // 3. > 16 KiB over TLS takes inline `Vectored`, plus HEAD / 204 / 205
+            //    suppression and keep-alive + Connection: close parity.
+            let tls_vec_reqs = concat!(
+                "GET /json?n=16385 HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "HEAD /json?n=20000 HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /no-content HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /reset-content HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                "GET /json?n=32768 HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+            );
+            let tls_vec_tel = Arc::new(std::sync::Mutex::new(WriteTelemetry::default()));
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                TelemetryStream::<true> {
+                    incoming: tls_vec_reqs.as_bytes().to_vec(),
+                    read_pos: 0,
+                    telemetry: Arc::clone(&tls_vec_tel),
+                },
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let tls_vec_wire = {
+                let t = tls_vec_tel.lock().unwrap();
+                assert_eq!(
+                    t.vectored_writes, 2,
+                    "16,385 B and 32,768 B over TLS must use inline Vectored"
+                );
+                assert_eq!(
+                    t.scalar_writes, 3,
+                    "HEAD, 204, and 205 suppress body and emit scalar Contiguous"
+                );
+                t.wire.clone()
+            };
+            let tls_vec_parsed =
+                parse_all_responses(tls_vec_wire, &["GET", "HEAD", "GET", "GET", "GET"]);
+            assert_eq!(tls_vec_parsed[0].status, 200);
+            assert_eq!(tls_vec_parsed[0].x_len.as_deref(), Some("16385"));
+            assert_eq!(tls_vec_parsed[0].body.len(), 16_385);
+            assert_eq!(tls_vec_parsed[1].status, 200);
+            assert_eq!(tls_vec_parsed[1].cl, Some(20_000));
+            assert!(tls_vec_parsed[1].body.is_empty());
+            assert_eq!(tls_vec_parsed[2].status, 204);
+            assert_eq!(tls_vec_parsed[2].cl, None);
+            assert!(tls_vec_parsed[2].body.is_empty());
+            assert_eq!(tls_vec_parsed[3].status, 205);
+            assert_eq!(tls_vec_parsed[3].cl, Some(0));
+            assert!(tls_vec_parsed[3].body.is_empty());
+            assert_eq!(tls_vec_parsed[4].status, 200);
+            assert_eq!(tls_vec_parsed[4].body.len(), 32_768);
+            assert!(tls_vec_parsed[4].close);
+
+            // 4. Pipelined non-yielding static GET hits (> MAX_BATCH_REUSE = 16)
+            //    keep serving cleanly while clearing `batch_now` on static writes.
+            let warm_tel = Arc::new(std::sync::Mutex::new(WriteTelemetry::default()));
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                TelemetryStream::<true> {
+                    incoming:
+                        b"GET /static.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    read_pos: 0,
+                    telemetry: Arc::clone(&warm_tel),
+                },
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+
+            let mut static_pipe = String::new();
+            for _ in 0..20 {
+                static_pipe.push_str("GET /static.txt HTTP/1.1\r\nHost: app.test\r\n\r\n");
+            }
+            static_pipe.push_str(
+                "GET /static.txt HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\n\r\n",
+            );
+            let methods = vec!["GET"; 21];
+            let static_tel = Arc::new(std::sync::Mutex::new(WriteTelemetry::default()));
+            serve_connection_with_shutdown(
+                Arc::clone(&shared),
+                TelemetryStream::<true> {
+                    incoming: static_pipe.as_bytes().to_vec(),
+                    read_pos: 0,
+                    telemetry: Arc::clone(&static_tel),
+                },
+                peer,
+                8080,
+                8080,
+                false,
+                None,
+                None,
+                ConnGuard::new(Arc::clone(&shared)),
+                SHUTDOWN_TIMEOUT,
+            )
+            .await;
+            let static_wire = static_tel.lock().unwrap().wire.clone();
+            let static_parsed = parse_all_responses(static_wire, &methods);
+            assert_eq!(static_parsed.len(), 21);
+            for (i, r) in static_parsed.iter().enumerate() {
+                assert_eq!(r.status, 200);
+                assert_eq!(r.body.as_slice(), b"hello-static-tls");
+                assert_eq!(r.close, i == 20);
+            }
 
             let _ = std::fs::remove_dir_all(&dir);
         });

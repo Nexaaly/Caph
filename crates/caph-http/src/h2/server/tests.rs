@@ -3146,16 +3146,16 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
     client.conn.app_done(1);
     assert_eq!(client.conn.active_streams(), 0);
 
-    // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round-robin
-    // interleaving while filling up to the 128 KiB multi-round flush target!
+    // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round robin
+    // interleaving while filling up to the 256 KiB multi round flush watermark!
     client.get(3);
     client.get(5);
     client.events();
     assert!(client.conn.send_response(3, 200, std::iter::empty(), false));
     assert!(client.conn.send_response(5, 200, std::iter::empty(), false));
-    assert!(client.conn.queue_data(3, vec![b'A'; 80 * 1024]));
+    assert!(client.conn.queue_data(3, vec![b'A'; 160 * 1024]));
     assert!(client.conn.queue_end(3, std::iter::empty()));
-    assert!(client.conn.queue_data(5, vec![b'B'; 80 * 1024]));
+    assert!(client.conn.queue_data(5, vec![b'B'; 160 * 1024]));
     assert!(client.conn.queue_end(5, std::iter::empty()));
     client.output();
 
@@ -3177,8 +3177,15 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
             (5, 16 * 1024),
             (3, 16 * 1024),
             (5, 16 * 1024),
+            (3, 16 * 1024),
+            (5, 16 * 1024),
+            (3, 16 * 1024),
+            (5, 16 * 1024),
+            (3, 16 * 1024),
+            (5, 16 * 1024),
+            (3, 16 * 1024),
         ],
-        "multi-round flush must fill 128 KiB target while interleaving strictly at 16 KiB QUANTUM"
+        "multi round flush must fill up to 256 KiB watermark while interleaving strictly at 16 KiB QUANTUM"
     );
     // Finish streams 3 and 5 before testing isolated blocked-queue boundedness.
     for _ in 0..4 {
@@ -3713,4 +3720,321 @@ fn has_runnable_output_tracks_ready_windows_resets_and_connection_failure() {
     );
     assert_eq!(last_stream, 9);
     assert_eq!(err_code, ErrorCode::EnhanceYourCalm.to_u32());
+}
+
+#[test]
+fn inline_small_body_matches_shared_frames_debits_window_and_falls_back_cleanly() {
+    use std::io::IoSlice;
+
+    let make_req = |client: &mut Client, sid: u32, path: &'static str| -> Vec<u8> {
+        let blk = client.block(&get_fields(path));
+        let mut wire = Vec::new();
+        frame::write_header(
+            &mut wire,
+            blk.len(),
+            frame::HEADERS,
+            frame::END_HEADERS | frame::END_STREAM,
+            sid,
+        );
+        wire.extend_from_slice(&blk);
+        wire
+    };
+
+    let drain_all = |conn: &mut Connection| -> Vec<u8> {
+        let mut out = Vec::new();
+        while !conn.output_slice().is_empty() {
+            let n = conn.output_slice().len();
+            out.extend_from_slice(conn.output_slice());
+            conn.advance_output(n);
+        }
+        out
+    };
+
+    // Part 1: Bit identical HEADERS + DATA(END_STREAM) frames, single iovec
+    // contiguous inline output, and identical send_window debit for <= 4 KiB
+    // bodies across both preencoded and indexed plan fast paths.
+    let mut pre_hdr = Vec::new();
+    crate::hpack::encode_stateless_status(200, &mut pre_hdr);
+    crate::hpack::encode_stateless_field(
+        b"content-type",
+        b"text/plain; charset=utf-8",
+        false,
+        &mut pre_hdr,
+    );
+
+    for body_len in [1usize, 735, 4096] {
+        let payload: Vec<u8> = (0..body_len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
+
+        // (a) FastH2Responder::send_preencoded_inline vs send_preencoded
+        let mut c_inline = Client::new();
+        let mut c_shared = Client::new();
+        c_inline.output();
+        c_shared.output();
+
+        let req_in = make_req(&mut c_inline, 1, "/small-pre");
+        let req_sh = make_req(&mut c_shared, 1, "/small-pre");
+        let mut in_ok = false;
+        let mut sh_ok = false;
+        c_inline
+            .conn
+            .recv_with_fast_path(&req_in, c_inline.now, |_req, resp| {
+                in_ok = resp.send_preencoded_inline(&[&pre_hdr], &payload);
+            });
+        c_shared
+            .conn
+            .recv_with_fast_path(&req_sh, c_shared.now, |_req, resp| {
+                sh_ok = resp.send_preencoded(&[&pre_hdr], Some(Arc::clone(&shared)));
+            });
+        assert!(in_ok && sh_ok);
+        assert_eq!(c_inline.conn.send_window, c_shared.conn.send_window);
+        assert_eq!(
+            c_inline.conn.send_window,
+            i64::from(DEFAULT_WINDOW) - body_len as i64
+        );
+        assert_eq!(
+            c_inline.conn.take_direct_drained(),
+            c_shared.conn.take_direct_drained()
+        );
+
+        {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (in_slices, in_bytes) =
+                c_inline.conn.fill_output_slices_capped(&mut iov, 64 * 1024);
+            assert_eq!(
+                in_slices, 1,
+                "inline small body ({body_len} B) must emit one single contiguous iovec"
+            );
+            assert_eq!(in_bytes, c_inline.conn.pending_output_len());
+        }
+        {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (sh_slices, _) = c_shared.conn.fill_output_slices_capped(&mut iov, 64 * 1024);
+            assert!(
+                sh_slices >= 2,
+                "shared small body ({body_len} B) splits across inline header + shared body segments"
+            );
+        }
+
+        let wire_in = drain_all(&mut c_inline.conn);
+        let wire_sh = drain_all(&mut c_shared.conn);
+        assert_eq!(
+            wire_in, wire_sh,
+            "preencoded inline ({body_len} B) must be bit identical to shared zero copy path"
+        );
+
+        // (b) FastH2Responder::send_indexed_plan_inline vs send_indexed_plan_shared
+        let mut p_inline = Client::new();
+        let mut p_shared = Client::new();
+        p_inline.output();
+        p_shared.output();
+
+        let fields = [(&b"content-type"[..], &b"application/javascript"[..])];
+        let mut plan_in = None;
+        let mut plan_sh = None;
+        for (cli, slot) in [(&mut p_inline, &mut plan_in), (&mut p_shared, &mut plan_sh)] {
+            for sid in [1u32, 3, 5, 7, 9] {
+                let w = make_req(cli, sid, "/warm");
+                cli.conn.recv_with_fast_path(&w, cli.now, |_req, resp| {
+                    assert!(resp.send_dynamic_shared_with_date_hint(
+                        200,
+                        fields.into_iter(),
+                        Some(1_760_000_000),
+                        AdmissionHint::StableRepresentation,
+                        None,
+                        slot,
+                    ));
+                });
+                drain_all(&mut cli.conn);
+            }
+        }
+        let plan_in = plan_in.expect("warm indexed plan");
+        let plan_sh = plan_sh.expect("warm indexed plan");
+
+        let w_in = make_req(&mut p_inline, 11, "/plan-small");
+        let w_sh = make_req(&mut p_shared, 11, "/plan-small");
+        let mut p_in_ok = false;
+        let mut p_sh_ok = false;
+        p_inline
+            .conn
+            .recv_with_fast_path(&w_in, p_inline.now, |_req, resp| {
+                p_in_ok = resp.send_indexed_plan_inline(&plan_in, Some(&payload));
+            });
+        p_shared
+            .conn
+            .recv_with_fast_path(&w_sh, p_shared.now, |_req, resp| {
+                p_sh_ok = resp.send_indexed_plan_shared(&plan_sh, Some(Arc::clone(&shared)));
+            });
+        assert!(p_in_ok && p_sh_ok);
+        assert_eq!(p_inline.conn.send_window, p_shared.conn.send_window);
+        assert_eq!(
+            p_inline.conn.send_window,
+            i64::from(DEFAULT_WINDOW) - body_len as i64
+        );
+
+        {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (p_slices, p_bytes) = p_inline.conn.fill_output_slices_capped(&mut iov, 64 * 1024);
+            assert_eq!(
+                p_slices, 1,
+                "indexed plan inline ({body_len} B) must emit one single contiguous iovec"
+            );
+            assert_eq!(p_bytes, p_inline.conn.pending_output_len());
+        }
+        assert_eq!(
+            drain_all(&mut p_inline.conn),
+            drain_all(&mut p_shared.conn),
+            "indexed plan inline ({body_len} B) must be bit identical to shared zero copy path"
+        );
+
+        // (c) Connection::send_preencoded_inline vs send_preencoded_response + queue_data_shared
+        let mut m_inline = Client::new();
+        let mut m_shared = Client::new();
+        m_inline.output();
+        m_shared.output();
+        m_inline.get(1);
+        m_shared.get(1);
+        m_inline.events();
+        m_shared.events();
+
+        assert_eq!(
+            m_inline
+                .conn
+                .send_preencoded_inline(1, &[&pre_hdr], &payload, false),
+            Ok(Some(body_len))
+        );
+        assert!(
+            m_shared
+                .conn
+                .send_preencoded_response(1, &[&pre_hdr], false)
+        );
+        assert!(m_shared.conn.queue_data_shared(1, Arc::clone(&shared), 0));
+        assert!(m_shared.conn.queue_end(1, std::iter::empty()));
+        m_shared.conn.flush();
+        assert_eq!(m_inline.conn.send_window, m_shared.conn.send_window);
+        {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (m_slices, m_bytes) = m_inline.conn.fill_output_slices_capped(&mut iov, 64 * 1024);
+            assert_eq!(m_slices, 1);
+            assert_eq!(m_bytes, m_inline.conn.pending_output_len());
+        }
+        assert_eq!(drain_all(&mut m_inline.conn), drain_all(&mut m_shared.conn));
+    }
+
+    // Part 2: Exhaust connection send_window down to 4095 B (1 B shy of 4096 B),
+    // verify inline returns false with zero output mutation and falls back
+    // cleanly to shared Arc<[u8]> delivery across WINDOW_UPDATE.
+    let body_4k: Vec<u8> = (0..4096usize).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+    let shared_4k: Arc<[u8]> = Arc::from(body_4k.as_slice());
+    let mut cli = Client::new();
+    cli.output();
+
+    let fields = [(&b"content-type"[..], &b"application/octet-stream"[..])];
+    let mut plan = None;
+    for sid in [1u32, 3, 5, 7, 9] {
+        let w = make_req(&mut cli, sid, "/warm-win");
+        cli.conn.recv_with_fast_path(&w, cli.now, |_req, resp| {
+            assert!(resp.send_dynamic_shared_with_date_hint(
+                200,
+                fields.into_iter(),
+                Some(1_760_000_000),
+                AdmissionHint::StableRepresentation,
+                None,
+                &mut plan,
+            ));
+        });
+        drain_all(&mut cli.conn);
+    }
+    let plan = plan.expect("indexed plan");
+
+    // Fifteen 4096 B inline responses consume 61,440 B of the 65,535 B window,
+    // leaving 4095 B (< 4096 B).
+    for i in 0..15u32 {
+        let sid = 11 + i * 2;
+        let w = make_req(&mut cli, sid, "/drain-win");
+        let mut ok = false;
+        cli.conn.recv_with_fast_path(&w, cli.now, |_req, resp| {
+            ok = resp.send_indexed_plan_inline(&plan, Some(&body_4k));
+        });
+        assert!(ok, "request {i} must fit inline");
+        drain_all(&mut cli.conn);
+    }
+    assert_eq!(cli.conn.send_window, 4095);
+
+    // Stream 41 needs 4096 B while only 4095 B remains: inline MUST decline
+    // with zero bytes written, and shared fallback MUST queue and complete once
+    // 1 byte of WINDOW_UPDATE arrives.
+    let w41 = make_req(&mut cli, 41, "/fallback-conn-win");
+    let mut inline_tried = false;
+    let mut shared_fallback = false;
+    cli.conn.recv_with_fast_path(&w41, cli.now, |_req, resp| {
+        assert!(!resp.send_indexed_plan_inline(&plan, Some(&body_4k)));
+        inline_tried = true;
+        shared_fallback = resp.send_indexed_plan_shared(&plan, Some(Arc::clone(&shared_4k)));
+    });
+    assert!(inline_tried && shared_fallback);
+    assert_eq!(cli.conn.send_window, 4095);
+
+    cli.conn.flush_batched();
+    let mut s41_wire = drain_all(&mut cli.conn);
+    assert_eq!(cli.conn.send_window, 0);
+    assert!(cli.conn.has_pending_output());
+
+    cli.frame(frame::WINDOW_UPDATE, 0, 0, &1u32.to_be_bytes());
+    cli.conn.flush_batched();
+    s41_wire.extend_from_slice(&drain_all(&mut cli.conn));
+    assert!(!cli.conn.has_pending_output());
+
+    let mut s41_body = Vec::new();
+    let mut s41_end = false;
+    let mut rest = s41_wire.as_slice();
+    while rest.len() >= HEADER_LEN {
+        let hdr = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + hdr.length as usize;
+        if hdr.kind == frame::DATA && hdr.stream == 41 {
+            s41_body.extend_from_slice(&rest[HEADER_LEN..end]);
+            s41_end |= hdr.has(frame::END_STREAM);
+        }
+        rest = &rest[end..];
+    }
+    assert!(rest.is_empty());
+    assert!(s41_end);
+    assert_eq!(s41_body, body_4k);
+
+    // Part 3: Stream initial window < body.len() (2048 < 4096) with ample
+    // connection window: inline declines cleanly and shared fallback completes
+    // after stream WINDOW_UPDATE.
+    let mut cli2 = Client::new();
+    cli2.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 0, 0x08, 0x00]); // INITIAL_WINDOW_SIZE = 2048
+    cli2.output();
+    let w1 = make_req(&mut cli2, 1, "/fallback-stream-win");
+    let mut fell_back = false;
+    cli2.conn.recv_with_fast_path(&w1, cli2.now, |_req, resp| {
+        assert!(!resp.send_preencoded_inline(&[&pre_hdr], &body_4k));
+        fell_back = resp.send_preencoded(&[&pre_hdr], Some(Arc::clone(&shared_4k)));
+    });
+    assert!(fell_back);
+    cli2.conn.flush_batched();
+    let mut s1_wire = drain_all(&mut cli2.conn);
+    assert!(cli2.conn.has_pending_output());
+    cli2.frame(frame::WINDOW_UPDATE, 0, 1, &2048u32.to_be_bytes());
+    cli2.conn.flush_batched();
+    s1_wire.extend_from_slice(&drain_all(&mut cli2.conn));
+    assert!(!cli2.conn.has_pending_output());
+
+    let mut s1_body = Vec::new();
+    let mut s1_end = false;
+    let mut rest2 = s1_wire.as_slice();
+    while rest2.len() >= HEADER_LEN {
+        let hdr = FrameHeader::parse(rest2[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + hdr.length as usize;
+        if hdr.kind == frame::DATA && hdr.stream == 1 {
+            s1_body.extend_from_slice(&rest2[HEADER_LEN..end]);
+            s1_end |= hdr.has(frame::END_STREAM);
+        }
+        rest2 = &rest2[end..];
+    }
+    assert!(rest2.is_empty());
+    assert!(s1_end);
+    assert_eq!(s1_body, body_4k);
 }

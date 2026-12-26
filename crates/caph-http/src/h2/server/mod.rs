@@ -602,15 +602,15 @@ const OUTPUT_HIGH_WATER: usize = 256 * 1024;
 /// Bytes one stream may send before the next stream gets a turn when multiple
 /// streams are runnable.
 const QUANTUM: usize = 16 * 1024;
-/// Target payload bytes scheduled per multi-stream flush pass before returning
-/// to the transport (fills a full 128 KiB batch of eight 16 KiB TLS records
-/// instead of emitting a tiny 5th trailing stub record).
-const FLUSH_TARGET_BYTES: usize = 128 * 1024;
-/// Maximum round-robin rounds executed in a single multi-stream flush pass.
+/// Target payload bytes scheduled per multi stream flush pass before returning
+/// to the transport (fills up to the 256 KiB output watermark across bounded
+/// 16 KiB quanta so 64 slice kTLS HTTP/2 bursts avoid premature pass breaks).
+const FLUSH_TARGET_BYTES: usize = 256 * 1024;
+/// Maximum round robin rounds executed in a single multi stream flush pass.
 const MAX_FLUSH_ROUNDS: usize = FLUSH_TARGET_BYTES / QUANTUM;
-/// Work-conserving flush budget when only 1 stream is runnable so a single
-/// large static response drains up to a full 128 KiB pass instead of pausing
-/// every 16 KiB.
+/// Work conserving flush budget when only 1 stream is runnable so a single
+/// large static response drains 128 KiB per pass without filling the 256 KiB
+/// output watermark and starving incoming streams.
 const SINGLE_STREAM_FLUSH_BUDGET: usize = 128 * 1024;
 /// Maximum `IoSlice` descriptors gathered per vectored write pass.
 pub const OUTPUT_IOV_LIMIT: usize = 64;

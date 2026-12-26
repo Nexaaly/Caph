@@ -179,8 +179,7 @@ impl Connection {
         stream.responded = true;
         stream.send_window -= body_len;
         self.send_window -= body_len;
-        self.write_preencoded_headers(stream_id, blocks, false);
-        self.write_data_frames_end_stream(stream_id, payload);
+        self.write_preencoded_headers_and_data_inline(stream_id, blocks, payload);
         self.record_direct_drained(payload.len());
         self.ended(stream_id);
         Ok(Some(payload.len()))
@@ -368,6 +367,71 @@ impl Connection {
             );
         }
         queued
+    }
+
+    /// Writes preencoded stateless HPACK `HEADERS` (flushing any pending
+    /// encoder dynamic table size updates at offset 0) followed by
+    /// `DATA(END_STREAM)` straight into `OutputQueue::inline`. When both the
+    /// header block and `payload` fit inside `peer_max_frame`, emits both
+    /// frames in one contiguous `inline_write` call (zero `Arc::clone`, zero
+    /// `OutputSegment::Shared`, single iovec).
+    pub(super) fn write_preencoded_headers_and_data_inline(
+        &mut self,
+        id: u32,
+        blocks: &[&[u8]],
+        payload: &[u8],
+    ) {
+        self.block.clear();
+        // RFC 7541 sections 4.2 and 6.3: emit any pending table size updates
+        // at offset 0 before the first header field.
+        self.encoder.flush_table_size_updates(&mut self.block);
+        let update_len = self.block.len();
+        let blocks_len = blocks
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        let total_len = update_len.saturating_add(blocks_len);
+        let max_frame = self.peer_max_frame.max(1);
+        if total_len <= max_frame && payload.len() <= max_frame {
+            let update_slice = &self.block;
+            self.out.inline_write(|out| {
+                frame::write_header(out, total_len, frame::HEADERS, frame::END_HEADERS, id);
+                if update_len > 0 {
+                    out.extend_from_slice(update_slice);
+                }
+                for block in blocks {
+                    out.extend_from_slice(block);
+                }
+                frame::write_header(out, payload.len(), frame::DATA, frame::END_STREAM, id);
+                out.extend_from_slice(payload);
+            });
+        } else {
+            if total_len <= max_frame {
+                let update_slice = &self.block;
+                self.out.inline_write(|out| {
+                    frame::write_header(out, total_len, frame::HEADERS, frame::END_HEADERS, id);
+                    if update_len > 0 {
+                        out.extend_from_slice(update_slice);
+                    }
+                    for block in blocks {
+                        out.extend_from_slice(block);
+                    }
+                });
+            } else {
+                self.block.reserve(blocks_len);
+                for block in blocks {
+                    self.block.extend_from_slice(block);
+                }
+                let block = &self.block;
+                self.out
+                    .inline_write(|out| frame::headers(out, id, block, false, max_frame));
+            }
+            self.write_data_frames_end_stream(id, payload);
+        }
+        self.trace.record(
+            "tx HEADERS stream={a} preencoded={b}",
+            u64::from(id),
+            total_len as u64,
+        );
     }
 
     pub(super) fn write_preencoded_headers(&mut self, id: u32, blocks: &[&[u8]], end_stream: bool) {
@@ -1591,48 +1655,36 @@ mod tests {
         );
         assert!(!conn.has_runnable_output());
 
-        // (a2) One small stream (2 KiB) + one large stream (144 KiB): multi-round
-        // fills >= 128 KiB (FLUSH_TARGET_BYTES across 8 bounded rounds) in a
-        // single flush call instead of stopping at 18 KiB, leaving stream 3 runnable.
+        // (a2) One small stream (2 KiB) + one large stream (256 KiB): multi round
+        // fills 242 KiB (2 KiB + 15 full 16 KiB quanta) in one flush call before
+        // stopping ahead of OUTPUT_HIGH_WATER without a tiny trailing fragment,
+        // leaving 16 KiB on stream 3 still runnable.
         let mut conn2 = make_conn(&[1, 3]);
         assert!(conn2.send_response(1, 200, std::iter::empty(), false));
         assert!(conn2.send_response(3, 200, std::iter::empty(), false));
         assert!(conn2.queue_data(1, vec![b'S'; 2 * 1024]));
         assert!(conn2.queue_end(1, std::iter::empty()));
-        assert!(conn2.queue_data(3, vec![b'L'; 144 * 1024]));
+        assert!(conn2.queue_data(3, vec![b'L'; 256 * 1024]));
         assert!(conn2.queue_end(3, std::iter::empty()));
         conn2.advance_output(conn2.pending_output_len());
         conn2.flush();
         let frames2 = parse_data_frames(&mut conn2);
         let total2: usize = frames2.iter().map(|&(_, len, _)| len).sum();
-        assert!(
-            total2 >= FLUSH_TARGET_BYTES,
-            "expected >= 128 KiB filled across bounded rounds, got {total2}"
-        );
-        assert_eq!(
-            frames2,
-            vec![
-                (1, 2 * 1024, true),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (3, 16 * 1024, false),
-            ]
-        );
+        assert_eq!(total2, 2 * 1024 + 15 * QUANTUM);
+        let mut expected_frames2 = vec![(1, 2 * 1024, true)];
+        expected_frames2.extend(std::iter::repeat_n((3, 16 * 1024, false), 15));
+        assert_eq!(frames2, expected_frames2);
         assert!(conn2.has_runnable_output());
 
-        // (b) Six 32 KiB streams: first flush fills 128 KiB (8 quanta rotating
-        // fairly across all 6 streams before starting round 2), second pass
-        // drains the remaining 64 KiB with zero starvation.
+        // (b) Six 48 KiB streams (288 KiB total): first flush fills 15 quanta
+        // (240 KiB, rotating fairly across all 6 streams before stopping cleanly
+        // ahead of OUTPUT_HIGH_WATER), second pass drains the remaining 48 KiB
+        // with zero starvation.
         let ids6 = [1u32, 3, 5, 7, 9, 11];
         let mut conn6 = make_conn(&ids6);
         for id in ids6 {
             assert!(conn6.send_response(id, 200, std::iter::empty(), false));
-            assert!(conn6.queue_data(id, vec![b'R'; 32 * 1024]));
+            assert!(conn6.queue_data(id, vec![b'R'; 48 * 1024]));
             assert!(conn6.queue_end(id, std::iter::empty()));
         }
         conn6.advance_output(conn6.pending_output_len());
@@ -1647,15 +1699,21 @@ mod tests {
                 (7, 16 * 1024, false),
                 (9, 16 * 1024, false),
                 (11, 16 * 1024, false),
+                (1, 16 * 1024, false),
+                (3, 16 * 1024, false),
+                (5, 16 * 1024, false),
+                (7, 16 * 1024, false),
+                (9, 16 * 1024, false),
+                (11, 16 * 1024, false),
                 (1, 16 * 1024, true),
                 (3, 16 * 1024, true),
+                (5, 16 * 1024, true),
             ]
         );
         conn6.flush();
         assert_eq!(
             parse_data_frames(&mut conn6),
             vec![
-                (5, 16 * 1024, true),
                 (7, 16 * 1024, true),
                 (9, 16 * 1024, true),
                 (11, 16 * 1024, true),

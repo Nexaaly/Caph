@@ -65,26 +65,39 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// Maximum time a slow-aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
 /// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
 const ABORT_FLUSH: Duration = Duration::from_millis(100);
-/// Per-connection `TCP_NOTSENT_LOWAT` applied to negotiated downstream HTTP/2
-/// sockets (64 KiB so full 128 KiB multi-stream TLS/kTLS bursts stay pipelined
+/// Per connection `TCP_NOTSENT_LOWAT` applied to non kTLS downstream HTTP/2
+/// sockets (64 KiB so full 128 KiB multi stream TLS bursts stay pipelined
 /// without triggering premature `EPOLLOUT` churn while bounding kernel unsent
 /// queues under slow readers).
 const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
+/// Per connection `TCP_NOTSENT_LOWAT` applied to established Linux kTLS HTTP/2
+/// sockets (128 KiB so 256 KiB kTLS bursts stay pipelined with minimal
+/// `EPOLLOUT` churn while preserving exact `SIOCOUTQNSD` slow read accounting).
+const H2_KTLS_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
 /// Bounded TLS write buffer limit on negotiated downstream HTTP/2 TLS streams
 /// (`144 KiB = 147,456 B`, fitting eight full `16,406 B` TLS 1.3 records =
 /// `131,248 B` plus headroom cleanly without clipping a trailing record).
 const H2_TLS_BUFFER_LIMIT: usize = 144 * 1024;
-/// Plaintext batch cap per HTTP/2 TLS/kTLS write pass (`8 * 16,384 B = 128 KiB`).
+/// Plaintext batch cap per userspace HTTP/2 TLS write pass (`8 * 16,384 B = 128 KiB`).
 const H2_TLS_PLAINTEXT_BATCH: usize = 128 * 1024;
+/// Plaintext batch cap per Linux kTLS HTTP/2 write pass (`16 * 16,384 B = 256 KiB`).
+const H2_KTLS_PLAINTEXT_BATCH: usize = 256 * 1024;
 /// Maximum TLS 1.3 record plaintext payload (`16,384 B`, RFC 8446 section 5.1).
 const H2_TLS_RECORD_LEN: usize = 16 * 1024;
+/// Upper bound for kTLS HTTP/2 receive buffer growth before `poll_read_vec_ktls`.
+const H2_KTLS_INPUT_CAP: usize = 64 * 1024;
 const _: () = assert!(H2_TLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
+const _: () = assert!(H2_KTLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(
     H2_TLS_BUFFER_LIMIT
         >= H2_TLS_PLAINTEXT_BATCH + (H2_TLS_PLAINTEXT_BATCH / H2_TLS_RECORD_LEN) * 22
 );
-/// Maximum `IoSlice` descriptors gathered per vectored write pass.
+/// Maximum `IoSlice` descriptors gathered per userspace TLS or generic vectored write pass.
 const OUTPUT_IOV_LIMIT: usize = 32;
+/// Maximum `IoSlice` descriptors gathered per Linux kTLS vectored write pass
+/// (matching `caph_http::h2::server::OUTPUT_IOV_LIMIT` and `caph_sys::ktls::MAX_SEND_IOV`).
+const KTLS_OUTPUT_IOV_LIMIT: usize = 64;
+const _: () = assert!(KTLS_OUTPUT_IOV_LIMIT == caph_http::h2::server::OUTPUT_IOV_LIMIT);
 /// Stack coalescing threshold for tiny multi slice TLS staging bursts so
 /// `rustls::Writer::write_vectored` takes its zero alloc `OutboundChunks::Single`
 /// path without inflating the caller stack frame on single slice bursts.
@@ -121,10 +134,9 @@ pub(crate) async fn serve<S: Stream + 'static>(
     info: ConnInfo,
     conn_guard: ConnGuard,
 ) {
-    if let Some(fd) = io.raw_fd() {
-        let _ = caph_sys::set_tcp_notsent_lowat(fd, H2_TCP_NOTSENT_LOWAT);
-    }
+    let mut is_ktls = false;
     if let Some(tls) = (&mut io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>() {
+        is_ktls = tls.is_ktls();
         tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
         // Discard handshake bytes once here so subsequent `take_written_bytes()`
         // calls preserve encrypted bytes flushed during `poll_read`.
@@ -136,6 +148,14 @@ pub(crate) async fn serve<S: Stream + 'static>(
         // Discard handshake bytes once here so subsequent `take_written_bytes()`
         // calls preserve encrypted bytes flushed during `TlsStream::poll_read`.
         let _ = tls.take_written_bytes();
+    }
+    if let Some(fd) = io.raw_fd() {
+        let lowat = if is_ktls {
+            H2_KTLS_TCP_NOTSENT_LOWAT
+        } else {
+            H2_TCP_NOTSENT_LOWAT
+        };
+        let _ = caph_sys::set_tcp_notsent_lowat(fd, lowat);
     }
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let runtime = server.current();
@@ -1318,17 +1338,58 @@ fn reset_and_poll_sleep(
     timer.as_mut().poll(cx).is_ready()
 }
 
+/// Direct vectored kTLS TX interface implemented by [`caph_tls::ServerTcpTls`]
+/// (and test recorders verifying gather width and 16 KiB non final prefix trim).
+trait KtlsVectoredWrite {
+    fn take_written_bytes(&mut self) -> usize;
+    fn wants_write(&self) -> bool;
+    fn poll_flush_tls_records(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>>;
+    fn poll_write_vectored_ktls(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>>;
+}
+
+impl KtlsVectoredWrite for caph_tls::ServerTcpTls {
+    #[inline]
+    fn take_written_bytes(&mut self) -> usize {
+        caph_tls::ServerTcpTls::take_written_bytes(self)
+    }
+
+    #[inline]
+    fn wants_write(&self) -> bool {
+        caph_tls::ServerTcpTls::wants_write(self)
+    }
+
+    #[inline]
+    fn poll_flush_tls_records(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        caph_tls::ServerTcpTls::poll_flush_tls_records(self, cx)
+    }
+
+    #[inline]
+    fn poll_write_vectored_ktls(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        caph_tls::ServerTcpTls::poll_write_vectored_ktls(self, cx, bufs)
+    }
+}
+
 /// Zero copy Linux kTLS TX path: bypasses `rustls` userspace staging completely
-/// and writes vectored slices straight from `Connection` to the kernel kTLS
-/// socket via `poll_write_vectored_ktls`.
-fn flush_output_ktls(
+/// and writes up to 64 vectored slices / 256 KiB straight from `Connection` to
+/// the kernel kTLS socket via `poll_write_vectored_ktls`, trimming non final
+/// batches (`pending > offered && offered >= 16 KiB`) to an exact `16 KiB`
+/// record multiple without ever holding a final response tail across polls.
+fn flush_output_ktls<T: KtlsVectoredWrite>(
     cx: &mut Context<'_>,
     conn: &mut Connection,
-    tls: &mut caph_tls::ServerTcpTls,
+    tls: &mut T,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
 ) -> FlushOutcome {
-    // Capture any control-plane bytes (e.g. KeyUpdate) flushed during `poll_read`.
+    // Capture any control plane bytes (e.g. KeyUpdate) flushed during `poll_read`.
     let mut wrote_bytes = tls.take_written_bytes();
 
     if tls.wants_write() {
@@ -1356,11 +1417,20 @@ fn flush_output_ktls(
 
     let mut flush_pending = false;
     while conn.has_buffered_output() {
-        let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
-        let (count, _offered) = conn.fill_output_slices_capped(&mut slices, H2_TLS_PLAINTEXT_BATCH);
+        let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+        let (mut count, mut offered) =
+            conn.fill_output_slices_capped(&mut slices, H2_KTLS_PLAINTEXT_BATCH);
         if count == 0 {
             break;
         }
+        if conn.pending_output_len() > offered && offered >= H2_TLS_RECORD_LEN {
+            let aligned = (offered / H2_TLS_RECORD_LEN) * H2_TLS_RECORD_LEN;
+            if aligned < offered {
+                (count, offered) = conn.fill_output_slices_capped(&mut slices, aligned);
+                debug_assert_eq!(offered, aligned);
+            }
+        }
+        let _ = offered;
         match tls.poll_write_vectored_ktls(cx, &slices[..count]) {
             Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
                 let _ = tls.take_written_bytes();
@@ -2119,39 +2189,46 @@ impl<S: Stream + 'static> Driver<S> {
                             };
                             let head_only = req.method.is_head();
                             let has_alt_svc_hdr = alt_svc_header.is_some();
-                            let Some(plan_hit) = files::try_fast_static_hit_or_plan(
-                                &files::FastStaticQuery {
-                                    key: cache_key,
-                                    path: req.path,
-                                    head_only,
-                                    can_stream: true,
-                                    accept_encoding: req.accept_encoding,
-                                    encode: site_cfg.encode.as_ref(),
-                                    rules: &site_cfg.response_headers,
-                                },
-                                now,
-                                |head_id, body_len| {
+                            let query = files::FastStaticQuery {
+                                key: cache_key,
+                                path: req.path,
+                                head_only,
+                                can_stream: true,
+                                accept_encoding: req.accept_encoding,
+                                encode: site_cfg.encode.as_ref(),
+                                rules: &site_cfg.response_headers,
+                            };
+                            let Some(plan_outcome) =
+                                query.try_fast_plan_inline(now, |head_id, body_len, inline_body| {
                                     let plans = static_plans.as_deref()?;
                                     let include_cl = !minimal_cl || head_only || body_len == 0;
                                     let date_epoch = *batch_date_epoch
                                         .get_or_insert_with(caph_http::hpack::unix_seconds_now);
-                                    plans.lookup(
+                                    let plan = plans.lookup(
                                         head_id,
                                         include_cl,
                                         has_alt_svc_hdr,
                                         date_epoch,
                                         |p| resp.is_plan_valid(p),
-                                    )
-                                },
-                            ) else {
+                                    )?;
+                                    if let Some(slice) = inline_body {
+                                        let body_opt = (!slice.is_empty()).then_some(slice);
+                                        if resp.send_indexed_plan_inline(&plan, body_opt) {
+                                            return Some(None);
+                                        }
+                                    }
+                                    Some(Some(plan))
+                                })
+                            else {
                                 return;
                             };
 
-                            let sent = match plan_hit {
-                                files::FastStaticPlanHit::Planned { plan, body, .. } => {
+                            let sent = match plan_outcome {
+                                None => true,
+                                Some(files::FastStaticPlanHit::Planned { plan, body, .. }) => {
                                     resp.send_indexed_plan_shared(&plan, body)
                                 }
-                                files::FastStaticPlanHit::Full(mut hit) => {
+                                Some(files::FastStaticPlanHit::Full(mut hit)) => {
                                     let body = (!head_only).then(|| hit.body.take()).flatten();
                                     let has_body = body.as_ref().is_some_and(|b| !b.is_empty());
                                     let include_cl = !minimal_cl || head_only || !has_body;
@@ -2170,7 +2247,24 @@ impl<S: Stream + 'static> Driver<S> {
                                     });
 
                                     if let Some(plan) = cached_plan {
-                                        resp.send_indexed_plan_shared(&plan, body)
+                                        let inlined = match body.as_deref() {
+                                            None => resp.send_indexed_plan_inline(&plan, None),
+                                            Some(slice)
+                                                if slice.len()
+                                                    <= files::FastStaticQuery::H2_INLINE_BODY_MAX =>
+                                            {
+                                                resp.send_indexed_plan_inline(
+                                                    &plan,
+                                                    (!slice.is_empty()).then_some(slice),
+                                                )
+                                            }
+                                            Some(_) => false,
+                                        };
+                                        if inlined {
+                                            true
+                                        } else {
+                                            resp.send_indexed_plan_shared(&plan, body)
+                                        }
                                     } else if let Some(fields) =
                                         hit.h2_fields(include_cl, alt_svc_header)
                                     {
@@ -2203,17 +2297,35 @@ impl<S: Stream + 'static> Driver<S> {
                                             .get_or_insert_with(
                                                 caph_http::hpack::http_date_hpack_field,
                                             );
+                                        let mut send_stateless =
+                                            |blocks: &[&[u8]], body: Option<Arc<[u8]>>| {
+                                                let inlined = match body.as_deref() {
+                                                    None => resp.send_preencoded_inline(blocks, &[]),
+                                                    Some(slice)
+                                                        if slice.len()
+                                                            <= files::FastStaticQuery::H2_INLINE_BODY_MAX =>
+                                                    {
+                                                        resp.send_preencoded_inline(blocks, slice)
+                                                    }
+                                                    Some(_) => false,
+                                                };
+                                                if inlined {
+                                                    true
+                                                } else {
+                                                    resp.send_preencoded(blocks, body)
+                                                }
+                                            };
                                         if alt_svc_hpack.is_empty() {
                                             let blocks: [&[u8]; 2] =
                                                 [hit.h2_head(), &date_buf[..date_len]];
-                                            resp.send_preencoded(&blocks, body)
+                                            send_stateless(&blocks, body)
                                         } else {
                                             let blocks: [&[u8]; 3] = [
                                                 hit.h2_head(),
                                                 &date_buf[..date_len],
                                                 alt_svc_hpack,
                                             ];
-                                            resp.send_preencoded(&blocks, body)
+                                            send_stateless(&blocks, body)
                                         }
                                     }
                                 }
@@ -2459,9 +2571,11 @@ impl<S: Stream + 'static> Driver<S> {
         loop {
             let mut progress = false;
 
-            while let Poll::Ready(Some(command)) = self.commands.poll_recv(cx) {
-                self.apply(command);
-                progress = true;
+            if !self.streams.is_empty() {
+                while let Poll::Ready(Some(command)) = self.commands.poll_recv(cx) {
+                    self.apply(command);
+                    progress = true;
+                }
             }
             self.conn.flush_batched();
             if !self.pending_altsvc_origins.is_empty() {
@@ -2615,7 +2729,23 @@ impl<S: Stream + 'static> Driver<S> {
                     self.process_input(Instant::now());
                     progress = true;
                 } else if !self.eof && !read_would_block {
-                    match poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input) {
+                    let read_res = if let Some(tls) =
+                        (&mut self.io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>()
+                        && tls.is_ktls()
+                    {
+                        if self.input.capacity() - self.input.len() < H2_TLS_RECORD_LEN {
+                            let want = H2_TLS_RECORD_LEN
+                                .min(H2_KTLS_INPUT_CAP.saturating_sub(self.input.len()));
+                            if want > 0 {
+                                self.input.reserve(want);
+                            }
+                        }
+                        debug_assert!(self.input.len() < self.input.capacity());
+                        tls.poll_read_vec_ktls(cx, &mut self.input)
+                    } else {
+                        poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input)
+                    };
+                    match read_res {
                         Poll::Ready(Ok(0)) => {
                             self.handle_peer_eof();
                             progress = true;
@@ -6931,12 +7061,12 @@ mod tests {
                 "runnable multi-quantum bursts must never allocate or arm write_timer"
             );
 
-            // 2. Cooperative service budget: queue 2 streams with 768 KiB each
-            //    (1536 KiB > H2_SERVICE_BUDGET (8) * 128 KiB multi-round flush
-            //    target = 1024 KiB) and confirm a single `poll` yields and wakes
-            //    the task instead of monopolizing the worker.
+            // 2. Cooperative service budget: queue 2 streams with 1280 KiB each
+            //    (2560 KiB > H2_SERVICE_BUDGET (8) * 256 KiB multi round flush
+            //    watermark = 2048 KiB) and confirm a single `poll` yields and
+            //    wakes the task instead of monopolizing the worker.
             for sid in [5u64, 7] {
-                let payload = Arc::<[u8]>::from(vec![b'B'; 768 * 1024]);
+                let payload = Arc::<[u8]>::from(vec![b'B'; 1280 * 1024]);
                 commands_tx
                     .send(Command::Response {
                         stream: sid,
@@ -6964,7 +7094,7 @@ mod tests {
             assert!(res.is_pending());
             assert!(
                 driver.conn.has_runnable_output(),
-                "cooperative budget must yield before draining >8 runnable 128 KiB passes"
+                "cooperative budget must yield before draining >8 runnable 256 KiB passes"
             );
             assert!(
                 wakes.0.load(Ordering::SeqCst) >= 1,
@@ -9010,6 +9140,620 @@ mod tests {
                 .await
                 .expect("driver2 exits cleanly after mid write flip + PING ACK")
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn flush_output_ktls_gathers_64_slices_trims_non_final_16k_prefix_and_never_holds_tail() {
+        #[derive(Default)]
+        struct RecordingKtlsWrite {
+            batches: Vec<(usize, usize)>,
+            wire_bytes: Vec<u8>,
+            written_to_io: usize,
+            max_accept: Option<usize>,
+            pending_once: bool,
+        }
+
+        impl KtlsVectoredWrite for RecordingKtlsWrite {
+            fn take_written_bytes(&mut self) -> usize {
+                std::mem::take(&mut self.written_to_io)
+            }
+
+            fn wants_write(&self) -> bool {
+                false
+            }
+
+            fn poll_flush_tls_records(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_write_vectored_ktls(
+                &mut self,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.pending_once {
+                    self.pending_once = false;
+                    return Poll::Pending;
+                }
+                let offered: usize = bufs.iter().map(|s| s.len()).sum();
+                self.batches.push((bufs.len(), offered));
+                let accept = self.max_accept.map_or(offered, |cap| offered.min(cap));
+                let mut rem = accept;
+                for slice in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = rem.min(slice.len());
+                    self.wire_bytes.extend_from_slice(&slice[..take]);
+                    rem -= take;
+                }
+                self.written_to_io += accept;
+                Poll::Ready(Ok(accept))
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Part 1: 40 alternating [9 B inline header + 4 KiB shared body] frames =
+        // 80 descriptors (> KTLS_OUTPUT_IOV_LIMIT = 64), 164,200 B total.
+        // First gather fills 64 slices = 32 * 4,105 = 131,360 B (< pending 164,200 B).
+        // Non final prefix alignment trims to 131,072 B (8 * 16 KiB) in <= 64 slices;
+        // next loop iteration sends the remaining 33,128 B final tail immediately
+        // without ever holding a tail across polls.
+        let mut conn = Connection::new(Config::default());
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+        frame::window_update(&mut init, 0, 2 << 20);
+        for i in 0..40u32 {
+            let sid = 1 + i * 2;
+            init.extend_from_slice(&get_request_frame(sid, "/ktls4k"));
+        }
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        while conn.poll_event().is_some() {}
+        for i in 0..40u32 {
+            let sid = 1 + i * 2;
+            assert!(conn.send_response(sid, 200, std::iter::empty(), false));
+        }
+        let prefix_len = conn.pending_output_len();
+        conn.advance_output(prefix_len);
+        assert_eq!(conn.pending_output_len(), 0);
+
+        let bodies_4k: Vec<Arc<[u8]>> = (0..40u8)
+            .map(|i| Arc::from(vec![b'A' + (i % 26); 4096]))
+            .collect();
+        for (i, body) in bodies_4k.iter().enumerate() {
+            let sid = 1 + (i as u32) * 2;
+            assert!(conn.queue_data_shared(sid, Arc::clone(body), 0));
+            assert!(conn.queue_end(sid, std::iter::empty()));
+        }
+        conn.flush();
+        let total_wire = 40 * (frame::HEADER_LEN + 4096);
+        assert_eq!(conn.pending_output_len(), total_wire);
+        assert_eq!(total_wire, 164_200);
+
+        // Confirm raw 64 slice gather hits KTLS_OUTPUT_IOV_LIMIT at 131,360 B.
+        let mut probe = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+        let (probe_count, probe_offered) =
+            conn.fill_output_slices_capped(&mut probe, H2_KTLS_PLAINTEXT_BATCH);
+        assert_eq!(probe_count, KTLS_OUTPUT_IOV_LIMIT);
+        assert_eq!(probe_offered, 32 * (frame::HEADER_LEN + 4096));
+        assert_eq!(probe_offered, 131_360);
+
+        let mut recorder = RecordingKtlsWrite::default();
+        let mut force_linger = false;
+        match flush_output_ktls(&mut cx, &mut conn, &mut recorder, false, &mut force_linger) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(wrote_bytes, total_wire);
+                assert!(out_empty);
+                assert!(!flush_pending);
+                assert!(!tail_held);
+                assert_eq!(conn.pending_output_len(), 0);
+            }
+            FlushOutcome::Done => panic!("expected Running"),
+        }
+        assert_eq!(recorder.batches.len(), 2);
+        assert!(recorder.batches[0].0 > OUTPUT_IOV_LIMIT);
+        assert!(recorder.batches[0].0 <= KTLS_OUTPUT_IOV_LIMIT);
+        assert_eq!(
+            recorder.batches[0].1,
+            8 * H2_TLS_RECORD_LEN,
+            "non final kTLS gather must trim 131,360 B down to 131,072 B"
+        );
+        assert_eq!(
+            recorder.batches[1].1,
+            total_wire - 8 * H2_TLS_RECORD_LEN,
+            "final tail must flush immediately in the same poll without holding"
+        );
+        let parsed = parse_frames(&recorder.wire_bytes);
+        assert_eq!(parsed.len(), 40);
+        for (i, ((kind, flags, sid, payload), expected)) in
+            parsed.into_iter().zip(bodies_4k.iter()).enumerate()
+        {
+            assert_eq!(kind, frame::DATA);
+            assert_eq!(sid, 1 + (i as u32) * 2);
+            assert_ne!(flags & frame::END_STREAM, 0);
+            assert_eq!(payload.as_slice(), expected.as_ref());
+        }
+
+        // Part 2: 36 tiny shared segments (72 descriptors > 64) totaling < 16 KiB
+        // still make forward progress without trimming to 0.
+        let mut conn_tiny = Connection::new(Config::default());
+        let mut init_tiny = PREFACE.to_vec();
+        frame::settings(&mut init_tiny, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+        frame::window_update(&mut init_tiny, 0, 2 << 20);
+        for i in 0..36u32 {
+            let sid = 1 + i * 2;
+            init_tiny.extend_from_slice(&get_request_frame(sid, "/tiny"));
+        }
+        assert_eq!(conn_tiny.recv(&init_tiny, Instant::now()), init_tiny.len());
+        while conn_tiny.poll_event().is_some() {}
+        for i in 0..36u32 {
+            let sid = 1 + i * 2;
+            assert!(conn_tiny.send_response(sid, 200, std::iter::empty(), false));
+        }
+        conn_tiny.advance_output(conn_tiny.pending_output_len());
+        let tiny_body: Arc<[u8]> = Arc::from(vec![b't'; 128]);
+        for i in 0..36u32 {
+            let sid = 1 + i * 2;
+            assert!(conn_tiny.queue_data_shared(sid, Arc::clone(&tiny_body), 0));
+            assert!(conn_tiny.queue_end(sid, std::iter::empty()));
+        }
+        conn_tiny.flush();
+        let tiny_total = 36 * (frame::HEADER_LEN + 128);
+        assert_eq!(conn_tiny.pending_output_len(), tiny_total);
+        assert!(tiny_total < H2_TLS_RECORD_LEN);
+
+        let mut tiny_rec = RecordingKtlsWrite::default();
+        match flush_output_ktls(
+            &mut cx,
+            &mut conn_tiny,
+            &mut tiny_rec,
+            false,
+            &mut force_linger,
+        ) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty: true,
+                flush_pending: false,
+                tail_held: false,
+            } => {
+                assert_eq!(wrote_bytes, tiny_total);
+            }
+            _ => panic!("expected full forward progress on < 16 KiB > 64 slice gather"),
+        }
+        assert_eq!(tiny_rec.batches.len(), 2);
+        assert_eq!(tiny_rec.batches[0], (KTLS_OUTPUT_IOV_LIMIT, 32 * (9 + 128)));
+        assert_eq!(tiny_rec.batches[1], (8, 4 * (9 + 128)));
+
+        // Part 3: Final tail < 16 KiB (single small response) flushes immediately
+        // with zero holding, and Poll::Pending sets flush_pending cleanly.
+        let mut conn_small = Connection::new(Config::default());
+        let mut init_small = PREFACE.to_vec();
+        frame::settings(&mut init_small, &[]);
+        init_small.extend_from_slice(&get_request_frame(1, "/one"));
+        assert_eq!(
+            conn_small.recv(&init_small, Instant::now()),
+            init_small.len()
+        );
+        conn_small.advance_output(conn_small.pending_output_len());
+        assert!(conn_small.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn_small.queue_data(1, vec![b'z'; 1024]));
+        assert!(conn_small.queue_end(1, std::iter::empty()));
+        conn_small.flush();
+        let expected_small = conn_small.pending_output_len();
+        let mut small_rec = RecordingKtlsWrite {
+            pending_once: true,
+            ..Default::default()
+        };
+        match flush_output_ktls(
+            &mut cx,
+            &mut conn_small,
+            &mut small_rec,
+            false,
+            &mut force_linger,
+        ) {
+            FlushOutcome::Running {
+                wrote_bytes: 0,
+                out_empty: false,
+                flush_pending: true,
+                tail_held: false,
+            } => {}
+            _ => panic!("expected Pending state on first call"),
+        }
+        match flush_output_ktls(
+            &mut cx,
+            &mut conn_small,
+            &mut small_rec,
+            false,
+            &mut force_linger,
+        ) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty: true,
+                flush_pending: false,
+                tail_held: false,
+            } => assert_eq!(wrote_bytes, expected_small),
+            _ => panic!("expected complete drain on second call"),
+        }
+    }
+
+    #[test]
+    fn small_inline_static_hit_uses_single_iovec_zero_arc_clone_and_falls_back_on_tight_window() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-h2-small-inline-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let body_4k: Vec<u8> = (0..files::FastStaticQuery::H2_INLINE_BODY_MAX)
+                .map(|i| ((i * 19 + 5) % 251) as u8)
+                .collect();
+            let body_5k: Vec<u8> = (0..(files::FastStaticQuery::H2_INLINE_BODY_MAX + 1024))
+                .map(|i| ((i * 31 + 11) % 251) as u8)
+                .collect();
+            std::fs::write(dir.join("small.js"), &body_4k).unwrap();
+            std::fs::write(dir.join("medium.js"), &body_5k).unwrap();
+
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 3s\n  }}\n}}\n\
+                 http://inline.test:8080 {{\n  files {}\n}}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12410".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            type RespMap = BTreeMap<u32, (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>, bool)>;
+            let mut responses: RespMap = BTreeMap::new();
+
+            let encode_req = |enc: &mut Encoder, sid: u32, path: &[u8]| {
+                let mut blk = Vec::new();
+                enc.encode(
+                    [
+                        (&b":method"[..], &b"GET"[..]),
+                        (&b":scheme"[..], &b"https"[..]),
+                        (&b":authority"[..], &b"inline.test"[..]),
+                        (&b":path"[..], path),
+                    ]
+                    .into_iter(),
+                    &mut blk,
+                );
+                let mut out = Vec::new();
+                frame::headers(&mut out, sid, &blk, true, 16_384);
+                out
+            };
+
+            let drain = |peer: &MockHandle,
+                         cursor: &mut usize,
+                         dec: &mut Decoder,
+                         responses: &mut RespMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.0 = list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            };
+
+            // Warm FILE_CACHE, FRONT_CACHE, and StaticPlanCache for both files.
+            let mut wire = PREFACE.to_vec();
+            frame::settings(&mut wire, &[]);
+            wire.extend_from_slice(&encode_req(&mut enc, 1, b"/small.js"));
+            wire.extend_from_slice(&encode_req(&mut enc, 3, b"/medium.js"));
+            peer.push_input(&wire);
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if responses.get(&1).is_some_and(|r| r.2) && responses.get(&3).is_some_and(|r| r.2)
+                {
+                    break;
+                }
+                assert!(Instant::now() < dl, "timed out warming caches");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&1].1, body_4k);
+            assert_eq!(responses[&3].1, body_5k);
+
+            // Second wave warms StaticPlanCache, third wave replays via inline (<= 4 KiB)
+            // and shared (> 4 KiB).
+            let mut wire2 = Vec::new();
+            for (sid, path) in [
+                (5u32, &b"/small.js"[..]),
+                (7, &b"/small.js"[..]),
+                (9, &b"/medium.js"[..]),
+                (11, &b"/medium.js"[..]),
+            ] {
+                wire2.extend_from_slice(&encode_req(&mut enc, sid, path));
+            }
+            peer.push_input(&wire2);
+            let dl2 = Instant::now() + Duration::from_secs(3);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if [5u32, 7, 9, 11]
+                    .iter()
+                    .all(|sid| responses.get(sid).is_some_and(|r| r.2))
+                {
+                    break;
+                }
+                assert!(Instant::now() < dl2, "timed out on warm inline/shared hits");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let strip_date = |hdrs: &[(Vec<u8>, Vec<u8>)]| -> Vec<(Vec<u8>, Vec<u8>)> {
+                hdrs.iter().filter(|(n, _)| n != b"date").cloned().collect()
+            };
+            assert_eq!(strip_date(&responses[&1].0), strip_date(&responses[&7].0));
+            assert_eq!(responses[&7].1, body_4k);
+            assert_eq!(strip_date(&responses[&3].0), strip_date(&responses[&11].0));
+            assert_eq!(responses[&11].1, body_5k);
+
+            // Shrink peer initial stream window to 2048 B (< 4096 B) so inline
+            // static write declines and falls back cleanly to shared Arc<[u8]>
+            // queuing until WINDOW_UPDATE arrives!
+            let mut wire3 = Vec::new();
+            frame::settings(&mut wire3, &[(setting::INITIAL_WINDOW_SIZE, 2048)]);
+            wire3.extend_from_slice(&encode_req(&mut enc, 13, b"/small.js"));
+            peer.push_input(&wire3);
+            let dl3 = Instant::now() + Duration::from_secs(3);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if responses
+                    .get(&13)
+                    .is_some_and(|r| r.1.len() == 2048 && !r.2)
+                {
+                    break;
+                }
+                assert!(Instant::now() < dl3, "timed out waiting for first 2048 B");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 13, 2048);
+            peer.push_input(&wu);
+            let dl4 = Instant::now() + Duration::from_secs(3);
+            loop {
+                drain(&peer, &mut cursor, &mut dec, &mut responses);
+                if responses.get(&13).is_some_and(|r| r.2) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl4,
+                    "timed out waiting for fallback stream 13 completion"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(strip_date(&responses[&1].0), strip_date(&responses[&13].0));
+            assert_eq!(responses[&13].1, body_4k);
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly")
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn commands_poll_gating_handles_fast_to_slow_to_fast_stream_transitions() {
+        use std::collections::BTreeMap;
+
+        use caph_http::hpack::{Decoder, FieldList};
+
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-h2-cmd-gate-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("ok.txt"), b"fast-body").unwrap();
+
+            let caphfile = format!(
+                "{{\n  access_log off\n  timeouts {{\n    idle 3s\n  }}\n}}\n\
+                 http://gate.test:8080 {{\n  \
+                   respond /slow \"slow-reply\"\n  \
+                   files {}\n\
+                 }}\n",
+                dir.display()
+            );
+            let server =
+                Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap())
+                    .unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12411".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            let mut enc = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut cursor = 0usize;
+            type RespMap = BTreeMap<u32, (Vec<u8>, Vec<u8>, bool)>;
+            let mut responses: RespMap = BTreeMap::new();
+
+            let encode_req =
+                |enc: &mut Encoder, sid: u32, method: &[u8], path: &[u8], end: bool| {
+                    let mut blk = Vec::new();
+                    enc.encode(
+                        [
+                            (&b":method"[..], method),
+                            (&b":scheme"[..], &b"http"[..]),
+                            (&b":authority"[..], &b"gate.test"[..]),
+                            (&b":path"[..], path),
+                        ]
+                        .into_iter(),
+                        &mut blk,
+                    );
+                    let mut out = Vec::new();
+                    frame::headers(&mut out, sid, &blk, end, 16_384);
+                    out
+                };
+
+            let wait_for = |sid: u32,
+                            peer: &MockHandle,
+                            cursor: &mut usize,
+                            dec: &mut Decoder,
+                            responses: &mut RespMap| {
+                let written = peer.written();
+                let mut rest = &written[*cursor..];
+                while rest.len() >= frame::HEADER_LEN {
+                    let hdr =
+                        frame::FrameHeader::parse(rest[..frame::HEADER_LEN].try_into().unwrap());
+                    let end = frame::HEADER_LEN + hdr.length as usize;
+                    if end > rest.len() {
+                        break;
+                    }
+                    let payload = &rest[frame::HEADER_LEN..end];
+                    *cursor += end;
+                    rest = &rest[end..];
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut list = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut list).unwrap();
+                            let status = list
+                                .iter()
+                                .find(|(n, _)| *n == b":status")
+                                .map(|(_, v)| v.to_vec())
+                                .unwrap_or_default();
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.0 = status;
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        frame::DATA => {
+                            let entry = responses.entry(hdr.stream).or_default();
+                            entry.1.extend_from_slice(payload);
+                            if hdr.has(frame::END_STREAM) {
+                                entry.2 = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                responses.get(&sid).is_some_and(|r| r.2)
+            };
+
+            // 1. Preface + slow path warm miss on /ok.txt (streams: empty to 1 to empty).
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            init.extend_from_slice(&encode_req(&mut enc, 1, b"GET", b"/ok.txt", true));
+            peer.push_input(&init);
+            let dl1 = Instant::now() + Duration::from_secs(2);
+            while !wait_for(1, &peer, &mut cursor, &mut dec, &mut responses) {
+                assert!(Instant::now() < dl1, "stream 1 timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&1].0, b"200");
+            assert_eq!(responses[&1].1, b"fast-body");
+
+            // 2. Fast path inline hit while `streams` stays empty (no commands.poll_recv).
+            peer.push_input(&encode_req(&mut enc, 3, b"GET", b"/ok.txt", true));
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while !wait_for(3, &peer, &mut cursor, &mut dec, &mut responses) {
+                assert!(Instant::now() < dl2, "stream 3 fast hit timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&3].1, b"fast-body");
+
+            // 3. Transition from empty `streams` to slow path `/slow` + missing 404
+            //    + POST with request body, verifying `commands` wakes cleanly every time.
+            let mut slow_batch = Vec::new();
+            slow_batch.extend_from_slice(&encode_req(&mut enc, 5, b"GET", b"/slow", true));
+            slow_batch.extend_from_slice(&encode_req(&mut enc, 7, b"GET", b"/missing", true));
+            slow_batch.extend_from_slice(&encode_req(&mut enc, 9, b"POST", b"/slow", false));
+            frame::data(&mut slow_batch, 9, b"req-payload", true);
+            peer.push_input(&slow_batch);
+            let dl3 = Instant::now() + Duration::from_secs(2);
+            loop {
+                let d5 = wait_for(5, &peer, &mut cursor, &mut dec, &mut responses);
+                let d7 = wait_for(7, &peer, &mut cursor, &mut dec, &mut responses);
+                let d9 = wait_for(9, &peer, &mut cursor, &mut dec, &mut responses);
+                if d5 && d7 && d9 {
+                    break;
+                }
+                assert!(Instant::now() < dl3, "slow batch streams timed out");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&5].0, b"200");
+            assert_eq!(responses[&5].1, b"slow-reply");
+            assert_eq!(responses[&7].0, b"404");
+            assert_eq!(responses[&9].0, b"200");
+            assert_eq!(responses[&9].1, b"slow-reply");
+
+            // 4. After all slow streams finish (`streams` empty again), open one
+            //    more slow stream after a quiet pause to ensure zero stranded wakeups.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            peer.push_input(&encode_req(&mut enc, 11, b"GET", b"/slow", true));
+            let dl4 = Instant::now() + Duration::from_secs(2);
+            while !wait_for(11, &peer, &mut cursor, &mut dec, &mut responses) {
+                assert!(
+                    Instant::now() < dl4,
+                    "stream 11 after empty transition timed out"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(responses[&11].1, b"slow-reply");
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly")
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

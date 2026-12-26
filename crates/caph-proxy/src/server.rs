@@ -1014,7 +1014,12 @@ async fn run_worker_accept_root_with_tick(
     let mut tls_gate = TlsPendingGate::new(Arc::clone(self_slot.tls_admission()));
     let mut peer_tls_waiter: Option<crate::tls_admission::PeerTlsWaiter> = None;
     let mut rr_cursor = 0usize;
-    let mut probe_cursor = 1usize;
+    let num_workers = balance.len();
+    let mut probe_cursor = if num_workers <= 1 {
+        1usize
+    } else {
+        (worker_index.wrapping_mul(17) % num_workers).max(1)
+    };
     let mut cmd_open = true;
     let mut handoff_open = true;
     let mut reactor_rebuild_at: Option<tokio::time::Instant> = None;

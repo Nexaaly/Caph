@@ -289,9 +289,9 @@ impl WorkerBalance {
     /// strictly lower load (`load_j < my_load`).
     ///
     /// For TLS accepts (`is_tls == true`), ranks workers by
-    /// `(in_flight_pending, active_conns)` so a worker under TLS handshake load
-    /// hands off to a peer with lower TLS pending load even when that peer
-    /// holds more established idle keep alive sockets.
+    /// `(active_conns + in_flight_pending, in_flight_pending)` so combined load
+    /// prevents early handshake finishers from hoarding established connections
+    /// while breaking combined load ties in favor of lower pending TLS load.
     ///
     /// Peers are scanned in cyclic order starting from
     /// `(self_idx + probe_cursor) % n`, breaking ties by first visited and
@@ -334,7 +334,11 @@ impl WorkerBalance {
         } else {
             0
         };
-        let my_key = (my_pending, my_active);
+        let my_key = if is_tls {
+            (my_active.saturating_add(my_pending), my_pending)
+        } else {
+            (my_active, 0)
+        };
         if my_key == (0, 0) {
             return None;
         }
@@ -354,9 +358,11 @@ impl WorkerBalance {
                 if slot.tls_admission.available_pending() == 0 {
                     continue;
                 }
-                (slot.tls_admission.in_flight_pending(), slot.active_conns())
+                let peer_pending = slot.tls_admission.in_flight_pending();
+                let peer_active = slot.active_conns();
+                (peer_active.saturating_add(peer_pending), peer_pending)
             } else {
-                (0, slot.active_conns())
+                (slot.active_conns(), 0)
             };
             if key < best_key {
                 best_key = key;
@@ -403,7 +409,9 @@ impl WorkerBalance {
                 {
                     continue;
                 }
-                let key = (slot.tls_admission.in_flight_pending(), slot.active_conns());
+                let peer_pending = slot.tls_admission.in_flight_pending();
+                let peer_active = slot.active_conns();
+                let key = (peer_active.saturating_add(peer_pending), peer_pending);
                 if key < best_key {
                     best_key = key;
                     best_idx = Some(idx);
@@ -516,17 +524,24 @@ impl Workers {
             handoff_rxs.push(handoff_rx);
         }
         let balance = Arc::new(WorkerBalance::new(slots));
+        let allowed_cpus = caph_sys::allowed_cpus();
+        let pin_workers = count > 1 && count == allowed_cpus.len();
         let mut workers = Vec::with_capacity(count);
         for (index, handoff_rx) in handoff_rxs.into_iter().enumerate() {
             let (ready, handle) = std::sync::mpsc::channel();
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
             let (stop, stopped) = oneshot::channel::<()>();
             let worker_balance = Arc::clone(&balance);
+            let pin_cpu = pin_workers.then(|| allowed_cpus[index]);
             let thread = thread::Builder::new()
                 .name(format!("caph-w{index}"))
                 .spawn(move || {
+                    if let Some(cpu) = pin_cpu {
+                        let _ = caph_sys::pin_current_thread_to_cpu(cpu);
+                    }
                     let runtime = match tokio::runtime::Builder::new_current_thread()
                         .max_blocking_threads(MAX_BLOCKING_THREADS)
+                        .event_interval(16)
                         .enable_all()
                         .build()
                     {
@@ -543,10 +558,10 @@ impl Workers {
                     // Drive worker TCP accept loops and handed off connection
                     // draining directly inside the `block_on` root future so
                     // Tokio `current_thread` polls them every `event_interval`
-                    // (61 tasks) ahead of `core.tasks`, preventing accept FIFO
-                    // starvation under heavy connection floods. Bounded
-                    // teardown afterwards cancels async tasks and refuses to
-                    // block forever on stuck blocking threads.
+                    // (16 tasks) ahead of `core.tasks`, preventing accept FIFO
+                    // starvation and reducing tail latency under heavy load.
+                    // Bounded teardown afterwards cancels async tasks and
+                    // refuses to block forever on stuck blocking threads.
                     runtime.block_on(crate::server::run_worker_accept_root(
                         index,
                         cmd_rx,
@@ -2179,8 +2194,9 @@ mod tests {
     #[test]
     fn locally_tls_saturated_worker_forwards_new_tls_accepts_to_idle_peer() {
         block_on(async {
-            // 1. Unit check: TLS target selection ranks pending TLS load ahead
-            //    of idle keep-alive `active_conns`.
+            // 1. Unit check: TLS target selection breaks combined load ties
+            //    `(active + pending)` in favor of lower `pending`, while
+            //    never turning a heavily loaded peer into a connection magnet.
             {
                 let (tx0, _rx0) = mpsc::channel(4);
                 let (tx1, _rx1) = mpsc::channel(4);
@@ -2196,7 +2212,7 @@ mod tests {
                 ]);
                 let _w0_active = bal.slot(0).acquire_conn();
                 let _w0_pending = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
-                let _w1_idle: Vec<_> = (0..5).map(|_| bal.slot(1).acquire_conn()).collect();
+                let _w1_tied: Vec<_> = (0..2).map(|_| bal.slot(1).acquire_conn()).collect();
                 assert_eq!(
                     bal.select_handoff_target(0, 1, false),
                     None,
@@ -2205,7 +2221,13 @@ mod tests {
                 assert_eq!(
                     bal.select_handoff_target(0, 1, true),
                     Some(1),
-                    "TLS prefers peer with 0 pending TLS handshakes over higher active_conns"
+                    "TLS breaks tied combined load (2, 0) < (2, 1) in favor of 0 pending"
+                );
+                let _w1_extra: Vec<_> = (0..3).map(|_| bal.slot(1).acquire_conn()).collect();
+                assert_eq!(
+                    bal.select_handoff_target(0, 1, true),
+                    None,
+                    "TLS never hands off to peer with strictly higher combined load (5, 0) > (2, 1)"
                 );
             }
 
@@ -2453,5 +2475,68 @@ mod tests {
             let _ = stop1_tx.send(());
             let _ = root1.await;
         });
+    }
+
+    #[test]
+    fn tls_handoff_prevents_magnet_skew_while_preserving_stage1_flood_skip() {
+        let mut slots = Vec::new();
+        let mut _rxs = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel(4);
+            slots.push(Arc::new(WorkerSlot::new(
+                Arc::new(TlsAdmission::with_limits(2, 1)),
+                tx,
+            )));
+            _rxs.push(rx);
+        }
+        let bal = WorkerBalance::new(slots);
+
+        // Worker 0: (pending=1, active=1) -> key (2, 1).
+        // Worker 1: (pending=0, active=10) -> key (10, 0).
+        // Worker 2: (pending=1, active=1) -> key (2, 1).
+        let _w0_active = bal.slot(0).acquire_conn();
+        let _w0_p1 = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
+        let _w1_active: Vec<_> = (0..10).map(|_| bal.slot(1).acquire_conn()).collect();
+        let _w2_active = bal.slot(2).acquire_conn();
+        let _w2_p1 = bal.slot(2).tls_admission().try_acquire_pending().unwrap();
+
+        // (pending=0, active=10) MUST NEVER beat (pending=1, active=1).
+        assert_eq!(
+            bal.select_handoff_target(0, 1, true),
+            None,
+            "(0, 10) must never beat (1, 1) under combined TLS load balancing"
+        );
+
+        // When worker 0 itself has higher load (pending=1, active=2) -> key (3, 1),
+        // it chooses worker 2 (key (2, 1)), NOT worker 1 (key (10, 0)).
+        let _w0_active2 = bal.slot(0).acquire_conn();
+        assert_eq!(
+            bal.select_handoff_target(0, 1, true),
+            Some(2),
+            "must select (pending=1, active=1) over (pending=0, active=10)"
+        );
+
+        // Stage 1 flood saturation on worker 2 (`available_pending() == 0`):
+        // worker 2 must be strictly skipped even though its active count is lower!
+        let _w2_p2 = bal.slot(2).tls_admission().try_acquire_pending().unwrap();
+        assert_eq!(bal.slot(2).tls_admission().available_pending(), 0);
+        // Under normal selection, worker 0 (key (3, 1)) still keeps locally rather than
+        // handing off to (10, 0), and skips saturated worker 2.
+        assert_eq!(bal.select_handoff_target(0, 1, true), None);
+
+        // Under local Stage 1 saturation on worker 0 (`available_pending() == 0`),
+        // `try_reserve_peer_tls_handoff` MUST strictly skip saturated worker 2 and
+        // route to non saturated worker 1.
+        let _w0_p2 = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
+        assert_eq!(bal.slot(0).tls_admission().available_pending(), 0);
+        let mut cursor = 2usize; // start directly on saturated worker 2
+        let res = bal
+            .try_reserve_peer_tls_handoff(0, &mut cursor)
+            .expect("must route to non saturated peer worker 1");
+        assert_eq!(
+            res.target_idx, 1,
+            "Stage 1 flood saturation must skip saturated worker 2 and pick worker 1"
+        );
+        drop(res);
     }
 }

@@ -252,31 +252,21 @@ impl Connection {
     }
 
     /// Writes `DATA` frames covering all of `payload` (ending with `END_STREAM`)
-    /// without copying payload bytes: only each 9-byte H2 frame header enters
-    /// the inline staging buffer, while the body slices are queued zero-copy as
-    /// shared output segments.
+    /// without copying payload bytes or cloning `Arc` per frame: pushes a
+    /// single [`super::OutputSegment::SharedDataRun`] that lazily emits 9-byte
+    /// frame headers and zero-copy payload slices in `fill_output_slices_capped`.
     pub(super) fn write_data_frames_end_stream_shared(
         &mut self,
         stream_id: u32,
         payload: Arc<[u8]>,
     ) {
-        let max_frame = self.peer_max_frame.max(1);
         let total = payload.len();
-        let mut pos = 0usize;
-        while pos < total {
-            let end = (pos + max_frame).min(total);
-            let is_last = end == total;
-            let flags = if is_last { frame::END_STREAM } else { 0 };
-            self.out.inline_write(|out| {
-                frame::write_header(out, end - pos, frame::DATA, flags, stream_id);
-            });
-            if is_last {
-                self.out.push_shared(payload, pos, end);
-                break;
-            }
-            self.out.push_shared(Arc::clone(&payload), pos, end);
-            pos = end;
+        if total == 0 {
+            return;
         }
+        let max_frame = self.peer_max_frame.max(1);
+        self.out
+            .push_shared_data_run(stream_id, payload, 0, total, max_frame, true);
     }
 
     pub(super) fn write_dynamic_headers<'f>(

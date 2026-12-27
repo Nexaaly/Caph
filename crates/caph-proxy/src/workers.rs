@@ -22,7 +22,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -65,13 +65,29 @@ pub(crate) const KEEP_ALIVE_SHED_WATERMARK: usize = 4_096;
 
 thread_local! {
     static INDEX: Cell<Option<usize>> = const { Cell::new(None) };
+    static WORKER_COUNT: Cell<usize> = const { Cell::new(0) };
     static ACTIVE_CONNS: Cell<usize> = const { Cell::new(0) };
     static SHED_WATERMARK: Cell<usize> = const { Cell::new(KEEP_ALIVE_SHED_WATERMARK) };
 }
 
+/// Logs at most one warning per process if best effort worker CPU affinity
+/// pinning fails (for example inside a restrictive container seccomp policy).
+static PIN_WARNED: AtomicBool = AtomicBool::new(false);
+/// Logs at most one warning per process if restoring the full inherited CPU
+/// affinity mask on Tokio blocking pool threads fails.
+static RESTORE_AFFINITY_WARNED: AtomicBool = AtomicBool::new(false);
+
 /// The worker running on this thread, if any.
 pub fn current() -> Option<usize> {
     INDEX.with(Cell::get)
+}
+
+/// Total worker count for the [`Workers`] pool owning this thread, if any.
+#[inline]
+pub(crate) fn current_count() -> Option<usize> {
+    INDEX.with(Cell::get)?;
+    let count = WORKER_COUNT.with(Cell::get);
+    (count > 0).then_some(count)
 }
 
 /// Active HTTP/1.1 load currently running on this worker thread (`0` outside a
@@ -289,9 +305,11 @@ impl WorkerBalance {
     /// strictly lower load (`load_j < my_load`).
     ///
     /// For TLS accepts (`is_tls == true`), ranks workers by
-    /// `(in_flight_pending, active_conns)` so a worker under TLS handshake load
-    /// hands off to a peer with lower TLS pending load even when that peer
-    /// holds more established idle keep alive sockets.
+    /// `(active_conns, in_flight_pending)`: every handshaking TLS socket already
+    /// holds a `WorkerConnGuard` (`active_conns`), so `active_conns` equals
+    /// total live connections (established plus handshaking) without double
+    /// counting pending handshakes, while breaking total load ties in favor of
+    /// lower pending TLS load.
     ///
     /// Peers are scanned in cyclic order starting from
     /// `(self_idx + probe_cursor) % n`, breaking ties by first visited and
@@ -310,8 +328,10 @@ impl WorkerBalance {
 
     /// Same as [`Self::select_handoff_target`], subtracting
     /// `reserved_local_tls_pending` (typically `1` when the accepting worker
-    /// holds a temporary local Stage 1 permit for the socket being evaluated)
-    /// so an idle worker keeps its first TLS connection locally.
+    /// holds a temporary local Stage 1 permit for the socket being evaluated,
+    /// before `acquire_conn` attaches a `WorkerConnGuard`) so `(my_active,
+    /// my_pending)` matches peer `(active_conns, in_flight_pending)` and an
+    /// idle worker keeps its first TLS connection locally.
     #[inline]
     pub(crate) fn select_handoff_target_excluding_reserved(
         &self,
@@ -334,7 +354,11 @@ impl WorkerBalance {
         } else {
             0
         };
-        let my_key = (my_pending, my_active);
+        let my_key = if is_tls {
+            (my_active, my_pending)
+        } else {
+            (my_active, 0)
+        };
         if my_key == (0, 0) {
             return None;
         }
@@ -354,9 +378,11 @@ impl WorkerBalance {
                 if slot.tls_admission.available_pending() == 0 {
                     continue;
                 }
-                (slot.tls_admission.in_flight_pending(), slot.active_conns())
+                let peer_pending = slot.tls_admission.in_flight_pending();
+                let peer_active = slot.active_conns();
+                (peer_active, peer_pending)
             } else {
-                (0, slot.active_conns())
+                (slot.active_conns(), 0)
             };
             if key < best_key {
                 best_key = key;
@@ -370,9 +396,11 @@ impl WorkerBalance {
     }
 
     /// When `self_idx`'s local Stage 1 TLS `pending` pool is saturated, picks
-    /// the least TLS loaded eligible peer worker `j != self_idx` and reserves
-    /// BOTH a `handoff_tx` channel slot AND a Stage 1 TLS pending permit on
-    /// that peer before calling `poll_accept`.
+    /// the eligible peer worker `j != self_idx` with the lowest
+    /// `(in_flight_pending, active_conns)` (prioritizing free handshake
+    /// capacity under Stage 1 flood saturation, tie breaking on total
+    /// connections) and reserves BOTH a `handoff_tx` channel slot AND a Stage 1
+    /// TLS pending permit on that peer before calling `poll_accept`.
     pub(crate) fn try_reserve_peer_tls_handoff(
         &self,
         self_idx: usize,
@@ -403,7 +431,9 @@ impl WorkerBalance {
                 {
                     continue;
                 }
-                let key = (slot.tls_admission.in_flight_pending(), slot.active_conns());
+                let peer_pending = slot.tls_admission.in_flight_pending();
+                let peer_active = slot.active_conns();
+                let key = (peer_pending, peer_active);
                 if key < best_key {
                     best_key = key;
                     best_idx = Some(idx);
@@ -516,20 +546,51 @@ impl Workers {
             handoff_rxs.push(handoff_rx);
         }
         let balance = Arc::new(WorkerBalance::new(slots));
+        let allowed_cpus = caph_sys::allowed_cpus();
+        crate::files::record_pre_pin_parallelism(allowed_cpus.len());
+        let pin_workers = count > 1 && count == allowed_cpus.len();
+        let full_mask: Option<Arc<[usize]>> =
+            pin_workers.then(|| Arc::from(allowed_cpus.as_slice()));
         let mut workers = Vec::with_capacity(count);
         for (index, handoff_rx) in handoff_rxs.into_iter().enumerate() {
             let (ready, handle) = std::sync::mpsc::channel();
             let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
             let (stop, stopped) = oneshot::channel::<()>();
             let worker_balance = Arc::clone(&balance);
+            let pin_cpu = pin_workers.then(|| allowed_cpus[index]);
+            let worker_full_mask = full_mask.as_ref().map(Arc::clone);
             let thread = thread::Builder::new()
                 .name(format!("caph-w{index}"))
                 .spawn(move || {
-                    let runtime = match tokio::runtime::Builder::new_current_thread()
-                        .max_blocking_threads(MAX_BLOCKING_THREADS)
-                        .enable_all()
-                        .build()
+                    if let Some(cpu) = pin_cpu
+                        && let Err(e) = caph_sys::pin_current_thread_to_cpu(cpu)
+                        && !PIN_WARNED.swap(true, Ordering::Relaxed)
                     {
+                        caph_obs::warn!(
+                            "worker {index} CPU affinity pinning to CPU {cpu} failed: {e}"
+                        );
+                    }
+                    let mut builder = tokio::runtime::Builder::new_current_thread();
+                    builder
+                        .max_blocking_threads(MAX_BLOCKING_THREADS)
+                        .event_interval(16)
+                        .enable_all();
+                    if let Some(mask) = worker_full_mask {
+                        // Restore the full inherited cpuset on Tokio's
+                        // `spawn_blocking` pool threads so file reads,
+                        // compression, SWR probes, and DNS do not contend
+                        // with this worker's pinned event loop CPU.
+                        builder.on_thread_start(move || {
+                            if let Err(e) = caph_sys::set_current_thread_affinity(&mask)
+                                && !RESTORE_AFFINITY_WARNED.swap(true, Ordering::Relaxed)
+                            {
+                                caph_obs::warn!(
+                                    "restoring blocking pool CPU affinity mask failed: {e}"
+                                );
+                            }
+                        });
+                    }
+                    let runtime = match builder.build() {
                         Ok(runtime) => runtime,
                         Err(e) => {
                             let _ = ready.send(Err(e));
@@ -537,16 +598,17 @@ impl Workers {
                         }
                     };
                     INDEX.with(|i| i.set(Some(index)));
+                    WORKER_COUNT.with(|c| c.set(count));
                     ACTIVE_CONNS.with(|c| c.set(0));
                     SHED_WATERMARK.with(|w| w.set(KEEP_ALIVE_SHED_WATERMARK));
                     let _ = ready.send(Ok(runtime.handle().clone()));
                     // Drive worker TCP accept loops and handed off connection
                     // draining directly inside the `block_on` root future so
                     // Tokio `current_thread` polls them every `event_interval`
-                    // (61 tasks) ahead of `core.tasks`, preventing accept FIFO
-                    // starvation under heavy connection floods. Bounded
-                    // teardown afterwards cancels async tasks and refuses to
-                    // block forever on stuck blocking threads.
+                    // (16 tasks) ahead of `core.tasks`, preventing accept FIFO
+                    // starvation and reducing tail latency under heavy load.
+                    // Bounded teardown afterwards cancels async tasks and
+                    // refuses to block forever on stuck blocking threads.
                     runtime.block_on(crate::server::run_worker_accept_root(
                         index,
                         cmd_rx,
@@ -2179,8 +2241,11 @@ mod tests {
     #[test]
     fn locally_tls_saturated_worker_forwards_new_tls_accepts_to_idle_peer() {
         block_on(async {
-            // 1. Unit check: TLS target selection ranks pending TLS load ahead
-            //    of idle keep-alive `active_conns`.
+            // 1. Unit check: realistic `active >= pending` semantics (every
+            //    handshaking TLS socket already holds a WorkerConnGuard).
+            //    TLS target selection breaks total load ties `(active, pending)`
+            //    in favor of lower `pending` without double counting pending
+            //    handshakes 2x, and never turns a loaded peer into a magnet.
             {
                 let (tx0, _rx0) = mpsc::channel(4);
                 let (tx1, _rx1) = mpsc::channel(4);
@@ -2194,18 +2259,28 @@ mod tests {
                         tx1,
                     )),
                 ]);
+                // Worker 0: 1 handshaking TLS socket -> (active=1, pending=1).
+                // Worker 1: 1 established socket -> (active=1, pending=0).
                 let _w0_active = bal.slot(0).acquire_conn();
                 let _w0_pending = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
-                let _w1_idle: Vec<_> = (0..5).map(|_| bal.slot(1).acquire_conn()).collect();
+                let _w1_tied = bal.slot(1).acquire_conn();
                 assert_eq!(
                     bal.select_handoff_target(0, 1, false),
                     None,
-                    "plain HTTP still prefers lower active_conns"
+                    "plain HTTP sees equal active_conns (1 == 1)"
                 );
                 assert_eq!(
                     bal.select_handoff_target(0, 1, true),
                     Some(1),
-                    "TLS prefers peer with 0 pending TLS handshakes over higher active_conns"
+                    "TLS breaks tied total load (1, 0) < (1, 1) in favor of 0 pending"
+                );
+                // Add 1 more established socket to worker 1 -> (active=2, pending=0).
+                // With zero 2x pending double count, (2, 0) > (1, 1) keeps locally!
+                let _w1_second = bal.slot(1).acquire_conn();
+                assert_eq!(
+                    bal.select_handoff_target(0, 1, true),
+                    None,
+                    "TLS must NOT double count pending: (2, 0) > (1, 1) keeps locally"
                 );
             }
 
@@ -2453,5 +2528,152 @@ mod tests {
             let _ = stop1_tx.send(());
             let _ = root1.await;
         });
+    }
+
+    #[test]
+    fn tls_handoff_prevents_magnet_skew_while_preserving_stage1_flood_skip() {
+        let mut slots = Vec::new();
+        let mut _rxs = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel(4);
+            slots.push(Arc::new(WorkerSlot::new(
+                Arc::new(TlsAdmission::with_limits(2, 1)),
+                tx,
+            )));
+            _rxs.push(rx);
+        }
+        let bal = WorkerBalance::new(slots);
+
+        // Realistic `active >= pending` model (every handshaking TLS socket
+        // already holds a WorkerConnGuard):
+        // Worker 0: 1 handshaking TLS socket -> key (active=1, pending=1).
+        // Worker 1: 10 established sockets -> key (active=10, pending=0).
+        // Worker 2: 1 handshaking TLS socket -> key (active=1, pending=1).
+        let _w0_active = bal.slot(0).acquire_conn();
+        let _w0_p1 = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
+        let _w1_active: Vec<_> = (0..10).map(|_| bal.slot(1).acquire_conn()).collect();
+        let _w2_active = bal.slot(2).acquire_conn();
+        let _w2_p1 = bal.slot(2).tls_admission().try_acquire_pending().unwrap();
+
+        // (active=10, pending=0) MUST NEVER beat (active=1, pending=1).
+        assert_eq!(
+            bal.select_handoff_target(0, 1, true),
+            None,
+            "(10, 0) must never beat (1, 1) under total plus pending TLS balancing"
+        );
+
+        // When worker 0 adds 1 established socket (active=2, pending=1),
+        // it chooses worker 2 (active=1, pending=1), NOT worker 1 (active=10, pending=0).
+        let _w0_active2 = bal.slot(0).acquire_conn();
+        assert_eq!(
+            bal.select_handoff_target(0, 1, true),
+            Some(2),
+            "must select (active=1, pending=1) over (active=10, pending=0)"
+        );
+
+        // Stage 1 flood saturation on worker 2 (`available_pending() == 0`):
+        // worker 2 must be strictly skipped even though its active count is lower!
+        let _w2_active2 = bal.slot(2).acquire_conn();
+        let _w2_p2 = bal.slot(2).tls_admission().try_acquire_pending().unwrap();
+        assert_eq!(bal.slot(2).tls_admission().available_pending(), 0);
+        // Under normal selection, worker 0 (2, 1) still keeps locally rather than
+        // handing off to (10, 0), and skips saturated worker 2.
+        assert_eq!(bal.select_handoff_target(0, 1, true), None);
+
+        // Under local Stage 1 saturation on worker 0 (`available_pending() == 0`),
+        // `try_reserve_peer_tls_handoff` MUST strictly skip saturated worker 2 and
+        // route to non saturated worker 1.
+        let _w0_active3 = bal.slot(0).acquire_conn();
+        let _w0_p2 = bal.slot(0).tls_admission().try_acquire_pending().unwrap();
+        assert_eq!(bal.slot(0).tls_admission().available_pending(), 0);
+        let mut cursor = 2usize; // start directly on saturated worker 2
+        let res = bal
+            .try_reserve_peer_tls_handoff(0, &mut cursor)
+            .expect("must route to non saturated peer worker 1");
+        assert_eq!(
+            res.target_idx, 1,
+            "Stage 1 flood saturation must skip saturated worker 2 and pick worker 1"
+        );
+        drop(res);
+
+        // With two non saturated peers under Stage 1 flood saturation,
+        // `try_reserve_peer_tls_handoff` prioritizes least pending first, then total.
+        drop((_w2_p2, _w2_active2));
+        // Now worker 1 has (pending=0, active=10) and worker 2 has (pending=1, active=1).
+        let mut cursor2 = 2usize;
+        let res2 = bal
+            .try_reserve_peer_tls_handoff(0, &mut cursor2)
+            .expect("must pick peer with lowest pending under Stage 1 saturation");
+        assert_eq!(
+            res2.target_idx, 1,
+            "under Stage 1 saturation, least pending (0, 10) beats (1, 1)"
+        );
+        drop(res2);
+    }
+
+    #[test]
+    fn pinned_workers_do_not_inflate_cache_budget_and_blocking_threads_restore_full_affinity() {
+        let allowed = caph_sys::allowed_cpus();
+        assert!(!allowed.is_empty());
+
+        // 1. Pinned worker pool (`count = 16`): even when the worker thread pins
+        //    itself to a single CPU (so `available_parallelism()` reports 1),
+        //    `worker_cache_budget()` uses the true multi worker count (128 MiB / 16 = 8 MiB),
+        //    NOT the inflated 16 MiB cap!
+        let workers_16 = Workers::start(16).unwrap();
+        let target_cpu = allowed[0];
+        let (tx, rx) = std::sync::mpsc::channel();
+        workers_16.handles().next().unwrap().spawn(async move {
+            caph_sys::pin_current_thread_to_cpu(target_cpu).unwrap();
+            let seen_avail = std::thread::available_parallelism().map_or(0, usize::from);
+            let budget = crate::files::worker_cache_budget();
+            let _ = tx.send((seen_avail, budget));
+        });
+        let (seen_avail, budget_16) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            seen_avail, 1,
+            "pinned worker thread observes 1 CPU via available_parallelism"
+        );
+        assert_eq!(
+            budget_16,
+            8 * 1024 * 1024,
+            "pinned 16 worker pool must keep 8 MiB per worker (128 MiB / 16), never inflate to 16 MiB"
+        );
+        drop(workers_16);
+
+        // 2. Real `pin_workers == true` pool (`count == allowed.len()` when > 1):
+        //    worker event loop thread is pinned to 1 CPU, while Tokio `spawn_blocking`
+        //    threads restore the full inherited cpuset via `on_thread_start`, AND
+        //    `worker_cache_budget()` uses `allowed.len()`.
+        if allowed.len() > 1 {
+            let expected_budget =
+                ((128 * 1024 * 1024) / allowed.len()).clamp(2 * 1024 * 1024, 16 * 1024 * 1024);
+            let workers = Workers::start(allowed.len()).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            workers.handles().next().unwrap().spawn(async move {
+                let worker_cpus = caph_sys::allowed_cpus();
+                let budget = crate::files::worker_cache_budget();
+                let blocking_cpus = tokio::task::spawn_blocking(caph_sys::allowed_cpus)
+                    .await
+                    .unwrap();
+                let _ = tx.send((worker_cpus, blocking_cpus, budget));
+            });
+            let (worker_cpus, blocking_cpus, budget) =
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                worker_cpus,
+                vec![allowed[0]],
+                "worker 0 event loop thread must be pinned to allowed[0]"
+            );
+            assert_eq!(
+                blocking_cpus, allowed,
+                "spawn_blocking thread must restore the full inherited CPU affinity mask"
+            );
+            assert_eq!(
+                budget, expected_budget,
+                "pinned worker cache budget must match 128 MiB / N clamped 2..16 MiB"
+            );
+            drop(workers);
+        }
     }
 }

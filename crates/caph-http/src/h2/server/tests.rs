@@ -2334,10 +2334,15 @@ fn connection_send_preencoded_inline_covers_bodies_windows_backpressure_and_rfc_
 
     let chunk_32k = vec![b'b'; 32 * 1024];
     let mut hit_high_water = false;
+    // Open 8 streams up front before filling output past `INTAKE_PAUSE_WATER`
+    // so this step directly tests `send_preencoded_inline`'s `OUTPUT_HIGH_WATER`
+    // backpressure guard and resume on the 8th (256 KiB + framing > 256 KiB) stream.
+    for i in 0..8u32 {
+        bp.get(1 + i * 2);
+    }
+    bp.events();
     let mut next_sid = 1u32;
-    for _ in 0..16 {
-        bp.get(next_sid);
-        bp.events();
+    for _ in 0..8 {
         match bp
             .conn
             .send_preencoded_inline(next_sid, &[&hdr], &chunk_32k, false)
@@ -4037,4 +4042,363 @@ fn inline_small_body_matches_shared_frames_debits_window_and_falls_back_cleanly(
     assert!(rest2.is_empty());
     assert!(s1_end);
     assert_eq!(s1_body, body_4k);
+}
+
+#[test]
+fn shared_data_run_matches_frame_by_frame_wire_bytes_and_single_arc_ownership() {
+    use std::io::IoSlice;
+
+    let max_frame = 16_384usize;
+    let stream_id = 37u32;
+
+    let reference_wire = |payload: &[u8], end_stream: bool| -> Vec<u8> {
+        let mut expected = Vec::new();
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let end = (pos + max_frame).min(payload.len());
+            let is_last = end == payload.len();
+            frame::data(
+                &mut expected,
+                stream_id,
+                &payload[pos..end],
+                end_stream && is_last,
+            );
+            pos = end;
+        }
+        expected
+    };
+
+    // Cover empty, sub-frame, exact max_frame multiples, and 67,294 B (5-frame vendor.js.br).
+    let sizes = [
+        0usize, 1, 7, 735, 16_383, 16_384, 16_385, 32_768, 49_152, 67_294,
+    ];
+    let step_schedules: &[&[usize]] = &[
+        &[1],                                  // 1 B step: splits every single byte of every 9 B header!
+        &[5],      // 5 B step: mid-9-byte header and cross-header boundary!
+        &[13],     // 13 B step: header + 4 B payload in one advance!
+        &[16_384], // 16 KiB step: TLS record boundary across 9 B DATA headers!
+        &[9, 16_384, 4, 5, 7, 16_393, 65_536], // mixed exact and misaligned splits!
+    ];
+
+    for &size in &sizes {
+        let raw: Vec<u8> = (0..size)
+            .map(|i| ((i.wrapping_mul(41) + 17) % 251) as u8)
+            .collect();
+        let expected = reference_wire(&raw, true);
+
+        // 1. Verify single Arc ownership and exact bit-for-bit output via
+        // `fill_slices_capped` + `advance(n)` for every partial split schedule.
+        for &schedule in step_schedules {
+            let shared: Arc<[u8]> = Arc::from(raw.as_slice());
+            let shared_base = shared.as_ptr() as usize;
+            let shared_end = shared_base + shared.len();
+
+            let mut q = OutputQueue::new();
+            // Prefix an inline header so we test Inline -> SharedDataRun -> Inline transitions too.
+            let prefix = b"PREF9";
+            let suffix = b"SUFF7";
+            q.inline_write(|b| b.extend_from_slice(prefix));
+            q.push_shared_data_run(stream_id, Arc::clone(&shared), 0, size, max_frame, true);
+            q.inline_write(|b| b.extend_from_slice(suffix));
+
+            let mut full_expected =
+                Vec::with_capacity(prefix.len() + expected.len() + suffix.len());
+            full_expected.extend_from_slice(prefix);
+            full_expected.extend_from_slice(&expected);
+            full_expected.extend_from_slice(suffix);
+            assert_eq!(q.pending_len(), full_expected.len());
+
+            if size > 0 {
+                // Single-owner check: caller's handle + ONE SharedDataRun owner == 2
+                // regardless of whether the run spans 1 frame or 5 frames (67,294 B)!
+                assert_eq!(
+                    Arc::strong_count(&shared),
+                    2,
+                    "SharedDataRun must hold exactly 1 Arc clone for size={size}"
+                );
+                assert!(
+                    q.inline_slice().is_none(),
+                    "segmented SharedDataRun queue must return None from inline_slice"
+                );
+            } else {
+                assert_eq!(Arc::strong_count(&shared), 1);
+                assert_eq!(q.inline_slice(), Some(full_expected.as_slice()));
+            }
+
+            let mut collected = Vec::with_capacity(full_expected.len());
+            let mut saw_zero_copy = false;
+            let mut idx = 0usize;
+            while q.pending_len() > 0 {
+                let step = schedule[idx % schedule.len()];
+                idx += 1;
+                let before = q.pending_len();
+                let mut iov = [IoSlice::new(&[]); 16];
+                let (n, got) = q.fill_slices_capped(&mut iov, step);
+                assert!(n > 0 && n <= iov.len());
+                assert!(got > 0 && got <= step && got <= before);
+                let mut sum = 0usize;
+                for s in &iov[..n] {
+                    assert!(!s.is_empty(), "SharedDataRun must never emit empty IoSlice");
+                    let ptr = s.as_ptr() as usize;
+                    if size > 0 && ptr >= shared_base && ptr + s.len() <= shared_end {
+                        saw_zero_copy = true;
+                    }
+                    collected.extend_from_slice(s);
+                    sum += s.len();
+                }
+                assert_eq!(sum, got);
+                q.advance(got);
+                assert_eq!(q.pending_len(), before - got);
+            }
+            assert_eq!(
+                collected, full_expected,
+                "wire mismatch for size={size} schedule={schedule:?}"
+            );
+            assert_eq!(
+                Arc::strong_count(&shared),
+                1,
+                "Arc must drop as soon as SharedDataRun finishes"
+            );
+            if size > 0 {
+                assert!(saw_zero_copy, "payload slices must point into Arc<[u8]>");
+            }
+        }
+
+        // 2. Verify `front_slice()` + `advance()` and mid-header `linearize_mut()` parity.
+        if size > 0 {
+            let shared: Arc<[u8]> = Arc::from(raw.as_slice());
+            let mut q = OutputQueue::new();
+            q.push_shared_data_run(stream_id, Arc::clone(&shared), 0, size, max_frame, true);
+            assert_eq!(Arc::strong_count(&shared), 2);
+            // Advance 4 bytes (mid first 9-byte DATA header), then linearize!
+            let mut got = Vec::new();
+            let first = q.front_slice();
+            assert_eq!(first.len(), HEADER_LEN);
+            got.extend_from_slice(&first[..4]);
+            q.advance(4);
+            assert_eq!(q.front_slice().len(), HEADER_LEN - 4);
+            got.extend_from_slice(q.linearize_mut());
+            assert_eq!(
+                got, expected,
+                "mid-header linearize mismatch for size={size}"
+            );
+            assert_eq!(Arc::strong_count(&shared), 1);
+        }
+    }
+}
+
+#[test]
+fn proactive_headers_intake_pause_and_frame_budget_and_helpers_preserve_hpack_and_fairness() {
+    // 1. `buffered_input_has_complete_frame` boundary cases.
+    assert!(!buffered_input_has_complete_frame(&[]));
+    assert!(!buffered_input_has_complete_frame(&[0u8; 8]));
+    let mut zero_len = Vec::new();
+    frame::settings_ack(&mut zero_len);
+    assert!(buffered_input_has_complete_frame(&zero_len));
+    let mut ping_frame = Vec::new();
+    frame::ping(&mut ping_frame, *b"12345678", false);
+    assert!(!buffered_input_has_complete_frame(
+        &ping_frame[..HEADER_LEN]
+    ));
+    assert!(!buffered_input_has_complete_frame(
+        &ping_frame[..ping_frame.len() - 1]
+    ));
+    assert!(buffered_input_has_complete_frame(&ping_frame));
+    ping_frame.push(0xaa);
+    assert!(buffered_input_has_complete_frame(&ping_frame));
+    let mut max_frame_buf = Vec::new();
+    frame::write_header(&mut max_frame_buf, 16_384, frame::DATA, 0, 1);
+    max_frame_buf.resize(HEADER_LEN + 16_383, 0);
+    assert!(!buffered_input_has_complete_frame(&max_frame_buf));
+    max_frame_buf.push(0);
+    assert!(buffered_input_has_complete_frame(&max_frame_buf));
+
+    // 2. `Connection::inline_output_slice()` across empty, pure-inline,
+    //    segmented `SharedDataRun`, and return to pure-inline after drain.
+    let mut cli = Client::new();
+    let preface_slice = cli
+        .conn
+        .inline_output_slice()
+        .expect("server preface is pure inline");
+    assert_eq!(preface_slice, cli.conn.output_slice());
+    cli.output();
+    assert_eq!(cli.conn.inline_output_slice(), None);
+
+    cli.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]); // 1 MiB stream window
+    cli.frame(frame::WINDOW_UPDATE, 0, 0, &(1024 * 1024u32).to_be_bytes());
+    cli.output();
+    assert_eq!(cli.conn.inline_output_slice(), None);
+
+    let shared_body: Arc<[u8]> = Arc::from(vec![b'S'; 32_768]);
+    let req_block = cli.block(&get_fields("/shared-run"));
+    let mut req_wire = Vec::new();
+    frame::headers(&mut req_wire, 1, &req_block, true, 16_384);
+    cli.conn
+        .recv_with_fast_path(&req_wire, cli.now, |_req, resp| {
+            assert!(resp.send_dynamic_shared(200, &[], Some(Arc::clone(&shared_body))));
+        });
+    assert_eq!(
+        cli.conn.inline_output_slice(),
+        None,
+        "output with SharedDataRun must return None from inline_output_slice"
+    );
+    // Append a trailing control frame behind the SharedDataRun, drain past the
+    // SharedDataRun, and verify inline_output_slice returns Some for the trailing inline frame!
+    let before_ping = cli.conn.pending_output_len();
+    cli.frame(frame::PING, 0, 0, b"inline!!");
+    let after_ping = cli.conn.pending_output_len();
+    assert_eq!(after_ping - before_ping, HEADER_LEN + 8);
+    cli.conn.advance_output(before_ping);
+    let tail_inline = cli
+        .conn
+        .inline_output_slice()
+        .expect("after SharedDataRun drains, trailing inline PING ACK is contiguous");
+    assert_eq!(tail_inline.len(), HEADER_LEN + 8);
+    cli.conn.advance_output(tail_inline.len());
+    assert_eq!(cli.conn.inline_output_slice(), None);
+
+    // 3. Proactive `HEADERS` intake pause (`INTAKE_PAUSE_WATER = 192 KiB`):
+    //    - Control frames (PING, WINDOW_UPDATE, SETTINGS) proceed without pausing.
+    //    - HEADERS stops cleanly BEFORE 9 B header with ZERO HPACK table mutation.
+    //    - Draining output below 192 KiB resumes cleanly and decodes the paused HEADERS.
+    cli.conn
+        .out
+        .inline_write(|buf| buf.resize(INTAKE_PAUSE_WATER, 0x55));
+    assert_eq!(cli.conn.pending_output_len(), INTAKE_PAUSE_WATER);
+    assert!(cli.conn.wants_read());
+
+    let mut mixed = Vec::new();
+    frame::window_update(&mut mixed, 0, 4096);
+    frame::ping(&mut mixed, *b"ctrlok01", false);
+    let ctrl_len = mixed.len();
+    // HEADERS with incremental indexing (`x-must-not-index: paused`) MUST NOT
+    // mutate decoder dynamic table when paused!
+    let mut hdr_block = Vec::new();
+    hdr_block.extend_from_slice(&[0x82, 0x87, 0x84]);
+    hdr_block.push(0x41);
+    crate::hpack::encode_str(&mut hdr_block, 0, 7, b"pause.test");
+    hdr_block.push(0x40);
+    crate::hpack::encode_str(&mut hdr_block, 0, 7, b"x-must-not-index");
+    crate::hpack::encode_str(&mut hdr_block, 0, 7, b"paused");
+    frame::headers(&mut mixed, 3, &hdr_block, true, 16_384);
+
+    let inserted_before = cli.conn.decoder.table().inserted();
+    let send_window_before = cli.conn.send_window;
+    let mut fast_called = false;
+    let used = cli
+        .conn
+        .recv_with_fast_path(&mixed, cli.now, |_req, _resp| {
+            fast_called = true;
+        });
+    assert_eq!(
+        used, ctrl_len,
+        "control frames must be consumed while HEADERS pauses at exact 9 B header boundary"
+    );
+    assert!(!fast_called);
+    assert_eq!(cli.conn.send_window, send_window_before + 4096);
+    assert_eq!(
+        cli.conn.decoder.table().inserted(),
+        inserted_before,
+        "paused HEADERS must mutate zero HPACK dynamic table state"
+    );
+    assert!(buffered_input_has_complete_frame(&mixed[used..]));
+
+    // Drain output below INTAKE_PAUSE_WATER and resume `&mixed[used..]` cleanly.
+    cli.conn.advance_output(cli.conn.pending_output_len());
+    let mut resumed_ok = false;
+    let used2 = cli
+        .conn
+        .recv_with_fast_path(&mixed[used..], cli.now, |req, resp| {
+            assert_eq!(req.authority, b"pause.test");
+            resumed_ok = resp.send_dynamic_headers(200, &[], Some(b"ok"));
+        });
+    assert_eq!(used2, mixed.len() - used);
+    assert!(resumed_ok);
+    assert_eq!(cli.conn.decoder.table().inserted(), inserted_before + 2);
+    cli.output();
+
+    // 4. Bounded frame budget (`H2_TURN_FRAME_BUDGET = 128`):
+    //    - 200 small HEADERS frames in one buffer decode exactly 128 on turn 1
+    //      and the remaining 72 on turn 2 with zero lost frames.
+    //    - A `HEADERS` + `CONTINUATION` pair starting at frame #128 is NOT
+    //      split mid-block!
+    let mut budget_cli = Client::new();
+    budget_cli.output();
+    let mut batch = Vec::new();
+    for i in 0..200u32 {
+        let sid = 1 + i * 2;
+        let blk = budget_cli.block(&get_fields("/fair"));
+        if i == (H2_TURN_FRAME_BUDGET as u32 - 1) {
+            // Frame #128 (0-based 127): split across HEADERS + CONTINUATION!
+            let mid = blk.len() / 2;
+            frame::write_header(&mut batch, mid, frame::HEADERS, frame::END_STREAM, sid);
+            batch.extend_from_slice(&blk[..mid]);
+            frame::write_header(
+                &mut batch,
+                blk.len() - mid,
+                frame::CONTINUATION,
+                frame::END_HEADERS,
+                sid,
+            );
+            batch.extend_from_slice(&blk[mid..]);
+        } else {
+            frame::headers(&mut batch, sid, &blk, true, 16_384);
+        }
+    }
+
+    let mut turn1_reqs = 0usize;
+    let u1 = budget_cli
+        .conn
+        .recv_with_fast_path(&batch, budget_cli.now, |_req, resp| {
+            assert!(resp.send_dynamic_headers(200, &[], Some(b"1")));
+            turn1_reqs += 1;
+        });
+    assert!(
+        u1 < batch.len(),
+        "frame budget must return before consuming all 200 requests"
+    );
+    assert_eq!(
+        turn1_reqs, H2_TURN_FRAME_BUDGET,
+        "turn 1 must finish the HEADERS+CONTINUATION pair at frame 128 without splitting it"
+    );
+    assert!(
+        !budget_cli.conn.has_incomplete_headers(),
+        "frame budget must never leave an incomplete CONTINUATION open"
+    );
+    assert!(buffered_input_has_complete_frame(&batch[u1..]));
+    budget_cli.output();
+
+    let mut turn2_reqs = 0usize;
+    let u2 = budget_cli
+        .conn
+        .recv_with_fast_path(&batch[u1..], budget_cli.now, |_req, resp| {
+            assert!(resp.send_dynamic_headers(200, &[], Some(b"1")));
+            turn2_reqs += 1;
+        });
+    assert_eq!(u1 + u2, batch.len());
+    assert_eq!(turn2_reqs, 200 - H2_TURN_FRAME_BUDGET);
+    assert!(budget_cli.conn.failure().is_none());
+
+    // 5. `buffered_input_has_complete_frame` returns true immediately for a
+    //    9 byte oversized frame header (`frame_len > MIN_FRAME_SIZE`) so
+    //    drivers do not delay `FRAME_SIZE_ERROR` rejection waiting for body bytes.
+    let mut oversized_hdr = Vec::new();
+    frame::write_header(
+        &mut oversized_hdr,
+        (MIN_FRAME_SIZE + 1) as usize,
+        frame::DATA,
+        0,
+        1,
+    );
+    assert_eq!(oversized_hdr.len(), HEADER_LEN);
+    assert!(
+        buffered_input_has_complete_frame(&oversized_hdr),
+        "oversized 9 byte header must trigger immediate FRAME_SIZE_ERROR dispatch"
+    );
+    assert!(!buffered_input_has_complete_frame(
+        &oversized_hdr[..HEADER_LEN - 1]
+    ));
+    let mut partial_valid_hdr = Vec::new();
+    frame::write_header(&mut partial_valid_hdr, 16, frame::DATA, 0, 1);
+    assert!(!buffered_input_has_complete_frame(&partial_valid_hdr));
 }

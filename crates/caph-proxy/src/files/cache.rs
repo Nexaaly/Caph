@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
-use caph_config::{Coding, Encode, HeaderOp};
+use caph_config::{Coding, Encode, FilesSpec, HeaderOp};
 use caph_files::{
     Conditions, FileIdentity, Outcome as FileOutcome, Validators,
     front::{
@@ -34,7 +34,8 @@ use super::{
     MAX_WORKER_CACHE_BUDGET, MIN_WORKER_CACHE_BUDGET, OwnedBody, REVALIDATE_INFLIGHT_WINDOW,
     REVALIDATE_INTERVAL, TOTAL_CACHE_BUDGET,
     resolve::{
-        LoadedFile, SelectedRep, evaluate_sidecar, negotiate_dynamic, select_base_representation,
+        BlockingResult, LoadedFile, OwnedConditions, ResolveInput, ResolveOutcome, SelectedRep,
+        evaluate_sidecar, negotiate_dynamic, resolve_and_maybe_read, select_base_representation,
     },
     sidecar_slot,
 };
@@ -56,6 +57,17 @@ const MAX_LOADING_WAITERS: u16 = 128;
 /// 64 workers never trigger synchronized 1-second filesystem stat storms
 /// while keeping hard `MAX_STALE_AGE = 2s` completely unchanged.
 const REVALIDATE_JITTER_MS: u64 = 150;
+/// Number of independent lock shards in [`StatOracle`] (power of two).
+const ORACLE_SHARDS: usize = 16;
+/// Maximum metadata entries retained per [`StatOracle`] shard.
+const MAX_ORACLE_ENTRIES_PER_SHARD: usize = 256;
+/// Fixed size hashed invalidation watermark slots per [`StatOracle`] shard
+/// (power of two), blocking stale concurrent `record_loaded` publishes for
+/// absent paths without allocating or evicting live `OracleFileMeta` entries.
+const ORACLE_TOMBSTONE_SLOTS: usize = 64;
+/// Bounded wait lease armed on sibling workers when another worker already has
+/// a cross worker [`StatOracle`] disk probe in flight for `(key, path)`.
+const ORACLE_WAIT_WINDOW: Duration = Duration::from_millis(50);
 /// Inline HTTP/2 static header descriptor slots stored inside [`PrebuiltHeads`]
 /// with zero extra heap allocation for typical static file responses.
 const INLINE_H2_FIELDS: usize = 12;
@@ -194,13 +206,26 @@ impl<'a> Iterator for StaticH2Fields<'a> {
     }
 }
 
-pub(super) fn worker_cache_budget() -> usize {
+static PRE_PIN_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+/// Records the process CPU parallelism before worker threads pin themselves to
+/// individual cores so [`worker_cache_budget`] never observes a 1 CPU affinity
+/// mask and inflates per worker cache memory.
+pub(crate) fn record_pre_pin_parallelism(cpus: usize) {
+    if cpus > 0 {
+        let _ = PRE_PIN_PARALLELISM.set(cpus);
+    }
+}
+
+pub(crate) fn worker_cache_budget() -> usize {
     if crate::workers::current().is_none() {
         return MAIN_THREAD_CACHE_BUDGET;
     }
-    static PARALLELISM: OnceLock<usize> = OnceLock::new();
-    let workers =
-        *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let workers = crate::workers::current_count()
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            *PRE_PIN_PARALLELISM.get_or_init(|| caph_sys::allowed_cpus().len().max(1))
+        });
     (TOTAL_CACHE_BUDGET / workers).clamp(MIN_WORKER_CACHE_BUDGET, MAX_WORKER_CACHE_BUDGET)
 }
 
@@ -755,11 +780,16 @@ pub(super) struct CachedEntry {
     pub(super) start_seq: u64,
     /// Active bounded revalidation lease `(token, lease_expiry)`.
     pub(super) inflight: Option<(u64, Instant)>,
+    /// Active bounded background stale while revalidate refresh lease
+    /// `(token, lease_expiry)` for this entry on the owning worker (`None`
+    /// when idle). Expired tokens are treated as inactive so a hung blocking
+    /// task cannot extend stale leases past `REVALIDATE_INFLIGHT_WINDOW`.
+    pub(super) bg_inflight: Option<(u64, Instant)>,
     /// Short bounded handoff lease granting a single stale fast path caller
-    /// exclusive entry into `files::serve` to acquire `inflight` while
-    /// concurrent inline fast path requests keep serving warm hits within
-    /// `MAX_STALE_AGE`. Cleared once `inflight` is acquired, dropped, or
-    /// refreshed.
+    /// exclusive entry into `files::serve` to acquire `inflight`, or holding
+    /// sibling workers warm while a background or cross worker probe finishes
+    /// within `MAX_STALE_AGE`. Cleared once `inflight` is acquired, dropped,
+    /// or refreshed.
     pub(super) fast_handoff_until: Option<Instant>,
     pub(super) base_id: FileIdentity,
     pub(super) already_compressed: bool,
@@ -797,6 +827,7 @@ impl CachedEntry {
             base_checked_at: now,
             start_seq,
             inflight: None,
+            bg_inflight: None,
             fast_handoff_until: None,
             base_id,
             already_compressed,
@@ -911,6 +942,701 @@ impl Drop for RevalidateGuard {
             front_invalidate_path(self.key, &self.path);
         }
     }
+}
+
+/// Cancel safe RAII guard for a worker's single in flight background stale
+/// while revalidate task. Dropping on panic, cancellation, or error clears
+/// `entry.bg_inflight` ONLY when its `token` still owns the slot.
+pub(super) struct BgRefreshGuard {
+    cache: Arc<Mutex<FileCache>>,
+    key: FileCacheKey,
+    path: Box<[u8]>,
+    token: u64,
+    active: bool,
+}
+
+impl BgRefreshGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for BgRefreshGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut cleared = false;
+        {
+            let mut cache = lock_cache(&self.cache);
+            if cache.instance == self.key.instance && cache.generation == self.key.generation {
+                let lookup = LookupKey(self.key, &self.path);
+                if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)
+                    && entry.bg_inflight.is_some_and(|(t, _)| t == self.token)
+                {
+                    entry.bg_inflight = None;
+                    entry.fast_handoff_until = None;
+                    cleared = true;
+                }
+            }
+        }
+        if cleared {
+            front_invalidate_path(self.key, &self.path);
+        }
+    }
+}
+
+/// Immutable per route disk resolution configuration cached once per route per
+/// config generation so background SWR tasks can revalidate without changing
+/// caller fast path signatures.
+#[derive(Clone)]
+pub(super) struct RouteRefreshConfig {
+    pub(super) spec: Arc<FilesSpec>,
+    pub(super) rules: Arc<[HeaderOp]>,
+    pub(super) encode: Option<Arc<Encode>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OracleSidecar {
+    Unknown,
+    Missing {
+        checked_at: Instant,
+        start_seq: u64,
+    },
+    Present {
+        id: FileIdentity,
+        checked_at: Instant,
+        start_seq: u64,
+    },
+}
+
+impl OracleSidecar {
+    #[inline]
+    fn start_seq(self) -> Option<u64> {
+        match self {
+            OracleSidecar::Present { start_seq, .. } | OracleSidecar::Missing { start_seq, .. } => {
+                Some(start_seq)
+            }
+            OracleSidecar::Unknown => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OracleFileMeta {
+    base_id: FileIdentity,
+    checked_at: Instant,
+    start_seq: u64,
+    sidecars: [OracleSidecar; 3],
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LocalSidecarCheck {
+    Missing { start_seq: u64 },
+    Present { id: FileIdentity, start_seq: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OracleSlotKey {
+    key: FileCacheKey,
+    path: Arc<[u8]>,
+}
+
+impl Hash for OracleSlotKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+        self.path.as_ref().hash(state);
+    }
+}
+
+impl SlotKeyRef for OracleSlotKey {
+    fn cache_key(&self) -> FileCacheKey {
+        self.key
+    }
+
+    fn path_bytes(&self) -> &[u8] {
+        self.path.as_ref()
+    }
+}
+
+impl<'a> Borrow<dyn SlotKeyRef + 'a> for OracleSlotKey {
+    fn borrow(&self) -> &(dyn SlotKeyRef + 'a) {
+        self
+    }
+}
+
+struct OracleEntry {
+    slot_key: OracleSlotKey,
+    file: Option<Box<OracleFileMeta>>,
+    /// Exact invalidation sequence recorded for this `(key, path)`.
+    tombstone_seq: u64,
+    /// Minimum `start_seq` required for `record_loaded` to populate this slot,
+    /// seeded from the hashed bucket floor at insert time and raised on exact
+    /// invalidations (immune to later unrelated 404 bucket collisions).
+    min_load_seq: u64,
+    probe_inflight: Option<(u64, Instant)>,
+    referenced: bool,
+}
+
+struct StatOracleShard {
+    index: HashMap<OracleSlotKey, usize>,
+    slots: Vec<OracleEntry>,
+    clock_hand: usize,
+    /// Fixed size hashed invalidation watermarks per shard, updated in O(1)
+    /// without inserting absent paths into `slots` or evicting live entries.
+    tombstones: [u64; ORACLE_TOMBSTONE_SLOTS],
+    next_token: u64,
+}
+
+impl StatOracleShard {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            slots: Vec::new(),
+            clock_hand: 0,
+            tombstones: [0; ORACLE_TOMBSTONE_SLOTS],
+            next_token: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc_token(&mut self) -> u64 {
+        self.next_token = self.next_token.wrapping_add(1);
+        if self.next_token == 0 {
+            self.next_token = 1;
+        }
+        self.next_token
+    }
+
+    /// Bounded CLOCK eviction preserving slots with active probes when
+    /// possible (at most 1 pass when every slot holds an active probe,
+    /// otherwise amortized O(1) up to 2 passes) and folding any evicted
+    /// tombstone sequence into the shard's fixed size hashed `tombstones`
+    /// table.
+    fn evict_one_for_insert(&mut self, now: Instant) {
+        while self.slots.len() >= MAX_ORACLE_ENTRIES_PER_SHARD {
+            let len = self.slots.len();
+            if self.clock_hand >= len {
+                self.clock_hand = 0;
+            }
+            let mut victim: Option<usize> = None;
+            let mut fallback_active: Option<usize> = None;
+            let mut saw_inactive = false;
+            for step in 0..(len.saturating_mul(2)) {
+                let idx = self.clock_hand;
+                self.clock_hand = if idx + 1 == len { 0 } else { idx + 1 };
+                let entry = &mut self.slots[idx];
+                let active_probe = entry.probe_inflight.is_some_and(|(_, until)| now < until);
+                if active_probe {
+                    entry.referenced = false;
+                    if fallback_active.is_none() {
+                        fallback_active = Some(idx);
+                    }
+                    if step + 1 == len && !saw_inactive {
+                        // Every slot in this shard currently holds an active
+                        // probe; a second pass cannot change that.
+                        break;
+                    }
+                    continue;
+                }
+                saw_inactive = true;
+                if entry.referenced {
+                    entry.referenced = false;
+                    continue;
+                }
+                victim = Some(idx);
+                break;
+            }
+            let victim_idx = victim.or(fallback_active).unwrap_or(0);
+            let removed = self.slots.swap_remove(victim_idx);
+            self.index.remove(&removed.slot_key);
+            if victim_idx < self.slots.len()
+                && let Some(pos) = self.index.get_mut(&self.slots[victim_idx].slot_key)
+            {
+                *pos = victim_idx;
+            }
+            if removed.tombstone_seq > 0 {
+                let ti = StatOracle::tombstone_index(removed.slot_key.key, &removed.slot_key.path);
+                self.tombstones[ti] = self.tombstones[ti].max(removed.tombstone_seq);
+            }
+            if self.slots.is_empty() {
+                self.clock_hand = 0;
+            } else if self.clock_hand >= self.slots.len() {
+                self.clock_hand %= self.slots.len();
+            }
+        }
+    }
+}
+
+/// Cancel safe RAII guard owning the single cross worker disk probe lease in
+/// [`StatOracle`] for `(key, path)`.
+pub(super) struct OracleProbeGuard {
+    oracle: Arc<StatOracle>,
+    key: FileCacheKey,
+    path: Box<[u8]>,
+    token: u64,
+    active: bool,
+}
+
+impl OracleProbeGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for OracleProbeGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.oracle.release_probe(self.key, &self.path, self.token);
+    }
+}
+
+pub(super) enum OracleDecision {
+    FreshMatch {
+        base_checked_at: Instant,
+        start_seq: u64,
+        sidecar_checked_at: [Option<(Instant, u64)>; 3],
+    },
+    Invalidated {
+        done_seq: u64,
+    },
+    ForceRevalidate,
+    Changed {
+        start_seq: u64,
+    },
+    ProbeInFlight {
+        until: Instant,
+    },
+    ClaimedProbe(OracleProbeGuard),
+    Stale,
+}
+
+/// Lightweight cross worker metadata oracle deduplicating ONLY
+/// `(dev, ino, len, mtime, ctime, checked_at)` stat checks across all worker
+/// threads while keeping every `Arc<[u8]>` file body buffer strictly worker
+/// local (zero cross CCD atomic refcount contention on hot reads).
+pub(super) struct StatOracle {
+    shards: [Mutex<StatOracleShard>; ORACLE_SHARDS],
+    #[cfg(test)]
+    probe_claims: std::sync::atomic::AtomicUsize,
+}
+
+impl StatOracle {
+    pub(super) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(StatOracleShard::new())),
+            #[cfg(test)]
+            probe_claims: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_claims(&self) -> usize {
+        self.probe_claims.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_entries(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).slots.len())
+            .sum()
+    }
+
+    #[inline]
+    fn key_hash(key: FileCacheKey, path: &[u8]) -> u64 {
+        let h = hash_path(path)
+            ^ key.instance.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ key.generation.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (key.site as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
+            ^ (key.route as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h ^ (h >> 32)
+    }
+
+    #[inline]
+    fn shard_index_from_hash(h: u64) -> usize {
+        (h as usize) & (ORACLE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn tombstone_index_from_hash(h: u64) -> usize {
+        // Mix into high bits independent of the low shard bits so all 64
+        // tombstone buckets inside each shard are uniformly utilized.
+        let mixed = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        ((mixed >> 32) as usize) & (ORACLE_TOMBSTONE_SLOTS - 1)
+    }
+
+    #[inline]
+    fn tombstone_index(key: FileCacheKey, path: &[u8]) -> usize {
+        Self::tombstone_index_from_hash(Self::key_hash(key, path))
+    }
+
+    #[inline]
+    fn lock_shard_by_idx(&self, shard_idx: usize) -> MutexGuard<'_, StatOracleShard> {
+        self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn release_probe(&self, key: FileCacheKey, path: &[u8], token: u64) {
+        let h = Self::key_hash(key, path);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
+        let lookup = LookupKey(key, path);
+        if let Some(&idx) = shard.index.get(&lookup as &dyn SlotKeyRef) {
+            let entry = &mut shard.slots[idx];
+            if entry.probe_inflight.is_some_and(|(t, _)| t == token) {
+                entry.probe_inflight = None;
+            }
+        }
+    }
+
+    pub(super) fn record_loaded(
+        &self,
+        key: FileCacheKey,
+        path: &[u8],
+        loaded: &LoadedFile,
+        probe_sidecars: &[Coding],
+        probe_token: Option<u64>,
+    ) {
+        let h = Self::key_hash(key, path);
+        let tomb_idx = Self::tombstone_index_from_hash(h);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
+        let tomb_floor = shard.tombstones[tomb_idx];
+        let lookup = LookupKey(key, path);
+        let existing_idx = shard.index.get(&lookup as &dyn SlotKeyRef).copied();
+        let Some(idx) = existing_idx else {
+            if loaded.start_seq <= tomb_floor {
+                return;
+            }
+            shard.evict_one_for_insert(loaded.checked_at);
+            let mut sidecars = [OracleSidecar::Unknown; 3];
+            apply_loaded_sidecars(&mut sidecars, loaded, probe_sidecars);
+            let path_arc: Arc<[u8]> = Arc::from(path);
+            let slot_key = OracleSlotKey {
+                key,
+                path: Arc::clone(&path_arc),
+            };
+            let new_idx = shard.slots.len();
+            shard.slots.push(OracleEntry {
+                slot_key: OracleSlotKey {
+                    key,
+                    path: path_arc,
+                },
+                file: Some(Box::new(OracleFileMeta {
+                    base_id: loaded.base_id,
+                    checked_at: loaded.checked_at,
+                    start_seq: loaded.start_seq,
+                    sidecars,
+                })),
+                tombstone_seq: 0,
+                min_load_seq: tomb_floor,
+                probe_inflight: None,
+                referenced: true,
+            });
+            shard.index.insert(slot_key, new_idx);
+            return;
+        };
+
+        let entry = &mut shard.slots[idx];
+        if probe_token.is_some_and(|t| entry.probe_inflight.is_some_and(|(cur, _)| cur == t)) {
+            entry.probe_inflight = None;
+        }
+        entry.referenced = true;
+
+        if loaded.start_seq <= entry.min_load_seq {
+            return;
+        }
+        if let Some(meta) = entry.file.as_deref_mut() {
+            if meta.start_seq > loaded.start_seq {
+                return;
+            }
+            if meta.base_id == loaded.base_id {
+                meta.checked_at = meta.checked_at.max(loaded.checked_at);
+                meta.start_seq = meta.start_seq.max(loaded.start_seq);
+                apply_loaded_sidecars(&mut meta.sidecars, loaded, probe_sidecars);
+            } else {
+                let mut fresh_sidecars = [OracleSidecar::Unknown; 3];
+                apply_loaded_sidecars(&mut fresh_sidecars, loaded, probe_sidecars);
+                meta.base_id = loaded.base_id;
+                meta.checked_at = loaded.checked_at;
+                meta.start_seq = loaded.start_seq;
+                meta.sidecars = fresh_sidecars;
+            }
+        } else {
+            let mut sidecars = [OracleSidecar::Unknown; 3];
+            apply_loaded_sidecars(&mut sidecars, loaded, probe_sidecars);
+            entry.file = Some(Box::new(OracleFileMeta {
+                base_id: loaded.base_id,
+                checked_at: loaded.checked_at,
+                start_seq: loaded.start_seq,
+                sidecars,
+            }));
+        }
+    }
+
+    pub(super) fn record_invalidation(
+        &self,
+        key: FileCacheKey,
+        path: &[u8],
+        _now: Instant,
+        done_seq: u64,
+        probe_token: Option<u64>,
+    ) {
+        let h = Self::key_hash(key, path);
+        let tomb_idx = Self::tombstone_index_from_hash(h);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
+        shard.tombstones[tomb_idx] = shard.tombstones[tomb_idx].max(done_seq);
+        let lookup = LookupKey(key, path);
+        if let Some(&idx) = shard.index.get(&lookup as &dyn SlotKeyRef) {
+            let entry = &mut shard.slots[idx];
+            if probe_token.is_some_and(|t| entry.probe_inflight.is_some_and(|(cur, _)| cur == t)) {
+                entry.probe_inflight = None;
+            }
+            entry.referenced = true;
+            entry.tombstone_seq = entry.tombstone_seq.max(done_seq);
+            entry.min_load_seq = entry.min_load_seq.max(done_seq);
+            if entry
+                .file
+                .as_deref()
+                .is_some_and(|meta| meta.start_seq < done_seq)
+            {
+                entry.file = None;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_or_claim_probe(
+        self: &Arc<Self>,
+        key: FileCacheKey,
+        path: &[u8],
+        local_base_id: FileIdentity,
+        local_start_seq: u64,
+        local_sidecars: &[Option<LocalSidecarCheck>; 3],
+        now: Instant,
+        eff_revalidate: Duration,
+        max_stale_age: Duration,
+        local_floor: u64,
+        can_claim_probe: bool,
+    ) -> OracleDecision {
+        let h = Self::key_hash(key, path);
+        let tomb_idx = Self::tombstone_index_from_hash(h);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
+        let tomb_floor = shard.tombstones[tomb_idx];
+        let lookup = LookupKey(key, path);
+
+        if let Some(&idx) = shard.index.get(&lookup as &dyn SlotKeyRef) {
+            let entry = &mut shard.slots[idx];
+            entry.referenced = true;
+            if let Some(meta) = entry.file.as_deref() {
+                let OracleFileMeta {
+                    base_id,
+                    checked_at,
+                    start_seq,
+                    sidecars,
+                } = *meta;
+                let oracle_base_age = now.saturating_duration_since(checked_at);
+                if base_id != local_base_id && start_seq > local_start_seq {
+                    return OracleDecision::Changed { start_seq };
+                }
+                if base_id == local_base_id
+                    && oracle_base_age < eff_revalidate
+                    && oracle_base_age < max_stale_age
+                    && start_seq > local_floor
+                    && start_seq >= local_start_seq
+                {
+                    let mut sidecar_checked_at = [None; 3];
+                    let mut all_sidecars_fresh = true;
+                    for (slot, local_sc_opt) in local_sidecars.iter().enumerate() {
+                        let Some(local_sc) = *local_sc_opt else {
+                            continue;
+                        };
+                        match (local_sc, sidecars[slot]) {
+                            (
+                                LocalSidecarCheck::Missing { start_seq: l_seq },
+                                OracleSidecar::Missing {
+                                    checked_at: o_at,
+                                    start_seq: o_seq,
+                                },
+                            ) => {
+                                let sc_age = now.saturating_duration_since(o_at);
+                                if sc_age < eff_revalidate
+                                    && sc_age < max_stale_age
+                                    && o_seq > local_floor
+                                    && o_seq >= l_seq
+                                {
+                                    sidecar_checked_at[slot] = Some((o_at, o_seq));
+                                } else {
+                                    all_sidecars_fresh = false;
+                                }
+                            }
+                            (
+                                LocalSidecarCheck::Present {
+                                    id: l_id,
+                                    start_seq: l_seq,
+                                },
+                                OracleSidecar::Present {
+                                    id: o_id,
+                                    checked_at: o_at,
+                                    start_seq: o_seq,
+                                },
+                            ) => {
+                                if o_id != l_id && o_seq > l_seq {
+                                    return OracleDecision::Changed {
+                                        start_seq: o_seq.max(start_seq),
+                                    };
+                                }
+                                let sc_age = now.saturating_duration_since(o_at);
+                                if o_id == l_id
+                                    && sc_age < eff_revalidate
+                                    && sc_age < max_stale_age
+                                    && o_seq > local_floor
+                                    && o_seq >= l_seq
+                                {
+                                    sidecar_checked_at[slot] = Some((o_at, o_seq));
+                                } else {
+                                    all_sidecars_fresh = false;
+                                }
+                            }
+                            (
+                                LocalSidecarCheck::Missing { start_seq: l_seq },
+                                OracleSidecar::Present {
+                                    start_seq: o_seq, ..
+                                },
+                            )
+                            | (
+                                LocalSidecarCheck::Present {
+                                    start_seq: l_seq, ..
+                                },
+                                OracleSidecar::Missing {
+                                    start_seq: o_seq, ..
+                                },
+                            ) => {
+                                if o_seq > l_seq {
+                                    return OracleDecision::Changed {
+                                        start_seq: o_seq.max(start_seq),
+                                    };
+                                }
+                                all_sidecars_fresh = false;
+                            }
+                            (_, OracleSidecar::Unknown) => {
+                                all_sidecars_fresh = false;
+                            }
+                        }
+                    }
+                    if all_sidecars_fresh {
+                        return OracleDecision::FreshMatch {
+                            base_checked_at: checked_at,
+                            start_seq,
+                            sidecar_checked_at,
+                        };
+                    }
+                }
+            } else if entry.tombstone_seq > 0 && local_start_seq < entry.tombstone_seq {
+                return OracleDecision::Invalidated {
+                    done_seq: entry.tombstone_seq,
+                };
+            } else if entry.min_load_seq > 0 && local_start_seq < entry.min_load_seq {
+                return OracleDecision::ForceRevalidate;
+            }
+
+            if let Some((_, until)) = entry.probe_inflight
+                && now < until
+            {
+                return OracleDecision::ProbeInFlight { until };
+            }
+            if !can_claim_probe {
+                return OracleDecision::Stale;
+            }
+            let token = shard.alloc_token();
+            shard.slots[idx].probe_inflight = Some((token, now + REVALIDATE_INFLIGHT_WINDOW));
+            #[cfg(test)]
+            self.probe_claims.fetch_add(1, Ordering::Relaxed);
+            return OracleDecision::ClaimedProbe(OracleProbeGuard {
+                oracle: Arc::clone(self),
+                key,
+                path: Box::from(path),
+                token,
+                active: true,
+            });
+        }
+
+        if local_start_seq < tomb_floor {
+            return OracleDecision::ForceRevalidate;
+        }
+        if !can_claim_probe {
+            return OracleDecision::Stale;
+        }
+        shard.evict_one_for_insert(now);
+        let token = shard.alloc_token();
+        let path_arc: Arc<[u8]> = Arc::from(path);
+        let slot_key = OracleSlotKey {
+            key,
+            path: Arc::clone(&path_arc),
+        };
+        let new_idx = shard.slots.len();
+        shard.slots.push(OracleEntry {
+            slot_key: OracleSlotKey {
+                key,
+                path: path_arc,
+            },
+            file: None,
+            tombstone_seq: 0,
+            min_load_seq: tomb_floor,
+            probe_inflight: Some((token, now + REVALIDATE_INFLIGHT_WINDOW)),
+            referenced: true,
+        });
+        shard.index.insert(slot_key, new_idx);
+        #[cfg(test)]
+        self.probe_claims.fetch_add(1, Ordering::Relaxed);
+        OracleDecision::ClaimedProbe(OracleProbeGuard {
+            oracle: Arc::clone(self),
+            key,
+            path: Box::from(path),
+            token,
+            active: true,
+        })
+    }
+}
+
+fn apply_loaded_sidecars(
+    sidecars: &mut [OracleSidecar; 3],
+    loaded: &LoadedFile,
+    probe_sidecars: &[Coding],
+) {
+    for &missing_coding in &probe_sidecars[..loaded.missing_sidecars] {
+        if let Some(slot) = sidecar_slot(missing_coding)
+            && sidecars[slot]
+                .start_seq()
+                .is_none_or(|s| s <= loaded.start_seq)
+        {
+            sidecars[slot] = OracleSidecar::Missing {
+                checked_at: loaded.checked_at,
+                start_seq: loaded.start_seq,
+            };
+        }
+    }
+    if let SelectedRep::Sidecar { coding, id, .. } = &loaded.rep {
+        let slot = sidecar_slot(*coding).expect("sidecar coding has slot");
+        if sidecars[slot]
+            .start_seq()
+            .is_none_or(|s| s <= loaded.start_seq)
+        {
+            sidecars[slot] = OracleSidecar::Present {
+                id: *id,
+                checked_at: loaded.checked_at,
+                start_seq: loaded.start_seq,
+            };
+        }
+    }
+}
+
+static GLOBAL_STAT_ORACLE: OnceLock<Arc<StatOracle>> = OnceLock::new();
+
+pub(super) fn global_stat_oracle() -> Arc<StatOracle> {
+    Arc::clone(GLOBAL_STAT_ORACLE.get_or_init(|| Arc::new(StatOracle::new())))
 }
 
 struct LoadingSlot {
@@ -1054,6 +1780,9 @@ pub(super) struct FileCache {
     pub(super) instance: u64,
     pub(super) generation: u64,
     pub(super) worker_id: Option<usize>,
+    pub(super) bg_swr: bool,
+    pub(super) oracle: Option<Arc<StatOracle>>,
+    pub(super) routes: HashMap<FileCacheKey, RouteRefreshConfig>,
     pub(super) budget: usize,
     pub(super) revalidate: Duration,
     pub(super) max_stale_age: Duration,
@@ -1064,6 +1793,8 @@ pub(super) struct FileCache {
     pub(super) tombstones: HashMap<TombstoneKey, u64>,
     pub(super) tombstone_floor: u64,
     loading: HashMap<CacheSlotKey, LoadingSlot>,
+    #[cfg(test)]
+    pub(super) bg_spawns: usize,
 }
 
 /// Collects cold fill waiter notifications while holding `Mutex<FileCache>` and
@@ -1094,10 +1825,14 @@ impl Drop for DeferredNotify {
 
 impl FileCache {
     pub(super) fn new(budget: usize) -> FileCache {
+        let worker_id = crate::workers::current();
         FileCache {
             instance: 0,
             generation: 0,
-            worker_id: crate::workers::current(),
+            worker_id,
+            bg_swr: worker_id.is_some(),
+            oracle: worker_id.map(|_| global_stat_oracle()),
+            routes: HashMap::new(),
             budget,
             revalidate: REVALIDATE_INTERVAL,
             max_stale_age: MAX_STALE_AGE,
@@ -1108,6 +1843,8 @@ impl FileCache {
             tombstones: HashMap::new(),
             tombstone_floor: 0,
             loading: HashMap::new(),
+            #[cfg(test)]
+            bg_spawns: 0,
         }
     }
 
@@ -1130,6 +1867,7 @@ impl FileCache {
         }
         if self.instance != instance || generation > self.generation {
             self.entries.clear();
+            self.routes.clear();
             self.tombstones.clear();
             self.tombstone_floor = 0;
             self.total_bytes = 0;
@@ -1265,6 +2003,18 @@ impl FileCache {
         guard_token: Option<u64>,
         waiters: &mut Vec<Arc<Notify>>,
     ) {
+        self.invalidate_with_waiters_and_bg(key, path, done_seq, guard_token, None, waiters);
+    }
+
+    fn invalidate_with_waiters_and_bg(
+        &mut self,
+        key: FileCacheKey,
+        path: &[u8],
+        done_seq: u64,
+        guard_token: Option<u64>,
+        bg_token: Option<u64>,
+        waiters: &mut Vec<Arc<Notify>>,
+    ) {
         if !self.sync_generation(key.instance, key.generation, waiters) {
             return;
         }
@@ -1272,6 +2022,10 @@ impl FileCache {
         let should_remove = if let Some(entry) = self.entries.get_mut(&lookup as &dyn SlotKeyRef) {
             if guard_token.is_some_and(|t| entry.inflight.is_some_and(|(cur, _)| cur == t)) {
                 entry.inflight = None;
+                entry.fast_handoff_until = None;
+            }
+            if bg_token.is_some_and(|t| entry.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
+                entry.bg_inflight = None;
                 entry.fast_handoff_until = None;
             }
             entry.start_seq < done_seq
@@ -1282,6 +2036,33 @@ impl FileCache {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
         }
         self.record_tombstone(key, path, done_seq);
+        self.maybe_shrink();
+    }
+
+    /// Invalidates a locally cached entry when [`StatOracle`] reports
+    /// [`OracleDecision::Changed`] at `changed_seq`: removes the entry when
+    /// `entry.start_seq <= changed_seq` so an earlier base `FreshMatch` that
+    /// already advanced `entry.start_seq` to `changed_seq` cannot pin a stale
+    /// sidecar variant in `self.entries`.
+    fn invalidate_changed_with_waiters(
+        &mut self,
+        key: FileCacheKey,
+        path: &[u8],
+        changed_seq: u64,
+        waiters: &mut Vec<Arc<Notify>>,
+    ) {
+        if !self.sync_generation(key.instance, key.generation, waiters) {
+            return;
+        }
+        let lookup = LookupKey(key, path);
+        let should_remove = self
+            .entries
+            .get(&lookup as &dyn SlotKeyRef)
+            .is_some_and(|entry| entry.start_seq <= changed_seq);
+        if should_remove && let Some(removed) = self.entries.remove(&lookup as &dyn SlotKeyRef) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
+        }
+        self.record_tombstone(key, path, changed_seq);
         self.maybe_shrink();
     }
 
@@ -1689,7 +2470,8 @@ pub(super) fn lookup_cache_singleflight_at(
         };
     };
 
-    let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until);
+    let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until)
+        || entry.bg_inflight.is_some_and(|(_, until)| now < until);
     let base_age = now.saturating_duration_since(entry.base_checked_at);
     if base_age >= max_stale_age || (base_age >= eff_revalidate && !inflight_active) {
         let hint = Some(entry.to_hint());
@@ -2049,6 +2831,18 @@ pub(super) fn lookup_fast_front_or_plan<P>(
 fn lookup_fast_front_plan_inline<P>(
     q: &FastStaticQuery<'_>,
     now: Instant,
+    on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+) -> Option<Option<FastStaticPlanHit<P>>> {
+    let mut ignored = None;
+    lookup_fast_front_plan_inline_memo(q, now, None, None, &mut ignored, on_front_hit)
+}
+
+fn lookup_fast_front_plan_inline_memo<P>(
+    q: &FastStaticQuery<'_>,
+    now: Instant,
+    precomputed_path_hash: Option<u64>,
+    cached_coding: Option<CodingKey>,
+    resolved_coding: &mut Option<CodingKey>,
     mut on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
 ) -> Option<Option<FastStaticPlanHit<P>>> {
     let epoch = CacheEpoch::new(q.key.instance, q.key.generation);
@@ -2057,21 +2851,33 @@ fn lookup_fast_front_plan_inline<P>(
 
     if front_eligible {
         let site_id = front_site_id(q.key, q.can_stream).expect("checked");
-        let path_hash = hash_path(q.path);
+        let path_hash = precomputed_path_hash.unwrap_or_else(|| hash_path(q.path));
+        debug_assert_eq!(path_hash, hash_path(q.path));
 
         // Hot path: shared RefCell borrow, zero Mutex lock, zero SipHash,
         // zero SystemTime::now(), zero Accept-Encoding reparsing, and zero
         // `PrebuiltHeads` or small body `Arc` clone when `on_front_hit` inlines.
+        let mut hot_coding = None;
         let hot = FRONT_CACHE.with(|cell| {
             let guard = cell.borrow();
             if guard.0.epoch() != epoch {
                 return None;
             }
-            let coding = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
+            let coding = match cached_coding {
+                Some(c) => c,
+                None => {
+                    let c = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
+                    hot_coding = Some(c);
+                    c
+                }
+            };
             let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
             let (cached, _lease) = guard.0.get_with_lease(front_key, now)?;
             project_front_hit_inline(cached, q.head_only, &mut on_front_hit)
         });
+        if let Some(c) = hot_coding {
+            *resolved_coding = Some(c);
+        }
         if hot.is_some() {
             return hot;
         }
@@ -2085,6 +2891,7 @@ fn lookup_fast_front_plan_inline<P>(
                 resolve_coding_key_and_sidecars(&mut guard.1, q.encode, q.accept_encoding);
             (epoch_ok, coding, sidecars, n)
         });
+        *resolved_coding = Some(coding);
         if !epoch_ok {
             return None;
         }
@@ -2122,6 +2929,7 @@ impl FastStaticQuery<'_> {
     /// * `Some(None)` when `on_front_hit` wrote the response inline directly
     ///   from `&[u8]` inside `FRONT_CACHE.with` (zero `Arc` clones).
     /// * `Some(Some(hit))` when the caller must emit `hit` (`Planned` or `Full`).
+    #[cfg(test)]
     pub(crate) fn try_fast_plan_inline<P>(
         &self,
         now: Instant,
@@ -2132,11 +2940,192 @@ impl FastStaticQuery<'_> {
         }
         lookup_fast_front_plan_inline(self, now, on_front_hit)
     }
+
+    /// Connection memoized variant of [`Self::try_fast_plan_inline`] that
+    /// reuses a caller precomputed `path_hash` (`caph_files::front::hash_path`)
+    /// and optional connection cached [`CodingKey`] while keeping full `epoch`,
+    /// `site_id`, `path_hash`, `coding`, exact `path` byte, and `Lease`
+    /// verification inside `StaticFrontCache::get_with_lease`.
+    pub(crate) fn try_fast_plan_inline_memo<P>(
+        &self,
+        now: Instant,
+        path_hash: u64,
+        cached_coding: Option<CodingKey>,
+        resolved_coding: &mut Option<CodingKey>,
+        on_front_hit: impl FnMut(u64, u64, Option<&[u8]>) -> Option<Option<P>>,
+    ) -> Option<Option<FastStaticPlanHit<P>>> {
+        if !headers::is_static_response_rules(self.rules) {
+            return None;
+        }
+        lookup_fast_front_plan_inline_memo(
+            self,
+            now,
+            Some(path_hash),
+            cached_coding,
+            resolved_coding,
+            on_front_hit,
+        )
+    }
+}
+
+struct BgRefreshJob {
+    handle: tokio::runtime::Handle,
+    origin_cache: Arc<Mutex<FileCache>>,
+    oracle: Option<Arc<StatOracle>>,
+    key: FileCacheKey,
+    path: Box<[u8]>,
+    route_cfg: RouteRefreshConfig,
+    sidecar_buf: [Coding; Coding::ALL.len()],
+    sidecar_n: usize,
+    can_stream: bool,
+    want_body: bool,
+    hint: Box<ExistingHint>,
+    bg_guard: BgRefreshGuard,
+    oracle_guard: Option<OracleProbeGuard>,
+}
+
+impl BgRefreshJob {
+    fn spawn(self) {
+        let handle = self.handle.clone();
+        handle.spawn(run_bg_revalidate(self));
+    }
+}
+
+async fn run_bg_revalidate(mut job: BgRefreshJob) {
+    let spec = Arc::clone(&job.route_cfg.spec);
+    let encode_cfg = job.route_cfg.encode.clone();
+    let path_for_blocking = job.path.to_vec();
+    let sidecar_buf = job.sidecar_buf;
+    let sidecar_n = job.sidecar_n;
+    let can_stream = job.can_stream;
+    let hint = job.hint;
+    let method: Box<[u8]> = if job.want_body {
+        Box::from(&b"GET"[..])
+    } else {
+        Box::from(&b"HEAD"[..])
+    };
+    let owned_conditions = OwnedConditions {
+        method,
+        if_match: None,
+        if_none_match: None,
+        if_modified_since: None,
+        if_unmodified_since: None,
+        range: None,
+        if_range: None,
+    };
+
+    let blocking = tokio::task::spawn_blocking(move || {
+        resolve_and_maybe_read(&ResolveInput {
+            spec: &spec,
+            path: &path_for_blocking,
+            sidecar_cands: &sidecar_buf[..sidecar_n],
+            conditions: &owned_conditions,
+            accept_encoding: None,
+            encode: encode_cfg.as_deref(),
+            can_stream,
+            hint: Some(hint),
+        })
+    })
+    .await;
+
+    let Ok(ResolveOutcome { result, done_seq }) = blocking else {
+        // JoinError on runtime shutdown or panic: RAII guards clear leases on drop.
+        return;
+    };
+
+    let bg_token = Some(job.bg_guard.token);
+    let oracle_token = job.oracle_guard.as_ref().map(|g| g.token);
+    let now = Instant::now();
+
+    match result {
+        Ok(BlockingResult::File(loaded)) => {
+            if loaded.rewritten {
+                if let Some(ref oracle) = job.oracle {
+                    oracle.record_invalidation(
+                        job.key,
+                        &job.path,
+                        now,
+                        loaded.done_seq,
+                        oracle_token,
+                    );
+                }
+                invalidate_cache_with_bg(
+                    &job.origin_cache,
+                    job.key,
+                    &job.path,
+                    loaded.done_seq,
+                    None,
+                    bg_token,
+                );
+            } else {
+                if let Some(ref oracle) = job.oracle {
+                    oracle.record_loaded(
+                        job.key,
+                        &job.path,
+                        &loaded,
+                        &job.sidecar_buf[..job.sidecar_n],
+                        oracle_token,
+                    );
+                }
+                update_cache_with_bg(
+                    &job.origin_cache,
+                    job.key,
+                    &job.path,
+                    &loaded,
+                    &job.sidecar_buf[..job.sidecar_n],
+                    &job.route_cfg.rules,
+                    None,
+                    bg_token,
+                );
+            }
+        }
+        Ok(BlockingResult::NotFound | BlockingResult::AddSlash | BlockingResult::RemoveSlash)
+        | Err(_) => {
+            if let Some(ref oracle) = job.oracle {
+                oracle.record_invalidation(job.key, &job.path, now, done_seq, oracle_token);
+            }
+            invalidate_cache_with_bg(
+                &job.origin_cache,
+                job.key,
+                &job.path,
+                done_seq,
+                None,
+                bg_token,
+            );
+        }
+    }
+
+    if let Some(mut og) = job.oracle_guard.take() {
+        og.disarm();
+    }
+    job.bg_guard.disarm();
+}
+
+pub(super) fn register_route_config(
+    cache_arc: &Mutex<FileCache>,
+    key: FileCacheKey,
+    spec: &FilesSpec,
+    rules: &[HeaderOp],
+    encode: Option<&Encode>,
+) {
+    let mut waiters = DeferredNotify::new();
+    let mut cache = lock_cache(cache_arc);
+    if !cache.sync_generation(key.instance, key.generation, &mut waiters.0) {
+        return;
+    }
+    cache
+        .routes
+        .entry(key)
+        .or_insert_with(|| RouteRefreshConfig {
+            spec: Arc::new(spec.clone()),
+            rules: Arc::from(rules),
+            encode: encode.map(|e| Arc::new(e.clone())),
+        });
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lookup_fast_at(
-    cache_arc: &Mutex<FileCache>,
+    cache_arc: &Arc<Mutex<FileCache>>,
     q: &FastStaticQuery<'_>,
     sidecar_cands: &[Coding],
     now: Instant,
@@ -2144,16 +3133,27 @@ pub(super) fn lookup_fast_at(
     lookup_fast_with_lease_at(cache_arc, q, sidecar_cands, now).map(|res| res.hit)
 }
 
+#[derive(Clone, Copy)]
+enum SelectedFastVariant {
+    Sidecar(usize),
+    Identity,
+}
+
 pub(super) fn lookup_fast_with_lease_at(
-    cache_arc: &Mutex<FileCache>,
+    cache_arc: &Arc<Mutex<FileCache>>,
     q: &FastStaticQuery<'_>,
     sidecar_cands: &[Coding],
     now: Instant,
 ) -> Option<FastLookupResult> {
     let mut waiters = DeferredNotify::new();
+    // Declare `bg_spawn` strictly BEFORE `cache` so Rust's reverse drop order
+    // always drops `MutexGuard<FileCache>` before any `BgRefreshGuard` on early
+    // return or unwind (zero reentrant self deadlock hazard).
+    let mut bg_spawn: Option<BgRefreshJob> = None;
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
+    let bg_swr = cache.bg_swr;
     let jitter = revalidate_jitter(revalidate, cache.worker_id, q.key, q.path);
     let eff_revalidate = revalidate.saturating_sub(jitter);
     let standard_timeouts = revalidate == REVALIDATE_INTERVAL && max_stale_age == MAX_STALE_AGE;
@@ -2161,164 +3161,403 @@ pub(super) fn lookup_fast_with_lease_at(
     if !cache.sync_generation(q.key.instance, q.key.generation, &mut waiters.0) {
         return None;
     }
+    let floor = cache.tombstone_for(q.key, q.path);
+    let route_cfg = cache.routes.get(&q.key).cloned();
+    let oracle = cache.oracle.clone();
     let lookup = LookupKey(q.key, q.path);
-    let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
 
-    let inflight_until = entry
-        .inflight
-        .map(|(_, until)| until)
-        .filter(|&until| now < until);
-    let handoff_until = entry.fast_handoff_until.filter(|&until| now < until);
-    let stale_until = inflight_until.or(handoff_until);
-    let stale_active = stale_until.is_some();
-    let base_age = now.saturating_duration_since(entry.base_checked_at);
-    if base_age >= max_stale_age {
-        return None;
-    }
-    if base_age >= eff_revalidate && !stale_active {
-        // Hand off one single leader to `files::serve` for disk revalidation
-        // while concurrent inline fast path requests keep serving warm hits
-        // within `REVALIDATE_INFLIGHT_WINDOW` and `MAX_STALE_AGE`.
-        entry.fast_handoff_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
-        return None;
-    }
+    let (
+        selected,
+        checked_sidecars,
+        mut effective_checked_at,
+        base_id,
+        local_start_seq,
+        mut stale_until,
+        mut stale_active,
+        bg_active,
+    ) = {
+        let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
 
-    entry.last_used = tick;
-    let mut effective_checked_at = entry.base_checked_at;
+        // Hard fail closed on base age >= max_stale_age.
+        let base_age = now.saturating_duration_since(entry.base_checked_at);
+        if base_age >= max_stale_age {
+            return None;
+        }
 
-    // 1. Precompressed sidecar selection (exact parity with `lookup_cache_at`).
-    if !entry.already_compressed && entry.base_id.len > 0 {
-        for &coding in sidecar_cands {
-            let Some(slot) = sidecar_slot(coding) else {
-                continue;
-            };
-            let sidecar_needs_leader = match &entry.sidecars[slot] {
-                SidecarState::Present(sc) => {
-                    let sc_age = now.saturating_duration_since(sc.checked_at);
-                    if sc_age >= max_stale_age {
-                        return None;
+        // Verify sidecar eligibility & hard max_stale_age before arming any refresh.
+        let mut checked_sidecars: [Option<LocalSidecarCheck>; 3] = [None; 3];
+        let mut selected: Option<SelectedFastVariant> = None;
+        let mut effective_checked_at = entry.base_checked_at;
+        if !entry.already_compressed && entry.base_id.len > 0 {
+            for &coding in sidecar_cands {
+                let Some(slot) = sidecar_slot(coding) else {
+                    continue;
+                };
+                match &entry.sidecars[slot] {
+                    SidecarState::Present(sc) => {
+                        let sc_age = now.saturating_duration_since(sc.checked_at);
+                        if sc_age >= max_stale_age {
+                            return None;
+                        }
+                        checked_sidecars[slot] = Some(LocalSidecarCheck::Present {
+                            id: sc.id,
+                            start_seq: sc.start_seq,
+                        });
+                        effective_checked_at = effective_checked_at.min(sc.checked_at);
+                        selected = Some(SelectedFastVariant::Sidecar(slot));
+                        break;
                     }
-                    sc_age >= eff_revalidate && !stale_active
-                }
-                SidecarState::Missing { checked_at, .. } => {
-                    let sc_age = now.saturating_duration_since(*checked_at);
-                    if sc_age >= max_stale_age {
-                        return None;
+                    SidecarState::Missing {
+                        checked_at,
+                        start_seq,
+                    } => {
+                        let sc_age = now.saturating_duration_since(*checked_at);
+                        if sc_age >= max_stale_age {
+                            return None;
+                        }
+                        checked_sidecars[slot] = Some(LocalSidecarCheck::Missing {
+                            start_seq: *start_seq,
+                        });
+                        effective_checked_at = effective_checked_at.min(*checked_at);
+                        continue;
                     }
-                    sc_age >= eff_revalidate && !stale_active
+                    SidecarState::Unknown => return None,
                 }
-                SidecarState::Unknown => return None,
-            };
-            if sidecar_needs_leader {
-                entry.fast_handoff_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
-                return None;
             }
-            match &entry.sidecars[slot] {
-                SidecarState::Present(sc) => {
-                    effective_checked_at = effective_checked_at.min(sc.checked_at);
-                    let heads = sc.fast_heads.as_ref()?;
-                    let cached_body = sc
+        }
+
+        let selected = match selected {
+            Some(sel) => sel,
+            None => {
+                // Bail to slow path if `compress` would dynamically compress this file
+                // (covers both GET dynamic compression and HEAD dynamic ETag/omitted CL).
+                if negotiate_dynamic(
+                    q.encode,
+                    q.can_stream,
+                    q.accept_encoding,
+                    entry.content_type,
+                    entry.base_id.len,
+                )
+                .is_some()
+                {
+                    return None;
+                }
+                SelectedFastVariant::Identity
+            }
+        };
+
+        // Ensure fast heads and body residency exist before arming SWR or refresh.
+        match selected {
+            SelectedFastVariant::Sidecar(slot) => {
+                let SidecarState::Present(sc) = &entry.sidecars[slot] else {
+                    return None;
+                };
+                sc.fast_heads.as_ref()?;
+                if !q.head_only
+                    && sc.id.len > 0
+                    && !sc
                         .bytes
                         .as_ref()
-                        .filter(|bytes| bytes.len() as u64 == sc.id.len)
-                        .map(Arc::clone);
-                    if !q.head_only && sc.id.len > 0 && cached_body.is_none() {
-                        return None;
+                        .is_some_and(|bytes| bytes.len() as u64 == sc.id.len)
+                {
+                    return None;
+                }
+            }
+            SelectedFastVariant::Identity => {
+                entry.identity_heads.as_ref()?;
+                if !q.head_only
+                    && entry.base_id.len > 0
+                    && !entry
+                        .identity
+                        .as_ref()
+                        .is_some_and(|bytes| bytes.len() as u64 == entry.base_id.len)
+                {
+                    return None;
+                }
+            }
+        }
+
+        let inflight_until = entry
+            .inflight
+            .map(|(_, until)| until)
+            .filter(|&until| now < until);
+        let bg_until = entry
+            .bg_inflight
+            .map(|(_, until)| until)
+            .filter(|&until| now < until);
+        let handoff_until = entry.fast_handoff_until.filter(|&until| now < until);
+        let bg_active = bg_until.is_some();
+        let stale_until = inflight_until.or(bg_until).or(handoff_until);
+        let stale_active = stale_until.is_some();
+
+        (
+            selected,
+            checked_sidecars,
+            effective_checked_at,
+            entry.base_id,
+            entry.start_seq,
+            stale_until,
+            stale_active,
+            bg_active,
+        )
+    };
+
+    let effective_age = now.saturating_duration_since(effective_checked_at);
+
+    if effective_age >= eff_revalidate && !stale_active && !bg_active {
+        if !bg_swr {
+            // Non worker threads keep synchronous single leader handoff into `files::serve`
+            // while concurrent inline requests stay warm during `REVALIDATE_INFLIGHT_WINDOW`.
+            if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
+                entry.fast_handoff_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
+            }
+            return None;
+        }
+
+        let rt_handle = route_cfg
+            .as_ref()
+            .and_then(|_| tokio::runtime::Handle::try_current().ok());
+        let can_spawn_bg = route_cfg.is_some() && rt_handle.is_some();
+
+        let decision = match oracle.as_ref() {
+            Some(oracle_arc) => oracle_arc.check_or_claim_probe(
+                q.key,
+                q.path,
+                base_id,
+                local_start_seq,
+                &checked_sidecars,
+                now,
+                eff_revalidate,
+                max_stale_age,
+                floor,
+                can_spawn_bg,
+            ),
+            None => OracleDecision::Stale,
+        };
+
+        match decision {
+            OracleDecision::FreshMatch {
+                base_checked_at,
+                start_seq,
+                sidecar_checked_at,
+            } => {
+                let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
+                entry.base_checked_at = entry.base_checked_at.max(base_checked_at);
+                entry.start_seq = entry.start_seq.max(start_seq);
+                effective_checked_at = entry.base_checked_at;
+                for (slot, sc_refresh) in sidecar_checked_at.into_iter().enumerate() {
+                    if let Some((sc_at, sc_seq)) = sc_refresh {
+                        match &mut entry.sidecars[slot] {
+                            SidecarState::Present(sc) => {
+                                sc.checked_at = sc.checked_at.max(sc_at);
+                                sc.start_seq = sc.start_seq.max(sc_seq);
+                                effective_checked_at = effective_checked_at.min(sc.checked_at);
+                            }
+                            SidecarState::Missing {
+                                checked_at,
+                                start_seq,
+                            } => {
+                                *checked_at = (*checked_at).max(sc_at);
+                                *start_seq = (*start_seq).max(sc_seq);
+                                effective_checked_at = effective_checked_at.min(*checked_at);
+                            }
+                            SidecarState::Unknown => {}
+                        }
+                    } else if checked_sidecars[slot].is_some() {
+                        match &entry.sidecars[slot] {
+                            SidecarState::Present(sc) => {
+                                effective_checked_at = effective_checked_at.min(sc.checked_at);
+                            }
+                            SidecarState::Missing { checked_at, .. } => {
+                                effective_checked_at = effective_checked_at.min(*checked_at);
+                            }
+                            SidecarState::Unknown => {}
+                        }
                     }
-                    let body = if q.head_only || sc.id.len == 0 {
-                        None
-                    } else {
-                        cached_body.as_ref().map(Arc::clone)
+                }
+                stale_active = false;
+                stale_until = None;
+            }
+            OracleDecision::Invalidated { done_seq } => {
+                cache.invalidate_with_waiters(q.key, q.path, done_seq, None, &mut waiters.0);
+                drop(cache);
+                waiters.wake();
+                front_invalidate_path(q.key, q.path);
+                return None;
+            }
+            OracleDecision::ForceRevalidate => {
+                if let Some(removed) = cache.entries.remove(&lookup as &dyn SlotKeyRef) {
+                    cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes_used);
+                    cache.maybe_shrink();
+                }
+                drop(cache);
+                front_invalidate_path(q.key, q.path);
+                return None;
+            }
+            OracleDecision::ProbeInFlight { until } => {
+                let wait_until = until.min(now + ORACLE_WAIT_WINDOW);
+                if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
+                    entry.fast_handoff_until = Some(wait_until);
+                }
+                stale_until = Some(wait_until);
+                stale_active = true;
+            }
+            OracleDecision::Changed { start_seq } => {
+                cache.invalidate_changed_with_waiters(q.key, q.path, start_seq, &mut waiters.0);
+                drop(cache);
+                waiters.wake();
+                front_invalidate_path(q.key, q.path);
+                return None;
+            }
+            OracleDecision::ClaimedProbe(_) | OracleDecision::Stale => {
+                let oracle_guard = match decision {
+                    OracleDecision::ClaimedProbe(g) => Some(g),
+                    _ => None,
+                };
+                if let (Some(cfg), Some(handle)) = (route_cfg, rt_handle) {
+                    let bg_token = cache.alloc_token();
+                    let until = now + REVALIDATE_INFLIGHT_WINDOW;
+                    let (hint, want_body) = {
+                        let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
+                        entry.bg_inflight = Some((bg_token, until));
+                        entry.fast_handoff_until = Some(until);
+                        let has_body = match selected {
+                            SelectedFastVariant::Sidecar(slot) => matches!(
+                                &entry.sidecars[slot],
+                                SidecarState::Present(sc) if sc.bytes.is_some()
+                            ),
+                            SelectedFastVariant::Identity => entry.identity.is_some(),
+                        };
+                        (entry.to_hint(), !q.head_only || has_body)
                     };
-                    let hit = FastStaticHit {
-                        heads: heads.clone(),
-                        body,
-                        body_len: sc.id.len,
-                    };
-                    let front_hit = FastStaticHit {
-                        heads: heads.clone(),
-                        body: if sc.id.len == 0 { None } else { cached_body },
-                        body_len: sc.id.len,
-                    };
-                    let lease_checked_at = if stale_active {
-                        effective_checked_at
-                    } else {
-                        effective_checked_at
-                            .checked_sub(jitter)
-                            .unwrap_or(effective_checked_at)
-                    };
-                    return Some(FastLookupResult {
-                        hit,
-                        front_hit,
-                        lease: Lease::with_inflight(lease_checked_at, stale_until),
-                        standard_timeouts,
+                    #[cfg(test)]
+                    {
+                        cache.bg_spawns += 1;
+                    }
+                    let mut sidecar_buf = [Coding::Gzip; Coding::ALL.len()];
+                    let sidecar_n = sidecar_cands.len().min(sidecar_buf.len());
+                    sidecar_buf[..sidecar_n].copy_from_slice(&sidecar_cands[..sidecar_n]);
+                    bg_spawn = Some(BgRefreshJob {
+                        handle,
+                        origin_cache: Arc::clone(cache_arc),
+                        oracle: oracle.clone(),
+                        key: q.key,
+                        path: Box::from(q.path),
+                        route_cfg: cfg,
+                        sidecar_buf,
+                        sidecar_n,
+                        can_stream: q.can_stream,
+                        want_body,
+                        hint,
+                        bg_guard: BgRefreshGuard {
+                            cache: Arc::clone(cache_arc),
+                            key: q.key,
+                            path: Box::from(q.path),
+                            token: bg_token,
+                            active: true,
+                        },
+                        oracle_guard,
                     });
+                    stale_until = Some(until);
+                    stale_active = true;
+                } else {
+                    drop(oracle_guard);
+                    if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
+                        entry.fast_handoff_until = Some(now + REVALIDATE_INFLIGHT_WINDOW);
+                    }
+                    return None;
                 }
-                SidecarState::Missing { checked_at, .. } => {
-                    effective_checked_at = effective_checked_at.min(*checked_at);
-                    continue;
-                }
-                SidecarState::Unknown => return None,
             }
         }
     }
 
-    // 2. Bail to slow path if `compress` would dynamically compress this file
-    // (covers both GET dynamic compression and HEAD dynamic ETag/omitted CL).
-    if negotiate_dynamic(
-        q.encode,
-        q.can_stream,
-        q.accept_encoding,
-        entry.content_type,
-        entry.base_id.len,
-    )
-    .is_some()
-    {
-        return None;
-    }
-
-    // 3. Identity fast hit.
-    let heads = entry.identity_heads.as_ref()?;
-    let cached_body = entry
-        .identity
-        .as_ref()
-        .filter(|bytes| bytes.len() as u64 == entry.base_id.len)
-        .map(Arc::clone);
-    if !q.head_only && entry.base_id.len > 0 && cached_body.is_none() {
-        return None;
-    }
-    let body = if q.head_only || entry.base_id.len == 0 {
-        None
-    } else {
-        cached_body.as_ref().map(Arc::clone)
-    };
-    let hit = FastStaticHit {
-        heads: heads.clone(),
-        body,
-        body_len: entry.base_id.len,
-    };
-    let front_hit = FastStaticHit {
-        heads: heads.clone(),
-        body: if entry.base_id.len == 0 {
-            None
+    let result = {
+        let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
+        entry.last_used = tick;
+        let lease_checked_at = if stale_active {
+            effective_checked_at
         } else {
-            cached_body
-        },
-        body_len: entry.base_id.len,
+            effective_checked_at
+                .checked_sub(jitter)
+                .unwrap_or(effective_checked_at)
+        };
+        let lease = Lease::with_inflight(lease_checked_at, stale_until);
+
+        match selected {
+            SelectedFastVariant::Sidecar(slot) => {
+                let SidecarState::Present(sc) = &entry.sidecars[slot] else {
+                    return None;
+                };
+                let heads = sc.fast_heads.as_ref()?;
+                let cached_body = sc
+                    .bytes
+                    .as_ref()
+                    .filter(|bytes| bytes.len() as u64 == sc.id.len)
+                    .map(Arc::clone);
+                let body = if q.head_only || sc.id.len == 0 {
+                    None
+                } else {
+                    cached_body.as_ref().map(Arc::clone)
+                };
+                let hit = FastStaticHit {
+                    heads: heads.clone(),
+                    body,
+                    body_len: sc.id.len,
+                };
+                let front_hit = FastStaticHit {
+                    heads: heads.clone(),
+                    body: if sc.id.len == 0 { None } else { cached_body },
+                    body_len: sc.id.len,
+                };
+                FastLookupResult {
+                    hit,
+                    front_hit,
+                    lease,
+                    standard_timeouts,
+                }
+            }
+            SelectedFastVariant::Identity => {
+                let heads = entry.identity_heads.as_ref()?;
+                let cached_body = entry
+                    .identity
+                    .as_ref()
+                    .filter(|bytes| bytes.len() as u64 == entry.base_id.len)
+                    .map(Arc::clone);
+                let body = if q.head_only || entry.base_id.len == 0 {
+                    None
+                } else {
+                    cached_body.as_ref().map(Arc::clone)
+                };
+                let hit = FastStaticHit {
+                    heads: heads.clone(),
+                    body,
+                    body_len: entry.base_id.len,
+                };
+                let front_hit = FastStaticHit {
+                    heads: heads.clone(),
+                    body: if entry.base_id.len == 0 {
+                        None
+                    } else {
+                        cached_body
+                    },
+                    body_len: entry.base_id.len,
+                };
+                FastLookupResult {
+                    hit,
+                    front_hit,
+                    lease,
+                    standard_timeouts,
+                }
+            }
+        }
     };
-    let lease_checked_at = if stale_active {
-        effective_checked_at
-    } else {
-        effective_checked_at
-            .checked_sub(jitter)
-            .unwrap_or(effective_checked_at)
-    };
-    Some(FastLookupResult {
-        hit,
-        front_hit,
-        lease: Lease::with_inflight(lease_checked_at, stale_until),
-        standard_timeouts,
-    })
+
+    drop(cache);
+    waiters.wake();
+    if let Some(job) = bg_spawn {
+        job.spawn();
+    }
+    Some(result)
 }
 
 pub(super) fn invalidate_cache(
@@ -2328,17 +3567,36 @@ pub(super) fn invalidate_cache(
     done_seq: u64,
     guard_token: Option<u64>,
 ) {
+    invalidate_cache_with_bg(cache_arc, key, path, done_seq, guard_token, None);
+}
+
+fn invalidate_cache_with_bg(
+    cache_arc: &Mutex<FileCache>,
+    key: FileCacheKey,
+    path: &[u8],
+    done_seq: u64,
+    guard_token: Option<u64>,
+    bg_token: Option<u64>,
+) {
     let mut waiters = DeferredNotify::new();
-    {
-        lock_cache(cache_arc).invalidate_with_waiters(
+    let oracle = {
+        let mut cache = lock_cache(cache_arc);
+        cache.invalidate_with_waiters_and_bg(
             key,
             path,
             done_seq,
             guard_token,
+            bg_token,
             &mut waiters.0,
         );
-    }
+        cache.oracle.clone()
+    };
     waiters.wake();
+    if bg_token.is_none()
+        && let Some(oracle) = oracle
+    {
+        oracle.record_invalidation(key, path, Instant::now(), done_seq, None);
+    }
     front_invalidate_path(key, path);
 }
 
@@ -2352,15 +3610,51 @@ pub(super) fn update_cache(
     rules: &[HeaderOp],
     guard_token: Option<u64>,
 ) {
+    update_cache_with_bg(
+        cache_arc,
+        key,
+        path,
+        loaded,
+        probe_sidecars,
+        rules,
+        guard_token,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_cache_with_bg(
+    cache_arc: &Mutex<FileCache>,
+    key: FileCacheKey,
+    path: &[u8],
+    loaded: &LoadedFile,
+    probe_sidecars: &[Coding],
+    rules: &[HeaderOp],
+    guard_token: Option<u64>,
+    bg_token: Option<u64>,
+) {
     let mut waiters = DeferredNotify::new();
     let mut cache = lock_cache(cache_arc);
+    let oracle = cache.oracle.clone();
     if !cache.sync_generation(key.instance, key.generation, &mut waiters.0) {
         return;
     }
     if loaded.rewritten {
-        cache.invalidate_with_waiters(key, path, loaded.done_seq, guard_token, &mut waiters.0);
+        cache.invalidate_with_waiters_and_bg(
+            key,
+            path,
+            loaded.done_seq,
+            guard_token,
+            bg_token,
+            &mut waiters.0,
+        );
         drop(cache);
         waiters.wake();
+        if bg_token.is_none()
+            && let Some(oracle) = oracle
+        {
+            oracle.record_invalidation(key, path, loaded.checked_at, loaded.done_seq, None);
+        }
         front_invalidate_path(key, path);
         return;
     }
@@ -2370,11 +3664,15 @@ pub(super) fn update_cache(
     // invalidation tombstone (or global floor), preventing zombie resurrection.
     let floor = cache.tombstone_for(key, path);
     if loaded.start_seq <= floor {
-        if let Some(existing) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)
-            && guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t))
-        {
-            existing.inflight = None;
-            existing.fast_handoff_until = None;
+        if let Some(existing) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
+            if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
+                existing.inflight = None;
+                existing.fast_handoff_until = None;
+            }
+            if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
+                existing.bg_inflight = None;
+                existing.fast_handoff_until = None;
+            }
         }
         return;
     }
@@ -2388,11 +3686,16 @@ pub(super) fn update_cache(
                 existing.inflight = None;
                 existing.fast_handoff_until = None;
             }
+            if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
+                existing.bg_inflight = None;
+                existing.fast_handoff_until = None;
+            }
             return;
         }
         if existing.base_id != loaded.base_id {
             let old_bytes = existing.bytes_used;
             let kept_inflight = existing.inflight.filter(|&(t, _)| guard_token != Some(t));
+            let kept_bg_inflight = existing.bg_inflight.filter(|&(t, _)| bg_token != Some(t));
             *existing = CachedEntry::new(
                 loaded.checked_at,
                 loaded.start_seq,
@@ -2402,12 +3705,16 @@ pub(super) fn update_cache(
                 tick,
             );
             existing.inflight = kept_inflight;
+            existing.bg_inflight = kept_bg_inflight;
             delta_bytes += existing.bytes_used as isize - old_bytes as isize;
         } else {
-            existing.base_checked_at = loaded.checked_at;
+            existing.base_checked_at = existing.base_checked_at.max(loaded.checked_at);
             existing.start_seq = loaded.start_seq;
             if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.inflight = None;
+            }
+            if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
+                existing.bg_inflight = None;
             }
             existing.fast_handoff_until = None;
             existing.last_used = tick;
@@ -2539,6 +3846,11 @@ pub(super) fn update_cache(
     }
     drop(cache);
     waiters.wake();
+    if bg_token.is_none()
+        && let Some(oracle) = oracle
+    {
+        oracle.record_loaded(key, path, loaded, probe_sidecars, None);
+    }
     front_invalidate_path(key, path);
 }
 
@@ -3276,6 +4588,1017 @@ mod h2_gold_tests {
 
         drop(base_small);
         drop(base_large);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_worker_cache_for_test(
+        worker_id: usize,
+        oracle: Arc<StatOracle>,
+        revalidate: Duration,
+        max_stale_age: Duration,
+    ) -> Arc<Mutex<FileCache>> {
+        let mut fc = FileCache::new(worker_cache_budget());
+        fc.worker_id = Some(worker_id);
+        fc.bg_swr = true;
+        fc.oracle = Some(oracle);
+        fc.revalidate = revalidate;
+        fc.max_stale_age = max_stale_age;
+        Arc::new(Mutex::new(fc))
+    }
+
+    fn make_loaded_identity(file: &Path, body: &[u8], checked_at: Instant, seq: u64) -> LoadedFile {
+        let id = FileIdentity::from_metadata(&std::fs::metadata(file).unwrap()).unwrap();
+        let validators = Validators::from_identity(&id);
+        LoadedFile {
+            checked_at,
+            start_seq: seq,
+            done_seq: seq + 1,
+            rewritten: false,
+            base_id: id,
+            base_path: file.to_path_buf(),
+            content_type: mime::content_type(file),
+            base_body: OwnedBody::Memory(Arc::from(body)),
+            base_cacheable: true,
+            rep: SelectedRep::Identity {
+                etag: validators.etag(),
+                last_modified: validators.last_modified(),
+            },
+            outcome: FileOutcome::Full,
+            missing_sidecars: 0,
+        }
+    }
+
+    #[test]
+    fn non_blocking_swr_serves_inline_with_at_most_one_background_refresh() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-bg-swr-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("bundle.js");
+            std::fs::write(&file, b"BUNDLE_V1").unwrap();
+
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 703,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let cache = make_worker_cache_for_test(
+                0,
+                Arc::clone(&oracle),
+                Duration::from_millis(30),
+                Duration::from_secs(2),
+            );
+            register_route_config(&cache, key, &spec, &[], None);
+
+            let t0 = Instant::now();
+            let s0 = super::super::next_obs_seq();
+            update_cache(
+                &cache,
+                key,
+                b"/bundle.js",
+                &make_loaded_identity(&file, b"BUNDLE_V1", t0, s0),
+                &[],
+                &[],
+                None,
+            );
+
+            // Overwrite on disk via atomic rename.
+            let tmp = dir.join("bundle.js.tmp");
+            std::fs::write(&tmp, b"BUNDLE_V2_RELOADED").unwrap();
+            std::fs::rename(&tmp, &file).unwrap();
+
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            let q = FastStaticQuery {
+                key,
+                path: b"/bundle.js",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+
+            // 50 inline lookups right after `revalidate` MUST ALL serve inline (ZERO misses)
+            // and spawn AT MOST ONE background refresh task!
+            let t_stale = Instant::now();
+            for step in 0..50u64 {
+                let res = lookup_fast_with_lease_at(
+                    &cache,
+                    &q,
+                    &[],
+                    t_stale + Duration::from_micros(step * 10),
+                )
+                .expect("SWR during [revalidate, max_stale_age) must always serve inline");
+                assert_eq!(res.hit.body.as_deref(), Some(&b"BUNDLE_V1"[..]));
+            }
+            assert_eq!(
+                lock_cache(&cache).bg_spawns,
+                1,
+                "must spawn strictly <= 1 background refresh per key"
+            );
+            assert_eq!(oracle.probe_claims(), 1);
+
+            // Wait for the single background refresh to land; next lookup serves V2 inline!
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let res = lookup_fast_with_lease_at(&cache, &q, &[], Instant::now())
+                    .expect("refreshed entry stays on fast path");
+                if res.hit.body.as_deref() == Some(&b"BUNDLE_V2_RELOADED"[..]) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "background SWR refresh failed to publish V2"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(lock_cache(&cache).bg_spawns, 1);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn non_blocking_swr_hard_fails_closed_at_max_stale_age() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir =
+                std::env::temp_dir().join(format!("caph-swr-failclosed-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("app.css");
+            std::fs::write(&file, b"body{color:red}").unwrap();
+
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 704,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let cache = make_worker_cache_for_test(
+                1,
+                Arc::clone(&oracle),
+                REVALIDATE_INTERVAL,
+                MAX_STALE_AGE,
+            );
+            register_route_config(&cache, key, &spec, &[], None);
+
+            let t0 = Instant::now();
+            let s0 = super::super::next_obs_seq();
+            update_cache(
+                &cache,
+                key,
+                b"/app.css",
+                &make_loaded_identity(&file, b"body{color:red}", t0, s0),
+                &[],
+                &[],
+                None,
+            );
+
+            // Simulate a stuck background refresh with long handoff deadline.
+            {
+                let mut c = lock_cache(&cache);
+                let entry = c.entries.values_mut().next().unwrap();
+                entry.bg_inflight = Some((999, t0 + Duration::from_secs(10)));
+                entry.fast_handoff_until = Some(t0 + Duration::from_secs(10));
+            }
+            let q = FastStaticQuery {
+                key,
+                path: b"/app.css",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+
+            // Just before MAX_STALE_AGE -> still serves inline.
+            assert!(
+                lookup_fast_with_lease_at(
+                    &cache,
+                    &q,
+                    &[],
+                    t0 + MAX_STALE_AGE - Duration::from_millis(1)
+                )
+                .is_some()
+            );
+            // At exact MAX_STALE_AGE and past it -> HARD FAIL CLOSED (None), never serving stale!
+            assert!(
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + MAX_STALE_AGE).is_none(),
+                "exact MAX_STALE_AGE must fail closed even with active bg_inflight"
+            );
+            assert!(
+                lookup_fast_with_lease_at(
+                    &cache,
+                    &q,
+                    &[],
+                    t0 + MAX_STALE_AGE + Duration::from_secs(1)
+                )
+                .is_none(),
+                "age > MAX_STALE_AGE must always fail closed"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn stat_oracle_deduplicates_concurrent_workers_and_propagates_modifications_and_deletions() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-oracle-dedup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("vendor.js");
+            std::fs::write(&file, b"VENDOR_PAYLOAD_V1").unwrap();
+
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 705,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let revalidate = Duration::from_millis(40);
+            let max_stale = Duration::from_secs(2);
+
+            // Create 8 independent worker caches sharing one StatOracle, each
+            // holding its own private worker local `Arc<[u8]>` body buffer.
+            let workers: Vec<Arc<Mutex<FileCache>>> = (0..8)
+                .map(|wid| {
+                    let c = make_worker_cache_for_test(wid, Arc::clone(&oracle), revalidate, max_stale);
+                    register_route_config(&c, key, &spec, &[], None);
+                    c
+                })
+                .collect();
+
+            let t0 = Instant::now();
+            let init_seq = super::super::next_obs_seq();
+            for w in &workers {
+                // Distinct Arc<[u8]> allocation per worker (zero cross CCD sharing).
+                update_cache(
+                    w,
+                    key,
+                    b"/vendor.js",
+                    &make_loaded_identity(&file, b"VENDOR_PAYLOAD_V1", t0, init_seq),
+                    &[],
+                    &[],
+                    None,
+                );
+            }
+            let ptr0 = Arc::as_ptr(lock_cache(&workers[0]).entries.values().next().unwrap().identity.as_ref().unwrap());
+            let ptr1 = Arc::as_ptr(lock_cache(&workers[1]).entries.values().next().unwrap().identity.as_ref().unwrap());
+            assert_ne!(ptr0, ptr1, "each worker must keep a private Arc<[u8]> buffer");
+
+            let q = FastStaticQuery {
+                key,
+                path: b"/vendor.js",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+
+            // 1. Unchanged file past `revalidate`: ALL 8 workers hit concurrently.
+            //    ONLY Worker 0 claims the StatOracle disk probe and spawns 1 bg task;
+            //    Workers 1..7 serve inline while probe is in flight with ZERO spawns!
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            let t_wave1 = Instant::now();
+            for (wid, w) in workers.iter().enumerate() {
+                let res = lookup_fast_with_lease_at(w, &q, &[], t_wave1)
+                    .expect("every worker must serve inline on SWR");
+                assert_eq!(res.hit.body.as_deref(), Some(&b"VENDOR_PAYLOAD_V1"[..]));
+                if wid == 0 {
+                    assert_eq!(lock_cache(w).bg_spawns, 1);
+                } else {
+                    assert_eq!(
+                        lock_cache(w).bg_spawns,
+                        0,
+                        "sibling worker {wid} must NOT spawn duplicate disk probe while oracle probe is in flight"
+                    );
+                }
+            }
+            assert_eq!(
+                oracle.probe_claims(),
+                1,
+                "across all 8 workers, StatOracle must deduplicate to exactly 1 disk probe"
+            );
+
+            // Wait for Worker 0's single probe to complete and refresh StatOracle.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while lock_cache(&workers[0]).entries.values().next().unwrap().bg_inflight.is_some() {
+                assert!(Instant::now() < deadline, "worker 0 probe timed out");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let refreshed_t = lock_cache(&workers[0]).entries.values().next().unwrap().base_checked_at;
+            assert!(refreshed_t > t0);
+
+            // Now clear sibling workers' short wait leases and look up again:
+            // every sibling worker MUST refresh its local `base_checked_at` inline
+            // directly from StatOracle with ZERO extra probes and ZERO bg spawns,
+            // while preserving its private `Arc<[u8]>` pointer!
+            for (wid, w) in workers.iter().enumerate().skip(1) {
+                {
+                    let mut c = lock_cache(w);
+                    c.entries.values_mut().next().unwrap().fast_handoff_until = None;
+                }
+                let res = lookup_fast_with_lease_at(w, &q, &[], refreshed_t + Duration::from_millis(5))
+                    .expect("sibling worker must refresh inline from StatOracle");
+                assert_eq!(res.hit.body.as_deref(), Some(&b"VENDOR_PAYLOAD_V1"[..]));
+                assert_eq!(lock_cache(w).bg_spawns, 0, "sibling {wid} must spawn 0 bg tasks on unchanged file");
+                let local_checked = lock_cache(w).entries.values().next().unwrap().base_checked_at;
+                assert_eq!(
+                    local_checked, refreshed_t,
+                    "sibling {wid} local checked_at must advance inline to oracle timestamp"
+                );
+            }
+            assert_eq!(oracle.probe_claims(), 1);
+            let ptr1_after = Arc::as_ptr(lock_cache(&workers[1]).entries.values().next().unwrap().identity.as_ref().unwrap());
+            assert_eq!(ptr1, ptr1_after, "inline StatOracle refresh must preserve worker private buffer");
+
+            // 2. Real file modification on disk: Worker 0 probes V2 -> StatOracle records V2;
+            //    Worker 1 sees `Changed` -> reloads its own private V2 buffer!
+            let tmp = dir.join("vendor.js.tmp");
+            std::fs::write(&tmp, b"VENDOR_PAYLOAD_V2_DEPLOYED").unwrap();
+            std::fs::rename(&tmp, &file).unwrap();
+            tokio::time::sleep(Duration::from_millis(55)).await;
+
+            let _ = lookup_fast_with_lease_at(&workers[0], &q, &[], Instant::now()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let hit = lookup_fast_with_lease_at(&workers[0], &q, &[], Instant::now()).unwrap();
+                if hit.hit.body.as_deref() == Some(&b"VENDOR_PAYLOAD_V2_DEPLOYED"[..]) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "worker 0 failed to load V2");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Worker 1 checks past its local revalidate interval: detects Changed from StatOracle,
+            // invalidates locally immediately, and returns None (zero V1 version flapping!) so the
+            // caller loads V2 straight from disk into its own distinct private Arc<[u8]>.
+            assert!(
+                lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now()).is_none(),
+                "OracleDecision::Changed must invalidate locally and return None without serving stale V1"
+            );
+            assert!(
+                lock_cache(&workers[1]).entries.is_empty(),
+                "local stale V1 entry must be evicted immediately on OracleDecision::Changed"
+            );
+            // Slow path reloads V2 into worker 1 with a fresh observation sequence.
+            let v2_seq_w1 = super::super::next_obs_seq();
+            update_cache(
+                &workers[1],
+                key,
+                b"/vendor.js",
+                &make_loaded_identity(&file, b"VENDOR_PAYLOAD_V2_DEPLOYED", Instant::now(), v2_seq_w1),
+                &[],
+                &[],
+                None,
+            );
+            let hit_w1 = lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now()).unwrap();
+            assert_eq!(hit_w1.hit.body.as_deref(), Some(&b"VENDOR_PAYLOAD_V2_DEPLOYED"[..]));
+            let p0_v2 = Arc::as_ptr(lock_cache(&workers[0]).entries.values().next().unwrap().identity.as_ref().unwrap());
+            let p1_v2 = Arc::as_ptr(lock_cache(&workers[1]).entries.values().next().unwrap().identity.as_ref().unwrap());
+            assert_ne!(p0_v2, p1_v2, "reloaded V2 buffers must remain strictly worker local");
+
+            // 3. Real file deletion on disk: Worker 0 probes -> invalidates & tombstones StatOracle;
+            //    Worker 1 sees `Invalidated` and immediately evicts its local entry (returns None)!
+            std::fs::remove_file(&file).unwrap();
+            tokio::time::sleep(Duration::from_millis(55)).await;
+            let _ = lookup_fast_with_lease_at(&workers[0], &q, &[], Instant::now());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !lock_cache(&workers[0]).entries.is_empty() {
+                assert!(Instant::now() < deadline, "worker 0 failed to invalidate deleted file");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Worker 1 checks once -> immediately observes StatOracle Invalidated -> returns None and evicts!
+            let res_del = lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now());
+            assert!(
+                res_del.is_none(),
+                "deleted file propagated via StatOracle must fail closed immediately on sibling workers"
+            );
+            assert!(lock_cache(&workers[1]).entries.is_empty());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn stat_oracle_and_swr_monotonic_obs_seq_blocks_stale_overwrites() {
+        let dir = std::env::temp_dir().join(format!("caph-oracle-seq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("f1.txt");
+        let f2 = dir.join("f2.txt");
+        std::fs::write(&f1, b"OLD_DATA").unwrap();
+        std::fs::write(&f2, b"NEW_DATA_LONGER").unwrap();
+
+        let key = FileCacheKey {
+            instance: 706,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let oracle = Arc::new(StatOracle::new());
+        let t0 = Instant::now();
+        let t_new = t0 + Duration::from_millis(500);
+
+        let loaded_old =
+            make_loaded_identity(&f1, b"OLD_DATA", t0 + Duration::from_millis(900), 10);
+        let loaded_new = make_loaded_identity(&f2, b"NEW_DATA_LONGER", t_new, 20);
+
+        // Publish newer seq=20 first, then attempt delayed stale overwrite with seq=10.
+        oracle.record_loaded(key, b"/item.txt", &loaded_new, &[], None);
+        oracle.record_loaded(key, b"/item.txt", &loaded_old, &[], None);
+
+        // Oracle MUST retain seq=20 (`f2`'s identity), never overwritten by delayed seq=10!
+        let check_new = oracle.check_or_claim_probe(
+            key,
+            b"/item.txt",
+            loaded_new.base_id,
+            20,
+            &[None; 3],
+            t_new + Duration::from_millis(100),
+            REVALIDATE_INTERVAL,
+            MAX_STALE_AGE,
+            0,
+            false,
+        );
+        assert!(
+            matches!(check_new, OracleDecision::FreshMatch { start_seq: 20, .. }),
+            "delayed seq=10 write must not overwrite newer seq=20 snapshot in StatOracle"
+        );
+
+        // Record invalidation at done_seq=30, then attempt zombie resurrection at seq=25.
+        oracle.record_invalidation(
+            key,
+            b"/item.txt",
+            t_new + Duration::from_millis(200),
+            30,
+            None,
+        );
+        let loaded_zombie =
+            make_loaded_identity(&f1, b"OLD_DATA", t_new + Duration::from_millis(300), 25);
+        oracle.record_loaded(key, b"/item.txt", &loaded_zombie, &[], None);
+
+        // Worker with older local start_seq=20 MUST observe Invalidated { done_seq: 30 }.
+        let check_inv = oracle.check_or_claim_probe(
+            key,
+            b"/item.txt",
+            loaded_new.base_id,
+            20,
+            &[None; 3],
+            t_new + Duration::from_millis(350),
+            REVALIDATE_INTERVAL,
+            MAX_STALE_AGE,
+            0,
+            false,
+        );
+        assert!(
+            matches!(check_inv, OracleDecision::Invalidated { done_seq: 30 }),
+            "delayed seq=25 must never resurrect seq=30 tombstoned entry in StatOracle"
+        );
+
+        // Worker that already has an even newer snapshot (local start_seq=40 > 30)
+        // MUST NOT be invalidated by the older done_seq=30 tombstone!
+        let check_newer_worker = oracle.check_or_claim_probe(
+            key,
+            b"/item.txt",
+            loaded_new.base_id,
+            40,
+            &[None; 3],
+            t_new + Duration::from_millis(350),
+            REVALIDATE_INTERVAL,
+            MAX_STALE_AGE,
+            0,
+            false,
+        );
+        assert!(
+            matches!(check_newer_worker, OracleDecision::Stale),
+            "older invalidation seq=30 must not wipe a worker holding newer seq=40"
+        );
+
+        // Same monotonic obs_seq protection inside FileCache::update_cache_with_bg!
+        let cache =
+            make_worker_cache_for_test(0, Arc::clone(&oracle), REVALIDATE_INTERVAL, MAX_STALE_AGE);
+        let loaded_v40 = make_loaded_identity(&f2, b"NEW_DATA_LONGER", t_new, 40);
+        update_cache(&cache, key, b"/item.txt", &loaded_v40, &[], &[], None);
+        update_cache(&cache, key, b"/item.txt", &loaded_old, &[], &[], None);
+        let stored_body = lock_cache(&cache)
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .identity
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(stored_body.as_ref(), b"NEW_DATA_LONGER");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_oracle_404_flood_never_evicts_hot_entries_and_blocks_stale_concurrent_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("caph-oracle-404-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hot_file = dir.join("hot.js");
+        std::fs::write(&hot_file, b"HOT_STATIC_ASSET").unwrap();
+
+        let key = FileCacheKey {
+            instance: 707,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let oracle = Arc::new(StatOracle::new());
+        let t0 = Instant::now();
+
+        // Populate 128 hot entries across the oracle shards.
+        let mut hot_entries = Vec::new();
+        for i in 0..128usize {
+            let path = format!("/assets/hot-{i}.js");
+            let loaded = make_loaded_identity(&hot_file, b"HOT_STATIC_ASSET", t0, 10 + i as u64);
+            oracle.record_loaded(key, path.as_bytes(), &loaded, &[], None);
+            hot_entries.push((path, loaded.base_id, 10 + i as u64));
+        }
+        assert_eq!(oracle.total_entries(), 128);
+
+        // Flood 1,000 random absent 404/SPA paths through record_invalidation.
+        let flood_base_seq = 1_000u64;
+        for i in 0..1_000usize {
+            let path = format!("/not-found/random-{i}-scan");
+            oracle.record_invalidation(
+                key,
+                path.as_bytes(),
+                t0 + Duration::from_millis(10),
+                flood_base_seq + i as u64,
+                None,
+            );
+        }
+
+        // ZERO hot entries evicted and ZERO 404 tombstone entries allocated in shards!
+        assert_eq!(
+            oracle.total_entries(),
+            128,
+            "1,000 absent 404 invalidations must never allocate shard entries or evict hot metadata"
+        );
+        for (path, base_id, seq) in &hot_entries {
+            let decision = oracle.check_or_claim_probe(
+                key,
+                path.as_bytes(),
+                *base_id,
+                *seq,
+                &[None; 3],
+                t0 + Duration::from_millis(50),
+                REVALIDATE_INTERVAL,
+                MAX_STALE_AGE,
+                0,
+                false,
+            );
+            assert!(
+                matches!(decision, OracleDecision::FreshMatch { .. }),
+                "hot entry {path} must remain cached and fresh after 1,000 404 invalidations"
+            );
+        }
+
+        // Stale concurrent record_loaded for any 404 path (start_seq <= done_seq) MUST be rejected!
+        for i in [0usize, 17, 511, 999] {
+            let path = format!("/not-found/random-{i}-scan");
+            let stale_loaded = make_loaded_identity(
+                &hot_file,
+                b"STALE_BEFORE_404",
+                t0 + Duration::from_millis(20),
+                flood_base_seq + i as u64 - 1,
+            );
+            oracle.record_loaded(key, path.as_bytes(), &stale_loaded, &[], None);
+        }
+        assert_eq!(
+            oracle.total_entries(),
+            128,
+            "stale concurrent record_loaded for invalidated absent paths must be rejected"
+        );
+
+        // A genuinely newer load (start_seq > done_seq) for a previously 404 path succeeds cleanly.
+        let fresh_path = b"/not-found/random-42-scan";
+        let fresh_loaded = make_loaded_identity(
+            &hot_file,
+            b"NEWLY_CREATED",
+            t0 + Duration::from_millis(30),
+            flood_base_seq + 5_000,
+        );
+        oracle.record_loaded(key, fresh_path, &fresh_loaded, &[], None);
+        assert_eq!(oracle.total_entries(), 129);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_bg_inflight_token_is_treated_as_inactive_without_extending_stale_lease() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-bg-expiry-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("stale.txt");
+            std::fs::write(&file, b"V1_BODY").unwrap();
+
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 708,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let cache = make_worker_cache_for_test(
+                0,
+                Arc::clone(&oracle),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+            );
+            register_route_config(&cache, key, &spec, &[], None);
+
+            let t0 = Instant::now();
+            let s0 = super::super::next_obs_seq();
+            update_cache(
+                &cache,
+                key,
+                b"/stale.txt",
+                &make_loaded_identity(&file, b"V1_BODY", t0, s0),
+                &[],
+                &[],
+                None,
+            );
+
+            // Simulate a hung bg_inflight whose REVALIDATE_INFLIGHT_WINDOW already expired.
+            let expired_until = t0 + Duration::from_millis(80);
+            {
+                let mut c = lock_cache(&cache);
+                let entry = c.entries.values_mut().next().unwrap();
+                entry.bg_inflight = Some((777, expired_until));
+                entry.fast_handoff_until = Some(expired_until);
+            }
+
+            let q = FastStaticQuery {
+                key,
+                path: b"/stale.txt",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+
+            // Before expiry: bg_inflight is active -> zero new spawns.
+            let hit_active =
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(60))
+                    .expect("serves inline while bg_inflight is unexpired");
+            assert_eq!(hit_active.hit.body.as_deref(), Some(&b"V1_BODY"[..]));
+            assert_eq!(lock_cache(&cache).bg_spawns, 0);
+
+            // At/after expiry (still < MAX_STALE_AGE): expired bg_inflight is treated as
+            // inactive -> spawns a fresh refresh instead of looping stale extensions!
+            let hit_expired = lookup_fast_with_lease_at(
+                &cache,
+                &q,
+                &[],
+                expired_until + Duration::from_millis(5),
+            )
+            .expect("serves inline while triggering fresh bg refresh");
+            assert_eq!(hit_expired.hit.body.as_deref(), Some(&b"V1_BODY"[..]));
+            assert_eq!(
+                lock_cache(&cache).bg_spawns,
+                1,
+                "expired bg_inflight must be treated as inactive and allow fresh refresh"
+            );
+
+            // Wait briefly for the spawned bg task to finish cleanly.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while lock_cache(&cache)
+                .entries
+                .values()
+                .next()
+                .is_some_and(|e| e.bg_inflight.is_some())
+            {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn stat_oracle_evicted_tombstone_forces_revalidation_and_404_flood_preserves_hot_refresh() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-oracle-tomb-force-reval-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("hot.txt");
+            std::fs::write(&file, b"HOT_V1").unwrap();
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 709,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let cache = make_worker_cache_for_test(
+                0,
+                Arc::clone(&oracle),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+            );
+            register_route_config(&cache, key, &spec, &[], None);
+
+            let t0 = Instant::now();
+            let s0 = super::super::next_obs_seq();
+            let loaded_v1 = make_loaded_identity(&file, b"HOT_V1", t0, s0);
+            update_cache(&cache, key, b"/hot.txt", &loaded_v1, &[], &[], None);
+
+            // 1. Deterministically find an unrelated 404 path colliding with `/hot.txt`
+            //    in BOTH shard index and tombstone bucket, then bump that exact bucket
+            //    and confirm the present hot entry still refreshes via its own `min_load_seq`.
+            let hot_h = StatOracle::key_hash(key, b"/hot.txt");
+            let hot_shard = StatOracle::shard_index_from_hash(hot_h);
+            let hot_tomb = StatOracle::tombstone_index_from_hash(hot_h);
+            let mut collider = None;
+            for i in 0..100_000usize {
+                let p = format!("/missing-collider-{i}");
+                let h = StatOracle::key_hash(key, p.as_bytes());
+                if StatOracle::shard_index_from_hash(h) == hot_shard
+                    && StatOracle::tombstone_index_from_hash(h) == hot_tomb
+                {
+                    collider = Some(p);
+                    break;
+                }
+            }
+            let collider = collider.expect("found deterministic same shard/bucket 404 collider");
+            let mid_seq = super::super::next_obs_seq();
+            let flood_seq = super::super::next_obs_seq();
+            oracle.record_invalidation(key, collider.as_bytes(), t0, flood_seq, None);
+
+            let t1 = t0 + Duration::from_millis(60);
+            let mut mid_refresh = make_loaded_identity(&file, b"HOT_V1", t1, mid_seq);
+            mid_refresh.start_seq = mid_seq;
+            assert!(mid_refresh.start_seq < flood_seq);
+            oracle.record_loaded(key, b"/hot.txt", &mid_refresh, &[], None);
+            let dec = oracle.check_or_claim_probe(
+                key,
+                b"/hot.txt",
+                loaded_v1.base_id,
+                s0,
+                &[None, None, None],
+                t1 + Duration::from_millis(5),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+                0,
+                true,
+            );
+            assert!(
+                matches!(dec, OracleDecision::FreshMatch { .. }),
+                "exact same bucket 404 collision must not suppress hot oracle refreshes"
+            );
+
+            // 2. Inside a Tokio runtime (`can_spawn_bg == true`), an absent oracle slot
+            //    whose hashed tombstone floor exceeds `local_start_seq` returns
+            //    `ForceRevalidate` and removes the stale local entry (without tombstoning)
+            //    so concurrent lookups also miss and coalesce on singleflight.
+            let stale_file = dir.join("evicted.txt");
+            std::fs::write(&stale_file, b"OLD_V1").unwrap();
+            let s_old = super::super::next_obs_seq();
+            let loaded_old = make_loaded_identity(&stale_file, b"OLD_V1", t0, s_old);
+            lock_cache(&cache).oracle = None;
+            update_cache(&cache, key, b"/evicted.txt", &loaded_old, &[], &[], None);
+            lock_cache(&cache).oracle = Some(Arc::clone(&oracle));
+
+            let inv_seq = super::super::next_obs_seq();
+            oracle.record_invalidation(key, b"/evicted.txt", t0, inv_seq, None);
+
+            let direct_dec = oracle.check_or_claim_probe(
+                key,
+                b"/evicted.txt",
+                loaded_old.base_id,
+                s_old,
+                &[None, None, None],
+                t0 + Duration::from_millis(80),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+                0,
+                true,
+            );
+            assert!(
+                matches!(direct_dec, OracleDecision::ForceRevalidate),
+                "absent oracle slot below tombstone floor must return ForceRevalidate"
+            );
+
+            let q = FastStaticQuery {
+                key,
+                path: b"/evicted.txt",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+            assert!(
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(80))
+                    .is_none(),
+                "ForceRevalidate must refuse stale SWR even when Tokio runtime is active"
+            );
+            // Local entry was evicted without creating a local tombstone, so a concurrent
+            // second request also misses cleanly instead of serving stale V1!
+            let lookup = LookupKey(key, b"/evicted.txt");
+            {
+                let c = lock_cache(&cache);
+                assert!(
+                    !c.entries.contains_key(&lookup as &dyn SlotKeyRef),
+                    "ForceRevalidate must remove stale local entry so concurrent requests coalesce"
+                );
+                assert!(
+                    c.tombstones.is_empty(),
+                    "ForceRevalidate must not insert a local tombstone on a bucket collision"
+                );
+            }
+            assert!(
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(81))
+                    .is_none(),
+                "concurrent second lookup must also miss instead of serving stale V1"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn sidecar_changed_after_base_fresh_match_evicts_stale_local_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "caph-oracle-sidecar-changed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_file = dir.join("app.js");
+        let gz_file = dir.join("app.js.gz");
+        std::fs::write(&base_file, b"console.log(1);").unwrap();
+        std::fs::write(&gz_file, b"GZIP_V1_BYTES").unwrap();
+        let spec = FilesSpec {
+            root: dir.clone(),
+            try_files: Vec::new(),
+            index: vec!["index.html".to_owned()],
+        };
+        let key = FileCacheKey {
+            instance: 710,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let oracle = Arc::new(StatOracle::new());
+        let cache = make_worker_cache_for_test(
+            0,
+            Arc::clone(&oracle),
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+        );
+        register_route_config(&cache, key, &spec, &[], None);
+
+        let make_sidecar_loaded = |gz_body: &[u8], checked_at: Instant, seq: u64| {
+            let mut loaded = make_loaded_identity(&base_file, b"console.log(1);", checked_at, seq);
+            let gz_id = FileIdentity::from_metadata(&std::fs::metadata(&gz_file).unwrap()).unwrap();
+            let gz_val = Validators::from_identity(&gz_id);
+            loaded.rep = SelectedRep::Sidecar {
+                coding: Coding::Gzip,
+                id: gz_id,
+                etag: gz_val.etag(),
+                last_modified: gz_val.last_modified(),
+                validators: gz_val,
+                body: OwnedBody::Memory(Arc::from(gz_body)),
+                cacheable: true,
+            };
+            loaded
+        };
+
+        let t0 = Instant::now();
+        let s10 = super::super::next_obs_seq();
+        let loaded_v1 = make_sidecar_loaded(b"GZIP_V1_BYTES", t0, s10);
+        update_cache(
+            &cache,
+            key,
+            b"/app.js",
+            &loaded_v1,
+            &[Coding::Gzip],
+            &[],
+            None,
+        );
+
+        // Worker B observes unchanged base + updated gzip sidecar at s20.
+        std::fs::write(&gz_file, b"GZIP_V2_UPDATED_BYTES").unwrap();
+        let t1 = t0 + Duration::from_millis(60);
+        let s20 = super::super::next_obs_seq();
+        let loaded_v2 = make_sidecar_loaded(b"GZIP_V2_UPDATED_BYTES", t1, s20);
+        oracle.record_loaded(key, b"/app.js", &loaded_v2, &[Coding::Gzip], None);
+
+        // Worker A first serves an identity request: FreshMatch advances local
+        // `entry.start_seq` to `s20` without touching `entry.sidecars[Gzip]` (still `s10`).
+        let q_id = FastStaticQuery {
+            key,
+            path: b"/app.js",
+            head_only: false,
+            can_stream: true,
+            accept_encoding: None,
+            encode: None,
+            rules: &[],
+        };
+        let hit_id = lookup_fast_with_lease_at(&cache, &q_id, &[], t1 + Duration::from_millis(5))
+            .expect("identity FreshMatch succeeds");
+        assert_eq!(hit_id.hit.body.as_deref(), Some(&b"console.log(1);"[..]));
+        assert_eq!(
+            lock_cache(&cache)
+                .entries
+                .values()
+                .next()
+                .unwrap()
+                .start_seq,
+            s20
+        );
+
+        // Worker A then serves a gzip request: oracle returns `Changed { start_seq: s20 }`,
+        // which MUST remove the stale local entry even though `entry.start_seq == s20`.
+        let q_gz = FastStaticQuery {
+            key,
+            path: b"/app.js",
+            head_only: false,
+            can_stream: true,
+            accept_encoding: Some(b"gzip"),
+            encode: None,
+            rules: &[],
+        };
+        assert!(
+            lookup_fast_with_lease_at(
+                &cache,
+                &q_gz,
+                &[Coding::Gzip],
+                t1 + Duration::from_millis(10)
+            )
+            .is_none(),
+            "sidecar Changed must miss fast path and force reload"
+        );
+        assert!(
+            lock_cache(&cache).entries.is_empty(),
+            "stale local entry with equal base start_seq must be evicted on sidecar Changed"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

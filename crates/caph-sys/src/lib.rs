@@ -68,8 +68,12 @@ mod ffi {
     pub const EPOLL_CTL_DEL: c_int = 2;
     pub const EPOLL_CTL_MOD: c_int = 3;
     pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLOUT: u32 = 0x0000_0004;
+    pub const EPOLLERR: u32 = 0x0000_0008;
+    pub const EPOLLHUP: u32 = 0x0000_0010;
     pub const EPOLLRDHUP: u32 = 0x0000_2000;
     pub const EPOLLONESHOT: u32 = 1 << 30;
+    pub const EINVAL: c_int = 22;
     pub const MSG_DONTWAIT: c_int = 0x40;
     pub const MSG_NOSIGNAL: c_int = 0x4000;
 
@@ -110,6 +114,8 @@ mod ffi {
         pub fn setrlimit(resource: c_int, limit: *const Rlimit) -> c_int;
         pub fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
         pub fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
+        pub fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut c_ulong) -> c_int;
+        pub fn sched_setaffinity(pid: c_int, cpusetsize: usize, mask: *const c_ulong) -> c_int;
     }
 }
 
@@ -132,8 +138,29 @@ pub struct EpollEvent {
 }
 
 impl EpollEvent {
+    #[inline]
     pub fn token(self) -> u64 {
         self.data
+    }
+
+    #[inline]
+    pub fn events(self) -> u32 {
+        self.events
+    }
+
+    #[inline]
+    pub fn is_readable(self) -> bool {
+        (self.events & ffi::EPOLLIN) != 0
+    }
+
+    #[inline]
+    pub fn is_writable(self) -> bool {
+        (self.events & ffi::EPOLLOUT) != 0
+    }
+
+    #[inline]
+    pub fn is_error_or_hup(self) -> bool {
+        (self.events & (ffi::EPOLLERR | ffi::EPOLLHUP | ffi::EPOLLRDHUP)) != 0
     }
 }
 
@@ -180,6 +207,52 @@ impl Epoll {
             ffi::EPOLLIN | ffi::EPOLLRDHUP,
             token,
         )
+    }
+
+    /// Registers `fd` with level triggered persistent
+    /// `EPOLLIN | EPOLLOUT | EPOLLRDHUP` carrying `token`.
+    pub fn add_persistent_rw_rdhup(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control_events(
+            ffi::EPOLL_CTL_ADD,
+            fd,
+            ffi::EPOLLIN | ffi::EPOLLOUT | ffi::EPOLLRDHUP,
+            token,
+        )
+    }
+
+    /// Modifies an existing registration on `fd` to persistent
+    /// `EPOLLIN | EPOLLRDHUP` carrying `token` (`EPOLL_CTL_MOD`).
+    pub fn modify_in_rdhup(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control_events(
+            ffi::EPOLL_CTL_MOD,
+            fd,
+            ffi::EPOLLIN | ffi::EPOLLRDHUP,
+            token,
+        )
+    }
+
+    /// Modifies an existing registration on `fd` to persistent
+    /// `EPOLLIN | EPOLLOUT | EPOLLRDHUP` carrying `token` (`EPOLL_CTL_MOD`).
+    pub fn modify_rw_rdhup(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control_events(
+            ffi::EPOLL_CTL_MOD,
+            fd,
+            ffi::EPOLLIN | ffi::EPOLLOUT | ffi::EPOLLRDHUP,
+            token,
+        )
+    }
+
+    /// Removes `fd` from this epoll instance (`EPOLL_CTL_DEL`), returning any
+    /// OS error (for example `ENOENT` or `EBADF`).
+    pub fn del(&self, fd: RawFd) -> io::Result<()> {
+        // SAFETY: EPOLL_CTL_DEL ignores the event pointer; the kernel
+        // validates both descriptors.
+        if unsafe { ffi::epoll_ctl(self.0.as_raw_fd(), ffi::EPOLL_CTL_DEL, fd, std::ptr::null()) }
+            < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Re-enables a registration that its one-shot event disarmed, with a new
@@ -464,6 +537,86 @@ pub fn splice(from: RawFd, to: RawFd, len: usize, more: bool) -> io::Result<usiz
         )
     };
     usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// Standard glibc `cpu_set_t` size in `c_ulong` words (`1024` CPUs).
+const DEFAULT_CPUSET_WORDS: usize = 1024 / (std::mem::size_of::<std::ffi::c_ulong>() * 8);
+/// Upper bound on dynamically grown `cpu_set_t` words (`65536` CPUs).
+const MAX_CPUSET_WORDS: usize = 65_536 / (std::mem::size_of::<std::ffi::c_ulong>() * 8);
+
+/// Returns the sorted logical CPU IDs currently allowed for the calling thread
+/// via Linux `sched_getaffinity(0, ...)`, automatically respecting any
+/// inherited `taskset`, cgroup, or container cpuset.
+pub fn allowed_cpus() -> Vec<usize> {
+    let bits_per_word = std::mem::size_of::<std::ffi::c_ulong>() * 8;
+    let mut words = DEFAULT_CPUSET_WORDS;
+    loop {
+        let mut mask: Vec<std::ffi::c_ulong> = vec![0; words];
+        let byte_len = mask.len() * std::mem::size_of::<std::ffi::c_ulong>();
+        // SAFETY: `mask` is a writable `cpu_set_t` buffer of `byte_len` bytes
+        // (`pid = 0` queries the calling thread) and `sched_getaffinity` does
+        // not retain the pointer after returning.
+        let rc = unsafe { ffi::sched_getaffinity(0, byte_len, mask.as_mut_ptr()) };
+        if rc == 0 {
+            let mut cpus = Vec::new();
+            for (word_idx, &word) in mask.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    cpus.push(word_idx * bits_per_word + tz);
+                    bits &= bits - 1;
+                }
+            }
+            return cpus;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ffi::EINVAL) && words < MAX_CPUSET_WORDS {
+            words = (words * 2).min(MAX_CPUSET_WORDS);
+            continue;
+        }
+        return Vec::new();
+    }
+}
+
+/// Sets the calling thread's CPU affinity mask to the exact set of logical CPU
+/// IDs in `cpus` via Linux `sched_setaffinity(0, ...)`, automatically sizing
+/// the bitmask up to 65536 CPUs.
+pub fn set_current_thread_affinity(cpus: &[usize]) -> io::Result<()> {
+    if cpus.is_empty() {
+        return Err(io::Error::from_raw_os_error(ffi::EINVAL));
+    }
+    let bits_per_word = std::mem::size_of::<std::ffi::c_ulong>() * 8;
+    let max_cpus = MAX_CPUSET_WORDS * bits_per_word;
+    let mut max_cpu = 0usize;
+    for &cpu in cpus {
+        if cpu >= max_cpus {
+            return Err(io::Error::from_raw_os_error(ffi::EINVAL));
+        }
+        if cpu > max_cpu {
+            max_cpu = cpu;
+        }
+    }
+    let words = (max_cpu / bits_per_word + 1).max(DEFAULT_CPUSET_WORDS);
+    let mut mask: Vec<std::ffi::c_ulong> = vec![0; words];
+    for &cpu in cpus {
+        let word_idx = cpu / bits_per_word;
+        let bit_idx = cpu % bits_per_word;
+        mask[word_idx] |= (1 as std::ffi::c_ulong) << bit_idx;
+    }
+    let byte_len = mask.len() * std::mem::size_of::<std::ffi::c_ulong>();
+    // SAFETY: `mask` is a valid initialized `cpu_set_t` buffer of `byte_len`
+    // bytes (`pid = 0` targets the calling thread) and `sched_setaffinity`
+    // does not retain the pointer after returning.
+    if unsafe { ffi::sched_setaffinity(0, byte_len, mask.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Pins the calling thread exclusively to logical CPU `cpu` via Linux
+/// `sched_setaffinity(0, ...)`.
+pub fn pin_current_thread_to_cpu(cpu: usize) -> io::Result<()> {
+    set_current_thread_affinity(&[cpu])
 }
 
 #[cfg(test)]
@@ -793,5 +946,147 @@ mod tests {
                 Some(22)
             );
         }
+    }
+
+    #[test]
+    fn allowed_cpus_returns_non_empty_sorted_and_pins_spawned_thread() {
+        assert_eq!(super::ffi::EINVAL, 22, "Linux EINVAL");
+        let cpus = super::allowed_cpus();
+        assert!(
+            !cpus.is_empty(),
+            "process must have at least one allowed CPU"
+        );
+        assert!(
+            cpus.windows(2).all(|pair| pair[0] < pair[1]),
+            "allowed_cpus must be strictly sorted and unique: {cpus:?}"
+        );
+
+        let target_cpu = cpus[0];
+        let full_cpus = cpus.clone();
+        let (pinned_mask, restored_mask) = std::thread::spawn(move || {
+            super::pin_current_thread_to_cpu(target_cpu).unwrap();
+            let pinned = super::allowed_cpus();
+            super::set_current_thread_affinity(&full_cpus).unwrap();
+            let restored = super::allowed_cpus();
+            (pinned, restored)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pinned_mask, vec![target_cpu]);
+        assert_eq!(
+            restored_mask, cpus,
+            "set_current_thread_affinity must restore the full inherited CPU mask"
+        );
+
+        // Empty and out of range CPU masks fail cleanly with EINVAL.
+        assert_eq!(
+            super::set_current_thread_affinity(&[])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(super::ffi::EINVAL)
+        );
+        assert_eq!(
+            super::set_current_thread_affinity(&[usize::MAX])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(super::ffi::EINVAL)
+        );
+        assert_eq!(
+            super::pin_current_thread_to_cpu(usize::MAX)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(super::ffi::EINVAL)
+        );
+    }
+
+    #[test]
+    fn epoll_modify_rw_in_rdhup_flags_and_del_on_socketpair() {
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+        };
+
+        assert_eq!(
+            (
+                super::ffi::EPOLLIN,
+                super::ffi::EPOLLOUT,
+                super::ffi::EPOLLERR,
+                super::ffi::EPOLLHUP,
+                super::ffi::EPOLLRDHUP,
+            ),
+            (0x0001, 0x0004, 0x0008, 0x0010, 0x2000),
+            "Linux epoll flag ABI values"
+        );
+
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+
+        let epoll = super::Epoll::new().unwrap();
+        let mut events = [super::EpollEvent::default(); 4];
+
+        // Start armed with IN | RDHUP: idle socket reports neither read nor write.
+        let tok_in = (1u64 << 32) | 7;
+        epoll
+            .add_persistent_in_rdhup(a.as_raw_fd(), tok_in)
+            .unwrap();
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+
+        // Modify to IN | OUT | RDHUP: empty send buffer reports writable immediately.
+        let tok_rw = (2u64 << 32) | 7;
+        epoll.modify_rw_rdhup(a.as_raw_fd(), tok_rw).unwrap();
+        let n = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token(), tok_rw);
+        assert!(events[0].is_writable());
+        assert!(!events[0].is_readable());
+        assert!(!events[0].is_error_or_hup());
+        assert_ne!(events[0].events() & super::ffi::EPOLLOUT, 0);
+
+        // Modify back to IN | RDHUP: writable event disappears, readable still fires on write.
+        let tok_in2 = (3u64 << 32) | 7;
+        epoll.modify_in_rdhup(a.as_raw_fd(), tok_in2).unwrap();
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+
+        b.write_all(b"ping").unwrap();
+        let n = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token(), tok_in2);
+        assert!(events[0].is_readable());
+        assert!(!events[0].is_writable());
+        assert!(!events[0].is_error_or_hup());
+
+        let mut buf = [0u8; 4];
+        a.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+
+        // Peer close triggers HUP/RDHUP via `is_error_or_hup()`.
+        drop(b);
+        let n = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token(), tok_in2);
+        assert!(events[0].is_error_or_hup());
+
+        // `del()` removes the descriptor and a second `del()` returns ENOENT.
+        epoll.del(a.as_raw_fd()).unwrap();
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+        assert_eq!(
+            epoll.del(a.as_raw_fd()).unwrap_err().raw_os_error(),
+            Some(2),
+            "second del must return ENOENT"
+        );
+
+        // `add_persistent_rw_rdhup` directly arms writable readiness on a fresh socketpair.
+        let (c, _d) = UnixStream::pair().unwrap();
+        let tok_direct = (4u64 << 32) | 9;
+        epoll
+            .add_persistent_rw_rdhup(c.as_raw_fd(), tok_direct)
+            .unwrap();
+        let n = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token(), tok_direct);
+        assert!(events[0].is_writable());
+        epoll.del(c.as_raw_fd()).unwrap();
     }
 }

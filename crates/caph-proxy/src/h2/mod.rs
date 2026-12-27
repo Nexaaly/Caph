@@ -13,41 +13,40 @@
 //! process shutdown the connection sends the two-step graceful GOAWAY and
 //! finishes the streams it accepted.
 
+mod drive;
+pub(crate) mod reactor;
+
 use std::{
     any::Any,
     collections::HashMap,
     future::Future,
     io::IoSlice,
-    panic::Location,
+    ops::{Deref, DerefMut},
     pin::Pin,
     sync::{Arc, atomic::Ordering},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
-use caph_config::{Handler, HeaderAction, HeaderOp, Http2AltSvc, Http2ContentLength};
+use caph_config::{Http2AltSvc, Http2ContentLength};
 use caph_http::{
-    h2::{
-        Config, Connection, ErrorCode, Event,
-        server::{AdmissionHint, FastH2Responder, IndexedFieldPlan},
-    },
+    h2::{Connection, ErrorCode, Event},
     io::{Either, poll_read_buf, race, shutdown},
 };
-use caph_obs::trace::Trace;
 use tokio::{
     sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
     time::Sleep,
 };
 
+use self::drive::*;
 use crate::{
-    conn::{Stream, authority_port, host_without_port},
+    admission::Admitted,
+    conn::Stream,
     downstream::{ConnInfo, Downstream, Protocol},
-    files, headers,
-    module::{self, ModuleHeaders, ModuleRequest, PooledModuleScratch},
+    headers,
     mux::{Command, H2Payload, MuxStream, Shared},
-    runtime::{Runtime, Shared as Server},
+    runtime::Shared as Server,
     server::{ConnGuard, log_access, serve_request},
-    slow::RateWatch,
 };
 
 /// Our stream IDs are HTTP/2's 31-bit ones, widened for the shared type.
@@ -59,73 +58,52 @@ fn code(error: ErrorCode) -> u64 {
     u64::from(error.to_u32())
 }
 
-/// How long a graceful shutdown waits for the client to acknowledge the
-/// first GOAWAY before naming the last stream anyway.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
-/// Maximum time a slow-aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
-/// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
-const ABORT_FLUSH: Duration = Duration::from_millis(100);
-/// Per connection `TCP_NOTSENT_LOWAT` applied to non kTLS downstream HTTP/2
-/// sockets (64 KiB so full 128 KiB multi stream TLS bursts stay pipelined
-/// without triggering premature `EPOLLOUT` churn while bounding kernel unsent
-/// queues under slow readers).
-const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
-/// Per connection `TCP_NOTSENT_LOWAT` applied to established Linux kTLS HTTP/2
-/// sockets (128 KiB so 256 KiB kTLS bursts stay pipelined with minimal
-/// `EPOLLOUT` churn while preserving exact `SIOCOUTQNSD` slow read accounting).
-const H2_KTLS_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
-/// Bounded TLS write buffer limit on negotiated downstream HTTP/2 TLS streams
-/// (`144 KiB = 147,456 B`, fitting eight full `16,406 B` TLS 1.3 records =
-/// `131,248 B` plus headroom cleanly without clipping a trailing record).
-const H2_TLS_BUFFER_LIMIT: usize = 144 * 1024;
-/// Plaintext batch cap per userspace HTTP/2 TLS write pass (`8 * 16,384 B = 128 KiB`).
-const H2_TLS_PLAINTEXT_BATCH: usize = 128 * 1024;
-/// Plaintext batch cap per Linux kTLS HTTP/2 write pass (`16 * 16,384 B = 256 KiB`).
-const H2_KTLS_PLAINTEXT_BATCH: usize = 256 * 1024;
-/// Maximum TLS 1.3 record plaintext payload (`16,384 B`, RFC 8446 section 5.1).
-const H2_TLS_RECORD_LEN: usize = 16 * 1024;
-/// Upper bound for kTLS HTTP/2 receive buffer growth before `poll_read_vec_ktls`.
-const H2_KTLS_INPUT_CAP: usize = 64 * 1024;
-const _: () = assert!(H2_TLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
-const _: () = assert!(H2_KTLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
-const _: () = assert!(
-    H2_TLS_BUFFER_LIMIT
-        >= H2_TLS_PLAINTEXT_BATCH + (H2_TLS_PLAINTEXT_BATCH / H2_TLS_RECORD_LEN) * 22
-);
-/// Maximum `IoSlice` descriptors gathered per userspace TLS or generic vectored write pass.
-const OUTPUT_IOV_LIMIT: usize = 32;
-/// Maximum `IoSlice` descriptors gathered per Linux kTLS vectored write pass
-/// (matching `caph_http::h2::server::OUTPUT_IOV_LIMIT` and `caph_sys::ktls::MAX_SEND_IOV`).
-const KTLS_OUTPUT_IOV_LIMIT: usize = 64;
-const _: () = assert!(KTLS_OUTPUT_IOV_LIMIT == caph_http::h2::server::OUTPUT_IOV_LIMIT);
-/// Stack coalescing threshold for tiny multi slice TLS staging bursts so
-/// `rustls::Writer::write_vectored` takes its zero alloc `OutboundChunks::Single`
-/// path without inflating the caller stack frame on single slice bursts.
-const H2_TLS_COALESCE_LIMIT: usize = 512;
-/// Idle duration with zero active streams and zero buffered or pending output
-/// after which connection local `RouteMemoL1` and `StaticPlanCache` heap
-/// allocations are released.
-const IDLE_CACHE_TRIM: Duration = Duration::from_secs(2);
-/// Bounded cooperative service iterations per `Driver::poll` invocation while
-/// actively making non-blocking progress so peer connections on the same worker
-/// never starve.
-const H2_SERVICE_BUDGET: usize = 8;
-/// Maximum distinct origins advertised via RFC 7838 `ALTSVC` frames on one H2
-/// connection.
-const MAX_ALTSVC_ORIGINS: usize = 16;
-/// Maximum authority length cached in [`RouteMemo`].
-const MAX_MEMO_AUTH: usize = 128;
-/// Maximum canonical path length cached in [`RouteMemo`].
-const MAX_MEMO_PATH: usize = 128;
-/// Set count for lazily allocated L1 associative [`RouteMemo`] (`16 x 4 = 64` slots).
-const ROUTE_L1_SETS: usize = 16;
-/// Ways per set in [`RouteMemoL1`].
-const ROUTE_L1_WAYS: usize = 4;
-/// Set count for lazily allocated connection-local static [`IndexedFieldPlan`]
-/// cache (`16 x 4 = 64` slots).
-const STATIC_PLAN_SETS: usize = 16;
-/// Ways per set in [`StaticPlanCache`].
-const STATIC_PLAN_WAYS: usize = 4;
+fn make_shutdown_signal(server: &Server) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    let mut signal = server.shutdown_signal();
+    Box::pin(async move {
+        loop {
+            if *signal.borrow_and_update() {
+                return;
+            }
+            if signal.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+}
+
+async fn run_driver<S: Stream + 'static>(mut driver: Driver<S>) {
+    std::future::poll_fn(|cx| driver.poll(cx)).await;
+    if let Some((error, location)) = driver.conn.failure() {
+        report_connection_failure(error, location, &driver.info.remote, driver.conn.trace());
+    }
+    // Streams still running learn that the connection is gone.
+    for state in driver.streams.values() {
+        state.shared.reset(code(ErrorCode::Cancel));
+    }
+    driver.streams.clear();
+    if driver.force_linger_abort {
+        if let Some(fd) = driver.io.raw_fd() {
+            let _ = caph_sys::set_linger_abort(fd);
+        }
+    } else {
+        let shutdown_limit = if driver.aborted_slow {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        };
+        if tokio::time::timeout(shutdown_limit, shutdown(&mut driver.io))
+            .await
+            .is_err()
+            && driver.aborted_slow
+            && let Some(fd) = driver.io.raw_fd()
+        {
+            let _ = caph_sys::set_linger_abort(fd);
+        }
+    }
+    // `Drop` resets streams on panic and drops `_admitted` + `_conn_guard` to
+    // release admission and connection accounting cleanly.
+}
 
 /// Serves HTTP/2 on an accepted connection (ALPN `h2`) until it closes.
 pub(crate) async fn serve<S: Stream + 'static>(
@@ -157,118 +135,95 @@ pub(crate) async fn serve<S: Stream + 'static>(
         };
         let _ = caph_sys::set_tcp_notsent_lowat(fd, lowat);
     }
+    let now = Instant::now();
+    let core = H2ConnCore::new(Arc::clone(&server), info, now);
+    let idle = core.idle;
     let (commands_tx, commands) = mpsc::unbounded_channel();
-    let runtime = server.current();
-    let seen_gen = runtime.generation;
-    let timeouts = runtime.config.global.timeouts;
-    let idle = timeouts.idle;
-    let read_header = timeouts.read_header;
-    let write_watch = RateWatch::for_body_idle(timeouts.min_body_rate, timeouts.body_idle);
-    let alt_svc_hpack: Box<[u8]> = info
-        .alt_svc
-        .as_deref()
-        .map(|value| {
-            let mut out = Vec::with_capacity(value.len() + 16);
-            caph_http::hpack::encode_stateless_field(
-                b"alt-svc",
-                headers::trim_ows(value.as_bytes()),
-                false,
-                &mut out,
-            );
-            out.into_boxed_slice()
-        })
-        .unwrap_or_default();
     let mut shutdown_rx = server.shutdown_signal();
     let shutting_down = *shutdown_rx.borrow_and_update();
-    let shutdown_signal = {
-        let mut signal = server.shutdown_signal();
-        Box::pin(async move {
-            loop {
-                if *signal.borrow_and_update() {
-                    return;
-                }
-                if signal.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            }
-        })
-    };
-    let mut driver = Driver {
-        server: Arc::clone(&server),
-        runtime,
-        seen_gen,
-        alt_svc_hpack,
-        route_memo: RouteMemo::new(),
-        module_plan: None,
-        static_plans: None,
-        sent_altsvc_origins: Vec::new(),
-        pending_altsvc_origins: Vec::new(),
+    let shutdown_signal = make_shutdown_signal(&server);
+    let mut core = core;
+    core.shutting_down = shutting_down;
+    let driver = Driver {
+        core,
         shutdown_rx,
-        shutting_down,
+        _admitted: None,
         _conn_guard: conn_guard,
-        info: Arc::new(info),
         io,
-        conn: Connection::new(Config::default()),
-        input: Vec::with_capacity(32 * 1024),
-        buffered_input_ready: false,
         commands,
         commands_tx,
         streams: HashMap::new(),
-        idle,
-        read_header,
-        preface_deadline: Instant::now().checked_add(read_header),
-        partial_frame_started: None,
         header_timer: None,
         header_deadline: None,
         idle_timer: Box::pin(tokio::time::sleep(idle)),
-        idle_dirty: false,
-        idle_cache_armed: false,
-        last_fast_activity: None,
-        write_watch,
-        write_stall_at: None,
-        was_socket_stalled: false,
-        stall_notsent: StallNotsent::Unavailable,
-        notsent_credited_bytes: 0,
         write_timer: None,
         write_timer_armed: false,
         abort_timer: None,
-        aborted_slow: false,
-        force_linger_abort: false,
         eof_timer: None,
-        closing: false,
         shutdown_signal,
         grace_timer: None,
-        eof: false,
     };
-    std::future::poll_fn(|cx| driver.poll(cx)).await;
-    if let Some((error, location)) = driver.conn.failure() {
-        report_connection_failure(error, location, &driver.info.remote, driver.conn.trace());
+    run_driver(driver).await;
+}
+
+/// Continues serving an established HTTP/2 connection escalated from
+/// [`reactor::H2Reactor`] onto Tokio without losing buffered input, queued
+/// output, HPACK state, pending events, active deadlines, or admission guards.
+async fn serve_escalated<S: Stream + 'static>(
+    mut core: H2ConnCore,
+    io: S,
+    admitted: Admitted,
+    conn_guard: ConnGuard,
+    deadlines: EscalatedDeadlines,
+    initial_event: Option<Event>,
+) {
+    let (commands_tx, commands) = mpsc::unbounded_channel();
+    let mut shutdown_rx = core.server.shutdown_signal();
+    core.shutting_down |= *shutdown_rx.borrow_and_update();
+    let shutdown_signal = make_shutdown_signal(&core.server);
+    let idle_target = core
+        .last_fast_activity
+        .and_then(|last| last.checked_add(core.idle))
+        .unwrap_or_else(|| Instant::now() + core.idle);
+    let idle_timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(
+        idle_target,
+    )));
+    let write_timer_armed = deadlines.write_deadline.is_some();
+    let write_timer = deadlines
+        .write_deadline
+        .map(|d| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(d))));
+    let grace_timer = deadlines
+        .grace_deadline
+        .map(|d| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(d))));
+    let eof_timer = deadlines
+        .eof_deadline
+        .map(|d| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(d))));
+    let abort_timer = deadlines
+        .abort_deadline
+        .map(|d| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(d))));
+    let mut driver = Driver {
+        core,
+        shutdown_rx,
+        _admitted: Some(admitted),
+        _conn_guard: conn_guard,
+        io,
+        commands,
+        commands_tx,
+        streams: HashMap::new(),
+        header_timer: None,
+        header_deadline: None,
+        idle_timer,
+        write_timer,
+        write_timer_armed,
+        abort_timer,
+        eof_timer,
+        shutdown_signal,
+        grace_timer,
+    };
+    if let Some(event) = initial_event {
+        driver.dispatch(event);
     }
-    // Streams still running learn that the connection is gone.
-    for state in driver.streams.values() {
-        state.shared.reset(code(ErrorCode::Cancel));
-    }
-    driver.streams.clear();
-    if driver.force_linger_abort {
-        if let Some(fd) = driver.io.raw_fd() {
-            let _ = caph_sys::set_linger_abort(fd);
-        }
-    } else {
-        let shutdown_limit = if driver.aborted_slow {
-            Duration::from_millis(250)
-        } else {
-            Duration::from_secs(5)
-        };
-        if tokio::time::timeout(shutdown_limit, shutdown(&mut driver.io))
-            .await
-            .is_err()
-            && driver.aborted_slow
-            && let Some(fd) = driver.io.raw_fd()
-        {
-            let _ = caph_sys::set_linger_abort(fd);
-        }
-    }
-    // `Drop` resets streams on panic and drops `_conn_guard` to decrement `server.connections`.
+    run_driver(driver).await;
 }
 
 struct StreamState {
@@ -277,682 +232,46 @@ struct StreamState {
     authority: Box<[u8]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FastRouteId {
-    Static { site: usize, route: usize },
-    Module { site: usize, route: usize },
-}
-
-#[inline]
-fn route_memo_hash(authority: &[u8], path: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in authority {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h ^= 0xff;
-    h = h.wrapping_mul(0x0100_0000_01b3);
-    for &b in path {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    h
-}
-
-#[derive(Clone, Copy)]
-struct RouteMemoL1Tag {
-    hash: u64,
-    auth_len: u8,
-    path_len: u8,
-    route_id: FastRouteId,
-}
-
-impl RouteMemoL1Tag {
-    const EMPTY: Self = Self {
-        hash: 0,
-        auth_len: 0,
-        path_len: 0,
-        route_id: FastRouteId::Static { site: 0, route: 0 },
-    };
-}
-
-#[derive(Clone, Copy)]
-struct RouteMemoL1Key {
-    auth: [u8; MAX_MEMO_AUTH],
-    path: [u8; MAX_MEMO_PATH],
-}
-
-impl RouteMemoL1Key {
-    const EMPTY: Self = Self {
-        auth: [0; MAX_MEMO_AUTH],
-        path: [0; MAX_MEMO_PATH],
-    };
-}
-
-#[derive(Clone, Copy)]
-struct RouteMemoL1Set {
-    tags: [RouteMemoL1Tag; ROUTE_L1_WAYS],
-    keys: [RouteMemoL1Key; ROUTE_L1_WAYS],
-    next_victim: u8,
-}
-
-impl RouteMemoL1Set {
-    const EMPTY: Self = Self {
-        tags: [RouteMemoL1Tag::EMPTY; ROUTE_L1_WAYS],
-        keys: [RouteMemoL1Key::EMPTY; ROUTE_L1_WAYS],
-        next_victim: 0,
-    };
-}
-
-/// Lazily allocated 16x4 (64-slot) associative L1 route cache behind [`RouteMemo`]'s
-/// inline L0 slot, invalidated whenever `instance` or `generation` changes.
-struct RouteMemoL1 {
-    instance: u64,
-    generation: u64,
-    sets: [RouteMemoL1Set; ROUTE_L1_SETS],
-}
-
-impl RouteMemoL1 {
-    #[cold]
-    #[inline(never)]
-    fn new_boxed(instance: u64, generation: u64) -> Box<Self> {
-        Box::new(Self {
-            instance,
-            generation,
-            sets: [RouteMemoL1Set::EMPTY; ROUTE_L1_SETS],
-        })
-    }
-
-    fn reset(&mut self, instance: u64, generation: u64) {
-        self.instance = instance;
-        self.generation = generation;
-        for set in &mut self.sets {
-            for tag in &mut set.tags {
-                tag.auth_len = 0;
-                tag.path_len = 0;
-            }
-            set.next_victim = 0;
-        }
-    }
-
-    #[inline]
-    fn lookup(&self, authority: &[u8], path: &[u8]) -> Option<FastRouteId> {
-        if authority.is_empty()
-            || authority.len() > MAX_MEMO_AUTH
-            || path.is_empty()
-            || path.len() > MAX_MEMO_PATH
-        {
-            return None;
-        }
-        let hash = route_memo_hash(authority, path);
-        let set = &self.sets[(hash as usize) & (ROUTE_L1_SETS - 1)];
-        let auth_len = authority.len() as u8;
-        let path_len = path.len() as u8;
-        for way in 0..ROUTE_L1_WAYS {
-            let tag = &set.tags[way];
-            if tag.auth_len == auth_len
-                && tag.path_len == path_len
-                && tag.hash == hash
-                && &set.keys[way].auth[..authority.len()] == authority
-                && &set.keys[way].path[..path.len()] == path
-            {
-                return Some(tag.route_id);
-            }
-        }
-        None
-    }
-
-    fn insert(&mut self, authority: &[u8], path: &[u8], route_id: FastRouteId) {
-        let hash = route_memo_hash(authority, path);
-        let set = &mut self.sets[(hash as usize) & (ROUTE_L1_SETS - 1)];
-        let auth_len = authority.len() as u8;
-        let path_len = path.len() as u8;
-        let mut empty_way = None;
-        for way in 0..ROUTE_L1_WAYS {
-            let tag = &set.tags[way];
-            if tag.auth_len == 0 {
-                if empty_way.is_none() {
-                    empty_way = Some(way);
-                }
-                continue;
-            }
-            if tag.auth_len == auth_len
-                && tag.path_len == path_len
-                && tag.hash == hash
-                && &set.keys[way].auth[..authority.len()] == authority
-                && &set.keys[way].path[..path.len()] == path
-            {
-                set.tags[way].route_id = route_id;
-                return;
-            }
-        }
-        let target = match empty_way {
-            Some(way) => way,
-            None => {
-                let victim = (set.next_victim as usize) & (ROUTE_L1_WAYS - 1);
-                set.next_victim = set.next_victim.wrapping_add(1) & (ROUTE_L1_WAYS as u8 - 1);
-                victim
-            }
-        };
-        set.tags[target] = RouteMemoL1Tag {
-            hash,
-            auth_len,
-            path_len,
-            route_id,
-        };
-        set.keys[target].auth[..authority.len()].copy_from_slice(authority);
-        set.keys[target].path[..path.len()].copy_from_slice(path);
-    }
-}
-
-/// Instance- and generation-tagged connection-local route and site memo:
-/// inline 1-slot L0 checked first (zero extra pointer deref on single-URI
-/// connections like `baseline-h2`), backed by a lazily allocated `16x4`
-/// (64-slot) associative L1 cache for rotating static URIs.
-///
-/// Strictly verifies exact `instance`, `generation`, `authority`, and `path`
-/// byte equality before reusing a resolved `(site, route)` index and NEVER
-/// caches response bytes, headers, or bodies.
-struct RouteMemo {
-    site_instance: u64,
-    site_gen: u64,
-    site_auth_len: u8,
-    site_auth: [u8; MAX_MEMO_AUTH],
-    site_index: usize,
-    route_instance: u64,
-    route_gen: u64,
-    route_auth_len: u8,
-    route_auth: [u8; MAX_MEMO_AUTH],
-    route_path_len: u8,
-    route_path: [u8; MAX_MEMO_PATH],
-    route_id: FastRouteId,
-    l1: Option<Box<RouteMemoL1>>,
-}
-
-impl RouteMemo {
-    const fn new() -> Self {
-        Self {
-            site_instance: 0,
-            site_gen: 0,
-            site_auth_len: 0,
-            site_auth: [0; MAX_MEMO_AUTH],
-            site_index: 0,
-            route_instance: 0,
-            route_gen: 0,
-            route_auth_len: 0,
-            route_auth: [0; MAX_MEMO_AUTH],
-            route_path_len: 0,
-            route_path: [0; MAX_MEMO_PATH],
-            route_id: FastRouteId::Static { site: 0, route: 0 },
-            l1: None,
-        }
-    }
-
-    fn invalidate(&mut self) {
-        self.site_auth_len = 0;
-        self.route_auth_len = 0;
-        self.route_path_len = 0;
-        self.l1 = None;
-    }
-
-    #[inline]
-    fn has_l1(&self) -> bool {
-        self.l1.is_some()
-    }
-
-    /// Drops the lazily allocated 16x4 associative L1 table while keeping the
-    /// inline 1 slot L0 cache intact.
-    fn clear_l1(&mut self) {
-        self.l1 = None;
-    }
-
-    #[inline]
-    fn lookup_route_l0(
-        &self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-    ) -> Option<FastRouteId> {
-        if self.route_instance == instance
-            && self.route_gen == generation
-            && self.route_auth_len != 0
-            && self.route_path_len != 0
-            && authority.len() == usize::from(self.route_auth_len)
-            && path.len() == usize::from(self.route_path_len)
-            && &self.route_auth[..usize::from(self.route_auth_len)] == authority
-            && &self.route_path[..usize::from(self.route_path_len)] == path
-        {
-            Some(self.route_id)
-        } else {
-            None
-        }
-    }
-
-    #[cfg(test)]
-    fn lookup_l1_only(
-        &self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-    ) -> Option<FastRouteId> {
-        self.l1
-            .as_deref()
-            .filter(|l1| l1.instance == instance && l1.generation == generation)
-            .and_then(|l1| l1.lookup(authority, path))
-    }
-
-    #[inline]
-    fn lookup_route(
-        &self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-    ) -> Option<FastRouteId> {
-        if let Some(hit) = self.lookup_route_l0(instance, generation, authority, path) {
-            return Some(hit);
-        }
-        if let Some(l1) = self.l1.as_deref()
-            && l1.instance == instance
-            && l1.generation == generation
-            && let Some(hit) = l1.lookup(authority, path)
-        {
-            return Some(hit);
-        }
-        None
-    }
-
-    #[inline]
-    fn lookup_site(&self, instance: u64, generation: u64, authority: &[u8]) -> Option<usize> {
-        if self.site_instance == instance
-            && self.site_gen == generation
-            && self.site_auth_len != 0
-            && authority.len() == usize::from(self.site_auth_len)
-            && &self.site_auth[..usize::from(self.site_auth_len)] == authority
-        {
-            Some(self.site_index)
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn record_site(&mut self, instance: u64, generation: u64, authority: &[u8], site: usize) {
-        if !authority.is_empty() && authority.len() <= MAX_MEMO_AUTH {
-            self.site_instance = instance;
-            self.site_gen = generation;
-            self.site_auth_len = authority.len() as u8;
-            self.site_auth[..authority.len()].copy_from_slice(authority);
-            self.site_index = site;
-        }
-    }
-
-    #[inline]
-    fn record_route_l0(
-        &mut self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-        id: FastRouteId,
-    ) {
-        self.route_instance = instance;
-        self.route_gen = generation;
-        self.route_auth_len = authority.len() as u8;
-        self.route_auth[..authority.len()].copy_from_slice(authority);
-        self.route_path_len = path.len() as u8;
-        self.route_path[..path.len()].copy_from_slice(path);
-        self.route_id = id;
-    }
-
-    #[inline]
-    fn record_route(
-        &mut self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-        id: FastRouteId,
-    ) {
-        if authority.is_empty()
-            || authority.len() > MAX_MEMO_AUTH
-            || path.is_empty()
-            || path.len() > MAX_MEMO_PATH
-        {
-            return;
-        }
-        if let Some(l1) = self.l1.as_deref_mut() {
-            if l1.instance != instance || l1.generation != generation {
-                l1.reset(instance, generation);
-            }
-            l1.insert(authority, path, id);
-        } else if self.route_auth_len != 0
-            && self.route_path_len != 0
-            && self.route_instance == instance
-            && self.route_gen == generation
-        {
-            // Promote the displaced L0 entry alongside the new distinct route
-            // so single-URI connections never allocate L1.
-            let mut l1 = RouteMemoL1::new_boxed(instance, generation);
-            let prev_auth = &self.route_auth[..usize::from(self.route_auth_len)];
-            let prev_path = &self.route_path[..usize::from(self.route_path_len)];
-            l1.insert(prev_auth, prev_path, self.route_id);
-            l1.insert(authority, path, id);
-            self.l1 = Some(l1);
-        }
-        self.record_route_l0(instance, generation, authority, path, id);
-    }
-
-    #[inline]
-    fn resolve(
-        &mut self,
-        runtime: &Runtime,
-        info: &ConnInfo,
-        authority: &[u8],
-        path: &[u8],
-    ) -> Option<FastRouteId> {
-        let instance = runtime.instance;
-        let generation = runtime.generation;
-        if let Some(hit) = self.lookup_route(instance, generation, authority, path) {
-            return Some(hit);
-        }
-        let site_index = match self.lookup_site(instance, generation, authority) {
-            Some(idx) => idx,
-            None => {
-                let idx = resolve_fast_site_slow(runtime, info, authority)?;
-                self.record_site(instance, generation, authority, idx);
-                idx
-            }
-        };
-        let site = &runtime.config.sites[site_index];
-        for (route_index, route) in site.routes.iter().enumerate() {
-            if !route.paths.matches(path) {
-                continue;
-            }
-            let id = match &route.handler {
-                Handler::Files(_) => FastRouteId::Static {
-                    site: site_index,
-                    route: route_index,
-                },
-                Handler::Module(_) => {
-                    if site.encode.is_some() || runtime.module(site_index, route_index).is_none() {
-                        return None;
-                    }
-                    FastRouteId::Module {
-                        site: site_index,
-                        route: route_index,
-                    }
-                }
-                Handler::Rewrite { .. }
-                | Handler::Proxy(_)
-                | Handler::Respond { .. }
-                | Handler::Redirect { .. } => return None,
-            };
-            self.record_route(instance, generation, authority, path, id);
-            return Some(id);
-        }
-        None
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn resolve_fast_site_slow(runtime: &Runtime, info: &ConnInfo, raw_host: &[u8]) -> Option<usize> {
-    if raw_host.is_empty() {
-        return None;
-    }
-    let config = &runtime.config;
-    let trusted = config.global.trusts(info.peer);
-    if !trusted
-        && let Some(explicit_port) = authority_port(raw_host)
-        && explicit_port != info.port
-        && explicit_port != info.local_port
-    {
-        return None;
-    }
-    let host = host_without_port(raw_host);
-    let site_index = config.listener(info.port)?.hosts.lookup(&host)?;
-    if info.tls {
-        let Some(sni) = info.sni.as_deref() else {
-            // Bail to slow path on no-SNI fallback connections so
-            // `prepare_request` enforces RFC 9110 section 7.4 against the
-            // negotiated leaf certificate.
-            return None;
-        };
-        if !sni.eq_ignore_ascii_case(&host) {
-            // Bail to slow path on SNI mismatch (including coalesced SAN certs)
-            // so the cert store lock stays off the hot path.
-            return None;
-        }
-    }
-    let site = &config.sites[site_index];
-    if !site.rate_limits.is_empty() || !headers::is_static_response_rules(&site.response_headers) {
-        return None;
-    }
-    Some(site_index)
-}
-
-#[derive(Clone, Copy)]
-struct ModulePlanSlot {
-    generation: u64,
-    site: usize,
-    status: u16,
-    content_type: Option<&'static [u8]>,
-    content_length: Option<usize>,
-    has_alt_svc_header: bool,
-    plan: IndexedFieldPlan,
-}
-
-#[derive(Clone, Copy)]
-struct StaticPlanSlot {
-    head_id: u64,
-    include_content_length: bool,
-    has_alt_svc_header: bool,
-    plan: Option<IndexedFieldPlan>,
-}
-
-impl StaticPlanSlot {
-    const EMPTY: Self = Self {
-        head_id: 0,
-        include_content_length: false,
-        has_alt_svc_header: false,
-        plan: None,
-    };
-}
-
-#[derive(Clone, Copy)]
-struct StaticPlanSet {
-    ways: [StaticPlanSlot; STATIC_PLAN_WAYS],
-    next_victim: u8,
-}
-
-impl StaticPlanSet {
-    const EMPTY: Self = Self {
-        ways: [StaticPlanSlot::EMPTY; STATIC_PLAN_WAYS],
-        next_victim: 0,
-    };
-}
-
-/// Lazily allocated 16x4 (64-slot) set-associative connection-local cache for
-/// static file [`IndexedFieldPlan`] replays.
-struct StaticPlanCache {
-    sets: [StaticPlanSet; STATIC_PLAN_SETS],
-}
-
-impl StaticPlanCache {
-    #[cold]
-    #[inline(never)]
-    fn new_boxed() -> Box<Self> {
-        Box::new(Self {
-            sets: [StaticPlanSet::EMPTY; STATIC_PLAN_SETS],
-        })
-    }
-
-    #[inline]
-    fn set_index(head_id: u64) -> usize {
-        const _: () = assert!(STATIC_PLAN_SETS == 16);
-        // `head_id` is 1 based (`0` marks an empty slot); shifting to 0 based
-        // and XOR folding four 4 bit nibbles gives an exact 4 per set spread
-        // for 64 IDs across every power of 2 worker stride from 1 to 4096.
-        let id = head_id.wrapping_sub(1);
-        ((id ^ (id >> 4) ^ (id >> 8) ^ (id >> 12)) as usize) & (STATIC_PLAN_SETS - 1)
-    }
-
-    #[inline]
-    fn lookup(
-        &self,
-        head_id: u64,
-        include_content_length: bool,
-        has_alt_svc_header: bool,
-        date_epoch: i64,
-        is_valid: impl Fn(&IndexedFieldPlan) -> bool,
-    ) -> Option<IndexedFieldPlan> {
-        let set = &self.sets[Self::set_index(head_id)];
-        for slot in &set.ways {
-            if slot.head_id == head_id
-                && slot.include_content_length == include_content_length
-                && slot.has_alt_svc_header == has_alt_svc_header
-                && let Some(plan) = slot.plan
-                && plan.date_epoch() == Some(date_epoch)
-                && is_valid(&plan)
-            {
-                return Some(plan);
-            }
-        }
-        None
-    }
-
-    fn insert(
-        &mut self,
-        head_id: u64,
-        include_content_length: bool,
-        has_alt_svc_header: bool,
-        plan: IndexedFieldPlan,
-    ) {
-        let set = &mut self.sets[Self::set_index(head_id)];
-        let mut empty_way = None;
-        for (way, slot) in set.ways.iter_mut().enumerate() {
-            if slot.plan.is_none() {
-                if empty_way.is_none() {
-                    empty_way = Some(way);
-                }
-                continue;
-            }
-            if slot.head_id == head_id
-                && slot.include_content_length == include_content_length
-                && slot.has_alt_svc_header == has_alt_svc_header
-            {
-                slot.plan = Some(plan);
-                return;
-            }
-        }
-        let target = match empty_way {
-            Some(way) => way,
-            None => {
-                let victim = (set.next_victim as usize) & (STATIC_PLAN_WAYS - 1);
-                set.next_victim = set.next_victim.wrapping_add(1) & (STATIC_PLAN_WAYS as u8 - 1);
-                victim
-            }
-        };
-        set.ways[target] = StaticPlanSlot {
-            head_id,
-            include_content_length,
-            has_alt_svc_header,
-            plan: Some(plan),
-        };
-    }
-}
-
 struct Driver<S> {
-    server: Arc<Server>,
-    /// Connection-cached config snapshot, refreshed only when `server.generation()` changes.
-    runtime: Arc<Runtime>,
-    seen_gen: u64,
-    /// Per-connection pre-encoded stateless HPACK `alt-svc` field (empty when none).
-    alt_svc_hpack: Box<[u8]>,
-    /// Connection-local instance- and generation-tagged route & site memo (never caches response bytes).
-    route_memo: RouteMemo,
-    /// Single-slot epoch-validated indexed HPACK replay plan for repeated module responses.
-    module_plan: Option<ModulePlanSlot>,
-    /// Lazily allocated 16x4 (64-slot) set-associative indexed HPACK replay plan cache for static files.
-    static_plans: Option<Box<StaticPlanCache>>,
-    /// Origins already advertised via RFC 7838 `ALTSVC` frames on this connection.
-    sent_altsvc_origins: Vec<Box<[u8]>>,
-    /// Bounded deduplicated slow path authoritative origins queued to emit
-    /// `ALTSVC` frames right after the batch's `HEADERS` and `DATA` flush.
-    pending_altsvc_origins: Vec<Box<[u8]>>,
-    /// Lock-free shutdown observer checked via `has_changed()` on `poll_read`.
+    core: H2ConnCore,
+    /// Lock free shutdown observer checked via `has_changed()` on `poll_read`.
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
-    shutting_down: bool,
+    _admitted: Option<Admitted>,
     _conn_guard: ConnGuard,
-    info: Arc<ConnInfo>,
     io: S,
-    conn: Connection,
-    input: Vec<u8>,
-    /// True when `recv_with_fast_path`/`recv` paused mid-batch for output
-    /// backpressure with complete frames still sitting in `self.input`.
-    buffered_input_ready: bool,
     commands: UnboundedReceiver<Command>,
     commands_tx: UnboundedSender<Command>,
     streams: HashMap<u32, StreamState>,
-    idle: Duration,
-    read_header: Duration,
-    /// Hard deadline for the HTTP/2 client preface + initial `SETTINGS` frame
-    /// (RFC 9113 section 3.4); never reset on partial bytes.
-    preface_deadline: Option<Instant>,
-    /// Start time of an incomplete buffered HTTP/2 frame in `self.input`;
-    /// cleared once the buffer drains to a frame boundary.
-    partial_frame_started: Option<Instant>,
-    /// Bounds preface, partial-frame, and `CONTINUATION` completion by `read_header`.
+    /// Bounds preface, partial frame, and `CONTINUATION` completion by `read_header`.
     header_timer: Option<Pin<Box<Sleep>>>,
     header_deadline: Option<Instant>,
     idle_timer: Pin<Box<Sleep>>,
-    /// True once active streams ran since the last idle check so `idle_timer`
-    /// is never locked or reset on every poll while streams are in flight.
-    idle_dirty: bool,
-    /// True while `idle_timer` has been armed to check idle cache trimming
-    /// (freeing `route_memo.l1` and `static_plans`) ahead of the full `idle`
-    /// connection timeout without resetting the timer during active bursts.
-    idle_cache_armed: bool,
-    /// Timestamp of the last inline fast-path response or active-stream drain so
-    /// an active connection never triggers `idle_timer` prematurely.
-    last_fast_activity: Option<Instant>,
-    /// Sustained throughput meter for socket/flow-control write stalls.
-    write_watch: RateWatch,
-    /// When the current write or flow-control stall began.
-    write_stall_at: Option<Instant>,
-    /// Whether the previous poll pass ended with transport backpressure
-    /// (`!out_empty || flush_pending`), so the pass that clears socket
-    /// backpressure into a flow-control stall still credits `wrote_bytes`.
-    was_socket_stalled: bool,
-    /// Cold-path Linux `SIOCOUTQNSD` kernel unsent queue state sampled only
-    /// when entering a stall or on first cold timer wakeup (never on partial
-    /// writes).
-    stall_notsent: StallNotsent,
-    /// Bytes already credited via `SIOCOUTQNSD` kernel drain during the current
-    /// stall that must be deducted when userspace refills the socket buffer,
-    /// keeping the `RateWatch` floor exact without double-crediting.
-    notsent_credited_bytes: usize,
     /// Lazily allocated reusable timer bounding genuine write/flow stalls;
     /// logically disarmed via `write_timer_armed` instead of dropping per burst.
     write_timer: Option<Pin<Box<Sleep>>>,
     write_timer_armed: bool,
     /// Short bounded flush window for `GOAWAY(ENHANCE_YOUR_CALM)` after a slow abort.
     abort_timer: Option<Pin<Box<Sleep>>>,
-    aborted_slow: bool,
-    force_linger_abort: bool,
     /// Bounds how long active streams and queued output may drain after clean peer EOF.
     eof_timer: Option<Pin<Box<Sleep>>>,
-    /// True once `shutdown_now` was sent (idle timeout or shutdown grace).
-    closing: bool,
     shutdown_signal: Pin<Box<dyn Future<Output = ()> + Send>>,
     grace_timer: Option<Pin<Box<Sleep>>>,
-    eof: bool,
+}
+
+impl<S> Deref for Driver<S> {
+    type Target = H2ConnCore;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl<S> DerefMut for Driver<S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
 
 impl<S> Drop for Driver<S> {
@@ -961,285 +280,6 @@ impl<S> Drop for Driver<S> {
             state.shared.reset(code(ErrorCode::Cancel));
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn report_connection_failure(
-    error: ErrorCode,
-    location: &'static Location<'static>,
-    remote: &str,
-    trace: &Trace,
-) {
-    // Internal errors are ours; every other connection error answers
-    // something the client sent.
-    let blame = if error == ErrorCode::Internal {
-        caph_obs::trace::Blame::Ours
-    } else {
-        caph_obs::trace::Blame::Peer
-    };
-    let file = location
-        .file()
-        .rsplit('/')
-        .next()
-        .unwrap_or(location.file());
-    caph_obs::trace::anomaly(
-        blame,
-        &format!("h2: we sent GOAWAY {error} ({file}:{})", location.line()),
-        &format!("connection from {remote}"),
-        Some(trace),
-    );
-}
-
-#[inline]
-fn format_decimal(mut value: usize, buf: &mut [u8; 20]) -> &[u8] {
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            return &buf[i..];
-        }
-    }
-}
-
-/// Computes effective `content-type` and `Default` (`?Name`) presence bitmask
-/// across `Date`, `Content-Type`, and validated module `extra_headers` against
-/// static `site_headers` (matching `module::prepare_static_module_headers`).
-#[inline]
-fn prepare_static_module_headers(
-    resp: &module::ModuleResponse,
-    site_headers: &[HeaderOp],
-) -> (Option<&'static [u8]>, u64) {
-    let ct = module::valid_content_type(resp.content_type);
-    if site_headers.is_empty() {
-        return (ct, 0);
-    }
-    let pass_ct = if ct.is_some() && headers::site_overrides(site_headers, b"content-type") {
-        None
-    } else {
-        ct
-    };
-    let mut present: u64 = 0;
-    headers::mark_default_present(site_headers, b"date", &mut present);
-    if pass_ct.is_some() {
-        headers::mark_default_present(site_headers, b"content-type", &mut present);
-    }
-    for (name, value) in &resp.extra_headers {
-        if module::is_valid_module_header(name, value)
-            && !headers::site_overrides(site_headers, name)
-        {
-            headers::mark_default_present(site_headers, name, &mut present);
-        }
-    }
-    (pass_ct, present)
-}
-
-/// Zero-allocation cloneable iterator over inline module response headers for
-/// dynamic HPACK encoding (`content-type`, `content-length`, validated
-/// `extra_headers`, static `site_headers`, and optional `alt-svc`).
-#[derive(Clone)]
-struct ModuleDynamicFields<'a> {
-    content_type: Option<&'a [u8]>,
-    content_length: Option<&'a [u8]>,
-    extra: &'a [(Vec<u8>, Vec<u8>)],
-    extra_idx: usize,
-    site_headers: &'a [HeaderOp],
-    site_idx: usize,
-    present: u64,
-    alt_svc: Option<&'a [u8]>,
-}
-
-impl<'a> Iterator for ModuleDynamicFields<'a> {
-    type Item = (&'a [u8], &'a [u8]);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(ct) = self.content_type.take() {
-            return Some((b"content-type", ct));
-        }
-        if let Some(cl) = self.content_length.take() {
-            return Some((b"content-length", cl));
-        }
-        while let Some((name, value)) = self.extra.get(self.extra_idx) {
-            self.extra_idx += 1;
-            if module::is_valid_module_header(name, value)
-                && (self.site_headers.is_empty()
-                    || !headers::site_overrides(self.site_headers, name))
-            {
-                return Some((name.as_slice(), value.as_slice()));
-            }
-        }
-        while let Some(op) = self.site_headers.get(self.site_idx) {
-            let i = self.site_idx;
-            self.site_idx += 1;
-            let same = |other: &HeaderOp| other.name.eq_ignore_ascii_case(&op.name);
-            let skip = match op.action {
-                HeaderAction::Remove => true,
-                HeaderAction::Set => self.site_headers[i + 1..]
-                    .iter()
-                    .filter(|o| same(o))
-                    .any(|later| matches!(later.action, HeaderAction::Set | HeaderAction::Remove)),
-                HeaderAction::Add => false,
-                HeaderAction::Default => {
-                    i >= 64
-                        || (self.present & (1 << i)) != 0
-                        || self
-                            .site_headers
-                            .iter()
-                            .filter(|o| same(o))
-                            .any(|other| other.action != HeaderAction::Default)
-                        || self.site_headers[i + 1..].iter().any(same)
-                }
-            };
-            if !skip && let Some(literal) = op.value.as_literal() {
-                return Some((op.name.as_bytes(), literal.as_bytes()));
-            }
-        }
-        if let Some(alt_svc) = self.alt_svc.take() {
-            return Some((b"alt-svc", alt_svc));
-        }
-        None
-    }
-}
-
-#[inline]
-fn matches_altsvc_origin(origin: &[u8], tls: bool, authority: &[u8]) -> bool {
-    let scheme: &[u8] = if tls { b"https://" } else { b"http://" };
-    let Some(rest) = origin.strip_prefix(scheme) else {
-        return false;
-    };
-    let default_suffix: &[u8] = if tls { b":443" } else { b":80" };
-    let trimmed = authority
-        .strip_suffix(default_suffix)
-        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with(b":"))
-        .unwrap_or(authority);
-    rest.len() == trimmed.len() && rest.eq_ignore_ascii_case(trimmed)
-}
-
-#[cold]
-#[inline(never)]
-fn format_altsvc_origin(tls: bool, authority: &[u8]) -> Option<Box<[u8]>> {
-    if authority.is_empty() || authority.len() > usize::from(u16::MAX) - 8 {
-        return None;
-    }
-    let default_suffix: &[u8] = if tls { b":443" } else { b":80" };
-    let trimmed = authority
-        .strip_suffix(default_suffix)
-        .filter(|prefix| !prefix.is_empty() && !prefix.ends_with(b":"))
-        .unwrap_or(authority);
-    let scheme: &[u8] = if tls { b"https://" } else { b"http://" };
-    let mut origin = Vec::with_capacity(scheme.len() + trimmed.len());
-    origin.extend_from_slice(scheme);
-    origin.extend(trimmed.iter().map(u8::to_ascii_lowercase));
-    (origin.len() <= usize::from(u16::MAX)).then(|| origin.into_boxed_slice())
-}
-
-#[inline]
-fn maybe_queue_altsvc_fast(
-    resp: &mut FastH2Responder<'_>,
-    info: &ConnInfo,
-    alt_svc_val: Option<&[u8]>,
-    authority: &[u8],
-    sent_origins: &mut Vec<Box<[u8]>>,
-) {
-    let Some(val) = alt_svc_val.filter(|v| !v.is_empty()) else {
-        return;
-    };
-    if authority.is_empty()
-        || sent_origins.len() >= MAX_ALTSVC_ORIGINS
-        || sent_origins
-            .iter()
-            .any(|o| matches_altsvc_origin(o, info.tls, authority))
-    {
-        return;
-    }
-    if let Some(origin) = format_altsvc_origin(info.tls, authority)
-        && resp.send_altsvc(&origin, val)
-    {
-        sent_origins.push(origin);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn send_fast_module_panic_500(
-    resp: &mut FastH2Responder<'_>,
-    head_only: bool,
-    site_headers: &[HeaderOp],
-    alt_svc_hpack: &[u8],
-    minimal_content_length: bool,
-) {
-    let err_body = b"500 Internal Server Error\n";
-    let err_resp = module::ModuleResponse {
-        status: 500,
-        content_type: Some(b"text/plain; charset=utf-8"),
-        extra_headers: Vec::new(),
-        body: Vec::new(),
-    };
-    let cl = (!minimal_content_length || head_only).then_some(err_body.len());
-    let mut err_hdr = Vec::with_capacity(64);
-    module::encode_h2_module_headers(500, &err_resp, cl, site_headers, &mut err_hdr);
-    let sent = if alt_svc_hpack.is_empty() {
-        resp.send_preencoded_inline(&[&err_hdr], err_body)
-    } else {
-        resp.send_preencoded_inline(&[&err_hdr, alt_svc_hpack], err_body)
-    };
-    if !sent {
-        let body_arc = (!head_only).then(|| Arc::<[u8]>::from(&err_body[..]));
-        if alt_svc_hpack.is_empty() {
-            resp.queue_preencoded(&[&err_hdr], body_arc);
-        } else {
-            resp.queue_preencoded(&[&err_hdr, alt_svc_hpack], body_arc);
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn queue_fast_module_fallback<'f>(
-    resp: &mut FastH2Responder<'_>,
-    head_only: bool,
-    status: u16,
-    fields: ModuleDynamicFields<'f>,
-    date_epoch: i64,
-    body: &[u8],
-) {
-    // Never decline back to `Event::Request` after `Module::handle`
-    // ran: queue the already-produced response directly (allocating
-    // `Arc` only on this fallback) so `handle` executes at most once.
-    let shared_body = (!head_only && !body.is_empty()).then(|| Arc::<[u8]>::from(body));
-    resp.queue_dynamic_with_date(status, fields, Some(date_epoch), shared_body);
-}
-
-enum FlushOutcome {
-    Done,
-    Running {
-        wrote_bytes: usize,
-        out_empty: bool,
-        flush_pending: bool,
-        tail_held: bool,
-    },
-}
-
-enum StallPoll {
-    Continue,
-    Aborted,
-    Close,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StallNotsent {
-    /// Progress occurred while already stalled; sample `SIOCOUTQNSD` lazily on
-    /// the first half-wait timer wakeup only if the socket stalls again.
-    Unsampled,
-    /// Non-TCP stream, closing connection, or `SIOCOUTQNSD` unavailable/failed
-    /// (strictly distinct from a confirmed zero-byte kernel queue `Baseline(0)`).
-    Unavailable,
-    /// Confirmed Linux TCP `SIOCOUTQNSD` sample (including `Baseline(0)` when
-    /// the kernel unsent queue is confirmed empty).
-    Baseline(u32),
 }
 
 /// Shared staging interface for userspace TLS streams (`ServerTls<TcpStream>`
@@ -1377,15 +417,48 @@ impl KtlsVectoredWrite for caph_tls::ServerTcpTls {
     }
 }
 
-/// Zero copy Linux kTLS TX path: bypasses `rustls` userspace staging completely
-/// and writes up to 64 vectored slices / 256 KiB straight from `Connection` to
-/// the kernel kTLS socket via `poll_write_vectored_ktls`, trimming non final
-/// batches (`pending > offered && offered >= 16 KiB`) to an exact `16 KiB`
-/// record multiple without ever holding a final response tail across polls.
+/// Segmented vectored kTLS TX helper kept `#[inline(never)]` so the pure inline
+/// single slice fast path never reserves a 1 KiB `[IoSlice; 64]` stack frame.
+#[inline(never)]
+fn write_segmented_ktls_once<T: KtlsVectoredWrite>(
+    cx: &mut Context<'_>,
+    conn: &mut Connection,
+    tls: &mut T,
+    allow_tail_hold: bool,
+) -> Poll<std::io::Result<usize>> {
+    let pending = conn.pending_output_len();
+    let last_holder;
+    let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+    let (mut count, offered) = conn.fill_output_slices_capped(&mut slices, H2_KTLS_PLAINTEXT_BATCH);
+    if count == 0 {
+        return Poll::Ready(Ok(0));
+    }
+    let should_align = offered >= H2_TLS_RECORD_LEN && (allow_tail_hold || pending > offered);
+    if should_align {
+        let rem = offered % H2_TLS_RECORD_LEN;
+        if rem != 0 {
+            let aligned = offered - rem;
+            let (trimmed_count, last_keep) = plan_backward_trim(&slices, count, offered, aligned);
+            count = trimmed_count;
+            if count > 0 && last_keep < slices[count - 1].len() {
+                last_holder = slices[count - 1];
+                slices[count - 1] = IoSlice::new(&last_holder[..last_keep]);
+            }
+        }
+    }
+    tls.poll_write_vectored_ktls(cx, &slices[..count])
+}
+
+/// Zero copy Linux kTLS TX path: uses direct single slice `send(2)` without
+/// `[IoSlice; 64]` stack setup when `OutputQueue` is pure inline, and writes
+/// up to 64 vectored slices / 256 KiB otherwise, applying single pass backward
+/// `IoSlice` trimming to exact `16 KiB` TLS record multiples and same poll
+/// `allow_tail_hold` without ever holding a tail across yields or stalls.
 fn flush_output_ktls<T: KtlsVectoredWrite>(
     cx: &mut Context<'_>,
     conn: &mut Connection,
     tls: &mut T,
+    allow_tail_hold: bool,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
 ) -> FlushOutcome {
@@ -1416,22 +489,32 @@ fn flush_output_ktls<T: KtlsVectoredWrite>(
     }
 
     let mut flush_pending = false;
+    let mut tail_held = false;
     while conn.has_buffered_output() {
-        let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
-        let (mut count, mut offered) =
-            conn.fill_output_slices_capped(&mut slices, H2_KTLS_PLAINTEXT_BATCH);
-        if count == 0 {
-            break;
-        }
-        if conn.pending_output_len() > offered && offered >= H2_TLS_RECORD_LEN {
-            let aligned = (offered / H2_TLS_RECORD_LEN) * H2_TLS_RECORD_LEN;
-            if aligned < offered {
-                (count, offered) = conn.fill_output_slices_capped(&mut slices, aligned);
-                debug_assert_eq!(offered, aligned);
+        let poll_res = if let Some(inline) = conn.inline_output_slice() {
+            let mut send_len = inline.len().min(H2_KTLS_PLAINTEXT_BATCH);
+            if allow_tail_hold {
+                if inline.len() < H2_TLS_RECORD_LEN {
+                    tail_held = true;
+                    break;
+                }
+                let rem = send_len % H2_TLS_RECORD_LEN;
+                if rem != 0 {
+                    send_len -= rem;
+                }
+            } else if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
+                send_len -= send_len % H2_TLS_RECORD_LEN;
             }
-        }
-        let _ = offered;
-        match tls.poll_write_vectored_ktls(cx, &slices[..count]) {
+            let single = [IoSlice::new(&inline[..send_len])];
+            tls.poll_write_vectored_ktls(cx, &single)
+        } else {
+            if allow_tail_hold && conn.pending_output_len() < H2_TLS_RECORD_LEN {
+                tail_held = true;
+                break;
+            }
+            write_segmented_ktls_once(cx, conn, tls, allow_tail_hold)
+        };
+        match poll_res {
             Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
                 let _ = tls.take_written_bytes();
                 if aborted_slow {
@@ -1463,7 +546,7 @@ fn flush_output_ktls<T: KtlsVectoredWrite>(
         wrote_bytes,
         out_empty,
         flush_pending,
-        tail_held: false,
+        tail_held,
     }
 }
 
@@ -1528,19 +611,27 @@ fn flush_output_tls<T: StagedTlsWrite>(
         } else {
             H2_TLS_PLAINTEXT_BATCH
         };
+        let last_holder;
         let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
         let (mut count, mut offered) = conn.fill_output_slices_capped(&mut slices, max_batch);
         if count == 0 {
             break;
         }
         if allow_tail_hold && offered >= H2_TLS_RECORD_LEN {
-            let aligned = (offered / H2_TLS_RECORD_LEN) * H2_TLS_RECORD_LEN;
-            if aligned < offered {
+            let rem = offered % H2_TLS_RECORD_LEN;
+            if rem != 0 {
                 // `OUTPUT_IOV_LIMIT` truncated the gathered batch mid record;
-                // re gather to the exact 16 KiB multiple so trailing slices
-                // trim cleanly without extra stack copies or mid burst stubs.
-                (count, offered) = conn.fill_output_slices_capped(&mut slices, aligned);
-                debug_assert_eq!(offered, aligned);
+                // trim backward in one pass to the exact 16 KiB multiple without
+                // re-gathering `OutputQueue` segments.
+                let aligned = offered - rem;
+                let (trimmed_count, last_keep) =
+                    plan_backward_trim(&slices, count, offered, aligned);
+                count = trimmed_count;
+                if count > 0 && last_keep < slices[count - 1].len() {
+                    last_holder = slices[count - 1];
+                    slices[count - 1] = IoSlice::new(&last_holder[..last_keep]);
+                }
+                offered = aligned;
             }
         }
         let accepted = match stage_tls_batch(tls, &slices[..count], offered) {
@@ -1608,39 +699,14 @@ impl<S: Stream + 'static> Driver<S> {
         self.write_timer_armed = false;
     }
 
-    #[inline]
-    fn idle_cache_trim_delay(&self) -> Duration {
-        (self.idle / 2).min(IDLE_CACHE_TRIM)
-    }
-
-    #[inline]
-    fn has_trimmable_caches(&self) -> bool {
-        self.route_memo.has_l1() || self.static_plans.is_some()
-    }
-
-    #[inline]
-    fn trim_idle_caches(&mut self) {
-        self.route_memo.clear_l1();
-        self.static_plans = None;
-        self.idle_cache_armed = false;
-    }
-
     #[cold]
     #[inline(never)]
     fn abort_slow_connection(&mut self, already_failed: bool) {
-        self.aborted_slow = true;
-        self.trim_idle_caches();
-        self.write_stall_at = None;
-        self.was_socket_stalled = false;
-        self.stall_notsent = StallNotsent::Unavailable;
-        self.notsent_credited_bytes = 0;
+        self.core.mark_aborted_slow(already_failed);
         self.write_timer = None;
         self.write_timer_armed = false;
         self.header_timer = None;
         self.header_deadline = None;
-        if !already_failed {
-            self.conn.fail_connection(ErrorCode::EnhanceYourCalm);
-        }
         self.abort_timer = Some(Box::pin(tokio::time::sleep(ABORT_FLUSH)));
     }
 
@@ -1661,97 +727,20 @@ impl<S: Stream + 'static> Driver<S> {
 
     #[inline]
     fn stall_timer_wait(&self, wait: Duration) -> Duration {
-        if self.stall_notsent == StallNotsent::Unsampled
-            && !self.closing
-            && self.write_watch.is_enabled()
-            && self.io.raw_fd().is_some()
-            && wait >= Duration::from_millis(20)
-        {
-            wait / 2
-        } else {
-            wait
-        }
+        self.core.stall_timer_wait(wait, self.io.raw_fd().is_some())
     }
 
-    /// Exact byte-conservation accounting across `SIOCOUTQNSD` kernel drain
-    /// credit (`debt = notsent_credited_bytes`) and subsequent userspace writes:
-    ///
-    /// Maintains `credited - wire_tx == kernel_q + debt` across every refill:
-    /// - Fast path (`debt == 0`): zero syscalls, returns `progress_bytes`.
-    /// - Confirmed TCP baseline (`Baseline(q1)`, including `Baseline(0)`):
-    ///   samples `q2 = SIOCOUTQNSD`. If `q1 + debt >= q2`, credits exact wire
-    ///   bytes transmitted `(q1 + dw).saturating_sub(q2)` and sets
-    ///   `debt' = (q1 + debt) - q2` (keeping `Baseline(q2)` while `debt' > 0`).
-    ///   If `q1 + debt < q2`, pays off all remaining `debt` (`debt' = 0`) and
-    ///   credits `progress_bytes.saturating_sub(debt)`.
-    /// - Non-TCP/unavailable fallback: deducts `progress_bytes.min(debt)`.
     fn take_net_progress(
         &mut self,
         progress_bytes: usize,
         wrote_bytes: usize,
         keep_stalled: bool,
     ) -> usize {
-        if progress_bytes == 0 {
-            return 0;
-        }
-        if self.notsent_credited_bytes == 0 {
-            self.stall_notsent = if keep_stalled {
-                StallNotsent::Unsampled
-            } else {
-                StallNotsent::Unavailable
-            };
-            return progress_bytes;
-        }
-        if let StallNotsent::Baseline(q1) = self.stall_notsent
-            && let Some(q2) = self.query_notsent_bytes()
-        {
-            let q1_u = q1 as usize;
-            let q2_u = q2 as usize;
-            let debt = self.notsent_credited_bytes;
-            let dw = if wrote_bytes > 0 {
-                wrote_bytes
-            } else {
-                progress_bytes
-            };
-            if let Some(next_debt) = q1_u.saturating_add(debt).checked_sub(q2_u) {
-                let wire_tx = q1_u.saturating_add(dw).saturating_sub(q2_u);
-                self.notsent_credited_bytes = next_debt;
-                self.stall_notsent = if next_debt > 0 || (keep_stalled && q2 > 0) {
-                    StallNotsent::Baseline(q2)
-                } else if keep_stalled {
-                    StallNotsent::Unsampled
-                } else {
-                    StallNotsent::Unavailable
-                };
-                return wire_tx;
-            }
-            self.notsent_credited_bytes = 0;
-            self.stall_notsent = if keep_stalled {
-                StallNotsent::Baseline(q2)
-            } else {
-                StallNotsent::Unavailable
-            };
-            return progress_bytes.saturating_sub(debt);
-        }
-        let dedup = progress_bytes.min(self.notsent_credited_bytes);
-        self.notsent_credited_bytes -= dedup;
-        self.stall_notsent = if keep_stalled {
-            StallNotsent::Unsampled
-        } else {
-            StallNotsent::Unavailable
-        };
-        progress_bytes - dedup
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn refresh_runtime(&mut self) {
-        self.runtime = self.server.current();
-        self.seen_gen = self.runtime.generation;
-        self.route_memo.invalidate();
-        self.module_plan = None;
-        self.static_plans = None;
-        self.idle_cache_armed = false;
+        let fd = self.io.raw_fd();
+        self.core
+            .take_net_progress_with(progress_bytes, wrote_bytes, keep_stalled, || {
+                fd.and_then(|fd| caph_sys::tcp_notsent_bytes(fd).ok())
+            })
     }
 
     #[cold]
@@ -1948,7 +937,8 @@ impl<S: Stream + 'static> Driver<S> {
     #[cold]
     #[inline(never)]
     fn expire_header_deadline(&mut self, now: Instant) {
-        let already_failed = self.conn.expire_continuation(now, self.read_header);
+        let read_header = self.core.read_header;
+        let already_failed = self.core.conn.expire_continuation(now, read_header);
         self.abort_slow_connection(already_failed);
     }
 
@@ -1967,9 +957,10 @@ impl<S: Stream + 'static> Driver<S> {
             self.conn.shutdown_now();
             fired = true;
         }
+        let idle = self.core.idle;
         self.idle_timer
             .as_mut()
-            .reset(tokio::time::Instant::now() + self.idle);
+            .reset(tokio::time::Instant::now() + idle);
         fired
     }
 
@@ -1997,22 +988,6 @@ impl<S: Stream + 'static> Driver<S> {
         fired
     }
 
-    #[cold]
-    #[inline(never)]
-    fn dispatch_goaway(&self, code: ErrorCode) {
-        caph_obs::debug!("{} sent GOAWAY ({code})", self.info.remote);
-        // A client only sends an error in GOAWAY when it thinks we
-        // broke HTTP/2 (RFC 9113 section 5.4.1).
-        if !matches!(code, ErrorCode::NoError | ErrorCode::Cancel) {
-            caph_obs::trace::anomaly(
-                caph_obs::trace::Blame::Ours,
-                &format!("h2: peer sent GOAWAY {code}"),
-                &format!("connection from {}", self.info.remote),
-                Some(self.conn.trace()),
-            );
-        }
-    }
-
     /// Writes pending HTTP/2 output segments via zero copy kTLS vectored sends
     /// (`flush_output_ktls`), record aligned bounded `128 KiB` TLS staging
     /// (`flush_output_tls`), or generic vectored transport writes without
@@ -2023,19 +998,20 @@ impl<S: Stream + 'static> Driver<S> {
             if tls.is_ktls() {
                 return flush_output_ktls(
                     cx,
-                    &mut self.conn,
+                    &mut self.core.conn,
                     tls,
-                    self.aborted_slow,
-                    &mut self.force_linger_abort,
+                    allow_tail_hold,
+                    self.core.aborted_slow,
+                    &mut self.core.force_linger_abort,
                 );
             }
             return flush_output_tls(
                 cx,
-                &mut self.conn,
+                &mut self.core.conn,
                 tls,
                 allow_tail_hold,
-                self.aborted_slow,
-                &mut self.force_linger_abort,
+                self.core.aborted_slow,
+                &mut self.core.force_linger_abort,
             );
         }
         if let Some(tls) = (&mut self.io as &mut dyn Any)
@@ -2043,53 +1019,53 @@ impl<S: Stream + 'static> Driver<S> {
         {
             return flush_output_tls(
                 cx,
-                &mut self.conn,
+                &mut self.core.conn,
                 tls,
                 allow_tail_hold,
-                self.aborted_slow,
-                &mut self.force_linger_abort,
+                self.core.aborted_slow,
+                &mut self.core.force_linger_abort,
             );
         }
         let mut wrote_bytes = 0usize;
-        while self.conn.has_buffered_output() {
+        while self.core.conn.has_buffered_output() {
             let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
-            let count = self.conn.fill_output_slices(&mut slices);
+            let count = self.core.conn.fill_output_slices(&mut slices);
             if count == 0 {
                 break;
             }
             match Pin::new(&mut self.io).poll_write_vectored(cx, &slices[..count]) {
                 Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
-                    if self.aborted_slow {
-                        self.force_linger_abort = true;
+                    if self.core.aborted_slow {
+                        self.core.force_linger_abort = true;
                     }
                     return FlushOutcome::Done;
                 }
                 Poll::Ready(Ok(n)) => {
-                    self.conn.advance_output(n);
+                    self.core.conn.advance_output(n);
                     wrote_bytes += n;
                 }
                 Poll::Pending => break,
             }
         }
-        let out_empty = !self.conn.has_buffered_output();
+        let out_empty = !self.core.conn.has_buffered_output();
         let mut flush_pending = false;
         if out_empty {
             if S::NEEDS_FLUSH {
                 match Pin::new(&mut self.io).poll_flush(cx) {
                     Poll::Ready(Err(_)) => {
-                        if self.aborted_slow {
-                            self.force_linger_abort = true;
+                        if self.core.aborted_slow {
+                            self.core.force_linger_abort = true;
                         }
                         return FlushOutcome::Done;
                     }
                     Poll::Ready(Ok(())) => {
-                        if self.conn.is_finished() {
+                        if self.core.conn.is_finished() {
                             return FlushOutcome::Done;
                         }
                     }
                     Poll::Pending => flush_pending = true,
                 }
-            } else if self.conn.is_finished() {
+            } else if self.core.conn.is_finished() {
                 return FlushOutcome::Done;
             }
         }
@@ -2101,473 +1077,18 @@ impl<S: Stream + 'static> Driver<S> {
         }
     }
 
-    fn next_header_deadline(&self) -> Option<Instant> {
-        if self.aborted_slow || self.conn.is_finished() || self.eof {
-            return None;
+    fn process_input(&mut self, now: Instant) -> usize {
+        if !self.core.shutting_down && self.shutdown_rx.has_changed().unwrap_or(true) {
+            self.core.shutting_down = *self.shutdown_rx.borrow_and_update();
         }
-        let mut earliest: Option<Instant> = None;
-        let mut consider = |d: Instant| {
-            earliest = Some(match earliest {
-                Some(cur) => cur.min(d),
-                None => d,
-            });
-        };
-        if self.conn.is_awaiting_preface()
-            && let Some(d) = self.preface_deadline
-        {
-            consider(d);
-        }
-        if let Some(d) = self.conn.next_header_deadline(self.read_header) {
-            consider(d);
-        }
-        if self.conn.wants_read()
-            && !self.input.is_empty()
-            && let Some(started) = self.partial_frame_started
-            && let Some(d) = started.checked_add(self.read_header)
-        {
-            consider(d);
-        }
-        earliest
-    }
-
-    fn process_input(&mut self, now: Instant) {
-        if self.server.generation() != self.seen_gen {
-            self.refresh_runtime();
-        }
-        if !self.shutting_down && self.shutdown_rx.has_changed().unwrap_or(true) {
-            self.shutting_down = *self.shutdown_rx.borrow_and_update();
-        }
-        let fast_allowed = !self.closing
-            && !self.aborted_slow
-            && self.grace_timer.is_none()
-            && !self.shutting_down
-            && !self.runtime.config.global.access_log;
-        let mut fast_handled = false;
-        let used = if fast_allowed {
-            let runtime = &self.runtime;
-            let info = &self.info;
-            let http2_cfg = runtime.config.global.http2;
-            let alt_svc_val = info
-                .alt_svc
-                .as_deref()
-                .map(|value| headers::trim_ows(value.as_bytes()));
-            let alt_svc_header = match http2_cfg.alt_svc {
-                Http2AltSvc::Header => alt_svc_val,
-                Http2AltSvc::Frame | Http2AltSvc::Off => None,
-            };
-            let alt_svc_hpack: &[u8] = if http2_cfg.alt_svc == Http2AltSvc::Header {
-                &self.alt_svc_hpack
-            } else {
-                &[]
-            };
-            let minimal_cl = http2_cfg.content_length == Http2ContentLength::Minimal;
-            let emit_altsvc_frame = http2_cfg.alt_svc == Http2AltSvc::Frame;
-            let route_memo = &mut self.route_memo;
-            let module_plan = &mut self.module_plan;
-            let static_plans = &mut self.static_plans;
-            let sent_altsvc_origins = &mut self.sent_altsvc_origins;
-            let mut batch_date_epoch: Option<i64> = None;
-            let mut batch_static_date: Option<([u8; 40], usize)> = None;
-            let mut batch_scratch: Option<PooledModuleScratch> = None;
-            self.conn
-                .recv_with_fast_path(&self.input, now, |req, resp| {
-                    let Some(route_id) = route_memo.resolve(runtime, info, req.authority, req.path)
-                    else {
-                        return;
-                    };
-                    match route_id {
-                        FastRouteId::Static { site, route } => {
-                            if req.has_query() {
-                                return;
-                            }
-                            let site_cfg = &runtime.config.sites[site];
-                            let cache_key = files::FileCacheKey {
-                                instance: runtime.instance,
-                                generation: runtime.generation,
-                                site,
-                                route,
-                            };
-                            let head_only = req.method.is_head();
-                            let has_alt_svc_hdr = alt_svc_header.is_some();
-                            let query = files::FastStaticQuery {
-                                key: cache_key,
-                                path: req.path,
-                                head_only,
-                                can_stream: true,
-                                accept_encoding: req.accept_encoding,
-                                encode: site_cfg.encode.as_ref(),
-                                rules: &site_cfg.response_headers,
-                            };
-                            let Some(plan_outcome) =
-                                query.try_fast_plan_inline(now, |head_id, body_len, inline_body| {
-                                    let plans = static_plans.as_deref()?;
-                                    let include_cl = !minimal_cl || head_only || body_len == 0;
-                                    let date_epoch = *batch_date_epoch
-                                        .get_or_insert_with(caph_http::hpack::unix_seconds_now);
-                                    let plan = plans.lookup(
-                                        head_id,
-                                        include_cl,
-                                        has_alt_svc_hdr,
-                                        date_epoch,
-                                        |p| resp.is_plan_valid(p),
-                                    )?;
-                                    if let Some(slice) = inline_body {
-                                        let body_opt = (!slice.is_empty()).then_some(slice);
-                                        if resp.send_indexed_plan_inline(&plan, body_opt) {
-                                            return Some(None);
-                                        }
-                                    }
-                                    Some(Some(plan))
-                                })
-                            else {
-                                return;
-                            };
-
-                            let sent = match plan_outcome {
-                                None => true,
-                                Some(files::FastStaticPlanHit::Planned { plan, body, .. }) => {
-                                    resp.send_indexed_plan_shared(&plan, body)
-                                }
-                                Some(files::FastStaticPlanHit::Full(mut hit)) => {
-                                    let body = (!head_only).then(|| hit.body.take()).flatten();
-                                    let has_body = body.as_ref().is_some_and(|b| !b.is_empty());
-                                    let include_cl = !minimal_cl || head_only || !has_body;
-                                    let date_epoch = *batch_date_epoch
-                                        .get_or_insert_with(caph_http::hpack::unix_seconds_now);
-                                    let head_id = hit.head_id();
-
-                                    let cached_plan = static_plans.as_deref().and_then(|plans| {
-                                        plans.lookup(
-                                            head_id,
-                                            include_cl,
-                                            has_alt_svc_hdr,
-                                            date_epoch,
-                                            |p| resp.is_plan_valid(p),
-                                        )
-                                    });
-
-                                    if let Some(plan) = cached_plan {
-                                        let inlined = match body.as_deref() {
-                                            None => resp.send_indexed_plan_inline(&plan, None),
-                                            Some(slice)
-                                                if slice.len()
-                                                    <= files::FastStaticQuery::H2_INLINE_BODY_MAX =>
-                                            {
-                                                resp.send_indexed_plan_inline(
-                                                    &plan,
-                                                    (!slice.is_empty()).then_some(slice),
-                                                )
-                                            }
-                                            Some(_) => false,
-                                        };
-                                        if inlined {
-                                            true
-                                        } else {
-                                            resp.send_indexed_plan_shared(&plan, body)
-                                        }
-                                    } else if let Some(fields) =
-                                        hit.h2_fields(include_cl, alt_svc_header)
-                                    {
-                                        let header_bound = hit
-                                            .h2_dyn_header_upper_bound(include_cl, alt_svc_header);
-                                        let mut new_plan = None;
-                                        let ok = resp.send_dynamic_shared_with_date_hint_bound(
-                                            200,
-                                            fields,
-                                            Some(date_epoch),
-                                            AdmissionHint::StableRepresentation,
-                                            header_bound,
-                                            body,
-                                            &mut new_plan,
-                                        );
-                                        if ok && let Some(plan) = new_plan {
-                                            let plans = static_plans
-                                                .get_or_insert_with(StaticPlanCache::new_boxed);
-                                            plans.insert(
-                                                head_id,
-                                                include_cl,
-                                                has_alt_svc_hdr,
-                                                plan,
-                                            );
-                                        }
-                                        ok
-                                    } else {
-                                        // Defensive stateless fallback (preserves RFC invariants).
-                                        let (date_buf, date_len) = *batch_static_date
-                                            .get_or_insert_with(
-                                                caph_http::hpack::http_date_hpack_field,
-                                            );
-                                        let mut send_stateless =
-                                            |blocks: &[&[u8]], body: Option<Arc<[u8]>>| {
-                                                let inlined = match body.as_deref() {
-                                                    None => resp.send_preencoded_inline(blocks, &[]),
-                                                    Some(slice)
-                                                        if slice.len()
-                                                            <= files::FastStaticQuery::H2_INLINE_BODY_MAX =>
-                                                    {
-                                                        resp.send_preencoded_inline(blocks, slice)
-                                                    }
-                                                    Some(_) => false,
-                                                };
-                                                if inlined {
-                                                    true
-                                                } else {
-                                                    resp.send_preencoded(blocks, body)
-                                                }
-                                            };
-                                        if alt_svc_hpack.is_empty() {
-                                            let blocks: [&[u8]; 2] =
-                                                [hit.h2_head(), &date_buf[..date_len]];
-                                            send_stateless(&blocks, body)
-                                        } else {
-                                            let blocks: [&[u8]; 3] = [
-                                                hit.h2_head(),
-                                                &date_buf[..date_len],
-                                                alt_svc_hpack,
-                                            ];
-                                            send_stateless(&blocks, body)
-                                        }
-                                    }
-                                }
-                            };
-                            if sent {
-                                if emit_altsvc_frame {
-                                    maybe_queue_altsvc_fast(
-                                        resp,
-                                        info,
-                                        alt_svc_val,
-                                        req.authority,
-                                        sent_altsvc_origins,
-                                    );
-                                }
-                                fast_handled = true;
-                            }
-                        }
-                        FastRouteId::Module { site, route } => {
-                            let Some(matched_mod) = runtime.module(site, route) else {
-                                return;
-                            };
-                            if !resp.can_try_inline() {
-                                return;
-                            }
-                            let site_headers = &runtime.config.sites[site].response_headers;
-                            if req.has_multi_cookie {
-                                match module::invoke_needs_headers(
-                                    matched_mod.as_ref(),
-                                    format_args!(
-                                        "h2 stream {} from {}",
-                                        req.stream_id, info.remote
-                                    ),
-                                    None,
-                                ) {
-                                    Ok(true) => return,
-                                    Ok(false) => {}
-                                    Err(()) => {
-                                        send_fast_module_panic_500(
-                                            resp,
-                                            req.method.is_head(),
-                                            site_headers,
-                                            alt_svc_hpack,
-                                            minimal_cl,
-                                        );
-                                        if emit_altsvc_frame {
-                                            maybe_queue_altsvc_fast(
-                                                resp,
-                                                info,
-                                                alt_svc_val,
-                                                req.authority,
-                                                sent_altsvc_origins,
-                                            );
-                                        }
-                                        fast_handled = true;
-                                        return;
-                                    }
-                                }
-                            }
-                            let mod_req = ModuleRequest {
-                                method: req.method_bytes(),
-                                path: req.path,
-                                query: req.query,
-                                headers: ModuleHeaders::Fields {
-                                    fields: req.fields,
-                                    authority: req.authority,
-                                },
-                                body: &[],
-                                scheme: info.scheme(),
-                                port: info.port,
-                                remote: info.peer,
-                            };
-                            let ok = {
-                                let scratch_guard =
-                                    batch_scratch.get_or_insert_with(PooledModuleScratch::take);
-                                scratch_guard.resp.reset();
-                                module::invoke_module(
-                                    matched_mod.as_ref(),
-                                    &mod_req,
-                                    &mut scratch_guard.resp,
-                                    format_args!(
-                                        "h2 stream {} from {}",
-                                        req.stream_id, info.remote
-                                    ),
-                                    None,
-                                )
-                                .is_ok()
-                            };
-                            if !ok {
-                                if let Some(tainted) = batch_scratch.take() {
-                                    tainted.discard();
-                                }
-                                send_fast_module_panic_500(
-                                    resp,
-                                    req.method.is_head(),
-                                    site_headers,
-                                    alt_svc_hpack,
-                                    minimal_cl,
-                                );
-                                if emit_altsvc_frame {
-                                    maybe_queue_altsvc_fast(
-                                        resp,
-                                        info,
-                                        alt_svc_val,
-                                        req.authority,
-                                        sent_altsvc_origins,
-                                    );
-                                }
-                                fast_handled = true;
-                                return;
-                            }
-                            let date_epoch = *batch_date_epoch
-                                .get_or_insert_with(caph_http::hpack::unix_seconds_now);
-                            let mod_resp = &batch_scratch
-                                .as_ref()
-                                .expect("batch scratch initialized")
-                                .resp;
-                            let status = module::sanitize_status(mod_resp.status);
-                            // RFC 9110 section 8.6 (204/304) and section 15.3.6 (205).
-                            let no_content_status = matches!(status, 204 | 304);
-                            let suppress_body = no_content_status || status == 205;
-                            let body: &[u8] = if suppress_body { &[] } else { &mod_resp.body };
-                            let omit_cl = minimal_cl
-                                && !req.method.is_head()
-                                && !body.is_empty()
-                                && status >= 200
-                                && !matches!(status, 204 | 205 | 206 | 304);
-                            let include_cl = !no_content_status && !omit_cl;
-                            let cl_key = include_cl.then_some(body.len());
-                            let has_alt_svc_hdr = alt_svc_header.is_some();
-                            let body_opt = (!body.is_empty()).then_some(body);
-
-                            let mut sent = false;
-                            if mod_resp.extra_headers.is_empty()
-                                && let Some(slot) = module_plan.as_ref()
-                                && slot.generation == runtime.generation
-                                && slot.site == site
-                                && slot.status == status
-                                && slot.content_type == mod_resp.content_type
-                                && slot.content_length == cl_key
-                                && slot.has_alt_svc_header == has_alt_svc_hdr
-                                && slot.plan.date_epoch() == Some(date_epoch)
-                                && resp.is_plan_valid(&slot.plan)
-                            {
-                                sent = resp.send_indexed_plan_inline(&slot.plan, body_opt);
-                            }
-
-                            if !sent {
-                                let mut cl_buf = [0u8; 20];
-                                let content_length =
-                                    include_cl.then(|| format_decimal(body.len(), &mut cl_buf));
-                                let (pass_ct, present) =
-                                    prepare_static_module_headers(mod_resp, site_headers);
-                                let fields = ModuleDynamicFields {
-                                    content_type: pass_ct,
-                                    content_length,
-                                    extra: &mod_resp.extra_headers,
-                                    extra_idx: 0,
-                                    site_headers,
-                                    site_idx: 0,
-                                    present,
-                                    alt_svc: alt_svc_header,
-                                };
-                                let mut next_plan = None;
-                                if resp.send_dynamic_headers_with_date_plan(
-                                    status,
-                                    fields.clone(),
-                                    Some(date_epoch),
-                                    body_opt,
-                                    &mut next_plan,
-                                ) {
-                                    if mod_resp.extra_headers.is_empty()
-                                        && let Some(plan) = next_plan
-                                    {
-                                        *module_plan = Some(ModulePlanSlot {
-                                            generation: runtime.generation,
-                                            site,
-                                            status,
-                                            content_type: mod_resp.content_type,
-                                            content_length: cl_key,
-                                            has_alt_svc_header: has_alt_svc_hdr,
-                                            plan,
-                                        });
-                                    }
-                                } else {
-                                    queue_fast_module_fallback(
-                                        resp,
-                                        req.method.is_head(),
-                                        status,
-                                        fields,
-                                        date_epoch,
-                                        body,
-                                    );
-                                }
-                            }
-                            if emit_altsvc_frame && status >= 200 && status != 400 && status != 421
-                            {
-                                maybe_queue_altsvc_fast(
-                                    resp,
-                                    info,
-                                    alt_svc_val,
-                                    req.authority,
-                                    sent_altsvc_origins,
-                                );
-                            }
-                            fast_handled = true;
-                        }
-                    }
-                })
-        } else {
-            self.conn.recv(&self.input, now)
-        };
-        if fast_handled {
-            self.last_fast_activity = Some(now);
-        }
-        self.input.drain(..used);
-        if !self.conn.is_awaiting_preface() {
-            self.preface_deadline = None;
-        }
-        if !self.conn.wants_read() && !self.input.is_empty() {
-            // Output hit OUTPUT_HIGH_WATER mid-batch: keep buffered frames ready
-            // to resume once output drains without needing another socket read
-            // or falsely starting a partial-frame header deadline.
-            self.buffered_input_ready = true;
-            self.partial_frame_started = None;
-        } else {
-            self.buffered_input_ready = false;
-            if self.input.capacity() - self.input.len() < 16 * 1024 {
-                self.input.reserve(32 * 1024);
-            }
-            if self.input.is_empty() || self.conn.is_awaiting_preface() {
-                self.partial_frame_started = None;
-            } else if used > 0 {
-                self.partial_frame_started = Some(now);
-            } else {
-                self.partial_frame_started.get_or_insert(now);
-            }
-        }
+        let grace_active = self.grace_timer.is_some();
+        self.core.process_input_with_grace(now, grace_active)
     }
 
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut service_iters = 0usize;
         let mut read_would_block = false;
+        let mut force_flush_tail = false;
         loop {
             let mut progress = false;
 
@@ -2578,29 +1099,7 @@ impl<S: Stream + 'static> Driver<S> {
                 }
             }
             self.conn.flush_batched();
-            if !self.pending_altsvc_origins.is_empty() {
-                if let Some(val) = self
-                    .info
-                    .alt_svc
-                    .as_deref()
-                    .map(|v| headers::trim_ows(v.as_bytes()))
-                    .filter(|v| !v.is_empty())
-                {
-                    for origin in self.pending_altsvc_origins.drain(..) {
-                        if self.sent_altsvc_origins.len() >= MAX_ALTSVC_ORIGINS {
-                            break;
-                        }
-                        if self.sent_altsvc_origins.iter().any(|o| o == &origin) {
-                            continue;
-                        }
-                        if self.conn.send_altsvc(&origin, val) {
-                            self.sent_altsvc_origins.push(origin);
-                        }
-                    }
-                } else {
-                    self.pending_altsvc_origins.clear();
-                }
-            }
+            self.core.flush_pending_altsvc();
             let direct_drained = self.conn.take_direct_drained();
             let mut drained_bytes = direct_drained;
             while let Some(event) = self.conn.poll_event() {
@@ -2616,13 +1115,11 @@ impl<S: Stream + 'static> Driver<S> {
             // advancing output so the drain that releases `output_paused` still
             // credits `wrote_bytes` to `write_watch`.
             let read_paused = !self.conn.wants_read();
-            let allow_tail_hold = self.conn.has_runnable_output()
-                && service_iters + 1 < H2_SERVICE_BUDGET
-                && !self.closing
-                && !self.aborted_slow
-                && self.grace_timer.is_none()
-                && !self.shutting_down
-                && !self.eof;
+            let allow_tail_hold = self.core.allow_tail_hold(
+                service_iters,
+                force_flush_tail,
+                self.grace_timer.is_some(),
+            );
             let (wrote_bytes, out_empty, flush_pending, tail_held) =
                 match self.flush_output(cx, allow_tail_hold) {
                     FlushOutcome::Done => return Poll::Ready(()),
@@ -2652,13 +1149,6 @@ impl<S: Stream + 'static> Driver<S> {
                 let genuinely_stalled = socket_stalled || (pending_output && !runnable_output);
                 let was_socket_stalled = self.was_socket_stalled;
                 self.was_socket_stalled = socket_stalled;
-                // Credit real stream flow-control drains only on pure flow
-                // control stalls (`genuinely_stalled && !socket_stalled && !was_socket_stalled && !read_paused`),
-                // so a blocked TLS/TCP socket cannot earn fake progress from
-                // peer `WINDOW_UPDATE`s, `PING` ACKs stay uncredited on pure
-                // flow-control stalls, AND the pass that clears socket
-                // backpressure into a flow-control stall still credits its
-                // real `wrote_bytes`.
                 let progress_bytes = if genuinely_stalled
                     && !socket_stalled
                     && !was_socket_stalled
@@ -2678,6 +1168,7 @@ impl<S: Stream + 'static> Driver<S> {
                                 .account_progress(started.elapsed(), net_progress)
                             {
                                 self.abort_slow_connection(false);
+                                force_flush_tail = true;
                                 continue;
                             }
                         } else if net_progress > 0 {
@@ -2693,7 +1184,10 @@ impl<S: Stream + 'static> Driver<S> {
                 } else {
                     match self.poll_write_stall(cx, socket_stalled, wrote_bytes, progress_bytes) {
                         StallPoll::Continue => {}
-                        StallPoll::Aborted => continue,
+                        StallPoll::Aborted => {
+                            force_flush_tail = true;
+                            continue;
+                        }
                         StallPoll::Close => return Poll::Ready(()),
                     }
                 }
@@ -2705,49 +1199,75 @@ impl<S: Stream + 'static> Driver<S> {
             }
 
             // Cooperative service budget: once this connection has executed
-            // `H2_SERVICE_BUDGET` active passes, flush completed above and
-            // yield cleanly to sibling connections on the same worker before
-            // reading another request batch.
+            // `H2_SERVICE_BUDGET` active passes, flush completed above (with
+            // `allow_tail_hold == false` guaranteed on the final pass) and
+            // yield cleanly to sibling connections on the same worker.
             service_iters += 1;
             if service_iters >= H2_SERVICE_BUDGET {
+                debug_assert!(!tail_held);
                 let timer_fired = self.poll_timers(cx);
+                let can_process_buf = self.core.can_process_buffered_input();
                 let may_read = self.conn.wants_read()
-                    && (self.buffered_input_ready || (!self.eof && !read_would_block));
-                if progress || timer_fired || may_read {
+                    && (can_process_buf
+                        || (!self.buffered_input_ready && !self.eof && !read_would_block));
+                if progress || timer_fired || may_read || runnable_output {
                     cx.waker().wake_by_ref();
                 }
                 return Poll::Pending;
             }
 
+            // Skip wasted `recvmsg -> EAGAIN` on the first pass while runnable
+            // output is actively draining, then allow bounded reads on
+            // subsequent passes so control frames (RST_STREAM, PING, GOAWAY,
+            // WINDOW_UPDATE, KeyUpdate) and peer EOF never starve.
             if runnable_output && service_iters == 1 {
                 continue;
             }
 
+            let mut consumed_input = false;
             if self.conn.wants_read() {
-                if self.buffered_input_ready {
+                let can_process_buffered = self.core.can_process_buffered_input()
+                    || (self.core.buffered_has_complete_frame()
+                        && !force_flush_tail
+                        && self.conn.pending_output_len()
+                            < caph_http::h2::server::INTAKE_PAUSE_WATER);
+                if can_process_buffered {
                     self.buffered_input_ready = false;
-                    self.process_input(Instant::now());
-                    progress = true;
-                } else if !self.eof && !read_would_block {
+                    let used = self.process_input(Instant::now());
+                    if used > 0 {
+                        consumed_input = true;
+                        progress = true;
+                    } else {
+                        // Critical liveness guard: 0 bytes consumed forces
+                        // unconditional flush of any held tail.
+                        force_flush_tail = true;
+                    }
+                } else if !self.buffered_input_ready && !self.eof && !read_would_block {
+                    let was_flushed = self.io.is_flushed();
                     let read_res = if let Some(tls) =
                         (&mut self.io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>()
                         && tls.is_ktls()
                     {
-                        if self.input.capacity() - self.input.len() < H2_TLS_RECORD_LEN {
-                            let want = H2_TLS_RECORD_LEN
-                                .min(H2_KTLS_INPUT_CAP.saturating_sub(self.input.len()));
-                            if want > 0 {
-                                self.input.reserve(want);
-                            }
-                        }
-                        debug_assert!(self.input.len() < self.input.capacity());
-                        tls.poll_read_vec_ktls(cx, &mut self.input)
+                        self.core.prepare_input_for_read(H2_KTLS_INPUT_CAP);
+                        debug_assert!(self.core.input.len() < self.core.input.capacity());
+                        tls.poll_read_vec_ktls(cx, &mut self.core.input)
                     } else {
-                        poll_read_buf(Pin::new(&mut self.io), cx, &mut self.input)
+                        if self.core.input_pos > 0 {
+                            if self.core.input_pos == self.core.input.len() {
+                                self.core.input.clear();
+                            } else {
+                                self.core.input.copy_within(self.core.input_pos.., 0);
+                                let new_len = self.core.input.len() - self.core.input_pos;
+                                self.core.input.truncate(new_len);
+                            }
+                            self.core.input_pos = 0;
+                        }
+                        poll_read_buf(Pin::new(&mut self.io), cx, &mut self.core.input)
                     };
                     match read_res {
                         Poll::Ready(Ok(0)) => {
                             self.handle_peer_eof();
+                            force_flush_tail = true;
                             progress = true;
                         }
                         Poll::Ready(Err(_)) => {
@@ -2756,17 +1276,40 @@ impl<S: Stream + 'static> Driver<S> {
                             return Poll::Ready(());
                         }
                         Poll::Ready(Ok(_)) => {
-                            self.process_input(Instant::now());
+                            let used = self.process_input(Instant::now());
+                            if used > 0 {
+                                consumed_input = true;
+                            } else {
+                                force_flush_tail = true;
+                            }
                             progress = true;
                         }
                         Poll::Pending => {
                             read_would_block = true;
+                            if was_flushed && !self.io.is_flushed() {
+                                // A peer TLS control record (for example TLS 1.3
+                                // KeyUpdate(1)) queued an outbound control record
+                                // whose opportunistic send hit WouldBlock: loop
+                                // once more to call `flush_output` and register
+                                // WRITABLE before parking.
+                                force_flush_tail = true;
+                                progress = true;
+                            }
                         }
                     }
                 }
             }
 
+            // Critical liveness guard: NEVER exit or block while a tail is held!
+            if tail_held {
+                if !consumed_input && !runnable_output {
+                    force_flush_tail = true;
+                }
+                progress = true;
+            }
+
             if !progress {
+                debug_assert!(!tail_held);
                 if self.poll_timers(cx) {
                     continue;
                 }
@@ -3111,13 +1654,18 @@ mod tests {
     use std::{collections::VecDeque, io, net::SocketAddr, sync::Mutex, task::Waker};
 
     use caph_http::{
-        h2::{PREFACE, frame, setting},
+        h2::{
+            Config, PREFACE, frame,
+            server::{AdmissionHint, IndexedFieldPlan},
+            setting,
+        },
         hpack::Encoder,
         io::ReadReady,
     };
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use super::*;
+    use crate::{Module, ModuleRegistry, ModuleRequest, ModuleResponse, files, slow::RateWatch};
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -3131,6 +1679,7 @@ mod tests {
         inbound: VecDeque<u8>,
         inbound_eof: bool,
         read_waker: Option<Waker>,
+        read_calls: usize,
         written: Vec<u8>,
         max_write_slice: usize,
         max_iovecs: usize,
@@ -3181,6 +1730,10 @@ mod tests {
             self.0.lock().unwrap().max_iovecs
         }
 
+        fn read_calls(&self) -> usize {
+            self.0.lock().unwrap().read_calls
+        }
+
         fn set_near_rekey_limit(&self, near: bool) {
             let mut state = self.0.lock().unwrap();
             state.near_rekey_limit = near;
@@ -3206,6 +1759,7 @@ mod tests {
             inbound: VecDeque::new(),
             inbound_eof: false,
             read_waker: None,
+            read_calls: 0,
             written: Vec::new(),
             max_write_slice: 0,
             max_iovecs: 0,
@@ -3224,6 +1778,7 @@ mod tests {
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let mut state = self.0.lock().unwrap();
+            state.read_calls += 1;
             if !state.inbound.is_empty() {
                 let n = buf.remaining().min(state.inbound.len());
                 let chunk: Vec<u8> = state.inbound.drain(..n).collect();
@@ -5646,51 +4201,56 @@ mod tests {
             let seen_gen = runtime.generation;
             let shutdown_rx = server.shutdown_signal();
             let mut driver = Driver {
-                server: Arc::clone(&server),
-                runtime,
-                seen_gen,
-                alt_svc_hpack: Box::default(),
-                route_memo: RouteMemo::new(),
-                module_plan: None,
-                static_plans: None,
-                sent_altsvc_origins: Vec::new(),
-                pending_altsvc_origins: Vec::new(),
+                core: H2ConnCore {
+                    server: Arc::clone(&server),
+                    runtime,
+                    seen_gen,
+                    alt_svc_hpack: Box::default(),
+                    route_memo: RouteMemo::new(),
+                    coding_memo: CodingKeyMemo::new(),
+                    module_plan: None,
+                    static_plans: None,
+                    sent_altsvc_origins: Vec::new(),
+                    pending_altsvc_origins: Vec::new(),
+                    shutting_down: false,
+                    info: Arc::new(info),
+                    conn: Connection::new(Config::default()),
+                    input: Vec::with_capacity(32 * 1024),
+                    input_pos: 0,
+                    buffered_input_ready: false,
+                    idle: Duration::from_secs(2),
+                    read_header: Duration::from_secs(5),
+                    preface_deadline: None,
+                    partial_frame_started: None,
+                    idle_dirty: false,
+                    idle_cache_armed: false,
+                    last_fast_activity: None,
+                    write_watch: RateWatch::disabled(),
+                    write_stall_at: None,
+                    was_socket_stalled: false,
+                    stall_notsent: StallNotsent::Unavailable,
+                    notsent_credited_bytes: 0,
+                    aborted_slow: false,
+                    force_linger_abort: false,
+                    closing: false,
+                    eof: false,
+                },
                 shutdown_rx,
-                shutting_down: false,
+                _admitted: None,
                 _conn_guard: ConnGuard::new(Arc::clone(&server)),
-                info: Arc::new(info),
                 io,
-                conn: Connection::new(Config::default()),
-                input: Vec::with_capacity(32 * 1024),
-                buffered_input_ready: false,
                 commands,
                 commands_tx: commands_tx.clone(),
                 streams: HashMap::new(),
-                idle: Duration::from_secs(2),
-                read_header: Duration::from_secs(5),
-                preface_deadline: None,
-                partial_frame_started: None,
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(2))),
-                idle_dirty: false,
-                idle_cache_armed: false,
-                last_fast_activity: None,
-                write_watch: RateWatch::disabled(),
-                write_stall_at: None,
-                was_socket_stalled: false,
-                stall_notsent: StallNotsent::Unavailable,
-                notsent_credited_bytes: 0,
                 write_timer: None,
                 write_timer_armed: false,
                 abort_timer: None,
-                aborted_slow: false,
-                force_linger_abort: false,
                 eof_timer: None,
-                closing: false,
                 shutdown_signal: Box::pin(std::future::pending()),
                 grace_timer: None,
-                eof: false,
             };
 
             let mut enc = Encoder::new();
@@ -6133,51 +4693,56 @@ mod tests {
             let seen_gen = runtime.generation;
             let shutdown_rx = server.shutdown_signal();
             let mut driver = Driver {
-                server: Arc::clone(&server),
-                runtime,
-                seen_gen,
-                alt_svc_hpack: Box::default(),
-                route_memo: RouteMemo::new(),
-                module_plan: None,
-                static_plans: None,
-                sent_altsvc_origins: Vec::new(),
-                pending_altsvc_origins: Vec::new(),
+                core: H2ConnCore {
+                    server: Arc::clone(&server),
+                    runtime,
+                    seen_gen,
+                    alt_svc_hpack: Box::default(),
+                    route_memo: RouteMemo::new(),
+                    coding_memo: CodingKeyMemo::new(),
+                    module_plan: None,
+                    static_plans: None,
+                    sent_altsvc_origins: Vec::new(),
+                    pending_altsvc_origins: Vec::new(),
+                    shutting_down: false,
+                    info: Arc::new(info),
+                    conn: Connection::new(Config::default()),
+                    input: Vec::new(),
+                    input_pos: 0,
+                    buffered_input_ready: false,
+                    idle: Duration::from_secs(60),
+                    read_header: Duration::from_secs(10),
+                    preface_deadline: None,
+                    partial_frame_started: None,
+                    idle_dirty: false,
+                    idle_cache_armed: false,
+                    last_fast_activity: None,
+                    write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                    write_stall_at: Some(Instant::now() - Duration::from_millis(6_100)),
+                    was_socket_stalled: true,
+                    stall_notsent: StallNotsent::Unavailable,
+                    notsent_credited_bytes: 0,
+                    aborted_slow: false,
+                    force_linger_abort: false,
+                    closing: false,
+                    eof: false,
+                },
                 shutdown_rx,
-                shutting_down: false,
+                _admitted: None,
                 _conn_guard: ConnGuard::new(Arc::clone(&server)),
-                info: Arc::new(info),
                 io,
-                conn: Connection::new(Config::default()),
-                input: Vec::new(),
-                buffered_input_ready: false,
                 commands,
                 commands_tx,
                 streams: HashMap::new(),
-                idle: Duration::from_secs(60),
-                read_header: Duration::from_secs(10),
-                preface_deadline: None,
-                partial_frame_started: None,
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
-                idle_dirty: false,
-                idle_cache_armed: false,
-                last_fast_activity: None,
-                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
-                write_stall_at: Some(Instant::now() - Duration::from_millis(6_100)),
-                was_socket_stalled: true,
-                stall_notsent: StallNotsent::Unavailable,
-                notsent_credited_bytes: 0,
                 write_timer: None,
                 write_timer_armed: false,
                 abort_timer: None,
-                aborted_slow: false,
-                force_linger_abort: false,
                 eof_timer: None,
-                closing: false,
                 shutdown_signal: Box::pin(std::future::pending()),
                 grace_timer: None,
-                eof: false,
             };
 
             // L3: Late EPOLLOUT wakeup past 6.0s grace (6.1s) writing 32 KiB
@@ -6211,51 +4776,56 @@ mod tests {
             let runtime2 = server.current();
             let seen_gen2 = runtime2.generation;
             let mut tcp_driver = Driver {
-                server: Arc::clone(&server),
-                runtime: runtime2,
-                seen_gen: seen_gen2,
-                alt_svc_hpack: Box::default(),
-                route_memo: RouteMemo::new(),
-                module_plan: None,
-                static_plans: None,
-                sent_altsvc_origins: Vec::new(),
-                pending_altsvc_origins: Vec::new(),
+                core: H2ConnCore {
+                    server: Arc::clone(&server),
+                    runtime: runtime2,
+                    seen_gen: seen_gen2,
+                    alt_svc_hpack: Box::default(),
+                    route_memo: RouteMemo::new(),
+                    coding_memo: CodingKeyMemo::new(),
+                    module_plan: None,
+                    static_plans: None,
+                    sent_altsvc_origins: Vec::new(),
+                    pending_altsvc_origins: Vec::new(),
+                    shutting_down: false,
+                    info: Arc::new(ConnInfo::new(addr, addr.port(), false, None)),
+                    conn: Connection::new(Config::default()),
+                    input: Vec::new(),
+                    input_pos: 0,
+                    buffered_input_ready: false,
+                    idle: Duration::from_secs(60),
+                    read_header: Duration::from_secs(10),
+                    preface_deadline: None,
+                    partial_frame_started: None,
+                    idle_dirty: false,
+                    idle_cache_armed: false,
+                    last_fast_activity: None,
+                    write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                    write_stall_at: None,
+                    was_socket_stalled: false,
+                    stall_notsent: StallNotsent::Baseline(0),
+                    notsent_credited_bytes: 32 * 1024,
+                    aborted_slow: false,
+                    force_linger_abort: false,
+                    closing: false,
+                    eof: false,
+                },
                 shutdown_rx: server.shutdown_signal(),
-                shutting_down: false,
+                _admitted: None,
                 _conn_guard: ConnGuard::new(Arc::clone(&server)),
-                info: Arc::new(ConnInfo::new(addr, addr.port(), false, None)),
                 io: srv_tcp,
-                conn: Connection::new(Config::default()),
-                input: Vec::new(),
-                buffered_input_ready: false,
                 commands: commands2,
                 commands_tx: commands_tx2,
                 streams: HashMap::new(),
-                idle: Duration::from_secs(60),
-                read_header: Duration::from_secs(10),
-                preface_deadline: None,
-                partial_frame_started: None,
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
-                idle_dirty: false,
-                idle_cache_armed: false,
-                last_fast_activity: None,
-                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
-                write_stall_at: None,
-                was_socket_stalled: false,
-                stall_notsent: StallNotsent::Baseline(0),
-                notsent_credited_bytes: 32 * 1024,
                 write_timer: None,
                 write_timer_armed: false,
                 abort_timer: None,
-                aborted_slow: false,
-                force_linger_abort: false,
                 eof_timer: None,
-                closing: false,
                 shutdown_signal: Box::pin(std::future::pending()),
                 grace_timer: None,
-                eof: false,
             };
             // On idle loopback TCP, SIOCOUTQNSD is 0: each 4 KiB refill earns
             // full 4 KiB wire credit and preserves `Baseline(0)` + `debt = 32 KiB`.
@@ -6950,51 +5520,56 @@ mod tests {
             let runtime = server.current();
             let seen_gen = runtime.generation;
             let mut driver = Driver {
-                server: Arc::clone(&server),
-                runtime,
-                seen_gen,
-                alt_svc_hpack: Box::default(),
-                route_memo: RouteMemo::new(),
-                module_plan: None,
-                static_plans: None,
-                sent_altsvc_origins: Vec::new(),
-                pending_altsvc_origins: Vec::new(),
+                core: H2ConnCore {
+                    server: Arc::clone(&server),
+                    runtime,
+                    seen_gen,
+                    alt_svc_hpack: Box::default(),
+                    route_memo: RouteMemo::new(),
+                    coding_memo: CodingKeyMemo::new(),
+                    module_plan: None,
+                    static_plans: None,
+                    sent_altsvc_origins: Vec::new(),
+                    pending_altsvc_origins: Vec::new(),
+                    shutting_down: false,
+                    info: Arc::new(info),
+                    conn: Connection::new(Config::default()),
+                    input: Vec::with_capacity(32 * 1024),
+                    input_pos: 0,
+                    buffered_input_ready: false,
+                    idle: Duration::from_secs(60),
+                    read_header: Duration::from_secs(10),
+                    preface_deadline: None,
+                    partial_frame_started: None,
+                    idle_dirty: false,
+                    idle_cache_armed: false,
+                    last_fast_activity: None,
+                    write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
+                    write_stall_at: None,
+                    was_socket_stalled: false,
+                    stall_notsent: StallNotsent::Unavailable,
+                    notsent_credited_bytes: 0,
+                    aborted_slow: false,
+                    force_linger_abort: false,
+                    closing: false,
+                    eof: false,
+                },
                 shutdown_rx: server.shutdown_signal(),
-                shutting_down: false,
+                _admitted: None,
                 _conn_guard: ConnGuard::new(Arc::clone(&server)),
-                info: Arc::new(info),
                 io,
-                conn: Connection::new(Config::default()),
-                input: Vec::with_capacity(32 * 1024),
-                buffered_input_ready: false,
                 commands,
                 commands_tx: commands_tx.clone(),
                 streams: HashMap::new(),
-                idle: Duration::from_secs(60),
-                read_header: Duration::from_secs(10),
-                preface_deadline: None,
-                partial_frame_started: None,
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(Duration::from_secs(60))),
-                idle_dirty: false,
-                idle_cache_armed: false,
-                last_fast_activity: None,
-                write_watch: RateWatch::new(Some(1024), Duration::from_secs(6)),
-                write_stall_at: None,
-                was_socket_stalled: false,
-                stall_notsent: StallNotsent::Unavailable,
-                notsent_credited_bytes: 0,
                 write_timer: None,
                 write_timer_armed: false,
                 abort_timer: None,
-                aborted_slow: false,
-                force_linger_abort: false,
                 eof_timer: None,
-                closing: false,
                 shutdown_signal: Box::pin(std::future::pending()),
                 grace_timer: None,
-                eof: false,
             };
 
             let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
@@ -7219,51 +5794,56 @@ mod tests {
             let seen_gen = runtime.generation;
             let idle = Duration::from_millis(600);
             let mut driver = Driver {
-                server: Arc::clone(&server),
-                runtime,
-                seen_gen,
-                alt_svc_hpack: Box::default(),
-                route_memo: RouteMemo::new(),
-                module_plan: None,
-                static_plans: None,
-                sent_altsvc_origins: Vec::new(),
-                pending_altsvc_origins: Vec::new(),
+                core: H2ConnCore {
+                    server: Arc::clone(&server),
+                    runtime,
+                    seen_gen,
+                    alt_svc_hpack: Box::default(),
+                    route_memo: RouteMemo::new(),
+                    coding_memo: CodingKeyMemo::new(),
+                    module_plan: None,
+                    static_plans: None,
+                    sent_altsvc_origins: Vec::new(),
+                    pending_altsvc_origins: Vec::new(),
+                    shutting_down: false,
+                    info: Arc::new(info),
+                    conn: Connection::new(Config::default()),
+                    input: Vec::with_capacity(32 * 1024),
+                    input_pos: 0,
+                    buffered_input_ready: false,
+                    idle,
+                    read_header: Duration::from_secs(5),
+                    preface_deadline: None,
+                    partial_frame_started: None,
+                    idle_dirty: false,
+                    idle_cache_armed: false,
+                    last_fast_activity: None,
+                    write_watch: RateWatch::disabled(),
+                    write_stall_at: None,
+                    was_socket_stalled: false,
+                    stall_notsent: StallNotsent::Unavailable,
+                    notsent_credited_bytes: 0,
+                    aborted_slow: false,
+                    force_linger_abort: false,
+                    closing: false,
+                    eof: false,
+                },
                 shutdown_rx: server.shutdown_signal(),
-                shutting_down: false,
+                _admitted: None,
                 _conn_guard: ConnGuard::new(Arc::clone(&server)),
-                info: Arc::new(info),
                 io,
-                conn: Connection::new(Config::default()),
-                input: Vec::with_capacity(32 * 1024),
-                buffered_input_ready: false,
                 commands,
                 commands_tx,
                 streams: HashMap::new(),
-                idle,
-                read_header: Duration::from_secs(5),
-                preface_deadline: None,
-                partial_frame_started: None,
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(idle)),
-                idle_dirty: false,
-                idle_cache_armed: false,
-                last_fast_activity: None,
-                write_watch: RateWatch::disabled(),
-                write_stall_at: None,
-                was_socket_stalled: false,
-                stall_notsent: StallNotsent::Unavailable,
-                notsent_credited_bytes: 0,
                 write_timer: None,
                 write_timer_armed: false,
                 abort_timer: None,
-                aborted_slow: false,
-                force_linger_abort: false,
                 eof_timer: None,
-                closing: false,
                 shutdown_signal: Box::pin(std::future::pending()),
                 grace_timer: None,
-                eof: false,
             };
 
             let waker = Waker::noop();
@@ -7488,51 +6068,56 @@ mod tests {
             let runtime = server.current();
             let seen_gen = runtime.generation;
             let driver = Driver {
-                server: Arc::clone(server),
-                runtime,
-                seen_gen,
-                alt_svc_hpack: Box::default(),
-                route_memo: RouteMemo::new(),
-                module_plan: None,
-                static_plans: None,
-                sent_altsvc_origins: Vec::new(),
-                pending_altsvc_origins: Vec::new(),
+                core: H2ConnCore {
+                    server: Arc::clone(server),
+                    runtime,
+                    seen_gen,
+                    alt_svc_hpack: Box::default(),
+                    route_memo: RouteMemo::new(),
+                    coding_memo: CodingKeyMemo::new(),
+                    module_plan: None,
+                    static_plans: None,
+                    sent_altsvc_origins: Vec::new(),
+                    pending_altsvc_origins: Vec::new(),
+                    shutting_down: false,
+                    info: Arc::new(info),
+                    conn: Connection::new(Config::default()),
+                    input: Vec::with_capacity(32 * 1024),
+                    input_pos: 0,
+                    buffered_input_ready: false,
+                    idle,
+                    read_header: Duration::from_secs(5),
+                    preface_deadline: None,
+                    partial_frame_started: None,
+                    idle_dirty: false,
+                    idle_cache_armed: false,
+                    last_fast_activity: None,
+                    write_watch: RateWatch::disabled(),
+                    write_stall_at: None,
+                    was_socket_stalled: false,
+                    stall_notsent: StallNotsent::Unavailable,
+                    notsent_credited_bytes: 0,
+                    aborted_slow: false,
+                    force_linger_abort: false,
+                    closing: false,
+                    eof: false,
+                },
                 shutdown_rx: server.shutdown_signal(),
-                shutting_down: false,
+                _admitted: None,
                 _conn_guard: ConnGuard::new(Arc::clone(server)),
-                info: Arc::new(info),
                 io,
-                conn: Connection::new(Config::default()),
-                input: Vec::with_capacity(32 * 1024),
-                buffered_input_ready: false,
                 commands,
                 commands_tx,
                 streams: HashMap::new(),
-                idle,
-                read_header: Duration::from_secs(5),
-                preface_deadline: None,
-                partial_frame_started: None,
                 header_timer: None,
                 header_deadline: None,
                 idle_timer: Box::pin(tokio::time::sleep(idle)),
-                idle_dirty: false,
-                idle_cache_armed: false,
-                last_fast_activity: None,
-                write_watch: RateWatch::disabled(),
-                write_stall_at: None,
-                was_socket_stalled: false,
-                stall_notsent: StallNotsent::Unavailable,
-                notsent_credited_bytes: 0,
                 write_timer: None,
                 write_timer_armed: false,
                 abort_timer: None,
-                aborted_slow: false,
-                force_linger_abort: false,
                 eof_timer: None,
-                closing: false,
                 shutdown_signal: Box::pin(std::future::pending()),
                 grace_timer: None,
-                eof: false,
             };
             (driver, peer)
         }
@@ -8668,6 +7253,7 @@ mod tests {
                             &mut conn2,
                             &mut server_tls2,
                             false,
+                            false,
                             &mut force_linger,
                         ) {
                             FlushOutcome::Running {
@@ -9246,7 +7832,14 @@ mod tests {
 
         let mut recorder = RecordingKtlsWrite::default();
         let mut force_linger = false;
-        match flush_output_ktls(&mut cx, &mut conn, &mut recorder, false, &mut force_linger) {
+        match flush_output_ktls(
+            &mut cx,
+            &mut conn,
+            &mut recorder,
+            false,
+            false,
+            &mut force_linger,
+        ) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty,
@@ -9319,6 +7912,7 @@ mod tests {
             &mut conn_tiny,
             &mut tiny_rec,
             false,
+            false,
             &mut force_linger,
         ) {
             FlushOutcome::Running {
@@ -9360,6 +7954,7 @@ mod tests {
             &mut conn_small,
             &mut small_rec,
             false,
+            false,
             &mut force_linger,
         ) {
             FlushOutcome::Running {
@@ -9374,6 +7969,7 @@ mod tests {
             &mut cx,
             &mut conn_small,
             &mut small_rec,
+            false,
             false,
             &mut force_linger,
         ) {
@@ -9754,6 +8350,564 @@ mod tests {
                 .expect("driver exits cleanly")
                 .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn plan_backward_trim_single_pass_boundaries_and_byte_order() {
+        let chunks: [&[u8]; 5] = [
+            &[1u8; 4096],
+            &[2u8; 5000],
+            &[3u8; 7288], // cumulative = 16,384 (exact 16 KiB boundary!)
+            &[4u8; 3000],
+            &[5u8; 1000], // total = 20,384
+        ];
+        let full: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        let offered = full.len();
+        assert_eq!(offered, 20_384);
+
+        // Verify EVERY target across slice boundaries, mid slice splits, and exact match.
+        for target in [1, 4096, 4097, 9096, 16_384, 16_385, 19_384, 20_383, 20_384] {
+            let last_holder;
+            let mut slices = [IoSlice::new(&[]); 8];
+            for (i, c) in chunks.iter().enumerate() {
+                slices[i] = IoSlice::new(c);
+            }
+            let (count, last_keep) = plan_backward_trim(&slices, chunks.len(), offered, target);
+            assert!(count >= 1 && count <= chunks.len());
+            assert!(last_keep >= 1 && last_keep <= slices[count - 1].len());
+            if last_keep < slices[count - 1].len() {
+                last_holder = slices[count - 1];
+                slices[count - 1] = IoSlice::new(&last_holder[..last_keep]);
+            }
+            let mut gathered = Vec::new();
+            for s in &slices[..count] {
+                assert!(
+                    !s.is_empty(),
+                    "trimmed slices must never contain empty entries"
+                );
+                gathered.extend_from_slice(s);
+            }
+            assert_eq!(gathered.len(), target);
+            assert_eq!(gathered, full[..target]);
+        }
+    }
+
+    #[test]
+    fn flush_output_ktls_single_slice_inline_and_allow_tail_hold_alignment() {
+        #[derive(Default)]
+        struct InlineRecorder {
+            batches: Vec<(usize, usize)>,
+            wire: Vec<u8>,
+            written_to_io: usize,
+        }
+
+        impl KtlsVectoredWrite for InlineRecorder {
+            fn take_written_bytes(&mut self) -> usize {
+                std::mem::take(&mut self.written_to_io)
+            }
+            fn wants_write(&self) -> bool {
+                false
+            }
+            fn poll_flush_tls_records(
+                &mut self,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_write_vectored_ktls(
+                &mut self,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let offered: usize = bufs.iter().map(|s| s.len()).sum();
+                self.batches.push((bufs.len(), offered));
+                for s in bufs {
+                    self.wire.extend_from_slice(s);
+                }
+                self.written_to_io += offered;
+                Poll::Ready(Ok(offered))
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. Pure inline small response (< 16 KiB):
+        //    - With `allow_tail_hold = true`, holds tail cleanly (`tail_held = true`, 0 bytes sent).
+        //    - With `allow_tail_hold = false`, flushes via single slice (`bufs.len() == 1`).
+        let mut conn = Connection::new(Config::default());
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+        frame::window_update(&mut init, 0, 1 << 20);
+        init.extend_from_slice(&get_request_frame(1, "/tiny"));
+        assert_eq!(conn.recv(&init, Instant::now()), init.len());
+        while conn.poll_event().is_some() {}
+        assert!(conn.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn.queue_data(1, b"hello-inline".to_vec()));
+        assert!(conn.queue_end(1, std::iter::empty()));
+        conn.flush();
+        assert!(conn.inline_output_slice().is_some());
+        let total_small = conn.pending_output_len();
+        assert!(total_small < H2_TLS_RECORD_LEN);
+
+        let mut rec = InlineRecorder::default();
+        let mut linger = false;
+        match flush_output_ktls(&mut cx, &mut conn, &mut rec, true, false, &mut linger) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(wrote_bytes, 0);
+                assert!(!out_empty);
+                assert!(!flush_pending);
+                assert!(
+                    tail_held,
+                    "sub-16 KiB tail must hold when allow_tail_hold=true"
+                );
+            }
+            FlushOutcome::Done => panic!("unexpected Done"),
+        }
+        assert!(rec.batches.is_empty(), "held tail must issue zero sends");
+
+        match flush_output_ktls(&mut cx, &mut conn, &mut rec, false, false, &mut linger) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(wrote_bytes, total_small);
+                assert!(out_empty);
+                assert!(!flush_pending);
+                assert!(!tail_held);
+            }
+            FlushOutcome::Done => panic!("unexpected Done"),
+        }
+        assert_eq!(rec.batches, vec![(1, total_small)]);
+
+        // 2. Pure inline > 16 KiB non multiple (`20,000 B`):
+        //    - `allow_tail_hold = true` trims to exact `16,384 B` and holds the `3,616 B` tail.
+        //    - `allow_tail_hold = false` flushes the remaining `3,616 B` immediately.
+        let mut conn2 = Connection::new(Config::default());
+        let mut init2 = PREFACE.to_vec();
+        frame::settings(&mut init2, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+        frame::window_update(&mut init2, 0, 1 << 20);
+        init2.extend_from_slice(&get_request_frame(1, "/20k"));
+        assert_eq!(conn2.recv(&init2, Instant::now()), init2.len());
+        while conn2.poll_event().is_some() {}
+        assert!(conn2.send_response(1, 200, std::iter::empty(), false));
+        assert!(conn2.queue_data(1, vec![b'Z'; 20_000]));
+        assert!(conn2.queue_end(1, std::iter::empty()));
+        conn2.flush();
+        assert!(conn2.inline_output_slice().is_some());
+        let total_20k = conn2.pending_output_len();
+        assert!(total_20k > H2_TLS_RECORD_LEN && !total_20k.is_multiple_of(H2_TLS_RECORD_LEN));
+
+        let mut rec2 = InlineRecorder::default();
+        match flush_output_ktls(&mut cx, &mut conn2, &mut rec2, true, false, &mut linger) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(wrote_bytes, H2_TLS_RECORD_LEN);
+                assert!(!out_empty);
+                assert!(!flush_pending);
+                assert!(tail_held);
+            }
+            FlushOutcome::Done => panic!("unexpected Done"),
+        }
+        assert_eq!(rec2.batches, vec![(1, H2_TLS_RECORD_LEN)]);
+        assert_eq!(conn2.pending_output_len(), total_20k - H2_TLS_RECORD_LEN);
+
+        match flush_output_ktls(&mut cx, &mut conn2, &mut rec2, false, false, &mut linger) {
+            FlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+                tail_held,
+            } => {
+                assert_eq!(wrote_bytes, total_20k - H2_TLS_RECORD_LEN);
+                assert!(out_empty);
+                assert!(!flush_pending);
+                assert!(!tail_held);
+            }
+            FlushOutcome::Done => panic!("unexpected Done"),
+        }
+        assert_eq!(rec2.wire.len(), total_20k);
+    }
+
+    #[test]
+    fn driver_liveness_flushes_on_zero_byte_parse_and_skips_wasted_reads() {
+        block_on(async {
+            struct FastEcho;
+            impl Module for FastEcho {
+                fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                    resp.set_status(200);
+                    resp.set_content_type(b"text/plain");
+                    resp.set_body(b"ok-fast");
+                }
+            }
+            let mut reg = ModuleRegistry::new();
+            reg.register("echo", Arc::new(FastEcho));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n access_log off\n}\nhttp://app.test:8080 {\n module echo\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let server = Server::new_with_modules(cfg, reg).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12444".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver = tokio::spawn(serve(Arc::clone(&server), io, info, guard));
+
+            // Push preface + 10 pipelined requests + 4 bytes of an incomplete
+            // frame in ONE single buffer: all 10 responses must flush cleanly
+            // despite the 0-byte trailing parse, with minimal read polls!
+            let mut batch = PREFACE.to_vec();
+            frame::settings(&mut batch, &[]);
+            for i in 0..10u32 {
+                batch.extend_from_slice(&get_request_frame(1 + i * 2, "/p"));
+            }
+            batch.extend_from_slice(&[0x00, 0x00, 0x08, frame::PING]);
+            peer.push_input(&batch);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                let ended = parse_frames(&peer.written())
+                    .iter()
+                    .filter(|(k, flags, _, _)| {
+                        *k == frame::DATA && (*flags & frame::END_STREAM) != 0
+                    })
+                    .count();
+                if ended == 10 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl,
+                    "liveness guard failed: only {ended}/10 ended"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // One read brought the whole 10 request burst, plus at most 1
+            // final Pending read after draining (never 10 redundant reads!).
+            assert!(
+                peer.read_calls() <= 3,
+                "expected skip wasted EAGAIN reads, got {} poll_read calls",
+                peer.read_calls()
+            );
+
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver)
+                .await
+                .expect("driver exits cleanly")
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn coding_key_memo_and_route_memo_l1_first_preserve_exact_semantics() {
+        use caph_files::front::{CodingKey, hash_path};
+
+        let br_key = CodingKey::from_coding(caph_files::Coding::Br);
+        let mut cm = CodingKeyMemo::new();
+        assert_eq!(cm.lookup(1, 1, 0, Some(b"gzip, br")), None);
+        cm.record(1, 1, 0, Some(b"gzip, br"), br_key);
+        assert_eq!(cm.lookup(1, 1, 0, Some(b"gzip, br")), Some(br_key));
+        // Byte mismatch, None vs Some, site change, and generation bump MUST miss!
+        assert_eq!(cm.lookup(1, 1, 0, Some(b"gzip")), None);
+        assert_eq!(cm.lookup(1, 1, 0, None), None);
+        assert_eq!(cm.lookup(1, 1, 1, Some(b"gzip, br")), None);
+        assert_eq!(cm.lookup(1, 2, 0, Some(b"gzip, br")), None);
+        assert_eq!(cm.lookup(2, 1, 0, Some(b"gzip, br")), None);
+
+        // Record None accept-encoding and verify exact None hit vs Some miss.
+        cm.record(1, 2, 0, None, CodingKey::IDENTITY);
+        assert_eq!(cm.lookup(1, 2, 0, None), Some(CodingKey::IDENTITY));
+        assert_eq!(cm.lookup(1, 2, 0, Some(b"")), None);
+        cm.invalidate();
+        assert_eq!(cm.lookup(1, 2, 0, None), None);
+
+        // RouteMemo: once L1 is allocated for rotating paths, L1 resolves both
+        // paths with exact `hash_path(path)` without clobbering L0!
+        let mut rm = RouteMemo::new();
+        let h_a = hash_path(b"/a.js");
+        let h_b = hash_path(b"/b.css");
+        let id_a = FastRouteId::Static { site: 0, route: 0 };
+        let id_b = FastRouteId::Static { site: 0, route: 1 };
+        rm.record_route(7, 3, b"cdn.test", b"/a.js", h_a, id_a);
+        assert!(!rm.has_l1(), "single URI stays in inline L0");
+        assert_eq!(
+            rm.lookup_route_with_hash(7, 3, b"cdn.test", b"/a.js"),
+            Some((id_a, h_a))
+        );
+        rm.record_route(7, 3, b"cdn.test", b"/b.css", h_b, id_b);
+        assert!(
+            rm.has_l1(),
+            "second distinct URI promotes to associative L1"
+        );
+        assert_eq!(
+            rm.lookup_route_with_hash(7, 3, b"cdn.test", b"/a.js"),
+            Some((id_a, h_a))
+        );
+        assert_eq!(
+            rm.lookup_route_with_hash(7, 3, b"cdn.test", b"/b.css"),
+            Some((id_b, h_b))
+        );
+        // Generation bump invalidates both L0 and L1 cleanly.
+        assert_eq!(rm.lookup_route_with_hash(7, 4, b"cdn.test", b"/a.js"), None);
+        assert_eq!(
+            rm.lookup_route_with_hash(7, 4, b"cdn.test", b"/b.css"),
+            None
+        );
+    }
+
+    #[test]
+    fn driver_reads_ping_and_rst_stream_during_sustained_runnable_output() {
+        block_on(async {
+            struct BigBody;
+            impl Module for BigBody {
+                fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                    resp.set_status(200);
+                    resp.set_content_type(b"application/octet-stream");
+                    // 2 MiB body: spans many 128 KiB single stream runnable output passes!
+                    resp.set_body(vec![b'Z'; 2 * 1024 * 1024]);
+                }
+            }
+            let mut reg = ModuleRegistry::new();
+            reg.register("big", Arc::new(BigBody));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n access_log off\n}\nhttp://app.test:8080 {\n module big\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let server = Server::new_with_modules(cfg, reg).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12445".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let core = H2ConnCore::new(Arc::clone(&server), info, Instant::now());
+            let idle = core.idle;
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let shutdown_rx = server.shutdown_signal();
+            let shutdown_signal = make_shutdown_signal(&server);
+            let mut driver = Driver {
+                core,
+                shutdown_rx,
+                _admitted: None,
+                _conn_guard: guard,
+                io,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                eof_timer: None,
+                shutdown_signal,
+                grace_timer: None,
+            };
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            // Send preface + wide flow control window + GET /big (stream 1).
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 8 << 20)]);
+            frame::window_update(&mut init, 0, 8 << 20);
+            init.extend_from_slice(&get_request_frame(1, "/big"));
+            peer.push_input(&init);
+
+            // First poll starts streaming 128 KiB runnable passes and yields at H2_SERVICE_BUDGET.
+            assert!(driver.poll(&mut cx).is_pending());
+            assert!(
+                driver.conn.has_runnable_output(),
+                "2 MiB download must still have runnable output after first budget turn"
+            );
+
+            // Now client sends PING + RST_STREAM(1) while output is still continuously runnable!
+            let mut ctrl = Vec::new();
+            let ping_opaque = [1, 2, 3, 4, 5, 6, 7, 8];
+            frame::ping(&mut ctrl, ping_opaque, false);
+            frame::rst_stream(&mut ctrl, 1, ErrorCode::Cancel);
+            peer.push_input(&ctrl);
+
+            // Next single poll turn MUST read and process BOTH PING and RST_STREAM
+            // (never starving reads while runnable_output is true)!
+            assert!(driver.poll(&mut cx).is_pending());
+            assert!(
+                !driver.conn.has_runnable_output(),
+                "RST_STREAM(1) must be read and cancel the 2 MiB download on the very next turn"
+            );
+            let saw_ping_ack =
+                parse_frames(&peer.written())
+                    .iter()
+                    .any(|(kind, flags, _, payload)| {
+                        *kind == frame::PING
+                            && (*flags & frame::ACK) != 0
+                            && payload.as_slice() == ping_opaque
+                    });
+            assert!(
+                saw_ping_ack,
+                "PING ACK must be emitted without starving behind sustained runnable output"
+            );
+        });
+    }
+
+    #[test]
+    fn driver_flushes_pending_tls_control_write_queued_during_pending_read() {
+        block_on(async {
+            struct KeyUpdateOnReadState {
+                inbound: VecDeque<u8>,
+                trigger_key_update: bool,
+                wants_write: bool,
+                flush_calls_while_wants_write: usize,
+            }
+
+            struct KeyUpdateOnReadStream(Arc<Mutex<KeyUpdateOnReadState>>);
+
+            impl AsyncRead for KeyUpdateOnReadStream {
+                fn poll_read(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    let mut st = self.0.lock().unwrap();
+                    if !st.inbound.is_empty() {
+                        let n = buf.remaining().min(st.inbound.len());
+                        let chunk: Vec<u8> = st.inbound.drain(..n).collect();
+                        buf.put_slice(&chunk);
+                        return Poll::Ready(Ok(()));
+                    }
+                    if st.trigger_key_update {
+                        st.trigger_key_update = false;
+                        // Simulate peer KeyUpdate(1) queueing KeyUpdate(0) whose
+                        // opportunistic write hit WouldBlock before poll_read returned Pending.
+                        st.wants_write = true;
+                    }
+                    Poll::Pending
+                }
+            }
+
+            impl AsyncWrite for KeyUpdateOnReadStream {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    Poll::Ready(Ok(buf.len()))
+                }
+
+                fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    let mut st = self.0.lock().unwrap();
+                    if st.wants_write {
+                        st.flush_calls_while_wants_write += 1;
+                        // Still WouldBlock -> registers WRITABLE before parking.
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(()))
+                }
+
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+
+            impl ReadReady for KeyUpdateOnReadStream {
+                fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Poll::Pending
+                }
+            }
+
+            impl Stream for KeyUpdateOnReadStream {
+                fn is_flushed(&self) -> bool {
+                    !self.0.lock().unwrap().wants_write
+                }
+            }
+
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n access_log off\n}\nhttp://app.test:8080 {\n respond \"ok\"\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let server = Server::new(cfg).unwrap();
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            let state = Arc::new(Mutex::new(KeyUpdateOnReadState {
+                inbound: init.into(),
+                trigger_key_update: true,
+                wants_write: false,
+                flush_calls_while_wants_write: 0,
+            }));
+            let io = KeyUpdateOnReadStream(Arc::clone(&state));
+            let info = ConnInfo::new(
+                "127.0.0.1:12446".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let core = H2ConnCore::new(Arc::clone(&server), info, Instant::now());
+            let idle = core.idle;
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let shutdown_rx = server.shutdown_signal();
+            let shutdown_signal = make_shutdown_signal(&server);
+            let mut driver = Driver {
+                core,
+                shutdown_rx,
+                _admitted: None,
+                _conn_guard: guard,
+                io,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                eof_timer: None,
+                shutdown_signal,
+                grace_timer: None,
+            };
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Poll once: consumes preface + SETTINGS, flushes SETTINGS ACK,
+            // then reads again -> hits Pending while flipping `wants_write = true`!
+            // Driver MUST invoke `poll_flush` after `wants_write` becomes true before
+            // parking so Tokio registers WRITABLE for the queued KeyUpdate(0)!
+            assert!(driver.poll(&mut cx).is_pending());
+            let st = state.lock().unwrap();
+            assert!(st.wants_write);
+            assert!(
+                st.flush_calls_while_wants_write >= 1,
+                "Driver::poll must flush queued TLS control record before parking, got {} post trigger flush calls",
+                st.flush_calls_while_wants_write
+            );
         });
     }
 }

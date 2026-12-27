@@ -17,6 +17,8 @@ mod decoder;
 mod encoder;
 mod stateless;
 
+#[allow(unused_imports)]
+pub(crate) use decoder::FieldEntry;
 pub use decoder::{Decoder, FieldList};
 pub use encoder::{Encoder, estimate_response_block_upper_bound};
 pub use stateless::{
@@ -119,14 +121,22 @@ pub fn encode_str(out: &mut Vec<u8>, flags: u8, prefix_bits: u8, value: &[u8]) {
 
 /// Reads a string literal whose H flag sits at bit `prefix_bits`, appending
 /// its decoded bytes to `out`. Returns the input bytes it took.
+#[inline]
 pub fn decode_str(input: &[u8], prefix_bits: u8, out: &mut Vec<u8>) -> Result<usize, HpackError> {
     let first = *input
         .first()
         .ok_or(HpackError::Malformed("truncated string"))?;
     let huffman = first & (1 << prefix_bits) != 0;
-    let (len, used) = decode_int(input, prefix_bits)?;
+    let max = ((1u16 << prefix_bits) - 1) as u8;
+    let low = first & max;
+    let (len, used) = if low < max {
+        (usize::from(low), 1usize)
+    } else {
+        let (v, u) = decode_int(input, prefix_bits)?;
+        (v as usize, u)
+    };
     let end = used
-        .checked_add(len as usize)
+        .checked_add(len)
         .filter(|&end| end <= input.len())
         .ok_or(HpackError::Malformed("string runs past the block"))?;
     let raw = &input[used..end];

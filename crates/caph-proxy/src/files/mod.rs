@@ -9,8 +9,11 @@
 //! contention on pinned workers, safe across Tokio thread migration on HTTP/3,
 //! clearing lazily on each thread's next lookup after a config reload), and
 //! revalidated on `(dev, ino, len, mtime, ctime)` after [`REVALIDATE_INTERVAL`]
-//! (1 second) with a bounded 250 ms revalidation lease and a hard 2 second
-//! stale serving cap ([`MAX_STALE_AGE`]).
+//! (1 second) with non blocking stale while revalidate on worker threads, a
+//! cross worker metadata `StatOracle` deduplicating disk stat checks across
+//! workers while keeping body buffers worker local, a bounded 250 ms
+//! revalidation lease, and a hard 2 second stale serving cap
+//! ([`MAX_STALE_AGE`]).
 //!
 //! Strong entity tags derive from the full local 128 bit `FileIdentity`
 //! (`dev`, `ino`, `len`, `mtime`, `ctime`; base plus sidecar for packed
@@ -49,11 +52,15 @@ use caph_files::Conditions;
 use caph_http::io::{Either, race};
 
 pub use self::cache::StaticH2Fields;
+pub(crate) use self::cache::record_pre_pin_parallelism;
+#[cfg(test)]
+pub(crate) use self::cache::worker_cache_budget;
 use self::{
     cache::{
         CacheQuery, ExistingHint, FileCache, LoadGuard, PrebuiltHeads, RevalidateGuard,
         SingleFlightLookup, current_cache, invalidate_cache, lookup_cache_singleflight,
-        lookup_fast_front, lookup_fast_front_or_plan, negotiate_sidecars_memo, update_cache,
+        lookup_fast_front, lookup_fast_front_or_plan, negotiate_sidecars_memo,
+        register_route_config, update_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
@@ -272,12 +279,14 @@ pub enum FastStaticPlanHit<P> {
 /// [`REVALIDATE_INFLIGHT_WINDOW`], [`MAX_STALE_AGE`]), sidecar negotiation,
 /// dynamic compression, and body residency invariants as [`serve`].
 ///
-/// Returns `None` on any miss, for the single leader crossing
-/// [`REVALIDATE_INTERVAL`] to trigger disk revalidation (while concurrent
-/// inline requests stay on the fast path during the bounded revalidation window
-/// up to [`MAX_STALE_AGE`]), unchecked sidecar, dynamic compression candidate,
-/// uncached body (`> MAX_CACHED_FILE`), or non static header rule so callers
-/// fall seamlessly through to [`serve`].
+/// Returns `None` on any miss, when `age >= MAX_STALE_AGE` (hard fail closed),
+/// for the single leader crossing [`REVALIDATE_INTERVAL`] on non worker
+/// threads without background SWR (while worker threads refresh inline from
+/// `StatOracle` or serve warm hits inline during `[eff_revalidate,
+/// MAX_STALE_AGE)` with at most one deduplicated background revalidation),
+/// unchecked sidecar, dynamic compression candidate, uncached body
+/// (`> MAX_CACHED_FILE`), or non static header rule so callers fall seamlessly
+/// through to [`serve`].
 pub fn try_fast_static_hit(
     q: &FastStaticQuery<'_>,
     now: std::time::Instant,
@@ -554,6 +563,13 @@ async fn serve_miss<D: Downstream>(
             // entry under `request.path` instead.
             invalidate_cache(cache, cache_key, request.path, loaded.done_seq, guard_token);
         } else {
+            register_route_config(
+                cache,
+                cache_key,
+                request.spec,
+                request.rules,
+                request.encode,
+            );
             update_cache(
                 cache,
                 cache_key,

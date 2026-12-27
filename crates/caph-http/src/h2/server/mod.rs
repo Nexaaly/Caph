@@ -278,6 +278,17 @@ impl Stream {
     }
 }
 
+/// Encodes a 9-byte HTTP/2 frame header into a fixed array.
+#[inline]
+fn encode_frame_header(length: usize, kind: u8, flags: u8, stream: u32) -> [u8; HEADER_LEN] {
+    debug_assert!(length < 1 << 24);
+    let len = (length as u32).to_be_bytes();
+    let sid = (stream & 0x7fff_ffff).to_be_bytes();
+    [
+        len[1], len[2], len[3], kind, flags, sid[0], sid[1], sid[2], sid[3],
+    ]
+}
+
 /// Segment in the connection's segmented record-aware output queue.
 #[derive(Debug)]
 enum OutputSegment {
@@ -288,6 +299,26 @@ enum OutputSegment {
         data: Arc<[u8]>,
         start: usize,
         end: usize,
+    },
+    /// Single-owner zero-copy run of one or more `DATA` frames backed by one
+    /// `Arc<[u8]>`, lazily emitting `(9 B DATA header, payload chunk)` slices
+    /// in [`OutputQueue::fill_slices_capped`] with arbitrary byte advancement.
+    SharedDataRun {
+        data: Arc<[u8]>,
+        /// Next unconsumed payload byte offset in `data` (`payload_pos < frame_end`).
+        payload_pos: usize,
+        /// Payload end offset of the current `DATA` frame (`frame_end <= payload_end`).
+        frame_end: usize,
+        /// Payload end offset of the entire run in `data`.
+        payload_end: usize,
+        /// Maximum payload bytes per `DATA` frame (`>= 1`).
+        max_frame: usize,
+        /// Consumed bytes of the current frame's 9-byte header (`0..=HEADER_LEN`).
+        hdr_pos: u8,
+        /// Precomputed 9-byte header for every full non-final `DATA` frame.
+        full_hdr: [u8; HEADER_LEN],
+        /// Precomputed 9-byte header for the final `DATA` frame (`END_STREAM` if set).
+        last_hdr: [u8; HEADER_LEN],
     },
 }
 
@@ -391,6 +422,62 @@ impl OutputQueue {
         self.segmented_len += len;
     }
 
+    /// Appends one or more `DATA` frames covering `&data[start..end]` (with
+    /// `END_STREAM` on the final frame when `end_stream` is true), retaining
+    /// single ownership of `data` with zero per-frame `Arc::clone` or inline
+    /// staging writes.
+    pub(super) fn push_shared_data_run(
+        &mut self,
+        stream_id: u32,
+        data: Arc<[u8]>,
+        start: usize,
+        end: usize,
+        max_frame: usize,
+        end_stream: bool,
+    ) {
+        debug_assert!(start <= end && end <= data.len());
+        let total = end - start;
+        if total == 0 {
+            return;
+        }
+        let max_frame = max_frame.max(1);
+        if self.segments.is_empty() {
+            if self.inline_offset < self.inline.len() {
+                self.segments.push_back(OutputSegment::Inline {
+                    start: self.inline_offset,
+                    end: self.inline.len(),
+                });
+                self.segmented_len = self.inline.len() - self.inline_offset;
+                self.inline_segments = 1;
+                self.inline_offset = 0;
+            } else {
+                self.inline.clear();
+                self.inline_offset = 0;
+                self.segmented_len = 0;
+                self.inline_segments = 0;
+            }
+        }
+        let frames = total.div_ceil(max_frame);
+        let total_wire = total + frames * HEADER_LEN;
+        let rem = total % max_frame;
+        let last_len = if rem == 0 { max_frame } else { rem };
+        let last_flags = if end_stream { frame::END_STREAM } else { 0 };
+        let full_hdr = encode_frame_header(max_frame, frame::DATA, 0, stream_id);
+        let last_hdr = encode_frame_header(last_len, frame::DATA, last_flags, stream_id);
+        let frame_end = (start + max_frame).min(end);
+        self.segments.push_back(OutputSegment::SharedDataRun {
+            data,
+            payload_pos: start,
+            frame_end,
+            payload_end: end,
+            max_frame,
+            hdr_pos: 0,
+            full_hdr,
+            last_hdr,
+        });
+        self.segmented_len += total_wire;
+    }
+
     /// Linearizes all pending segments into `inline` (starting at index 0)
     /// so legacy `&mut Vec<u8>` callers remain 100% consistent even if they
     /// mutate, clear, or `std::mem::take` the returned vector.
@@ -412,6 +499,33 @@ impl OutputQueue {
                 OutputSegment::Shared { data, start, end } => {
                     flat.extend_from_slice(&data[start..end]);
                 }
+                OutputSegment::SharedDataRun {
+                    data,
+                    mut payload_pos,
+                    mut frame_end,
+                    payload_end,
+                    max_frame,
+                    mut hdr_pos,
+                    full_hdr,
+                    last_hdr,
+                } => loop {
+                    let hpos = usize::from(hdr_pos);
+                    if hpos < HEADER_LEN {
+                        let hdr = if frame_end == payload_end {
+                            &last_hdr[hpos..]
+                        } else {
+                            &full_hdr[hpos..]
+                        };
+                        flat.extend_from_slice(hdr);
+                    }
+                    flat.extend_from_slice(&data[payload_pos..frame_end]);
+                    if frame_end == payload_end {
+                        break;
+                    }
+                    payload_pos = frame_end;
+                    frame_end = (payload_pos + max_frame).min(payload_end);
+                    hdr_pos = 0;
+                },
             }
         }
         self.inline = flat;
@@ -429,7 +543,43 @@ impl OutputQueue {
         match self.segments.front() {
             Some(OutputSegment::Inline { start, end }) => &self.inline[*start..*end],
             Some(OutputSegment::Shared { data, start, end }) => &data[*start..*end],
+            Some(OutputSegment::SharedDataRun {
+                data,
+                payload_pos,
+                frame_end,
+                payload_end,
+                hdr_pos,
+                full_hdr,
+                last_hdr,
+                ..
+            }) => {
+                let hpos = usize::from(*hdr_pos);
+                if hpos < HEADER_LEN {
+                    if *frame_end == *payload_end {
+                        &last_hdr[hpos..]
+                    } else {
+                        &full_hdr[hpos..]
+                    }
+                } else {
+                    &data[*payload_pos..*frame_end]
+                }
+            }
             None => &[],
+        }
+    }
+
+    #[inline]
+    fn inline_slice(&self) -> Option<&[u8]> {
+        if self.segments.is_empty() {
+            let slice = &self.inline[self.inline_offset..];
+            (!slice.is_empty()).then_some(slice)
+        } else if self.segments.len() == 1
+            && let Some(OutputSegment::Inline { start, end }) = self.segments.front()
+        {
+            let slice = &self.inline[*start..*end];
+            (!slice.is_empty()).then_some(slice)
+        } else {
+            None
         }
     }
 
@@ -468,17 +618,73 @@ impl OutputQueue {
             if count == dst.len() || total >= max_bytes {
                 break;
             }
-            let slice: &'a [u8] = match seg {
-                OutputSegment::Inline { start, end } => &self.inline[*start..*end],
-                OutputSegment::Shared { data, start, end } => &data[*start..*end],
-            };
-            if slice.is_empty() {
-                continue;
+            match seg {
+                OutputSegment::Inline { start, end } => {
+                    let slice = &self.inline[*start..*end];
+                    if !slice.is_empty() {
+                        let take = slice.len().min(max_bytes - total);
+                        dst[count] = IoSlice::new(&slice[..take]);
+                        count += 1;
+                        total += take;
+                    }
+                }
+                OutputSegment::Shared { data, start, end } => {
+                    let slice = &data[*start..*end];
+                    if !slice.is_empty() {
+                        let take = slice.len().min(max_bytes - total);
+                        dst[count] = IoSlice::new(&slice[..take]);
+                        count += 1;
+                        total += take;
+                    }
+                }
+                OutputSegment::SharedDataRun {
+                    data,
+                    payload_pos,
+                    frame_end,
+                    payload_end,
+                    max_frame,
+                    hdr_pos,
+                    full_hdr,
+                    last_hdr,
+                } => {
+                    let mut cur_hdr_pos = usize::from(*hdr_pos);
+                    let mut cur_pos = *payload_pos;
+                    let mut cur_end = *frame_end;
+                    loop {
+                        if cur_hdr_pos < HEADER_LEN {
+                            if count == dst.len() || total >= max_bytes {
+                                break;
+                            }
+                            let hdr = if cur_end == *payload_end {
+                                &last_hdr[cur_hdr_pos..]
+                            } else {
+                                &full_hdr[cur_hdr_pos..]
+                            };
+                            let take = hdr.len().min(max_bytes - total);
+                            dst[count] = IoSlice::new(&hdr[..take]);
+                            count += 1;
+                            total += take;
+                            if take < hdr.len() {
+                                break;
+                            }
+                        }
+                        if count == dst.len() || total >= max_bytes {
+                            break;
+                        }
+                        let chunk = &data[cur_pos..cur_end];
+                        let take = chunk.len().min(max_bytes - total);
+                        dst[count] = IoSlice::new(&chunk[..take]);
+                        count += 1;
+                        total += take;
+                        if take < chunk.len() || cur_end == *payload_end {
+                            break;
+                        }
+                        cur_pos = cur_end;
+                        cur_end = (cur_pos + *max_frame).min(*payload_end);
+                        cur_hdr_pos = 0;
+                    }
+                }
             }
-            let take = slice.len().min(max_bytes - total);
-            dst[count] = IoSlice::new(&slice[..take]);
-            count += 1;
-            total += take;
         }
         (count, total)
     }
@@ -516,6 +722,46 @@ impl OutputQueue {
                         true
                     }
                 }
+                Some(OutputSegment::SharedDataRun {
+                    payload_pos,
+                    frame_end,
+                    payload_end,
+                    max_frame,
+                    hdr_pos,
+                    ..
+                }) => {
+                    let mut exhausted = false;
+                    while rem > 0 {
+                        let hdr_rem = HEADER_LEN - usize::from(*hdr_pos);
+                        if hdr_rem > 0 {
+                            if rem < hdr_rem {
+                                *hdr_pos += rem as u8;
+                                rem = 0;
+                                break;
+                            }
+                            rem -= hdr_rem;
+                            *hdr_pos = HEADER_LEN as u8;
+                            if rem == 0 {
+                                break;
+                            }
+                        }
+                        let body_rem = *frame_end - *payload_pos;
+                        if rem < body_rem {
+                            *payload_pos += rem;
+                            rem = 0;
+                            break;
+                        }
+                        rem -= body_rem;
+                        *payload_pos = *frame_end;
+                        if *frame_end == *payload_end {
+                            exhausted = true;
+                            break;
+                        }
+                        *frame_end = (*payload_pos + *max_frame).min(*payload_end);
+                        *hdr_pos = 0;
+                    }
+                    exhausted
+                }
                 None => break,
             };
             if pop {
@@ -547,7 +793,7 @@ impl OutputQueue {
         if self.inline.len() >= OUTPUT_HIGH_WATER / 2
             && let Some(first_start) = self.segments.iter().find_map(|seg| match seg {
                 &OutputSegment::Inline { start, .. } => Some(start),
-                OutputSegment::Shared { .. } => None,
+                OutputSegment::Shared { .. } | OutputSegment::SharedDataRun { .. } => None,
             })
             && first_start >= OUTPUT_HIGH_WATER / 2
         {
@@ -599,6 +845,32 @@ const MAX_CONTINUATION_FRAMES: u16 = 32;
 const CLOSED_MEMORY: usize = 512;
 /// Output queued beyond this pauses reading and data flushing.
 const OUTPUT_HIGH_WATER: usize = 256 * 1024;
+/// Proactive `HEADERS` intake pause watermark: once pending output reaches
+/// 192 KiB, `recv_frames` stops BEFORE decoding a `HEADERS` frame (zero HPACK
+/// state mutation). Control frames (`WINDOW_UPDATE`, `PING`, `RST_STREAM`,
+/// `GOAWAY`, `SETTINGS`) ahead of a paused `HEADERS` frame keep processing;
+/// frames queued behind it wait until pending output drains below 192 KiB
+/// (deadlock free because `out` drains on socket writability alone).
+pub const INTAKE_PAUSE_WATER: usize = 192 * 1024;
+/// Maximum HTTP/2 frames decoded in one `recv_frames` turn before returning
+/// cleanly so busy connections flush and yield fairly to sibling sockets
+/// (never splitting a `HEADERS`+`CONTINUATION` sequence mid block).
+pub const H2_TURN_FRAME_BUDGET: usize = 128;
+
+/// Returns `true` when `buf` begins with at least one complete HTTP/2 frame
+/// (`buf.len() >= 9` and `buf.len() >= 9 + frame_length`), or an oversized
+/// frame header (`frame_length > MIN_FRAME_SIZE`) that `recv_frames` rejects
+/// immediately with `FRAME_SIZE_ERROR` without waiting for payload bytes.
+/// Allows drivers to gate record tail holds and buffered input resume without
+/// stalling on partial frames.
+#[inline]
+pub fn buffered_input_has_complete_frame(buf: &[u8]) -> bool {
+    if buf.len() < HEADER_LEN {
+        return false;
+    }
+    let frame_len = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]);
+    frame_len > MIN_FRAME_SIZE || buf.len() >= HEADER_LEN + frame_len as usize
+}
 /// Bytes one stream may send before the next stream gets a turn when multiple
 /// streams are runnable.
 const QUANTUM: usize = 16 * 1024;
@@ -804,6 +1076,14 @@ impl Connection {
     #[inline]
     pub fn output_slice(&self) -> &[u8] {
         self.out.front_slice()
+    }
+
+    /// Returns `Some(bytes)` (non-empty) when all pending output sits in a
+    /// single contiguous inline slice with zero remaining segments, enabling
+    /// direct single-slice `send(2)` without `[IoSlice; 64]` stack setup.
+    #[inline]
+    pub fn inline_output_slice(&self) -> Option<&[u8]> {
+        self.out.inline_slice()
     }
 
     /// Populates `dst` with up to `dst.len()` [`IoSlice`] descriptors across
@@ -1076,11 +1356,15 @@ impl Connection {
             used = PREFACE.len();
             self.phase = Phase::Settings;
         }
+        let mut decoded_frames = 0usize;
         while self.phase != Phase::Failed && input.len() - used >= HEADER_LEN {
             if self.output_paused && self.pending_output_len() <= OUTPUT_HIGH_WATER / 2 {
                 self.output_paused = false;
             }
             if !self.wants_read() {
+                break;
+            }
+            if decoded_frames >= H2_TURN_FRAME_BUDGET && self.continuation.is_none() {
                 break;
             }
             let header =
@@ -1094,6 +1378,17 @@ impl Connection {
             if end > input.len() {
                 break;
             }
+            // Proactive HEADERS intake pause: stop cleanly before decoding a
+            // new HEADERS frame when pending output already reached 192 KiB
+            // (zero HPACK state mutation; control frames ahead already ran,
+            // and queued frames behind wait until `out` drains below 192 KiB).
+            if self.phase == Phase::Open
+                && header.kind == frame::HEADERS
+                && self.continuation.is_none()
+                && self.pending_output_len() >= INTAKE_PAUSE_WATER
+            {
+                break;
+            }
             self.trace.record(
                 rx_name(header.kind, header.has(frame::END_STREAM)),
                 u64::from(header.stream),
@@ -1101,6 +1396,7 @@ impl Connection {
             );
             self.frame(header, &input[used + HEADER_LEN..end], now, fast_path);
             used = end;
+            decoded_frames += 1;
         }
         if self.phase == Phase::Failed {
             return input.len();

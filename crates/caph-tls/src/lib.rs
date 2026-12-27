@@ -17,8 +17,8 @@ pub mod stream;
 pub mod x509;
 
 pub use ktls::{
-    KEY_UPDATE_RECORD_LIMIT, KtlsStream, ServerTcpTls, UnbufferedServerTls, accept_tcp,
-    accept_tcp_with_prefix,
+    KEY_UPDATE_RECORD_LIMIT, KtlsStream, RawKtlsStream, ServerTcpTls, UnbufferedServerTls,
+    accept_tcp, accept_tcp_with_prefix,
 };
 pub use store::{CertStore, Certs};
 pub use stream::{ClientTls, ServerTls, TlsStream, accept, accept_with_prefix, connect};

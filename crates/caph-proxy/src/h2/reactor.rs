@@ -1399,7 +1399,12 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             let mut final_defer = false;
             let mut terminal_action: Option<PostSlotAction> = None;
 
-            loop {
+            if slot.abort_deadline.is_some_and(|dl| clock.now >= dl) {
+                slot.core.force_linger_abort = true;
+                terminal_action = Some(PostSlotAction::Close { linger: true });
+            }
+
+            while terminal_action.is_none() {
                 let mut progress = false;
 
                 slot.core.conn.flush_batched();
@@ -1598,6 +1603,12 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                     force_flush_tail = true;
                     progress = true;
                     if !socket_stalled {
+                        service_iters += 1;
+                        if service_iters >= H2_SERVICE_BUDGET {
+                            debug_assert!(!tail_held);
+                            final_defer = true;
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -1866,7 +1877,17 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 }
             }
             if let Some(linger) = close_linger {
-                self.close_slot(idx, linger);
+                if *budget_remaining > 0 && !*wall_hit {
+                    *budget_remaining = budget_remaining.saturating_sub(1);
+                    self.close_slot(idx, linger);
+                    if drive_start.elapsed() >= self.max_drive_wall_time {
+                        *wall_hit = true;
+                    }
+                } else {
+                    self.update_slot_deadline(idx);
+                    self.enqueue_deferred(idx, generation, false);
+                    earliest = earliest.min(self.meta[idx].next_deadline_ms);
+                }
                 continue;
             }
             if need_service {
@@ -2176,7 +2197,8 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                     }
                     match self.epoll_wait_zero() {
                         Ok(0) => {
-                            if Instant::now() >= spin_deadline {
+                            clock = BatchClock::capture(self.epoch);
+                            if clock.now >= spin_deadline {
                                 break;
                             }
                             std::hint::spin_loop();
@@ -2193,6 +2215,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                                 &mut tick_tx_bytes,
                                 &mut more_work,
                             );
+                            clock = BatchClock::capture(self.epoch);
                             if clock.now >= spin_deadline {
                                 break;
                             }
@@ -2382,7 +2405,6 @@ mod tests {
         }
 
         fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize> {
-            debug_assert!(max_len > 0);
             if max_len == 0 {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -3492,6 +3514,82 @@ mod tests {
                 assert!(Instant::now() < dl_close, "escalated guards leaked");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        });
+    }
+
+    #[test]
+    fn sweep_deadlines_respects_budget_for_expired_abort_closes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            reactor.active_poll_window = Duration::ZERO;
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (_c1, s1, p1) = tcp_pair().await;
+            let (_c2, s2, p2) = tcp_pair().await;
+            let now = Instant::now();
+            reactor
+                .enroll_one(
+                    make_enrolled(&shared, LoopbackMockTransport::new(s1), p1),
+                    now,
+                )
+                .unwrap();
+            reactor
+                .enroll_one(
+                    make_enrolled(&shared, LoopbackMockTransport::new(s2), p2),
+                    now,
+                )
+                .unwrap();
+
+            // Mark both slots with already expired abort deadlines (`reactor.epoch`
+            // has ceiled ms == 0, guaranteed <= `clock.now_ms` without sleeping).
+            for idx in 0..reactor.slots.len() {
+                if let Some(slot) = reactor.slots[idx].as_deref_mut() {
+                    slot.core.mark_aborted_slow(false);
+                    slot.abort_deadline = Some(reactor.epoch);
+                    reactor.update_slot_deadline(idx);
+                }
+            }
+
+            // Sweep with budget_remaining = 1: closes strictly 1 slot and defers the 2nd!
+            let clock = BatchClock::capture(reactor.epoch);
+            let mut budget = 1usize;
+            let mut wall_hit = false;
+            let mut tick_tx = 0usize;
+            reactor.sweep_deadlines(
+                clock,
+                Instant::now(),
+                &mut budget,
+                &mut wall_hit,
+                &mut tick_tx,
+            );
+            assert_eq!(budget, 0);
+            assert_eq!(
+                reactor.live_count(),
+                1,
+                "only 1 expired abort close allowed within budget=1"
+            );
+            assert_eq!(
+                reactor.deferred.len(),
+                1,
+                "excess expired abort slot must be deferred"
+            );
+
+            // Next drive tick closes the deferred slot cleanly with zero guard leaks.
+            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(reactor.live_count(), 0);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
         });
     }
 }

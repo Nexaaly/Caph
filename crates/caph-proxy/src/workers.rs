@@ -73,6 +73,9 @@ thread_local! {
 /// Logs at most one warning per process if best effort worker CPU affinity
 /// pinning fails (for example inside a restrictive container seccomp policy).
 static PIN_WARNED: AtomicBool = AtomicBool::new(false);
+/// Logs at most one warning per process if restoring the full inherited CPU
+/// affinity mask on Tokio blocking pool threads fails.
+static RESTORE_AFFINITY_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The worker running on this thread, if any.
 pub fn current() -> Option<usize> {
@@ -578,7 +581,13 @@ impl Workers {
                         // compression, SWR probes, and DNS do not contend
                         // with this worker's pinned event loop CPU.
                         builder.on_thread_start(move || {
-                            let _ = caph_sys::set_current_thread_affinity(&mask);
+                            if let Err(e) = caph_sys::set_current_thread_affinity(&mask)
+                                && !RESTORE_AFFINITY_WARNED.swap(true, Ordering::Relaxed)
+                            {
+                                caph_obs::warn!(
+                                    "restoring blocking pool CPU affinity mask failed: {e}"
+                                );
+                            }
                         });
                     }
                     let runtime = match builder.build() {

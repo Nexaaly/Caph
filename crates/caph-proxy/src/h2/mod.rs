@@ -8779,7 +8779,7 @@ mod tests {
                 inbound: VecDeque<u8>,
                 trigger_key_update: bool,
                 wants_write: bool,
-                flush_calls: usize,
+                flush_calls_while_wants_write: usize,
             }
 
             struct KeyUpdateOnReadStream(Arc<Mutex<KeyUpdateOnReadState>>);
@@ -8818,8 +8818,8 @@ mod tests {
 
                 fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
                     let mut st = self.0.lock().unwrap();
-                    st.flush_calls += 1;
                     if st.wants_write {
+                        st.flush_calls_while_wants_write += 1;
                         // Still WouldBlock -> registers WRITABLE before parking.
                         return Poll::Pending;
                     }
@@ -8859,7 +8859,7 @@ mod tests {
                 inbound: init.into(),
                 trigger_key_update: true,
                 wants_write: false,
-                flush_calls: 0,
+                flush_calls_while_wants_write: 0,
             }));
             let io = KeyUpdateOnReadStream(Arc::clone(&state));
             let info = ConnInfo::new(
@@ -8896,17 +8896,17 @@ mod tests {
 
             let waker = Waker::noop();
             let mut cx = Context::from_waker(waker);
-            // Poll once: consumes preface + SETTINGS, flushes SETTINGS ACK (`flush_calls = 1`),
+            // Poll once: consumes preface + SETTINGS, flushes SETTINGS ACK,
             // then reads again -> hits Pending while flipping `wants_write = true`!
-            // Driver MUST invoke `flush_output` again (`flush_calls >= 2`) before parking
-            // so Tokio registers WRITABLE for the queued KeyUpdate(0)!
+            // Driver MUST invoke `poll_flush` after `wants_write` becomes true before
+            // parking so Tokio registers WRITABLE for the queued KeyUpdate(0)!
             assert!(driver.poll(&mut cx).is_pending());
             let st = state.lock().unwrap();
             assert!(st.wants_write);
             assert!(
-                st.flush_calls >= 2,
-                "Driver::poll must flush queued TLS control record before parking, got {} flush calls",
-                st.flush_calls
+                st.flush_calls_while_wants_write >= 1,
+                "Driver::poll must flush queued TLS control record before parking, got {} post trigger flush calls",
+                st.flush_calls_while_wants_write
             );
         });
     }

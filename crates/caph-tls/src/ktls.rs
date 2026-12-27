@@ -1125,7 +1125,6 @@ impl<O: KtlsOps> RawKtlsStream<O> {
     /// (or defensively if called with `max_len == 0`).
     pub fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize> {
         self.core.check_fatal()?;
-        debug_assert!(max_len > 0, "try_read_vec requires nonzero max_len");
         if max_len == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -7053,6 +7052,13 @@ mod tests {
                     has_record_type_cmsg: true,
                 });
             let mut dst = Vec::with_capacity(32);
+            dst.extend_from_slice(b"keep");
+            assert_eq!(
+                raw_ct.try_read_vec(&mut dst, 0).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert_eq!(dst, b"keep");
+            dst.clear();
             assert_eq!(
                 raw_ct.try_read_vec(&mut dst, 32).unwrap_err().kind(),
                 io::ErrorKind::InvalidData

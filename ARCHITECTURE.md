@@ -230,7 +230,7 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    worker while the reactor is available and shutdown has not started (otherwise falling back cleanly to Tokio
    `Driver`, just like non kTLS userspace `rustls` sockets). `H2KtlsReactor` manages a generation tagged slab
    (`(gen << 32) | idx`) with lazily boxed `H2ConnSlot` entries (no `H2ConnSlot` boxes allocated while idle,
-   retaining only the fixed 128 entry events box and reused slab vector capacity), a deduplicated FIFO
+   retaining only the fixed 128 entry events box and reusable reactor container capacities), a deduplicated FIFO
    `deferred` queue, conditional `EPOLLOUT` (armed only after real `WouldBlock` and disarmed immediately once
    output drains), a per tick `BatchClock`, and an adaptive bounded `15 us` active `epoll_wait(0)` window
    gated on H2 activity during that tick (`newly_enrolled > 0` or a serviced H2 slot), live slots, no live

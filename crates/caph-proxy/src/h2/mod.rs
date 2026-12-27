@@ -1216,9 +1216,11 @@ impl<S: Stream + 'static> Driver<S> {
                 return Poll::Pending;
             }
 
-            // Skip wasted `recvmsg -> EAGAIN` while runnable output is actively
-            // draining within this service budget.
-            if runnable_output {
+            // Skip wasted `recvmsg -> EAGAIN` on the first pass while runnable
+            // output is actively draining, then allow bounded reads on
+            // subsequent passes so control frames (RST_STREAM, PING, GOAWAY,
+            // WINDOW_UPDATE, KeyUpdate) and peer EOF never starve.
+            if runnable_output && service_iters == 1 {
                 continue;
             }
 
@@ -1240,11 +1242,8 @@ impl<S: Stream + 'static> Driver<S> {
                         // unconditional flush of any held tail.
                         force_flush_tail = true;
                     }
-                } else if !self.buffered_input_ready
-                    && !self.eof
-                    && !read_would_block
-                    && !self.conn.has_runnable_output()
-                {
+                } else if !self.buffered_input_ready && !self.eof && !read_would_block {
+                    let was_flushed = self.io.is_flushed();
                     let read_res = if let Some(tls) =
                         (&mut self.io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>()
                         && tls.is_ktls()
@@ -1287,6 +1286,15 @@ impl<S: Stream + 'static> Driver<S> {
                         }
                         Poll::Pending => {
                             read_would_block = true;
+                            if was_flushed && !self.io.is_flushed() {
+                                // A peer TLS control record (for example TLS 1.3
+                                // KeyUpdate(1)) queued an outbound control record
+                                // whose opportunistic send hit WouldBlock: loop
+                                // once more to call `flush_output` and register
+                                // WRITABLE before parking.
+                                force_flush_tail = true;
+                                progress = true;
+                            }
                         }
                     }
                 }
@@ -8662,5 +8670,244 @@ mod tests {
             rm.lookup_route_with_hash(7, 4, b"cdn.test", b"/b.css"),
             None
         );
+    }
+
+    #[test]
+    fn driver_reads_ping_and_rst_stream_during_sustained_runnable_output() {
+        block_on(async {
+            struct BigBody;
+            impl Module for BigBody {
+                fn handle(&self, _req: &ModuleRequest<'_>, resp: &mut ModuleResponse) {
+                    resp.set_status(200);
+                    resp.set_content_type(b"application/octet-stream");
+                    // 2 MiB body: spans many 128 KiB single stream runnable output passes!
+                    resp.set_body(vec![b'Z'; 2 * 1024 * 1024]);
+                }
+            }
+            let mut reg = ModuleRegistry::new();
+            reg.register("big", Arc::new(BigBody));
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n access_log off\n}\nhttp://app.test:8080 {\n module big\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let server = Server::new_with_modules(cfg, reg).unwrap();
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12445".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let core = H2ConnCore::new(Arc::clone(&server), info, Instant::now());
+            let idle = core.idle;
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let shutdown_rx = server.shutdown_signal();
+            let shutdown_signal = make_shutdown_signal(&server);
+            let mut driver = Driver {
+                core,
+                shutdown_rx,
+                _admitted: None,
+                _conn_guard: guard,
+                io,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                eof_timer: None,
+                shutdown_signal,
+                grace_timer: None,
+            };
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+
+            // Send preface + wide flow control window + GET /big (stream 1).
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 8 << 20)]);
+            frame::window_update(&mut init, 0, 8 << 20);
+            init.extend_from_slice(&get_request_frame(1, "/big"));
+            peer.push_input(&init);
+
+            // First poll starts streaming 128 KiB runnable passes and yields at H2_SERVICE_BUDGET.
+            assert!(driver.poll(&mut cx).is_pending());
+            assert!(
+                driver.conn.has_runnable_output(),
+                "2 MiB download must still have runnable output after first budget turn"
+            );
+
+            // Now client sends PING + RST_STREAM(1) while output is still continuously runnable!
+            let mut ctrl = Vec::new();
+            let ping_opaque = [1, 2, 3, 4, 5, 6, 7, 8];
+            frame::ping(&mut ctrl, ping_opaque, false);
+            frame::rst_stream(&mut ctrl, 1, ErrorCode::Cancel);
+            peer.push_input(&ctrl);
+
+            // Next single poll turn MUST read and process BOTH PING and RST_STREAM
+            // (never starving reads while runnable_output is true)!
+            assert!(driver.poll(&mut cx).is_pending());
+            assert!(
+                !driver.conn.has_runnable_output(),
+                "RST_STREAM(1) must be read and cancel the 2 MiB download on the very next turn"
+            );
+            let saw_ping_ack =
+                parse_frames(&peer.written())
+                    .iter()
+                    .any(|(kind, flags, _, payload)| {
+                        *kind == frame::PING
+                            && (*flags & frame::ACK) != 0
+                            && payload.as_slice() == ping_opaque
+                    });
+            assert!(
+                saw_ping_ack,
+                "PING ACK must be emitted without starving behind sustained runnable output"
+            );
+        });
+    }
+
+    #[test]
+    fn driver_flushes_pending_tls_control_write_queued_during_pending_read() {
+        block_on(async {
+            struct KeyUpdateOnReadState {
+                inbound: VecDeque<u8>,
+                trigger_key_update: bool,
+                wants_write: bool,
+                flush_calls: usize,
+            }
+
+            struct KeyUpdateOnReadStream(Arc<Mutex<KeyUpdateOnReadState>>);
+
+            impl AsyncRead for KeyUpdateOnReadStream {
+                fn poll_read(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    buf: &mut ReadBuf<'_>,
+                ) -> Poll<io::Result<()>> {
+                    let mut st = self.0.lock().unwrap();
+                    if !st.inbound.is_empty() {
+                        let n = buf.remaining().min(st.inbound.len());
+                        let chunk: Vec<u8> = st.inbound.drain(..n).collect();
+                        buf.put_slice(&chunk);
+                        return Poll::Ready(Ok(()));
+                    }
+                    if st.trigger_key_update {
+                        st.trigger_key_update = false;
+                        // Simulate peer KeyUpdate(1) queueing KeyUpdate(0) whose
+                        // opportunistic write hit WouldBlock before poll_read returned Pending.
+                        st.wants_write = true;
+                    }
+                    Poll::Pending
+                }
+            }
+
+            impl AsyncWrite for KeyUpdateOnReadStream {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                    buf: &[u8],
+                ) -> Poll<io::Result<usize>> {
+                    Poll::Ready(Ok(buf.len()))
+                }
+
+                fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    let mut st = self.0.lock().unwrap();
+                    st.flush_calls += 1;
+                    if st.wants_write {
+                        // Still WouldBlock -> registers WRITABLE before parking.
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(()))
+                }
+
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+
+            impl ReadReady for KeyUpdateOnReadStream {
+                fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                    Poll::Pending
+                }
+            }
+
+            impl Stream for KeyUpdateOnReadStream {
+                fn is_flushed(&self) -> bool {
+                    !self.0.lock().unwrap().wants_write
+                }
+            }
+
+            let cfg = caph_config::load_str(
+                "Caphfile",
+                "{\n access_log off\n}\nhttp://app.test:8080 {\n respond \"ok\"\n}\n",
+                &|_| None,
+            )
+            .unwrap();
+            let server = Server::new(cfg).unwrap();
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            let state = Arc::new(Mutex::new(KeyUpdateOnReadState {
+                inbound: init.into(),
+                trigger_key_update: true,
+                wants_write: false,
+                flush_calls: 0,
+            }));
+            let io = KeyUpdateOnReadStream(Arc::clone(&state));
+            let info = ConnInfo::new(
+                "127.0.0.1:12446".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let core = H2ConnCore::new(Arc::clone(&server), info, Instant::now());
+            let idle = core.idle;
+            let (commands_tx, commands) = mpsc::unbounded_channel();
+            let shutdown_rx = server.shutdown_signal();
+            let shutdown_signal = make_shutdown_signal(&server);
+            let mut driver = Driver {
+                core,
+                shutdown_rx,
+                _admitted: None,
+                _conn_guard: guard,
+                io,
+                commands,
+                commands_tx,
+                streams: HashMap::new(),
+                header_timer: None,
+                header_deadline: None,
+                idle_timer: Box::pin(tokio::time::sleep(idle)),
+                write_timer: None,
+                write_timer_armed: false,
+                abort_timer: None,
+                eof_timer: None,
+                shutdown_signal,
+                grace_timer: None,
+            };
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Poll once: consumes preface + SETTINGS, flushes SETTINGS ACK (`flush_calls = 1`),
+            // then reads again -> hits Pending while flipping `wants_write = true`!
+            // Driver MUST invoke `flush_output` again (`flush_calls >= 2`) before parking
+            // so Tokio registers WRITABLE for the queued KeyUpdate(0)!
+            assert!(driver.poll(&mut cx).is_pending());
+            let st = state.lock().unwrap();
+            assert!(st.wants_write);
+            assert!(
+                st.flush_calls >= 2,
+                "Driver::poll must flush queued TLS control record before parking, got {} flush calls",
+                st.flush_calls
+            );
+        });
     }
 }

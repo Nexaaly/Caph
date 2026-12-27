@@ -223,27 +223,32 @@ at one shard.
 
 ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cleartext HTTP/2 (h2c).
 
-1. Established Linux kTLS HTTP/2 sockets enroll directly from `handshake_then_serve` into each worker's
+1. Established Linux kTLS HTTP/2 sockets enroll conditionally from `handshake_then_serve` into each worker's
    dedicated `H2KtlsReactor` (`caph-proxy/src/h2/reactor.rs`) via `ServerTcpTls::into_raw_ktls`
    (`caph-tls/src/ktls.rs`, which deregisters the socket from Tokio before `epoll_ctl(ADD)` and shares the
-   full RFC 8446 control plane with `KtlsStream`). `H2KtlsReactor` manages a generation tagged slab
-   (`(gen << 32) | idx`) with lazily boxed `H2ConnSlot` entries (zero slot heap RSS when idle), a
-   deduplicated FIFO `deferred` queue, conditional `EPOLLOUT` (armed only after real `WouldBlock` and
-   disarmed immediately once output drains), a per tick `BatchClock`, and an adaptive bounded `15 us`
-   active `epoll_wait(0)` window gated on live slots, an empty `deferred` queue, low byte ticks under
-   `64 KiB` TX, no shutdown, and no pending accept or timer work (suppressing active polling automatically
-   on bulk ticks and sleeping at `0%` CPU when idle). Whenever a connection hits an async `MuxStream` slow
-   path (`reverseProxy`, request body, cache miss, or `access_log`), level stuck backpressured `EPOLLIN`,
-   or half closed blocked EOF drain, the reactor deregisters the fd from epoll strictly before calling
+   full RFC 8446 control plane with `KtlsStream`), up to `MAX_H2_REACTOR_SLOTS = 4096` live connections per
+   worker while the reactor is available and shutdown has not started (otherwise falling back cleanly to Tokio
+   `Driver`, just like non kTLS userspace `rustls` sockets). `H2KtlsReactor` manages a generation tagged slab
+   (`(gen << 32) | idx`) with lazily boxed `H2ConnSlot` entries (no `H2ConnSlot` boxes allocated while idle,
+   retaining only the fixed 128 entry events box and reused slab vector capacity), a deduplicated FIFO
+   `deferred` queue, conditional `EPOLLOUT` (armed only after real `WouldBlock` and disarmed immediately once
+   output drains), a per tick `BatchClock`, and an adaptive bounded `15 us` active `epoll_wait(0)` window
+   gated on H2 activity during that tick (`newly_enrolled > 0` or a serviced H2 slot), live slots, no live
+   `deferred` work, low byte ticks under `64 KiB` TX (counting terminal flushes), no shutdown, no pending
+   accept or timer work, and a fresh clock check confirming no deadline is due (suppressing active polling
+   automatically on bulk ticks and unrelated wakes, and sleeping at `0%` CPU when idle). Whenever a connection
+   hits an async `MuxStream` slow path (`reverseProxy`, request body, cache miss, or `access_log`), level
+   stuck backpressured `EPOLLIN`, half closed blocked EOF drain, or blocked TLS `close_notify` shutdown, the
+   reactor verifies `epoll.del(fd)` (`Ok` or `ENOENT`) strictly before calling
    `RawKtlsStream::into_tokio_ktls` and hands the live `H2ConnCore` (`caph-proxy/src/h2/drive.rs`) plus
-   guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs`); non kTLS sockets (userspace `rustls`)
-   run directly on Tokio `Driver`. Both engines share `H2ConnCore` and a bounded cooperative budget
-   (`H2_SERVICE_BUDGET = 8`), applying commands from active stream tasks (skipping `commands.poll_recv`
-   while no slow path streams are active), flushing queued response data up to the `256 KiB` output
-   watermark (`FLUSH_TARGET_BYTES = 256 KiB` for multi stream bursts; `SINGLE_STREAM_FLUSH_BUDGET = 128 KiB`
-   so a solo stream keeps watermark headroom for new requests), dispatching protocol events, writing, then
-   reading (skipping redundant `recvmsg` calls while complete buffered frames or runnable output remain
-   within budget). All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes
+   guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs`). Both engines share `H2ConnCore` and a
+   bounded cooperative budget (`H2_SERVICE_BUDGET = 8`), applying commands from active stream tasks (skipping
+   `commands.poll_recv` while no slow path streams are active), flushing queued response data up to the
+   `256 KiB` output watermark (`FLUSH_TARGET_BYTES = 256 KiB` for multi stream bursts;
+   `SINGLE_STREAM_FLUSH_BUDGET = 128 KiB` so a solo stream keeps watermark headroom for new requests),
+   dispatching protocol events, writing, then reading (skipping a redundant `recvmsg` call only on the first
+   pass while runnable output is draining, then allowing bounded reads on later passes so control frames and
+   peer EOF never starve). All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes
    out). On Linux kTLS connections, `H2_KTLS_TCP_NOTSENT_LOWAT = 128 KiB` applies (keeping
    `H2_TCP_NOTSENT_LOWAT = 64 KiB` on non kTLS sockets), reads fill spare buffer capacity without `memset`
    (`recv_tls_record_spare`), pure inline output submits directly via single slice `send(2)` using
@@ -581,10 +586,13 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
 
 - **Thread per core workers** (`caph-proxy/src/workers.rs`): one thread per core, each with a single threaded
   tokio runtime (`event_interval(16)` so worker accept roots and reactors run promptly ahead of task queues),
-  cpuset CPU affinity (`caph_sys::allowed_cpus` and `pin_current_thread_to_cpu` when worker count matches the
-  allowed CPU set), and its own `SO_REUSEPORT` socket per port (`listeners.rs`). `WorkerBalance` spreads
-  burst TLS accepts using combined load `(active_conns + in_flight_pending, in_flight_pending)` with strided
-  per worker peer probes so early handshake finishers cannot hoard established sockets. A connection, its
+  best effort cpuset CPU affinity (`caph_sys::allowed_cpus` and `pin_current_thread_to_cpu` when
+  `count > 1 && count == allowed_cpus.len()`, logging once on failure, and restoring the full inherited CPU
+  mask on Tokio `spawn_blocking` threads via `set_current_thread_affinity` in `on_thread_start`), and its own
+  `SO_REUSEPORT` socket per port (`listeners.rs`). `WorkerBalance` spreads burst TLS accepts by
+  `(active_conns, in_flight_pending)` (since handshaking sockets already hold `WorkerConnGuard`) with strided
+  per worker peer probes so early handshake finishers cannot hoard established sockets, while falling back to
+  least `(in_flight_pending, active_conns)` when local Stage 1 TLS permits are saturated. A connection, its
   HTTP/2 or HTTP/3 streams, its per worker QUIC reactor (`h3/reactor.rs`), and its pooled upstream connections
   (`upstream.rs` keeps the idle pool per worker) stay on one thread, so no request wakes another thread. A
   preliminary plain bind precedes the reuseport group best effort, so a port another process already listens
@@ -592,9 +600,11 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   on the main multi thread runtime.
 - Active TCP connections start on a compact Tokio task, proven plain HTTP/1.1 keep alive connections
   promote after `REACTOR_PROMOTE_AFTER_REQS` requests into each worker's `PlainH1Reactor` (`h1_reactor.rs`),
-  and established Linux kTLS HTTP/2 connections enroll into each worker's `H2KtlsReactor` (`h2/reactor.rs`),
-  both driven inside the worker accept root alongside listeners with bounded budgets, panic isolation,
-  backoff on persistent epoll or rebuild errors, shutdown drain, and seamless handoff to Tokio or `idle.rs`
+  and established Linux kTLS HTTP/2 connections enroll conditionally into each worker's `H2KtlsReactor`
+  (`h2/reactor.rs`, falling back to Tokio `Driver` when the 4096 slot slab is full, the reactor is
+  unavailable, shutdown has begun, or the connection is non kTLS), both driven inside the worker accept root
+  alongside listeners with bounded budgets, panic isolation, backoff on persistent epoll or rebuild errors,
+  shutdown drain, and seamless handoff to Tokio or `idle.rs`
   (HTTP/3 connections instead run inside each worker's single task QUIC reactor, spawning tasks only for slow
   path request streams). After each response a plain HTTP/1.x keep alive connection
   stays active for a quiet window that follows its rhythm (`server.rs::quiet_window`): 10 ms for a new

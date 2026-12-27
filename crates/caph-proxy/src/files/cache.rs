@@ -61,8 +61,10 @@ const REVALIDATE_JITTER_MS: u64 = 150;
 const ORACLE_SHARDS: usize = 16;
 /// Maximum metadata entries retained per [`StatOracle`] shard.
 const MAX_ORACLE_ENTRIES_PER_SHARD: usize = 256;
-/// Maximum per generation tombstone floor entries retained per [`StatOracle`] shard.
-const MAX_ORACLE_GEN_FLOORS: usize = 64;
+/// Fixed size hashed invalidation watermark slots per [`StatOracle`] shard
+/// (power of two), blocking stale concurrent `record_loaded` publishes for
+/// absent paths without allocating or evicting live `OracleFileMeta` entries.
+const ORACLE_TOMBSTONE_SLOTS: usize = 64;
 /// Bounded wait lease armed on sibling workers when another worker already has
 /// a cross worker [`StatOracle`] disk probe in flight for `(key, path)`.
 const ORACLE_WAIT_WINDOW: Duration = Duration::from_millis(50);
@@ -204,13 +206,26 @@ impl<'a> Iterator for StaticH2Fields<'a> {
     }
 }
 
-pub(super) fn worker_cache_budget() -> usize {
+static PRE_PIN_PARALLELISM: OnceLock<usize> = OnceLock::new();
+
+/// Records the process CPU parallelism before worker threads pin themselves to
+/// individual cores so [`worker_cache_budget`] never observes a 1 CPU affinity
+/// mask and inflates per worker cache memory.
+pub(crate) fn record_pre_pin_parallelism(cpus: usize) {
+    if cpus > 0 {
+        let _ = PRE_PIN_PARALLELISM.set(cpus);
+    }
+}
+
+pub(crate) fn worker_cache_budget() -> usize {
     if crate::workers::current().is_none() {
         return MAIN_THREAD_CACHE_BUDGET;
     }
-    static PARALLELISM: OnceLock<usize> = OnceLock::new();
-    let workers =
-        *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let workers = crate::workers::current_count()
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| {
+            *PRE_PIN_PARALLELISM.get_or_init(|| caph_sys::allowed_cpus().len().max(1))
+        });
     (TOTAL_CACHE_BUDGET / workers).clamp(MIN_WORKER_CACHE_BUDGET, MAX_WORKER_CACHE_BUDGET)
 }
 
@@ -765,9 +780,11 @@ pub(super) struct CachedEntry {
     pub(super) start_seq: u64,
     /// Active bounded revalidation lease `(token, lease_expiry)`.
     pub(super) inflight: Option<(u64, Instant)>,
-    /// Token of the single active background stale while revalidate refresh
-    /// task for this entry on the owning worker (`None` when idle).
-    pub(super) bg_inflight: Option<u64>,
+    /// Active bounded background stale while revalidate refresh lease
+    /// `(token, lease_expiry)` for this entry on the owning worker (`None`
+    /// when idle). Expired tokens are treated as inactive so a hung blocking
+    /// task cannot extend stale leases past `REVALIDATE_INFLIGHT_WINDOW`.
+    pub(super) bg_inflight: Option<(u64, Instant)>,
     /// Short bounded handoff lease granting a single stale fast path caller
     /// exclusive entry into `files::serve` to acquire `inflight`, or holding
     /// sibling workers warm while a background or cross worker probe finishes
@@ -955,7 +972,7 @@ impl Drop for BgRefreshGuard {
             if cache.instance == self.key.instance && cache.generation == self.key.generation {
                 let lookup = LookupKey(self.key, &self.path);
                 if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)
-                    && entry.bg_inflight == Some(self.token)
+                    && entry.bg_inflight.is_some_and(|(t, _)| t == self.token)
                 {
                     entry.bg_inflight = None;
                     entry.fast_handoff_until = None;
@@ -1019,36 +1036,62 @@ pub(super) enum LocalSidecarCheck {
     Present { id: FileIdentity, start_seq: u64 },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OracleSlotKey {
+    key: FileCacheKey,
+    path: Arc<[u8]>,
+}
+
+impl Hash for OracleSlotKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+        self.path.as_ref().hash(state);
+    }
+}
+
+impl SlotKeyRef for OracleSlotKey {
+    fn cache_key(&self) -> FileCacheKey {
+        self.key
+    }
+
+    fn path_bytes(&self) -> &[u8] {
+        self.path.as_ref()
+    }
+}
+
+impl<'a> Borrow<dyn SlotKeyRef + 'a> for OracleSlotKey {
+    fn borrow(&self) -> &(dyn SlotKeyRef + 'a) {
+        self
+    }
+}
+
 struct OracleEntry {
+    slot_key: OracleSlotKey,
     file: Option<Box<OracleFileMeta>>,
     tombstone_seq: u64,
     probe_inflight: Option<(u64, Instant)>,
-    last_used: u64,
+    referenced: bool,
 }
 
 struct StatOracleShard {
-    entries: HashMap<CacheSlotKey, OracleEntry>,
-    /// Per `(instance, generation)` tombstone floor raised only if an
-    /// invalidated entry is evicted under shard pressure.
-    gen_floors: HashMap<(u64, u64), u64>,
-    clock: u64,
+    index: HashMap<OracleSlotKey, usize>,
+    slots: Vec<OracleEntry>,
+    clock_hand: usize,
+    /// Fixed size hashed invalidation watermarks per shard, updated in O(1)
+    /// without inserting absent paths into `slots` or evicting live entries.
+    tombstones: [u64; ORACLE_TOMBSTONE_SLOTS],
     next_token: u64,
 }
 
 impl StatOracleShard {
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            gen_floors: HashMap::new(),
-            clock: 0,
+            index: HashMap::new(),
+            slots: Vec::new(),
+            clock_hand: 0,
+            tombstones: [0; ORACLE_TOMBSTONE_SLOTS],
             next_token: 0,
         }
-    }
-
-    #[inline]
-    fn next_tick(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
     }
 
     #[inline]
@@ -1060,57 +1103,52 @@ impl StatOracleShard {
         self.next_token
     }
 
-    #[inline]
-    fn gen_floor(&self, key: FileCacheKey) -> u64 {
-        self.gen_floors
-            .get(&(key.instance, key.generation))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn raise_gen_floor(&mut self, key: FileCacheKey, seq: u64) {
-        if seq == 0 {
-            return;
-        }
-        let gk = (key.instance, key.generation);
-        if let Some(cur) = self.gen_floors.get_mut(&gk) {
-            *cur = (*cur).max(seq);
-            return;
-        }
-        if self.gen_floors.len() >= MAX_ORACLE_GEN_FLOORS
-            && let Some((&oldest_key, _)) = self.gen_floors.iter().min_by_key(|(_, v)| **v)
-        {
-            self.gen_floors.remove(&oldest_key);
-        }
-        self.gen_floors.insert(gk, seq);
-    }
-
-    fn evict_if_needed(&mut self, keep_key: FileCacheKey, keep_path: &[u8], now: Instant) {
-        while self.entries.len() > MAX_ORACLE_ENTRIES_PER_SHARD {
-            let mut best: Option<(&CacheSlotKey, bool, u64)> = None;
-            for (slot, entry) in &self.entries {
-                if slot.key == keep_key && slot.path.as_ref() == keep_path {
+    /// Amortized O(1) CLOCK eviction preserving slots with active probes when
+    /// possible and folding any evicted tombstone sequence into the shard's
+    /// fixed size hashed `tombstones` table.
+    fn evict_one_for_insert(&mut self, now: Instant) {
+        while self.slots.len() >= MAX_ORACLE_ENTRIES_PER_SHARD {
+            let len = self.slots.len();
+            if self.clock_hand >= len {
+                self.clock_hand = 0;
+            }
+            let mut victim: Option<usize> = None;
+            let mut fallback_active: Option<usize> = None;
+            for _ in 0..(len.saturating_mul(2)) {
+                let idx = self.clock_hand;
+                self.clock_hand = if idx + 1 == len { 0 } else { idx + 1 };
+                let entry = &mut self.slots[idx];
+                let active_probe = entry.probe_inflight.is_some_and(|(_, until)| now < until);
+                if active_probe {
+                    entry.referenced = false;
+                    if fallback_active.is_none() {
+                        fallback_active = Some(idx);
+                    }
                     continue;
                 }
-                let active_probe = entry.probe_inflight.is_some_and(|(_, until)| now < until);
-                let better = match best {
-                    None => true,
-                    Some((_, best_active, best_used)) => {
-                        (!active_probe && best_active)
-                            || (active_probe == best_active && entry.last_used < best_used)
-                    }
-                };
-                if better {
-                    best = Some((slot, active_probe, entry.last_used));
+                if entry.referenced {
+                    entry.referenced = false;
+                    continue;
                 }
-            }
-            let Some(victim) = best.map(|(slot, _, _)| slot.clone()) else {
+                victim = Some(idx);
                 break;
-            };
-            if let Some(removed) = self.entries.remove(&victim)
-                && removed.tombstone_seq > 0
+            }
+            let victim_idx = victim.or(fallback_active).unwrap_or(0);
+            let removed = self.slots.swap_remove(victim_idx);
+            self.index.remove(&removed.slot_key);
+            if victim_idx < self.slots.len()
+                && let Some(pos) = self.index.get_mut(&self.slots[victim_idx].slot_key)
             {
-                self.raise_gen_floor(victim.key, removed.tombstone_seq);
+                *pos = victim_idx;
+            }
+            if removed.tombstone_seq > 0 {
+                let ti = StatOracle::tombstone_index(removed.slot_key.key, &removed.slot_key.path);
+                self.tombstones[ti] = self.tombstones[ti].max(removed.tombstone_seq);
+            }
+            if self.slots.is_empty() {
+                self.clock_hand = 0;
+            } else if self.clock_hand >= self.slots.len() {
+                self.clock_hand %= self.slots.len();
             }
         }
     }
@@ -1150,7 +1188,9 @@ pub(super) enum OracleDecision {
     Invalidated {
         done_seq: u64,
     },
-    Changed,
+    Changed {
+        start_seq: u64,
+    },
     ProbeInFlight {
         until: Instant,
     },
@@ -1182,30 +1222,58 @@ impl StatOracle {
         self.probe_claims.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(super) fn total_entries(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).slots.len())
+            .sum()
+    }
+
     #[inline]
-    fn shard_index(key: FileCacheKey, path: &[u8]) -> usize {
+    fn key_hash(key: FileCacheKey, path: &[u8]) -> u64 {
         let h = hash_path(path)
             ^ key.instance.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ key.generation.wrapping_mul(0xbf58_476d_1ce4_e5b9)
             ^ (key.site as u64).wrapping_mul(0x94d0_49bb_1331_11eb)
             ^ (key.route as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        ((h ^ (h >> 32)) as usize) & (ORACLE_SHARDS - 1)
+        h ^ (h >> 32)
     }
 
     #[inline]
-    fn lock_shard(&self, key: FileCacheKey, path: &[u8]) -> MutexGuard<'_, StatOracleShard> {
-        self.shards[Self::shard_index(key, path)]
+    fn shard_index_from_hash(h: u64) -> usize {
+        (h as usize) & (ORACLE_SHARDS - 1)
+    }
+
+    #[inline]
+    fn tombstone_index_from_hash(h: u64) -> usize {
+        // Mix into high bits independent of the low shard bits so all 64
+        // tombstone buckets inside each shard are uniformly utilized.
+        let mixed = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        ((mixed >> 32) as usize) & (ORACLE_TOMBSTONE_SLOTS - 1)
+    }
+
+    #[inline]
+    fn tombstone_index(key: FileCacheKey, path: &[u8]) -> usize {
+        Self::tombstone_index_from_hash(Self::key_hash(key, path))
+    }
+
+    #[inline]
+    fn lock_shard_by_idx(&self, shard_idx: usize) -> MutexGuard<'_, StatOracleShard> {
+        self.shards[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
 
     fn release_probe(&self, key: FileCacheKey, path: &[u8], token: u64) {
-        let mut shard = self.lock_shard(key, path);
+        let h = Self::key_hash(key, path);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
         let lookup = LookupKey(key, path);
-        if let Some(entry) = shard.entries.get_mut(&lookup as &dyn SlotKeyRef)
-            && entry.probe_inflight.is_some_and(|(t, _)| t == token)
-        {
-            entry.probe_inflight = None;
+        if let Some(&idx) = shard.index.get(&lookup as &dyn SlotKeyRef) {
+            let entry = &mut shard.slots[idx];
+            if entry.probe_inflight.is_some_and(|(t, _)| t == token) {
+                entry.probe_inflight = None;
+            }
         }
     }
 
@@ -1217,48 +1285,51 @@ impl StatOracle {
         probe_sidecars: &[Coding],
         probe_token: Option<u64>,
     ) {
-        let mut shard = self.lock_shard(key, path);
-        let tick = shard.next_tick();
-        let gen_floor = shard.gen_floor(key);
+        let h = Self::key_hash(key, path);
+        let tomb_idx = Self::tombstone_index_from_hash(h);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
+        let tomb_floor = shard.tombstones[tomb_idx];
         let lookup = LookupKey(key, path);
-        let exists = shard.entries.contains_key(&lookup as &dyn SlotKeyRef);
-        if !exists {
-            if loaded.start_seq <= gen_floor {
+        let existing_idx = shard.index.get(&lookup as &dyn SlotKeyRef).copied();
+        let Some(idx) = existing_idx else {
+            if loaded.start_seq <= tomb_floor {
                 return;
             }
+            shard.evict_one_for_insert(loaded.checked_at);
             let mut sidecars = [OracleSidecar::Unknown; 3];
             apply_loaded_sidecars(&mut sidecars, loaded, probe_sidecars);
-            shard.entries.insert(
-                CacheSlotKey {
+            let path_arc: Arc<[u8]> = Arc::from(path);
+            let slot_key = OracleSlotKey {
+                key,
+                path: Arc::clone(&path_arc),
+            };
+            let new_idx = shard.slots.len();
+            shard.slots.push(OracleEntry {
+                slot_key: OracleSlotKey {
                     key,
-                    path: Box::from(path),
+                    path: path_arc,
                 },
-                OracleEntry {
-                    file: Some(Box::new(OracleFileMeta {
-                        base_id: loaded.base_id,
-                        checked_at: loaded.checked_at,
-                        start_seq: loaded.start_seq,
-                        sidecars,
-                    })),
-                    tombstone_seq: 0,
-                    probe_inflight: None,
-                    last_used: tick,
-                },
-            );
-            shard.evict_if_needed(key, path, loaded.checked_at);
+                file: Some(Box::new(OracleFileMeta {
+                    base_id: loaded.base_id,
+                    checked_at: loaded.checked_at,
+                    start_seq: loaded.start_seq,
+                    sidecars,
+                })),
+                tombstone_seq: 0,
+                probe_inflight: None,
+                referenced: true,
+            });
+            shard.index.insert(slot_key, new_idx);
             return;
-        }
+        };
 
-        let entry = shard
-            .entries
-            .get_mut(&lookup as &dyn SlotKeyRef)
-            .expect("checked");
+        let entry = &mut shard.slots[idx];
         if probe_token.is_some_and(|t| entry.probe_inflight.is_some_and(|(cur, _)| cur == t)) {
             entry.probe_inflight = None;
         }
-        entry.last_used = tick;
+        entry.referenced = true;
 
-        let floor = entry.tombstone_seq.max(gen_floor);
+        let floor = entry.tombstone_seq.max(tomb_floor);
         if loaded.start_seq <= floor {
             return;
         }
@@ -1294,18 +1365,21 @@ impl StatOracle {
         &self,
         key: FileCacheKey,
         path: &[u8],
-        now: Instant,
+        _now: Instant,
         done_seq: u64,
         probe_token: Option<u64>,
     ) {
-        let mut shard = self.lock_shard(key, path);
-        let tick = shard.next_tick();
+        let h = Self::key_hash(key, path);
+        let tomb_idx = Self::tombstone_index_from_hash(h);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
+        shard.tombstones[tomb_idx] = shard.tombstones[tomb_idx].max(done_seq);
         let lookup = LookupKey(key, path);
-        if let Some(entry) = shard.entries.get_mut(&lookup as &dyn SlotKeyRef) {
+        if let Some(&idx) = shard.index.get(&lookup as &dyn SlotKeyRef) {
+            let entry = &mut shard.slots[idx];
             if probe_token.is_some_and(|t| entry.probe_inflight.is_some_and(|(cur, _)| cur == t)) {
                 entry.probe_inflight = None;
             }
-            entry.last_used = tick;
+            entry.referenced = true;
             entry.tombstone_seq = entry.tombstone_seq.max(done_seq);
             if entry
                 .file
@@ -1314,21 +1388,7 @@ impl StatOracle {
             {
                 entry.file = None;
             }
-            return;
         }
-        shard.entries.insert(
-            CacheSlotKey {
-                key,
-                path: Box::from(path),
-            },
-            OracleEntry {
-                file: None,
-                tombstone_seq: done_seq,
-                probe_inflight: None,
-                last_used: tick,
-            },
-        );
-        shard.evict_if_needed(key, path, now);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1345,12 +1405,13 @@ impl StatOracle {
         local_floor: u64,
         can_claim_probe: bool,
     ) -> OracleDecision {
-        let mut shard = self.lock_shard(key, path);
-        let tick = shard.next_tick();
+        let h = Self::key_hash(key, path);
+        let mut shard = self.lock_shard_by_idx(Self::shard_index_from_hash(h));
         let lookup = LookupKey(key, path);
 
-        if let Some(entry) = shard.entries.get_mut(&lookup as &dyn SlotKeyRef) {
-            entry.last_used = tick;
+        if let Some(&idx) = shard.index.get(&lookup as &dyn SlotKeyRef) {
+            let entry = &mut shard.slots[idx];
+            entry.referenced = true;
             if let Some(meta) = entry.file.as_deref() {
                 let OracleFileMeta {
                     base_id,
@@ -1360,7 +1421,7 @@ impl StatOracle {
                 } = *meta;
                 let oracle_base_age = now.saturating_duration_since(checked_at);
                 if base_id != local_base_id && start_seq > local_start_seq {
-                    return OracleDecision::Changed;
+                    return OracleDecision::Changed { start_seq };
                 }
                 if base_id == local_base_id
                     && oracle_base_age < eff_revalidate
@@ -1405,7 +1466,9 @@ impl StatOracle {
                                 },
                             ) => {
                                 if o_id != l_id && o_seq > l_seq {
-                                    return OracleDecision::Changed;
+                                    return OracleDecision::Changed {
+                                        start_seq: o_seq.max(start_seq),
+                                    };
                                 }
                                 let sc_age = now.saturating_duration_since(o_at);
                                 if o_id == l_id
@@ -1434,7 +1497,9 @@ impl StatOracle {
                                 },
                             ) => {
                                 if o_seq > l_seq {
-                                    return OracleDecision::Changed;
+                                    return OracleDecision::Changed {
+                                        start_seq: o_seq.max(start_seq),
+                                    };
                                 }
                                 all_sidecars_fresh = false;
                             }
@@ -1466,11 +1531,7 @@ impl StatOracle {
                 return OracleDecision::Stale;
             }
             let token = shard.alloc_token();
-            let entry = shard
-                .entries
-                .get_mut(&lookup as &dyn SlotKeyRef)
-                .expect("checked");
-            entry.probe_inflight = Some((token, now + REVALIDATE_INFLIGHT_WINDOW));
+            shard.slots[idx].probe_inflight = Some((token, now + REVALIDATE_INFLIGHT_WINDOW));
             #[cfg(test)]
             self.probe_claims.fetch_add(1, Ordering::Relaxed);
             return OracleDecision::ClaimedProbe(OracleProbeGuard {
@@ -1485,27 +1546,31 @@ impl StatOracle {
         if !can_claim_probe {
             return OracleDecision::Stale;
         }
+        shard.evict_one_for_insert(now);
         let token = shard.alloc_token();
-        let path_box: Box<[u8]> = Box::from(path);
-        shard.entries.insert(
-            CacheSlotKey {
+        let path_arc: Arc<[u8]> = Arc::from(path);
+        let slot_key = OracleSlotKey {
+            key,
+            path: Arc::clone(&path_arc),
+        };
+        let new_idx = shard.slots.len();
+        shard.slots.push(OracleEntry {
+            slot_key: OracleSlotKey {
                 key,
-                path: path_box.clone(),
+                path: path_arc,
             },
-            OracleEntry {
-                file: None,
-                tombstone_seq: 0,
-                probe_inflight: Some((token, now + REVALIDATE_INFLIGHT_WINDOW)),
-                last_used: tick,
-            },
-        );
-        shard.evict_if_needed(key, path, now);
+            file: None,
+            tombstone_seq: 0,
+            probe_inflight: Some((token, now + REVALIDATE_INFLIGHT_WINDOW)),
+            referenced: true,
+        });
+        shard.index.insert(slot_key, new_idx);
         #[cfg(test)]
         self.probe_claims.fetch_add(1, Ordering::Relaxed);
         OracleDecision::ClaimedProbe(OracleProbeGuard {
             oracle: Arc::clone(self),
             key,
-            path: path_box,
+            path: Box::from(path),
             token,
             active: true,
         })
@@ -1935,7 +2000,7 @@ impl FileCache {
                 entry.inflight = None;
                 entry.fast_handoff_until = None;
             }
-            if bg_token.is_some_and(|t| entry.bg_inflight == Some(t)) {
+            if bg_token.is_some_and(|t| entry.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
                 entry.bg_inflight = None;
                 entry.fast_handoff_until = None;
             }
@@ -2354,8 +2419,8 @@ pub(super) fn lookup_cache_singleflight_at(
         };
     };
 
-    let inflight_active =
-        entry.inflight.is_some_and(|(_, until)| now < until) || entry.bg_inflight.is_some();
+    let inflight_active = entry.inflight.is_some_and(|(_, until)| now < until)
+        || entry.bg_inflight.is_some_and(|(_, until)| now < until);
     let base_age = now.saturating_duration_since(entry.base_checked_at);
     if base_age >= max_stale_age || (base_age >= eff_revalidate && !inflight_active) {
         let hint = Some(entry.to_hint());
@@ -3030,6 +3095,10 @@ pub(super) fn lookup_fast_with_lease_at(
     now: Instant,
 ) -> Option<FastLookupResult> {
     let mut waiters = DeferredNotify::new();
+    // Declare `bg_spawn` strictly BEFORE `cache` so Rust's reverse drop order
+    // always drops `MutexGuard<FileCache>` before any `BgRefreshGuard` on early
+    // return or unwind (zero reentrant self deadlock hazard).
+    let mut bg_spawn: Option<BgRefreshJob> = None;
     let mut cache = lock_cache(cache_arc);
     let revalidate = cache.revalidate;
     let max_stale_age = cache.max_stale_age;
@@ -3161,15 +3230,14 @@ pub(super) fn lookup_fast_with_lease_at(
             .inflight
             .map(|(_, until)| until)
             .filter(|&until| now < until);
+        let bg_until = entry
+            .bg_inflight
+            .map(|(_, until)| until)
+            .filter(|&until| now < until);
         let handoff_until = entry.fast_handoff_until.filter(|&until| now < until);
-        let bg_active = entry.bg_inflight.is_some();
-        let mut stale_until = inflight_until.or(handoff_until);
-        let stale_active = stale_until.is_some() || bg_active;
-        if bg_active && stale_until.is_none() {
-            let ext = now + ORACLE_WAIT_WINDOW;
-            entry.fast_handoff_until = Some(ext);
-            stale_until = Some(ext);
-        }
+        let bg_active = bg_until.is_some();
+        let stale_until = inflight_until.or(bg_until).or(handoff_until);
+        let stale_active = stale_until.is_some();
 
         (
             selected,
@@ -3183,7 +3251,6 @@ pub(super) fn lookup_fast_with_lease_at(
         )
     };
 
-    let mut bg_spawn: Option<BgRefreshJob> = None;
     let effective_age = now.saturating_duration_since(effective_checked_at);
 
     if effective_age >= eff_revalidate && !stale_active && !bg_active {
@@ -3275,7 +3342,14 @@ pub(super) fn lookup_fast_with_lease_at(
                 stale_until = Some(wait_until);
                 stale_active = true;
             }
-            OracleDecision::ClaimedProbe(_) | OracleDecision::Changed | OracleDecision::Stale => {
+            OracleDecision::Changed { start_seq } => {
+                cache.invalidate_with_waiters(q.key, q.path, start_seq, None, &mut waiters.0);
+                drop(cache);
+                waiters.wake();
+                front_invalidate_path(q.key, q.path);
+                return None;
+            }
+            OracleDecision::ClaimedProbe(_) | OracleDecision::Stale => {
                 let oracle_guard = match decision {
                     OracleDecision::ClaimedProbe(g) => Some(g),
                     _ => None,
@@ -3285,7 +3359,7 @@ pub(super) fn lookup_fast_with_lease_at(
                     let until = now + REVALIDATE_INFLIGHT_WINDOW;
                     let (hint, want_body) = {
                         let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
-                        entry.bg_inflight = Some(bg_token);
+                        entry.bg_inflight = Some((bg_token, until));
                         entry.fast_handoff_until = Some(until);
                         let has_body = match selected {
                             SelectedFastVariant::Sidecar(slot) => matches!(
@@ -3535,7 +3609,7 @@ fn update_cache_with_bg(
                 existing.inflight = None;
                 existing.fast_handoff_until = None;
             }
-            if bg_token.is_some_and(|t| existing.bg_inflight == Some(t)) {
+            if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.bg_inflight = None;
                 existing.fast_handoff_until = None;
             }
@@ -3552,7 +3626,7 @@ fn update_cache_with_bg(
                 existing.inflight = None;
                 existing.fast_handoff_until = None;
             }
-            if bg_token.is_some_and(|t| existing.bg_inflight == Some(t)) {
+            if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.bg_inflight = None;
                 existing.fast_handoff_until = None;
             }
@@ -3561,7 +3635,7 @@ fn update_cache_with_bg(
         if existing.base_id != loaded.base_id {
             let old_bytes = existing.bytes_used;
             let kept_inflight = existing.inflight.filter(|&(t, _)| guard_token != Some(t));
-            let kept_bg_inflight = existing.bg_inflight.filter(|&t| bg_token != Some(t));
+            let kept_bg_inflight = existing.bg_inflight.filter(|&(t, _)| bg_token != Some(t));
             *existing = CachedEntry::new(
                 loaded.checked_at,
                 loaded.start_seq,
@@ -3579,7 +3653,7 @@ fn update_cache_with_bg(
             if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.inflight = None;
             }
-            if bg_token.is_some_and(|t| existing.bg_inflight == Some(t)) {
+            if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.bg_inflight = None;
             }
             existing.fast_handoff_until = None;
@@ -4645,7 +4719,7 @@ mod h2_gold_tests {
             {
                 let mut c = lock_cache(&cache);
                 let entry = c.entries.values_mut().next().unwrap();
-                entry.bg_inflight = Some(999);
+                entry.bg_inflight = Some((999, t0 + Duration::from_secs(10)));
                 entry.fast_handoff_until = Some(t0 + Duration::from_secs(10));
             }
             let q = FastStaticQuery {
@@ -4828,18 +4902,30 @@ mod h2_gold_tests {
                 assert!(Instant::now() < deadline, "worker 0 failed to load V2");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // Worker 1 checks past its local revalidate interval: detects Changed from StatOracle
-            // and triggers its own local reload to V2 with a distinct private Arc<[u8]>.
-            let _ = lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now()).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                let hit = lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now()).unwrap();
-                if hit.hit.body.as_deref() == Some(&b"VENDOR_PAYLOAD_V2_DEPLOYED"[..]) {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "worker 1 failed to propagate V2");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            // Worker 1 checks past its local revalidate interval: detects Changed from StatOracle,
+            // invalidates locally immediately, and returns None (zero V1 version flapping!) so the
+            // caller loads V2 straight from disk into its own distinct private Arc<[u8]>.
+            assert!(
+                lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now()).is_none(),
+                "OracleDecision::Changed must invalidate locally and return None without serving stale V1"
+            );
+            assert!(
+                lock_cache(&workers[1]).entries.is_empty(),
+                "local stale V1 entry must be evicted immediately on OracleDecision::Changed"
+            );
+            // Slow path reloads V2 into worker 1 with a fresh observation sequence.
+            let v2_seq_w1 = super::super::next_obs_seq();
+            update_cache(
+                &workers[1],
+                key,
+                b"/vendor.js",
+                &make_loaded_identity(&file, b"VENDOR_PAYLOAD_V2_DEPLOYED", Instant::now(), v2_seq_w1),
+                &[],
+                &[],
+                None,
+            );
+            let hit_w1 = lookup_fast_with_lease_at(&workers[1], &q, &[], Instant::now()).unwrap();
+            assert_eq!(hit_w1.hit.body.as_deref(), Some(&b"VENDOR_PAYLOAD_V2_DEPLOYED"[..]));
             let p0_v2 = Arc::as_ptr(lock_cache(&workers[0]).entries.values().next().unwrap().identity.as_ref().unwrap());
             let p1_v2 = Arc::as_ptr(lock_cache(&workers[1]).entries.values().next().unwrap().identity.as_ref().unwrap());
             assert_ne!(p0_v2, p1_v2, "reloaded V2 buffers must remain strictly worker local");
@@ -4979,5 +5065,205 @@ mod h2_gold_tests {
         assert_eq!(stored_body.as_ref(), b"NEW_DATA_LONGER");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stat_oracle_404_flood_never_evicts_hot_entries_and_blocks_stale_concurrent_loads() {
+        let dir =
+            std::env::temp_dir().join(format!("caph-oracle-404-flood-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hot_file = dir.join("hot.js");
+        std::fs::write(&hot_file, b"HOT_STATIC_ASSET").unwrap();
+
+        let key = FileCacheKey {
+            instance: 707,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let oracle = Arc::new(StatOracle::new());
+        let t0 = Instant::now();
+
+        // Populate 128 hot entries across the oracle shards.
+        let mut hot_entries = Vec::new();
+        for i in 0..128usize {
+            let path = format!("/assets/hot-{i}.js");
+            let loaded = make_loaded_identity(&hot_file, b"HOT_STATIC_ASSET", t0, 10 + i as u64);
+            oracle.record_loaded(key, path.as_bytes(), &loaded, &[], None);
+            hot_entries.push((path, loaded.base_id, 10 + i as u64));
+        }
+        assert_eq!(oracle.total_entries(), 128);
+
+        // Flood 1,000 random absent 404/SPA paths through record_invalidation.
+        let flood_base_seq = 1_000u64;
+        for i in 0..1_000usize {
+            let path = format!("/not-found/random-{i}-scan");
+            oracle.record_invalidation(
+                key,
+                path.as_bytes(),
+                t0 + Duration::from_millis(10),
+                flood_base_seq + i as u64,
+                None,
+            );
+        }
+
+        // ZERO hot entries evicted and ZERO 404 tombstone entries allocated in shards!
+        assert_eq!(
+            oracle.total_entries(),
+            128,
+            "1,000 absent 404 invalidations must never allocate shard entries or evict hot metadata"
+        );
+        for (path, base_id, seq) in &hot_entries {
+            let decision = oracle.check_or_claim_probe(
+                key,
+                path.as_bytes(),
+                *base_id,
+                *seq,
+                &[None; 3],
+                t0 + Duration::from_millis(50),
+                REVALIDATE_INTERVAL,
+                MAX_STALE_AGE,
+                0,
+                false,
+            );
+            assert!(
+                matches!(decision, OracleDecision::FreshMatch { .. }),
+                "hot entry {path} must remain cached and fresh after 1,000 404 invalidations"
+            );
+        }
+
+        // Stale concurrent record_loaded for any 404 path (start_seq <= done_seq) MUST be rejected!
+        for i in [0usize, 17, 511, 999] {
+            let path = format!("/not-found/random-{i}-scan");
+            let stale_loaded = make_loaded_identity(
+                &hot_file,
+                b"STALE_BEFORE_404",
+                t0 + Duration::from_millis(20),
+                flood_base_seq + i as u64 - 1,
+            );
+            oracle.record_loaded(key, path.as_bytes(), &stale_loaded, &[], None);
+        }
+        assert_eq!(
+            oracle.total_entries(),
+            128,
+            "stale concurrent record_loaded for invalidated absent paths must be rejected"
+        );
+
+        // A genuinely newer load (start_seq > done_seq) for a previously 404 path succeeds cleanly.
+        let fresh_path = b"/not-found/random-42-scan";
+        let fresh_loaded = make_loaded_identity(
+            &hot_file,
+            b"NEWLY_CREATED",
+            t0 + Duration::from_millis(30),
+            flood_base_seq + 5_000,
+        );
+        oracle.record_loaded(key, fresh_path, &fresh_loaded, &[], None);
+        assert_eq!(oracle.total_entries(), 129);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_bg_inflight_token_is_treated_as_inactive_without_extending_stale_lease() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("caph-bg-expiry-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("stale.txt");
+            std::fs::write(&file, b"V1_BODY").unwrap();
+
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 708,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let cache = make_worker_cache_for_test(
+                0,
+                Arc::clone(&oracle),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+            );
+            register_route_config(&cache, key, &spec, &[], None);
+
+            let t0 = Instant::now();
+            let s0 = super::super::next_obs_seq();
+            update_cache(
+                &cache,
+                key,
+                b"/stale.txt",
+                &make_loaded_identity(&file, b"V1_BODY", t0, s0),
+                &[],
+                &[],
+                None,
+            );
+
+            // Simulate a hung bg_inflight whose REVALIDATE_INFLIGHT_WINDOW already expired.
+            let expired_until = t0 + Duration::from_millis(80);
+            {
+                let mut c = lock_cache(&cache);
+                let entry = c.entries.values_mut().next().unwrap();
+                entry.bg_inflight = Some((777, expired_until));
+                entry.fast_handoff_until = Some(expired_until);
+            }
+
+            let q = FastStaticQuery {
+                key,
+                path: b"/stale.txt",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+
+            // Before expiry: bg_inflight is active -> zero new spawns.
+            let hit_active =
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(60))
+                    .expect("serves inline while bg_inflight is unexpired");
+            assert_eq!(hit_active.hit.body.as_deref(), Some(&b"V1_BODY"[..]));
+            assert_eq!(lock_cache(&cache).bg_spawns, 0);
+
+            // At/after expiry (still < MAX_STALE_AGE): expired bg_inflight is treated as
+            // inactive -> spawns a fresh refresh instead of looping stale extensions!
+            let hit_expired = lookup_fast_with_lease_at(
+                &cache,
+                &q,
+                &[],
+                expired_until + Duration::from_millis(5),
+            )
+            .expect("serves inline while triggering fresh bg refresh");
+            assert_eq!(hit_expired.hit.body.as_deref(), Some(&b"V1_BODY"[..]));
+            assert_eq!(
+                lock_cache(&cache).bg_spawns,
+                1,
+                "expired bg_inflight must be treated as inactive and allow fresh refresh"
+            );
+
+            // Wait briefly for the spawned bg task to finish cleanly.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while lock_cache(&cache)
+                .entries
+                .values()
+                .next()
+                .is_some_and(|e| e.bg_inflight.is_some())
+            {
+                assert!(Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

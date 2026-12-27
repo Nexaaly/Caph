@@ -52,6 +52,9 @@ use caph_files::Conditions;
 use caph_http::io::{Either, race};
 
 pub use self::cache::StaticH2Fields;
+pub(crate) use self::cache::record_pre_pin_parallelism;
+#[cfg(test)]
+pub(crate) use self::cache::worker_cache_budget;
 use self::{
     cache::{
         CacheQuery, ExistingHint, FileCache, LoadGuard, PrebuiltHeads, RevalidateGuard,

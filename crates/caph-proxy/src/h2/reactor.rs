@@ -6,25 +6,28 @@
 //! - Generation tagged 64 bit epoll tokens (`(gen << 32) | idx`, nonzero
 //!   wrapping 32 bit `gen`) preventing ABA mutation on closed or reused slots.
 //! - Compact `H2SlotMeta` table paired with lazily `Box`ed `H2ConnSlot<T>`
-//!   storage so 0 live H2 connections incur 0 slot heap RSS.
+//!   storage so 0 live H2 connections allocate 0 `H2ConnSlot` boxes (retaining
+//!   only the fixed 128 entry events box and reused slab vector capacity).
 //! - Deduplicated FIFO `deferred: VecDeque<(usize, u32)>` with per slot
 //!   `in_deferred` membership and amortized O(1) tombstone compaction.
 //! - Conditional `EPOLLOUT`: enrolls with persistent `EPOLLIN | EPOLLRDHUP`,
 //!   switches to `EPOLLIN | EPOLLOUT | EPOLLRDHUP` ONLY after real `WouldBlock`
-//!   on write/control/shutdown, and switches back to `EPOLLIN | EPOLLRDHUP`
+//!   on write or control flush, and switches back to `EPOLLIN | EPOLLRDHUP`
 //!   immediately when output drains.
 //! - `BatchClock`: captures `Instant::now()` ONCE per reactor tick instead of
 //!   per read/write `clock_gettime`.
 //! - Adaptive bounded `15 us` active `epoll_wait(0)` window gated strictly on
-//!   `live_slots > 0 && deferred.is_empty() && tick_tx_bytes < 64 KiB &&
-//!   !shutdown && no_accept_or_timer_due`, cutting wakeup latency on low byte
-//!   multiplexed workloads (`baseline-h2`), automatically suppressing spinning
-//!   on bulk workloads (`static-h2`), and sleeping at `0%` CPU when idle.
+//!   `live_slots > 0 && h2_activity_this_tick && no live deferred work &&
+//!   tick_tx_bytes < 64 KiB && !shutdown && no_accept_or_timer_due` and a fresh
+//!   clock check confirming no deadline is due, cutting wakeup latency on low
+//!   byte multiplexed workloads (`baseline-h2`), automatically suppressing
+//!   spinning on bulk workloads (`static-h2`) and unrelated wakes, and sleeping
+//!   at `0%` CPU when idle.
 //! - Seamless zero loss escalation to Tokio [`super::Driver`] (`epoll.del(fd)`
-//!   strictly BEFORE `RawKtlsStream::into_tokio_ktls()`) whenever a request
-//!   needs an async `MuxStream` slow path (`reverseProxy`, `POST`, cache miss,
-//!   `access_log`), level stuck backpressured `EPOLLIN`, or half closed blocked
-//!   EOF drain.
+//!   verified `Ok` or `ENOENT` strictly BEFORE `RawKtlsStream::into_tokio_ktls()`)
+//!   whenever a request needs an async `MuxStream` slow path (`reverseProxy`,
+//!   `POST`, cache miss, `access_log`), level stuck backpressured `EPOLLIN`,
+//!   half closed blocked EOF drain, or blocked TLS `close_notify` shutdown.
 
 use std::{
     cell::RefCell,
@@ -45,7 +48,7 @@ use caph_tls::{RawKtlsStream, ServerTcpTls};
 use tokio::io::unix::AsyncFd;
 
 use super::drive::{
-    ABORT_FLUSH, EscalatedDeadlines, FlushOutcome, H2_KTLS_INPUT_CAP, H2_KTLS_PLAINTEXT_BATCH,
+    ABORT_FLUSH, EscalatedDeadlines, H2_KTLS_INPUT_CAP, H2_KTLS_PLAINTEXT_BATCH,
     H2_KTLS_TCP_NOTSENT_LOWAT, H2_SERVICE_BUDGET, H2_TLS_BUFFER_LIMIT, H2_TLS_RECORD_LEN,
     H2ConnCore, KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE, StallNotsent, StallPoll, plan_backward_trim,
     report_connection_failure,
@@ -208,15 +211,20 @@ impl H2ReactorTransport for RawKtlsStream {
         deadlines: EscalatedDeadlines,
         initial_event: Option<Event>,
     ) {
-        if let Ok(tls) = self.into_tokio_ktls() {
-            tokio::spawn(super::serve_escalated(
-                core,
-                tls,
-                admitted,
-                conn_guard,
-                deadlines,
-                initial_event,
-            ));
+        match self.into_tokio_ktls() {
+            Ok(tls) => {
+                tokio::spawn(super::serve_escalated(
+                    core,
+                    tls,
+                    admitted,
+                    conn_guard,
+                    deadlines,
+                    initial_event,
+                ));
+            }
+            Err(e) => {
+                caph_obs::warn!("h2 reactor escalation into_tokio_ktls failed: {e}");
+            }
         }
     }
 }
@@ -326,7 +334,8 @@ pub(crate) fn try_enroll(
     // (`slot_owner_unique`).
     let raw = match tls.into_raw_ktls() {
         Ok(Ok(raw)) => raw,
-        Ok(Err(_)) => {
+        Ok(Err(e)) => {
+            caph_obs::warn!("h2 reactor enrollment into_raw_ktls failed: {e}");
             ingress.borrow_mut().capacity_remaining += 1;
             return None;
         }
@@ -346,6 +355,7 @@ pub(crate) fn try_enroll(
     let waker = {
         let mut ing = ingress.borrow_mut();
         if !ing.active {
+            caph_obs::warn!("h2 reactor ingress inactive during enrollment; closing connection");
             return None;
         }
         ing.pending.push(enrolled);
@@ -364,7 +374,7 @@ struct H2SlotMeta {
     generation: u32,
     shared_idx: u16,
     in_deferred: bool,
-    deferred_epoll: bool,
+    deferred_readable_or_hup: bool,
     epoll_out_armed: bool,
 }
 
@@ -376,7 +386,7 @@ impl H2SlotMeta {
             generation: 0,
             shared_idx: 0,
             in_deferred: false,
-            deferred_epoll: false,
+            deferred_readable_or_hup: false,
             epoll_out_armed: false,
         }
     }
@@ -387,7 +397,7 @@ impl H2SlotMeta {
     }
 }
 
-/// Lazily `Box`ed live HTTP/2 kTLS connection state (0 live H2 conns = 0 RSS).
+/// Lazily `Box`ed live HTTP/2 kTLS connection state (0 live H2 conns = 0 boxes).
 struct H2ConnSlot<T> {
     stream: T,
     core: H2ConnCore,
@@ -396,7 +406,6 @@ struct H2ConnSlot<T> {
     grace_deadline: Option<Instant>,
     abort_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
-    shutdown_deadline: Option<Instant>,
 }
 
 impl<T> H2ConnSlot<T> {
@@ -408,10 +417,6 @@ impl<T> H2ConnSlot<T> {
                 None => d,
             });
         };
-        if let Some(d) = self.shutdown_deadline {
-            consider(d);
-            return earliest;
-        }
         if let Some(d) = self.abort_deadline {
             consider(d);
             return earliest;
@@ -510,6 +515,18 @@ fn write_segmented_raw_ktls_once<T: H2ReactorTransport>(
     stream.try_write_vectored(&slices[..count])
 }
 
+enum RawFlushOutcome {
+    Done {
+        wrote_bytes: usize,
+    },
+    Running {
+        wrote_bytes: usize,
+        out_empty: bool,
+        flush_pending: bool,
+        tail_held: bool,
+    },
+}
+
 /// Zero copy nonblocking kTLS TX flush for [`H2Reactor`]: pure inline single
 /// slice `send(2)` without `[IoSlice; 64]` stack init, single pass backward
 /// `IoSlice` trim to `16 KiB` multiples, and same poll `allow_tail_hold`.
@@ -519,7 +536,7 @@ fn flush_output_raw_ktls<T: H2ReactorTransport>(
     allow_tail_hold: bool,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
-) -> FlushOutcome {
+) -> RawFlushOutcome {
     let mut wrote_bytes = stream.take_written_bytes();
 
     if stream.has_pending_control() {
@@ -529,7 +546,7 @@ fn flush_output_raw_ktls<T: H2ReactorTransport>(
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 wrote_bytes += stream.take_written_bytes();
-                return FlushOutcome::Running {
+                return RawFlushOutcome::Running {
                     wrote_bytes,
                     out_empty: !conn.has_buffered_output(),
                     flush_pending: true,
@@ -537,10 +554,11 @@ fn flush_output_raw_ktls<T: H2ReactorTransport>(
                 };
             }
             Err(_) => {
+                wrote_bytes += stream.take_written_bytes();
                 if aborted_slow {
                     *force_linger_abort = true;
                 }
-                return FlushOutcome::Done;
+                return RawFlushOutcome::Done { wrote_bytes };
             }
         }
     }
@@ -572,11 +590,11 @@ fn flush_output_raw_ktls<T: H2ReactorTransport>(
         };
         match write_res {
             Ok(0) => {
-                let _ = stream.take_written_bytes();
+                wrote_bytes += stream.take_written_bytes();
                 if aborted_slow {
                     *force_linger_abort = true;
                 }
-                return FlushOutcome::Done;
+                return RawFlushOutcome::Done { wrote_bytes };
             }
             Ok(n) => {
                 conn.advance_output(n);
@@ -589,20 +607,20 @@ fn flush_output_raw_ktls<T: H2ReactorTransport>(
                 break;
             }
             Err(_) => {
-                let _ = stream.take_written_bytes();
+                wrote_bytes += stream.take_written_bytes();
                 if aborted_slow {
                     *force_linger_abort = true;
                 }
-                return FlushOutcome::Done;
+                return RawFlushOutcome::Done { wrote_bytes };
             }
         }
     }
 
     let out_empty = !conn.has_buffered_output();
     if out_empty && !flush_pending && !stream.has_pending_control() && conn.is_finished() {
-        return FlushOutcome::Done;
+        return RawFlushOutcome::Done { wrote_bytes };
     }
-    FlushOutcome::Running {
+    RawFlushOutcome::Running {
         wrote_bytes,
         out_empty,
         flush_pending,
@@ -754,11 +772,19 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         g
     }
 
+    /// Rounds `at` UP to the nearest whole millisecond since `self.epoch` so a
+    /// timer armed at `epoch + ms` is ALWAYS `>= at`, preventing sub millisecond
+    /// busy loops between `clock.now_ms >= next_deadline_ms` and `clock.now >= dl`.
     #[inline]
-    fn instant_to_ms(&self, at: Instant) -> u64 {
-        at.saturating_duration_since(self.epoch)
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64
+    fn instant_to_ms_ceil(&self, at: Instant) -> u64 {
+        let dur = at.saturating_duration_since(self.epoch);
+        let ms = dur.as_millis();
+        let ceil_ms = if !dur.subsec_nanos().is_multiple_of(1_000_000) {
+            ms.saturating_add(1)
+        } else {
+            ms
+        };
+        ceil_ms.min(u128::from(u64::MAX)) as u64
     }
 
     fn intern_shared(&mut self, shared: &Arc<Shared>) -> u16 {
@@ -794,15 +820,15 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
 
     /// Deduplicates `deferred` membership per live slot (`deferred_unique`).
     #[inline]
-    fn enqueue_deferred(&mut self, idx: usize, generation: u32, from_epoll: bool) {
+    fn enqueue_deferred(&mut self, idx: usize, generation: u32, readable_or_hup: bool) {
         let Some(meta) = self.meta.get_mut(idx) else {
             return;
         };
         if !meta.is_occupied() || meta.generation != generation {
             return;
         }
-        if from_epoll {
-            meta.deferred_epoll = true;
+        if readable_or_hup {
+            meta.deferred_readable_or_hup = true;
         }
         if !meta.in_deferred {
             meta.in_deferred = true;
@@ -883,11 +909,10 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             grace_deadline: None,
             abort_deadline: None,
             write_deadline: None,
-            shutdown_deadline: None,
         });
         let next_deadline_ms = slot
             .next_deadline()
-            .map_or(u64::MAX, |d| self.instant_to_ms(d));
+            .map_or(u64::MAX, |d| self.instant_to_ms_ceil(d));
 
         self.meta[idx] = H2SlotMeta {
             next_deadline_ms,
@@ -895,7 +920,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             generation,
             shared_idx,
             in_deferred: false,
-            deferred_epoll: false,
+            deferred_readable_or_hup: false,
             epoll_out_armed: false,
         };
         self.slots[idx] = Some(slot);
@@ -925,11 +950,12 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
     }
 
     /// Atomically removes slot `idx`, deregistering `fd` from epoll STRICTLY
-    /// FIRST (`slot_owner_unique`) before returning ownership of `H2ConnSlot`.
-    fn remove_slot(&mut self, idx: usize) -> (H2SlotMeta, Box<H2ConnSlot<T>>) {
+    /// FIRST (`slot_owner_unique`) before returning ownership of `H2ConnSlot`
+    /// along with the `epoll.del` result.
+    fn remove_slot(&mut self, idx: usize) -> (H2SlotMeta, Box<H2ConnSlot<T>>, io::Result<()>) {
         let meta = std::mem::replace(&mut self.meta[idx], H2SlotMeta::vacant());
         debug_assert!(meta.is_occupied(), "removing vacant h2 reactor slot");
-        let _ = self.epoll_fd.get_ref().del(meta.fd);
+        let del_res = self.epoll_fd.get_ref().del(meta.fd);
         let slot = self.slots[idx]
             .take()
             .expect("occupied h2 reactor slot has state");
@@ -950,11 +976,16 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         }
         self.free_list.push(idx);
         self.ingress.borrow_mut().capacity_remaining += 1;
-        (meta, slot)
+        (meta, slot, del_res)
     }
 
     fn close_slot(&mut self, idx: usize, apply_linger: bool) {
-        let (meta, slot) = self.remove_slot(idx);
+        let (meta, slot, del_res) = self.remove_slot(idx);
+        if let Err(e) = del_res
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            caph_obs::warn!("h2 reactor epoll_ctl DEL failed on close: {e}");
+        }
         if let Some((error, location)) = slot.core.conn.failure() {
             report_connection_failure(
                 error,
@@ -975,7 +1006,24 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         eof_deadline: Option<Instant>,
         initial_event: Option<Event>,
     ) {
-        let (_meta, slot) = self.remove_slot(idx);
+        let (_meta, slot, del_res) = self.remove_slot(idx);
+        if let Err(e) = del_res
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            caph_obs::warn!(
+                "h2 reactor epoll_ctl DEL failed before escalation; closing cleanly: {e}"
+            );
+            if let Some((error, location)) = slot.core.conn.failure() {
+                report_connection_failure(
+                    error,
+                    location,
+                    &slot.core.info.remote,
+                    slot.core.conn.trace(),
+                );
+            }
+            drop(slot);
+            return;
+        }
         #[cfg(test)]
         {
             self.escalations += 1;
@@ -1069,21 +1117,25 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         let next_ms = self.slots[idx]
             .as_deref()
             .and_then(H2ConnSlot::next_deadline)
-            .map_or(u64::MAX, |d| self.instant_to_ms(d));
+            .map_or(u64::MAX, |d| self.instant_to_ms_ceil(d));
         self.meta[idx].next_deadline_ms = next_ms;
         if next_ms < self.earliest_deadline_ms {
             self.earliest_deadline_ms = next_ms;
         }
     }
 
-    fn epoll_wait_zero(&mut self) -> io::Result<usize> {
+    fn wait_zero_retry_eintr(epoll: &Epoll, events: &mut [EpollEvent]) -> io::Result<usize> {
         loop {
-            match self.epoll_fd.get_ref().wait(&mut *self.events, 0) {
+            match epoll.wait(events, 0) {
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    fn epoll_wait_zero(&mut self) -> io::Result<usize> {
+        Self::wait_zero_retry_eintr(self.epoll_fd.get_ref(), &mut *self.events)
     }
 
     fn record_epoll_err(&mut self, clock: BatchClock, more_work: &mut bool) {
@@ -1326,373 +1378,363 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 .as_deref_mut()
                 .expect("occupied h2 reactor slot has state");
 
-            if let Some(dl) = slot.shutdown_deadline {
-                match slot.stream.try_shutdown() {
-                    Ok(()) => PostSlotAction::Close { linger: false },
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        if clock.now >= dl {
-                            PostSlotAction::Close {
-                                linger: slot.core.aborted_slow,
-                            }
-                        } else {
-                            PostSlotAction::Keep {
-                                need_epoll_out: true,
-                                defer: false,
-                            }
+            if shared_shutting_down {
+                slot.core.shutting_down = true;
+            }
+            if slot.grace_deadline.is_none()
+                && !slot.core.closing
+                && !slot.core.aborted_slow
+                && (slot.core.shutting_down || slot.stream.near_rekey_limit())
+            {
+                slot.core.conn.shutdown();
+                slot.grace_deadline = Some(deadline_after(clock.now, SHUTDOWN_GRACE));
+            }
+
+            let mut service_iters = 0usize;
+            let mut read_would_block = false;
+            let mut force_flush_tail = false;
+            let mut read_any_bytes = false;
+            let mut wrote_any_bytes = false;
+            let mut final_socket_stalled = false;
+            let mut final_defer = false;
+            let mut terminal_action: Option<PostSlotAction> = None;
+
+            loop {
+                let mut progress = false;
+
+                slot.core.conn.flush_batched();
+                slot.core.flush_pending_altsvc();
+                let direct_drained = slot.core.conn.take_direct_drained();
+                let drained_bytes = direct_drained;
+
+                let mut escalate_ev: Option<Event> = None;
+                while let Some(event) = slot.core.conn.poll_event() {
+                    match event {
+                        Event::GoAway { code } => {
+                            slot.core.dispatch_goaway(code);
+                            progress = true;
                         }
-                    }
-                    Err(_) => PostSlotAction::Close {
-                        linger: slot.core.aborted_slow,
-                    },
-                }
-            } else {
-                if shared_shutting_down {
-                    slot.core.shutting_down = true;
-                }
-                if slot.grace_deadline.is_none()
-                    && !slot.core.closing
-                    && !slot.core.aborted_slow
-                    && (slot.core.shutting_down || slot.stream.near_rekey_limit())
-                {
-                    slot.core.conn.shutdown();
-                    slot.grace_deadline = Some(deadline_after(clock.now, SHUTDOWN_GRACE));
-                }
-
-                let mut service_iters = 0usize;
-                let mut read_would_block = false;
-                let mut force_flush_tail = false;
-                let mut read_any_bytes = false;
-                let mut wrote_any_bytes = false;
-                let mut final_socket_stalled = false;
-                let mut final_defer = false;
-                let mut terminal_action: Option<PostSlotAction> = None;
-
-                loop {
-                    let mut progress = false;
-
-                    slot.core.conn.flush_batched();
-                    slot.core.flush_pending_altsvc();
-                    let direct_drained = slot.core.conn.take_direct_drained();
-                    let drained_bytes = direct_drained;
-
-                    let mut escalate_ev: Option<Event> = None;
-                    while let Some(event) = slot.core.conn.poll_event() {
-                        match event {
-                            Event::GoAway { code } => {
-                                slot.core.dispatch_goaway(code);
-                                progress = true;
-                            }
-                            other => {
-                                // Slow path stream (`reverseProxy`, `POST`,
-                                // cache miss, `access_log`, etc.): escalate
-                                // seamlessly to Tokio `Driver`.
-                                escalate_ev = Some(other);
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(ev) = escalate_ev {
-                        terminal_action = Some(PostSlotAction::Escalate {
-                            eof_deadline: None,
-                            initial_event: Some(ev),
-                        });
-                        break;
-                    }
-
-                    let read_paused = !slot.core.conn.wants_read();
-                    let allow_tail_hold = slot.core.allow_tail_hold(
-                        service_iters,
-                        force_flush_tail,
-                        slot.grace_deadline.is_some(),
-                    );
-                    let (wrote_bytes, out_empty, flush_pending, tail_held) =
-                        match flush_output_raw_ktls(
-                            &mut slot.core.conn,
-                            &mut slot.stream,
-                            allow_tail_hold,
-                            slot.core.aborted_slow,
-                            &mut slot.core.force_linger_abort,
-                        ) {
-                            FlushOutcome::Done => {
-                                if slot.core.force_linger_abort {
-                                    terminal_action = Some(PostSlotAction::Close { linger: true });
-                                } else if slot.core.conn.is_finished()
-                                    && !slot.core.conn.has_buffered_output()
-                                    && !slot.stream.has_pending_control()
-                                {
-                                    match slot.stream.try_shutdown() {
-                                        Ok(()) => {
-                                            terminal_action =
-                                                Some(PostSlotAction::Close { linger: false });
-                                        }
-                                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                            if slot.core.eof {
-                                                terminal_action = Some(PostSlotAction::Escalate {
-                                                    eof_deadline: Some(deadline_after(
-                                                        clock.now,
-                                                        slot.core.idle.min(SHUTDOWN_GRACE),
-                                                    )),
-                                                    initial_event: None,
-                                                });
-                                            } else {
-                                                let shutdown_limit = if slot.core.aborted_slow {
-                                                    Duration::from_millis(250)
-                                                } else {
-                                                    Duration::from_secs(5)
-                                                };
-                                                slot.shutdown_deadline =
-                                                    Some(deadline_after(clock.now, shutdown_limit));
-                                                terminal_action = Some(PostSlotAction::Keep {
-                                                    need_epoll_out: true,
-                                                    defer: false,
-                                                });
-                                            }
-                                        }
-                                        Err(_) => {
-                                            terminal_action = Some(PostSlotAction::Close {
-                                                linger: slot.core.aborted_slow,
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    terminal_action = Some(PostSlotAction::Close {
-                                        linger: slot.core.force_linger_abort,
-                                    });
-                                }
-                                break;
-                            }
-                            FlushOutcome::Running {
-                                wrote_bytes,
-                                out_empty,
-                                flush_pending,
-                                tail_held,
-                            } => (wrote_bytes, out_empty, flush_pending, tail_held),
-                        };
-
-                    if wrote_bytes > 0 {
-                        wrote_any_bytes = true;
-                        *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
-                    }
-
-                    let socket_stalled = (!out_empty && !tail_held) || flush_pending;
-                    final_socket_stalled = socket_stalled;
-                    let runnable_output = !socket_stalled
-                        && (wrote_bytes > 0 || tail_held)
-                        && slot.core.conn.has_runnable_output();
-                    if runnable_output {
-                        progress = true;
-                    }
-
-                    if slot.core.aborted_slow {
-                        if let Some(dl) = slot.abort_deadline
-                            && clock.now >= dl
-                        {
-                            slot.core.force_linger_abort = true;
-                            terminal_action = Some(PostSlotAction::Close { linger: true });
+                        other => {
+                            // Slow path stream (`reverseProxy`, `POST`,
+                            // cache miss, `access_log`, etc.): escalate
+                            // seamlessly to Tokio `Driver`.
+                            escalate_ev = Some(other);
                             break;
                         }
-                    } else {
-                        let pending_output = slot.core.conn.has_pending_output();
-                        let genuinely_stalled =
-                            socket_stalled || (pending_output && !runnable_output);
-                        let was_socket_stalled = slot.core.was_socket_stalled;
-                        slot.core.was_socket_stalled = socket_stalled;
-                        let progress_bytes = if genuinely_stalled
-                            && !socket_stalled
-                            && !was_socket_stalled
-                            && !read_paused
+                    }
+                }
+                if let Some(ev) = escalate_ev {
+                    terminal_action = Some(PostSlotAction::Escalate {
+                        eof_deadline: None,
+                        initial_event: Some(ev),
+                    });
+                    break;
+                }
+
+                let read_paused = !slot.core.conn.wants_read();
+                let allow_tail_hold = slot.core.allow_tail_hold(
+                    service_iters,
+                    force_flush_tail,
+                    slot.grace_deadline.is_some(),
+                );
+                let (wrote_bytes, out_empty, flush_pending, tail_held) = match flush_output_raw_ktls(
+                    &mut slot.core.conn,
+                    &mut slot.stream,
+                    allow_tail_hold,
+                    slot.core.aborted_slow,
+                    &mut slot.core.force_linger_abort,
+                ) {
+                    RawFlushOutcome::Done { wrote_bytes } => {
+                        if wrote_bytes > 0 {
+                            wrote_any_bytes = true;
+                            *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
+                        }
+                        if slot.core.force_linger_abort {
+                            terminal_action = Some(PostSlotAction::Close { linger: true });
+                        } else if slot.core.conn.is_finished()
+                            && !slot.core.conn.has_buffered_output()
+                            && !slot.stream.has_pending_control()
                         {
-                            drained_bytes
-                        } else {
-                            wrote_bytes
-                        };
-                        if !genuinely_stalled {
-                            if wrote_bytes > 0 || !tail_held {
-                                let net_progress = slot.core.take_net_progress_with(
-                                    progress_bytes,
-                                    wrote_bytes,
-                                    false,
-                                    || slot.stream.unsent_bytes().ok().map(|n| n as u32),
-                                );
-                                if let Some(started) = slot.core.write_stall_at.take() {
-                                    if !slot.core.write_watch.account_progress(
-                                        clock.now.saturating_duration_since(started),
-                                        net_progress,
-                                    ) {
-                                        slot.core.mark_aborted_slow(false);
-                                        slot.write_deadline = None;
-                                        slot.abort_deadline =
-                                            Some(deadline_after(clock.now, ABORT_FLUSH));
-                                        force_flush_tail = true;
-                                        continue;
-                                    }
-                                } else if net_progress > 0 {
-                                    slot.core.write_watch.credit_bytes(net_progress);
+                            match slot.stream.try_shutdown() {
+                                Ok(()) => {
+                                    terminal_action = Some(PostSlotAction::Close { linger: false });
                                 }
-                                slot.write_deadline = None;
-                                if slot.core.conn.active_streams() == 0 {
-                                    slot.core.write_watch.reset();
-                                    slot.core.notsent_credited_bytes = 0;
-                                    slot.core.stall_notsent = StallNotsent::Unavailable;
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    // Escalate cleanly to edge triggered Tokio
+                                    // `serve_escalated` so blocked `close_notify`
+                                    // shutdown never spins on level triggered
+                                    // `EPOLLIN` / `EPOLLRDHUP`.
+                                    let eof_deadline = slot.core.eof.then(|| {
+                                        deadline_after(
+                                            clock.now,
+                                            slot.core.idle.min(SHUTDOWN_GRACE),
+                                        )
+                                    });
+                                    terminal_action = Some(PostSlotAction::Escalate {
+                                        eof_deadline,
+                                        initial_event: None,
+                                    });
+                                }
+                                Err(_) => {
+                                    terminal_action = Some(PostSlotAction::Close {
+                                        linger: slot.core.aborted_slow,
+                                    });
                                 }
                             }
                         } else {
-                            match Self::handle_write_stall(
-                                slot,
-                                clock.now,
-                                socket_stalled,
-                                wrote_bytes,
+                            terminal_action = Some(PostSlotAction::Close {
+                                linger: slot.core.force_linger_abort,
+                            });
+                        }
+                        break;
+                    }
+                    RawFlushOutcome::Running {
+                        wrote_bytes,
+                        out_empty,
+                        flush_pending,
+                        tail_held,
+                    } => (wrote_bytes, out_empty, flush_pending, tail_held),
+                };
+
+                if wrote_bytes > 0 {
+                    wrote_any_bytes = true;
+                    *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
+                }
+
+                let socket_stalled = (!out_empty && !tail_held) || flush_pending;
+                final_socket_stalled = socket_stalled;
+                let runnable_output = !socket_stalled
+                    && (wrote_bytes > 0 || tail_held)
+                    && slot.core.conn.has_runnable_output();
+                if runnable_output {
+                    progress = true;
+                }
+
+                if slot.core.aborted_slow {
+                    if let Some(dl) = slot.abort_deadline
+                        && clock.now >= dl
+                    {
+                        slot.core.force_linger_abort = true;
+                        terminal_action = Some(PostSlotAction::Close { linger: true });
+                        break;
+                    }
+                } else {
+                    let pending_output = slot.core.conn.has_pending_output();
+                    let genuinely_stalled = socket_stalled || (pending_output && !runnable_output);
+                    let was_socket_stalled = slot.core.was_socket_stalled;
+                    slot.core.was_socket_stalled = socket_stalled;
+                    let progress_bytes = if genuinely_stalled
+                        && !socket_stalled
+                        && !was_socket_stalled
+                        && !read_paused
+                    {
+                        drained_bytes
+                    } else {
+                        wrote_bytes
+                    };
+                    if !genuinely_stalled {
+                        if wrote_bytes > 0 || !tail_held {
+                            let net_progress = slot.core.take_net_progress_with(
                                 progress_bytes,
-                            ) {
-                                StallPoll::Continue => {}
-                                StallPoll::Aborted => {
+                                wrote_bytes,
+                                false,
+                                || slot.stream.unsent_bytes().ok().map(|n| n as u32),
+                            );
+                            if let Some(started) = slot.core.write_stall_at.take() {
+                                if !slot.core.write_watch.account_progress(
+                                    clock.now.saturating_duration_since(started),
+                                    net_progress,
+                                ) {
+                                    slot.core.mark_aborted_slow(false);
+                                    slot.write_deadline = None;
+                                    slot.abort_deadline =
+                                        Some(deadline_after(clock.now, ABORT_FLUSH));
                                     force_flush_tail = true;
                                     continue;
                                 }
-                                StallPoll::Close => {
-                                    terminal_action = Some(PostSlotAction::Close {
-                                        linger: slot.core.force_linger_abort,
-                                    });
+                            } else if net_progress > 0 {
+                                slot.core.write_watch.credit_bytes(net_progress);
+                            }
+                            slot.write_deadline = None;
+                            if slot.core.conn.active_streams() == 0 {
+                                slot.core.write_watch.reset();
+                                slot.core.notsent_credited_bytes = 0;
+                                slot.core.stall_notsent = StallNotsent::Unavailable;
+                            }
+                        }
+                    } else {
+                        match Self::handle_write_stall(
+                            slot,
+                            clock.now,
+                            socket_stalled,
+                            wrote_bytes,
+                            progress_bytes,
+                        ) {
+                            StallPoll::Continue => {}
+                            StallPoll::Aborted => {
+                                force_flush_tail = true;
+                                continue;
+                            }
+                            StallPoll::Close => {
+                                terminal_action = Some(PostSlotAction::Close {
+                                    linger: slot.core.force_linger_abort,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Recheck `near_rekey_limit()` after flushing output so a TX
+                // burst that crosses the confidentiality lead window emits
+                // graceful `GOAWAY` immediately on the same turn.
+                if slot.grace_deadline.is_none()
+                    && !slot.core.closing
+                    && !slot.core.aborted_slow
+                    && slot.stream.near_rekey_limit()
+                {
+                    slot.core.conn.shutdown();
+                    slot.grace_deadline = Some(deadline_after(clock.now, SHUTDOWN_GRACE));
+                    force_flush_tail = true;
+                    progress = true;
+                    if !socket_stalled {
+                        continue;
+                    }
+                }
+
+                service_iters += 1;
+                if service_iters >= H2_SERVICE_BUDGET {
+                    debug_assert!(!tail_held);
+                    let can_process_buf = slot.core.can_process_buffered_input();
+                    let may_continue = progress
+                        || runnable_output
+                        || (slot.core.conn.wants_read()
+                            && (can_process_buf
+                                || (!slot.core.buffered_input_ready
+                                    && !slot.core.eof
+                                    && !read_would_block)));
+                    if may_continue {
+                        final_defer = true;
+                    }
+                    break;
+                }
+
+                // Skip wasted `recvmsg -> EAGAIN` on pass 1 while runnable
+                // output is draining, then allow bounded reads on later passes
+                // so RST_STREAM, PING, GOAWAY, WINDOW_UPDATE, KeyUpdate, and
+                // close_notify never starve.
+                if runnable_output && service_iters == 1 {
+                    continue;
+                }
+
+                let mut consumed_input = false;
+                if slot.core.conn.wants_read() {
+                    let can_process_buffered = slot.core.can_process_buffered_input()
+                        || (slot.core.buffered_has_complete_frame()
+                            && !force_flush_tail
+                            && slot.core.conn.pending_output_len()
+                                < caph_http::h2::server::INTAKE_PAUSE_WATER);
+                    if can_process_buffered {
+                        slot.core.buffered_input_ready = false;
+                        let used = slot
+                            .core
+                            .process_input_with_grace(clock.now, slot.grace_deadline.is_some());
+                        if used > 0 {
+                            consumed_input = true;
+                            progress = true;
+                        } else {
+                            force_flush_tail = true;
+                        }
+                    } else if !slot.core.buffered_input_ready && !slot.core.eof && !read_would_block
+                    {
+                        let max_add = slot.core.prepare_input_for_read(H2_KTLS_INPUT_CAP);
+                        if max_add > 0 {
+                            match slot.stream.try_read_vec(&mut slot.core.input, max_add) {
+                                Ok(0) => {
+                                    slot.core.eof = true;
+                                    slot.core.closing = true;
+                                    slot.core.trim_idle_caches();
+                                    slot.core.write_stall_at = None;
+                                    slot.core.was_socket_stalled = false;
+                                    slot.core.stall_notsent = StallNotsent::Unavailable;
+                                    slot.core.notsent_credited_bytes = 0;
+                                    slot.write_deadline = None;
+                                    slot.core.partial_frame_started = None;
+                                    slot.core.conn.shutdown_now();
+                                    force_flush_tail = true;
+                                    progress = true;
+                                }
+                                Ok(_) => {
+                                    read_any_bytes = true;
+                                    let used = slot.core.process_input_with_grace(
+                                        clock.now,
+                                        slot.grace_deadline.is_some(),
+                                    );
+                                    if used > 0 {
+                                        consumed_input = true;
+                                    } else {
+                                        force_flush_tail = true;
+                                    }
+                                    progress = true;
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                    read_would_block = true;
+                                }
+                                Err(_) => {
+                                    slot.core.eof = true;
+                                    terminal_action = Some(PostSlotAction::Close { linger: false });
                                     break;
                                 }
                             }
                         }
                     }
-
-                    service_iters += 1;
-                    if service_iters >= H2_SERVICE_BUDGET {
-                        debug_assert!(!tail_held);
-                        let can_process_buf = slot.core.can_process_buffered_input();
-                        let may_continue = progress
-                            || runnable_output
-                            || (slot.core.conn.wants_read()
-                                && (can_process_buf
-                                    || (!slot.core.buffered_input_ready
-                                        && !slot.core.eof
-                                        && !read_would_block)));
-                        if may_continue {
-                            final_defer = true;
-                        }
-                        break;
-                    }
-
-                    if runnable_output {
-                        continue;
-                    }
-
-                    let mut consumed_input = false;
-                    if slot.core.conn.wants_read() {
-                        let can_process_buffered = slot.core.can_process_buffered_input()
-                            || (slot.core.buffered_has_complete_frame()
-                                && !force_flush_tail
-                                && slot.core.conn.pending_output_len()
-                                    < caph_http::h2::server::INTAKE_PAUSE_WATER);
-                        if can_process_buffered {
-                            slot.core.buffered_input_ready = false;
-                            let used = slot
-                                .core
-                                .process_input_with_grace(clock.now, slot.grace_deadline.is_some());
-                            if used > 0 {
-                                consumed_input = true;
-                                progress = true;
-                            } else {
-                                force_flush_tail = true;
-                            }
-                        } else if !slot.core.buffered_input_ready
-                            && !slot.core.eof
-                            && !read_would_block
-                            && !slot.core.conn.has_runnable_output()
-                        {
-                            let max_add = slot.core.prepare_input_for_read(H2_KTLS_INPUT_CAP);
-                            if max_add > 0 {
-                                match slot.stream.try_read_vec(&mut slot.core.input, max_add) {
-                                    Ok(0) => {
-                                        slot.core.eof = true;
-                                        slot.core.closing = true;
-                                        slot.core.trim_idle_caches();
-                                        slot.core.write_stall_at = None;
-                                        slot.core.was_socket_stalled = false;
-                                        slot.core.stall_notsent = StallNotsent::Unavailable;
-                                        slot.core.notsent_credited_bytes = 0;
-                                        slot.write_deadline = None;
-                                        slot.core.partial_frame_started = None;
-                                        slot.core.conn.shutdown_now();
-                                        force_flush_tail = true;
-                                        progress = true;
-                                    }
-                                    Ok(_) => {
-                                        read_any_bytes = true;
-                                        let used = slot.core.process_input_with_grace(
-                                            clock.now,
-                                            slot.grace_deadline.is_some(),
-                                        );
-                                        if used > 0 {
-                                            consumed_input = true;
-                                        } else {
-                                            force_flush_tail = true;
-                                        }
-                                        progress = true;
-                                    }
-                                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                        read_would_block = true;
-                                    }
-                                    Err(_) => {
-                                        slot.core.eof = true;
-                                        terminal_action =
-                                            Some(PostSlotAction::Close { linger: false });
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Critical liveness guard: NEVER break out while a tail is held!
-                    if tail_held {
-                        if !consumed_input && !runnable_output {
-                            force_flush_tail = true;
-                        }
-                        progress = true;
-                    }
-
-                    if !progress {
-                        debug_assert!(!tail_held);
-                        break;
-                    }
                 }
 
-                if let Some(act) = terminal_action {
-                    act
-                } else if slot.core.eof {
-                    // Half closed peer EOF still has unsent output: escalate to
-                    // edge triggered Tokio Driver so level triggered EPOLLRDHUP
-                    // never busy spins.
-                    PostSlotAction::Escalate {
-                        eof_deadline: Some(deadline_after(
-                            clock.now,
-                            slot.core.idle.min(SHUTDOWN_GRACE),
-                        )),
-                        initial_event: None,
+                // Critical liveness guard: NEVER break out while a tail is held!
+                if tail_held {
+                    if !consumed_input && !runnable_output {
+                        force_flush_tail = true;
                     }
-                } else if final_socket_stalled
-                    && ev_readable_or_hup
-                    && !read_any_bytes
-                    && !wrote_any_bytes
-                    && (!slot.core.conn.wants_read() || slot.core.buffered_input_ready)
-                {
-                    // Level triggered EPOLLIN/EPOLLRDHUP stuck while output is
-                    // TCP backpressured and reading is paused: escalate to edge
-                    // triggered Tokio Driver with zero spin.
-                    PostSlotAction::Escalate {
-                        eof_deadline: None,
-                        initial_event: None,
-                    }
-                } else {
-                    let need_epoll_out = final_socket_stalled || slot.stream.has_pending_control();
-                    PostSlotAction::Keep {
-                        need_epoll_out,
-                        defer: final_defer,
-                    }
+                    progress = true;
+                }
+
+                if !progress {
+                    debug_assert!(!tail_held);
+                    break;
+                }
+            }
+
+            if let Some(act) = terminal_action {
+                act
+            } else if slot.core.eof {
+                // Half closed peer EOF still has unsent output: escalate to
+                // edge triggered Tokio Driver so level triggered EPOLLRDHUP
+                // never busy spins.
+                PostSlotAction::Escalate {
+                    eof_deadline: Some(deadline_after(
+                        clock.now,
+                        slot.core.idle.min(SHUTDOWN_GRACE),
+                    )),
+                    initial_event: None,
+                }
+            } else if final_socket_stalled
+                && ev_readable_or_hup
+                && !read_any_bytes
+                && !wrote_any_bytes
+                && !read_would_block
+            {
+                // Level triggered EPOLLIN/EPOLLRDHUP could not be drained while
+                // output is TCP backpressured: escalate to edge triggered Tokio
+                // Driver with zero spin.
+                PostSlotAction::Escalate {
+                    eof_deadline: None,
+                    initial_event: None,
+                }
+            } else {
+                let need_epoll_out = final_socket_stalled || slot.stream.has_pending_control();
+                PostSlotAction::Keep {
+                    need_epoll_out,
+                    defer: final_defer,
                 }
             }
         };
@@ -1728,9 +1770,15 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         }
     }
 
-    fn sweep_deadlines(&mut self, clock: BatchClock, tick_tx_bytes: &mut usize) {
+    fn sweep_deadlines(
+        &mut self,
+        clock: BatchClock,
+        drive_start: Instant,
+        budget_remaining: &mut usize,
+        wall_hit: &mut bool,
+        tick_tx_bytes: &mut usize,
+    ) {
         let mut earliest = u64::MAX;
-        let mut service_needed: Vec<(usize, u32)> = Vec::new();
         for idx in 0..self.meta.len() {
             if !self.meta[idx].is_occupied() {
                 continue;
@@ -1747,11 +1795,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                     .as_deref_mut()
                     .expect("occupied h2 reactor slot has state");
 
-                if let Some(dl) = slot.shutdown_deadline
-                    && clock.now >= dl
-                {
-                    close_linger = Some(slot.core.aborted_slow);
-                } else if let Some(dl) = slot.abort_deadline
+                if let Some(dl) = slot.abort_deadline
                     && clock.now >= dl
                 {
                     slot.core.force_linger_abort = true;
@@ -1826,24 +1870,30 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 continue;
             }
             if need_service {
-                service_needed.push((idx, generation));
+                if *budget_remaining > 0 && !*wall_hit {
+                    let _ = self.service_slot_guarded(
+                        idx,
+                        generation,
+                        false,
+                        clock,
+                        budget_remaining,
+                        tick_tx_bytes,
+                    );
+                    if drive_start.elapsed() >= self.max_drive_wall_time {
+                        *wall_hit = true;
+                    }
+                    if self.meta.get(idx).is_some_and(H2SlotMeta::is_occupied) {
+                        earliest = earliest.min(self.meta[idx].next_deadline_ms);
+                    }
+                } else {
+                    // Shared drive budget or wall clock cap hit: defer cleanly
+                    // into deduplicated `self.deferred` without allocating.
+                    self.update_slot_deadline(idx);
+                    self.enqueue_deferred(idx, generation, false);
+                    earliest = earliest.min(self.meta[idx].next_deadline_ms);
+                }
             } else {
                 self.update_slot_deadline(idx);
-                earliest = earliest.min(self.meta[idx].next_deadline_ms);
-            }
-        }
-
-        let mut sweep_budget = service_needed.len().max(1);
-        for (idx, generation) in service_needed {
-            let _ = self.service_slot_guarded(
-                idx,
-                generation,
-                false,
-                clock,
-                &mut sweep_budget,
-                tick_tx_bytes,
-            );
-            if self.meta.get(idx).is_some_and(H2SlotMeta::is_occupied) {
                 earliest = earliest.min(self.meta[idx].next_deadline_ms);
             }
         }
@@ -1870,12 +1920,12 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 .get(idx)
                 .is_some_and(|m| m.is_occupied() && m.generation == generation && m.in_deferred)
             {
-                self.enqueue_deferred(idx, generation, true);
+                self.enqueue_deferred(idx, generation, readable_or_hup);
                 *more_work = true;
                 continue;
             }
             if *budget_remaining == 0 || *wall_hit {
-                self.enqueue_deferred(idx, generation, true);
+                self.enqueue_deferred(idx, generation, readable_or_hup);
                 *more_work = true;
                 continue;
             }
@@ -1958,12 +2008,12 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             let Some((idx, generation)) = self.deferred.pop_front() else {
                 break;
             };
-            let from_epoll = match self.meta.get_mut(idx) {
+            let readable_or_hup = match self.meta.get_mut(idx) {
                 Some(meta) if meta.is_occupied() && meta.generation == generation => {
-                    let ep = meta.deferred_epoll;
+                    let rh = meta.deferred_readable_or_hup;
                     meta.in_deferred = false;
-                    meta.deferred_epoll = false;
-                    ep
+                    meta.deferred_readable_or_hup = false;
+                    rh
                 }
                 _ => {
                     self.stale_deferred = self.stale_deferred.saturating_sub(1);
@@ -1973,7 +2023,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             if self.service_slot_guarded(
                 idx,
                 generation,
-                from_epoll,
+                readable_or_hup,
                 clock,
                 &mut deferred_budget,
                 &mut tick_tx_bytes,
@@ -1989,9 +2039,12 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         // 2. Drain epoll ready sockets (also polling directly when newly
         //    enrolled sockets may already hold buffered ClientPreface bytes
         //    before Tokio's outer epoll has observed the new inner edge).
-        let epoll_backed_off = self
-            .epoll_retry_at_ms
-            .is_some_and(|retry_at| clock.now_ms < retry_at);
+        if let Some(retry_at) = self.epoll_retry_at_ms
+            && clock.now_ms >= retry_at
+        {
+            self.epoll_retry_at_ms = None;
+        }
+        let epoll_backed_off = self.epoll_retry_at_ms.is_some();
         let mut async_fd_armed = false;
         if self.live_count > 0 && !epoll_backed_off {
             if budget_remaining > 0 && !wall_hit {
@@ -2032,7 +2085,10 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                                 break 0;
                             }
                             Poll::Ready(Ok(mut guard)) => {
-                                match self.epoll_fd.get_ref().wait(&mut self.events[..], 0) {
+                                match Self::wait_zero_retry_eintr(
+                                    self.epoll_fd.get_ref(),
+                                    &mut self.events[..],
+                                ) {
                                     Ok(0) => {
                                         self.epoll_err_streak = 0;
                                         self.epoll_retry_at_ms = None;
@@ -2082,15 +2138,16 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         }
 
         // 3. Adaptive bounded active poll window (`15 us` of `epoll_wait(0)`):
-        //    ONLY when live_slots > 0 && deferred.is_empty() &&
-        //    tick_tx_bytes < 64 KiB && !shutdown && no_accept_or_timer_due!
-        let deadline_not_due = clock.now_ms < self.earliest_deadline_ms;
+        //    ONLY when live_slots > 0 && h2_activity_this_tick && no live
+        //    deferred work && tick_tx_bytes < 64 KiB && !shutdown &&
+        //    no_accept_or_timer_due && fresh clock confirms no deadline is due!
+        let h2_activity_this_tick = newly_enrolled > 0 || budget_remaining < MAX_SLOTS_PER_DRIVE;
         if self.live_count > 0
-            && self.deferred.is_empty()
+            && h2_activity_this_tick
+            && self.deferred.len() == self.stale_deferred
             && tick_tx_bytes < ACTIVE_POLL_TX_THRESHOLD
             && !any_shutting_down
             && no_accept_or_timer_due
-            && deadline_not_due
             && !more_work
             && !wall_hit
             && budget_remaining > 0
@@ -2098,50 +2155,53 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             && !self.active_poll_window.is_zero()
             && self.ingress.borrow().pending.is_empty()
         {
-            #[cfg(test)]
-            {
-                self.active_poll_entered += 1;
-            }
-            let spin_start = Instant::now();
-            let spin_deadline = spin_start + self.active_poll_window;
-            while self.live_count > 0
-                && self.deferred.is_empty()
-                && tick_tx_bytes < ACTIVE_POLL_TX_THRESHOLD
-                && budget_remaining > 0
-                && !wall_hit
-                && !more_work
-            {
-                if !self.ingress.borrow().pending.is_empty() {
-                    more_work = true;
-                    break;
+            clock = BatchClock::capture(self.epoch);
+            if clock.now_ms < self.earliest_deadline_ms {
+                #[cfg(test)]
+                {
+                    self.active_poll_entered += 1;
                 }
-                match self.epoll_wait_zero() {
-                    Ok(0) => {
-                        if Instant::now() >= spin_deadline {
-                            break;
-                        }
-                        std::hint::spin_loop();
-                    }
-                    Ok(n) => {
-                        clock = BatchClock::capture(self.epoch);
-                        async_fd_armed = false;
-                        self.dispatch_epoll_events(
-                            n,
-                            drive_start,
-                            clock,
-                            &mut budget_remaining,
-                            &mut wall_hit,
-                            &mut tick_tx_bytes,
-                            &mut more_work,
-                        );
-                        if Instant::now() >= spin_deadline {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        caph_obs::warn!("h2 reactor active epoll_wait failed: {e}");
-                        self.record_epoll_err(clock, &mut more_work);
+                let spin_deadline = clock.now + self.active_poll_window;
+                while self.live_count > 0
+                    && self.deferred.len() == self.stale_deferred
+                    && tick_tx_bytes < ACTIVE_POLL_TX_THRESHOLD
+                    && budget_remaining > 0
+                    && !wall_hit
+                    && !more_work
+                    && clock.now_ms < self.earliest_deadline_ms
+                {
+                    if !self.ingress.borrow().pending.is_empty() {
+                        more_work = true;
                         break;
+                    }
+                    match self.epoll_wait_zero() {
+                        Ok(0) => {
+                            if Instant::now() >= spin_deadline {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        Ok(n) => {
+                            clock = BatchClock::capture(self.epoch);
+                            async_fd_armed = false;
+                            self.dispatch_epoll_events(
+                                n,
+                                drive_start,
+                                clock,
+                                &mut budget_remaining,
+                                &mut wall_hit,
+                                &mut tick_tx_bytes,
+                                &mut more_work,
+                            );
+                            if clock.now >= spin_deadline {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            caph_obs::warn!("h2 reactor active epoll_wait failed: {e}");
+                            self.record_epoll_err(clock, &mut more_work);
+                            break;
+                        }
                     }
                 }
             }
@@ -2156,7 +2216,10 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 match self.epoll_fd.poll_read_ready(cx) {
                     Poll::Pending => break,
                     Poll::Ready(Ok(mut guard)) => {
-                        match self.epoll_fd.get_ref().wait(&mut self.events[..], 0) {
+                        match Self::wait_zero_retry_eintr(
+                            self.epoll_fd.get_ref(),
+                            &mut self.events[..],
+                        ) {
                             Ok(0) => {
                                 guard.clear_ready();
                                 zero_spins += 1;
@@ -2168,8 +2231,10 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                             Ok(n) => {
                                 drop(guard);
                                 for i in 0..n {
-                                    let (idx, generation) = decode_token(self.events[i].token());
-                                    self.enqueue_deferred(idx, generation, true);
+                                    let ev = self.events[i];
+                                    let (idx, generation) = decode_token(ev.token());
+                                    let readable_or_hup = ev.is_readable() || ev.is_error_or_hup();
+                                    self.enqueue_deferred(idx, generation, readable_or_hup);
                                 }
                                 more_work = true;
                                 break;
@@ -2192,13 +2257,20 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         }
 
         // 5. Worker local lazy deadline sweep (header, idle, cache trim, write
-        //    stall, abort flush, graceful GOAWAY, and shutdown deadlines).
+        //    stall, abort flush, and graceful GOAWAY deadlines).
         let timer_fired = timer_armed.is_some() && timer.as_mut().poll(cx).is_ready();
         if timer_fired {
             *timer_armed = None;
+            clock = BatchClock::capture(self.epoch);
         }
         if self.live_count > 0 && (timer_fired || clock.now_ms >= self.earliest_deadline_ms) {
-            self.sweep_deadlines(clock, &mut tick_tx_bytes);
+            self.sweep_deadlines(
+                clock,
+                drive_start,
+                &mut budget_remaining,
+                &mut wall_hit,
+                &mut tick_tx_bytes,
+            );
         }
         if let Some(retry_at) = self.epoll_retry_at_ms
             && self.live_count > 0
@@ -2232,6 +2304,9 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             *timer_armed = None;
         }
 
+        if self.live_count > 0 && self.deferred.len() > self.stale_deferred {
+            more_work = true;
+        }
         if self.live_count == 0 {
             more_work = false;
         }
@@ -2277,7 +2352,10 @@ mod tests {
         io: std::net::TcpStream,
         written_to_io: usize,
         near_rekey: Arc<AtomicBool>,
+        flip_rekey_after_written: Option<usize>,
+        total_written: usize,
         block_writes_remaining: Arc<AtomicUsize>,
+        block_shutdown_remaining: Arc<AtomicUsize>,
         max_write_chunk: Option<usize>,
         pending_control: bool,
     }
@@ -2288,7 +2366,10 @@ mod tests {
                 io,
                 written_to_io: 0,
                 near_rekey: Arc::new(AtomicBool::new(false)),
+                flip_rekey_after_written: None,
+                total_written: 0,
                 block_writes_remaining: Arc::new(AtomicUsize::new(0)),
+                block_shutdown_remaining: Arc::new(AtomicUsize::new(0)),
                 max_write_chunk: None,
                 pending_control: false,
             }
@@ -2301,8 +2382,9 @@ mod tests {
         }
 
         fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize> {
+            debug_assert!(max_len > 0);
             if max_len == 0 {
-                return Ok(0);
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             let want = max_len.min(H2_TLS_RECORD_LEN);
             if dst.capacity() - dst.len() < want {
@@ -2329,20 +2411,27 @@ mod tests {
             {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
-            if let Some(cap) = self.max_write_chunk {
+            let n = if let Some(cap) = self.max_write_chunk {
+                let mut sent = 0usize;
                 for slice in bufs {
                     if slice.is_empty() {
                         continue;
                     }
                     let take = slice.len().min(cap);
-                    let n = caph_sys::send_nonblocking(self.io.as_raw_fd(), &slice[..take])?;
-                    self.written_to_io = self.written_to_io.saturating_add(n);
-                    return Ok(n);
+                    sent = caph_sys::send_nonblocking(self.io.as_raw_fd(), &slice[..take])?;
+                    break;
                 }
-                return Ok(0);
-            }
-            let n = caph_sys::ktls::send_vectored_nonblocking(self.io.as_raw_fd(), bufs)?;
+                sent
+            } else {
+                caph_sys::ktls::send_vectored_nonblocking(self.io.as_raw_fd(), bufs)?
+            };
             self.written_to_io = self.written_to_io.saturating_add(n);
+            self.total_written = self.total_written.saturating_add(n);
+            if let Some(threshold) = self.flip_rekey_after_written
+                && self.total_written >= threshold
+            {
+                self.near_rekey.store(true, Ordering::Release);
+            }
             Ok(n)
         }
 
@@ -2362,6 +2451,13 @@ mod tests {
         }
 
         fn try_shutdown(&mut self) -> io::Result<()> {
+            if self
+                .block_shutdown_remaining
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             self.io.shutdown(std::net::Shutdown::Write)
         }
 
@@ -2719,6 +2815,14 @@ mod tests {
             drive_once(&mut reactor, &mut timer, &mut armed, false).await;
             assert_eq!(reactor.active_poll_entered, 1);
 
+            // 3b. Unrelated wake with live idle H2 slot (zero H2 activity this tick):
+            //     active poll MUST NOT spin 15 us on plain H1 / accept / heartbeat wakes!
+            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(
+                reactor.active_poll_entered, 1,
+                "tick with zero H2 activity must not enter 15 us active poll"
+            );
+
             reactor.shutdown_drain();
 
             // 4. Bulk tick (`>= 64 KiB` TX): automatically suppresses active poll!
@@ -3010,6 +3114,384 @@ mod tests {
             reactor.shutdown_drain();
             assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
             assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn expired_epoll_backoff_recovers_cleanly_without_livelock() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            reactor.active_poll_window = Duration::ZERO;
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, server, peer) = tcp_pair().await;
+            reactor
+                .enroll_one(
+                    make_enrolled(&shared, LoopbackMockTransport::new(server), peer),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Simulate 4 prior epoll errors whose backoff deadline has now expired.
+            reactor.epoll_err_streak = MAX_CONSECUTIVE_EPOLL_ERRS;
+            reactor.epoll_retry_at_ms = Some(0);
+
+            let mut enc = Encoder::new();
+            let mut req = PREFACE.to_vec();
+            frame::settings(&mut req, &[]);
+            req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/recover"));
+            write_all(&mut client, &req).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Expired backoff MUST clear before Step 2, poll epoll, serve the
+            // request, and return `more_work == false` when idle (zero livelock!).
+            let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(
+                reactor.epoll_retry_at_ms.is_none(),
+                "expired epoll_retry_at_ms must clear cleanly"
+            );
+            assert_eq!(reactor.epoll_err_streak, 0);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!more, "recovered idle reactor must not spin more_work=true");
+
+            reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn reactor_reads_ping_during_sustained_runnable_output_and_escalates_on_blocked_shutdown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Sustained runnable output (2 MiB response): client PING + RST_STREAM
+            //    must be read and serviced instead of starving!
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'M'; 2 * 1024 * 1024],
+            );
+            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            reactor.active_poll_window = Duration::ZERO;
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, server, peer) = tcp_pair().await;
+            let (idx, _) = reactor
+                .enroll_one(
+                    make_enrolled(&shared, LoopbackMockTransport::new(server), peer),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc = Encoder::new();
+            let mut req = PREFACE.to_vec();
+            frame::settings(&mut req, &[(setting::INITIAL_WINDOW_SIZE, 8 << 20)]);
+            frame::window_update(&mut req, 0, 8 << 20);
+            req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/huge"));
+            write_all(&mut client, &req).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Drive 1 starts streaming; send PING + RST_STREAM(1) while runnable output remains.
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            let mut ctrl = Vec::new();
+            let opaque = [9, 8, 7, 6, 5, 4, 3, 2];
+            frame::ping(&mut ctrl, opaque, false);
+            frame::rst_stream(&mut ctrl, 1, caph_http::h2::ErrorCode::Cancel);
+            write_all(&mut client, &ctrl).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Drive 2 must read PING + RST_STREAM despite runnable_output!
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(
+                !reactor.slots[idx]
+                    .as_deref()
+                    .unwrap()
+                    .core
+                    .conn
+                    .has_runnable_output(),
+                "RST_STREAM must be read during sustained runnable output"
+            );
+            let mut rx = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < dl, "expected PING ACK while draining");
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(50), read_buf(&mut client, &mut rx))
+                        .await;
+                if parse_h2_frames(&rx).iter().any(|(k, f, _, p)| {
+                    *k == frame::PING && (*f & frame::ACK) != 0 && p.as_slice() == opaque
+                }) {
+                    break;
+                }
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            }
+            reactor.shutdown_drain();
+
+            // 2. Blocked `try_shutdown()` (WouldBlock) with unread peer bytes/FIN:
+            //    reactor MUST escalate cleanly to Tokio Driver instead of spinning
+            //    on level triggered EPOLLIN/EPOLLRDHUP!
+            let calls2 = Arc::new(AtomicUsize::new(0));
+            let shared2 = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls2),
+                b"ok".to_vec(),
+            );
+            let mut reactor2 = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            reactor2.active_poll_window = Duration::ZERO;
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let mut t2 = LoopbackMockTransport::new(s2);
+            t2.block_shutdown_remaining = Arc::new(AtomicUsize::new(1));
+            reactor2
+                .enroll_one(make_enrolled(&shared2, t2, p2), Instant::now())
+                .unwrap();
+
+            // Send invalid preface -> connection_error(GOAWAY) -> is_finished() == true ->
+            // flush drains GOAWAY -> try_shutdown() returns WouldBlock -> MUST escalate!
+            write_all(&mut c2, b"NOT_AN_HTTP2_PREFACE_EXTRA_UNREAD_BYTES")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            drive_once(&mut reactor2, &mut timer, &mut armed, true).await;
+            assert_eq!(
+                reactor2.live_count(),
+                0,
+                "blocked try_shutdown() must escalate slot out of level triggered reactor"
+            );
+            assert_eq!(reactor2.escalations, 1);
+
+            drop(c2);
+            let dl_close = Instant::now() + Duration::from_secs(2);
+            while shared2.connections.load(Ordering::Relaxed) > 0 || shared2.admission.open() > 0 {
+                assert!(
+                    Instant::now() < dl_close,
+                    "escalated shutdown guards leaked"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn sub_ms_deadline_ceil_rounding_and_sweep_deadlines_defer_propagation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(128).unwrap();
+            reactor.active_poll_window = Duration::ZERO;
+
+            // 1. Ceiling millisecond rounding: sub millisecond deadlines ALWAYS round UP.
+            let exact = reactor.epoch + Duration::from_millis(50);
+            let sub_ms = reactor.epoch + Duration::from_millis(50) + Duration::from_micros(1);
+            let near_end = reactor.epoch + Duration::from_millis(50) + Duration::from_micros(999);
+            assert_eq!(reactor.instant_to_ms_ceil(exact), 50);
+            assert_eq!(reactor.instant_to_ms_ceil(sub_ms), 51);
+            assert_eq!(reactor.instant_to_ms_ceil(near_end), 51);
+
+            // 2. sweep_deadlines respects shared budget cap and propagates deferred work
+            //    into final `more_work` with zero stranded slots!
+            let mut clients = Vec::new();
+            let past = reactor.epoch;
+            for _ in 0..(MAX_SLOTS_PER_DRIVE + 4) {
+                let (c, s, p) = tcp_pair().await;
+                clients.push(c);
+                let (idx, _) = reactor
+                    .enroll_one(
+                        make_enrolled(&shared, LoopbackMockTransport::new(s), p),
+                        Instant::now(),
+                    )
+                    .unwrap();
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                // Arm an already expired grace_deadline so every slot needs service in sweep.
+                slot.grace_deadline = Some(past);
+                reactor.update_slot_deadline(idx);
+            }
+            assert_eq!(reactor.live_count(), MAX_SLOTS_PER_DRIVE + 4);
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(
+                more,
+                "overflowing sweep_deadlines beyond MAX_SLOTS_PER_DRIVE must defer remaining slots and return more_work=true"
+            );
+            assert!(
+                reactor.deferred.len() > reactor.stale_deferred,
+                "excess due slots must be enqueued into deduplicated deferred queue"
+            );
+
+            // Second drive finishes draining the remaining deferred slots!
+            let dl = Instant::now() + Duration::from_secs(2);
+            while reactor.live_count() > 0 {
+                assert!(Instant::now() < dl, "deferred sweep slots stranded");
+                drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            drop(clients);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn post_flush_near_rekey_limit_emits_graceful_goaway_on_same_turn() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'R'; 2048],
+            );
+            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            reactor.active_poll_window = Duration::ZERO;
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, server, peer) = tcp_pair().await;
+            let mut transport = LoopbackMockTransport::new(server);
+            // Flip near_rekey_limit to true DURING try_write_vectored once 512 bytes are flushed.
+            transport.flip_rekey_after_written = Some(512);
+            let (idx, _) = reactor
+                .enroll_one(make_enrolled(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            let mut enc = Encoder::new();
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            init.extend_from_slice(&encode_get_request(&mut enc, 1, b"/rekey"));
+            write_all(&mut client, &init).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // ONE SINGLE drive_once MUST flush the response, observe post flush
+            // near_rekey_limit(), arm grace_deadline, AND emit graceful GOAWAY immediately!
+            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(
+                reactor.slots[idx]
+                    .as_deref()
+                    .unwrap()
+                    .grace_deadline
+                    .is_some(),
+                "post flush near_rekey_limit must arm grace_deadline on the same turn"
+            );
+
+            let mut buf = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(
+                    Instant::now() < dl,
+                    "graceful GOAWAY must already be written to the socket on the same turn"
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    read_buf(&mut client, &mut buf),
+                )
+                .await;
+                if parse_h2_frames(&buf)
+                    .iter()
+                    .any(|(k, _, _, _)| *k == frame::GOAWAY)
+                {
+                    break;
+                }
+            }
+
+            reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn backpressured_level_triggered_epollin_escalates_instead_of_spinning() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'P'; 220 * 1024],
+            );
+            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            reactor.active_poll_window = Duration::ZERO;
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, server, peer) = tcp_pair().await;
+            let block_writes = Arc::new(AtomicUsize::new(usize::MAX));
+            let mut transport = LoopbackMockTransport::new(server);
+            transport.block_writes_remaining = Arc::clone(&block_writes);
+            reactor
+                .enroll_one(make_enrolled(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            // Send preface + wide window + 2 requests (each 220 KiB -> exceeds
+            // INTAKE_PAUSE_WATER = 192 KiB and OUTPUT_HIGH_WATER = 256 KiB while
+            // writes are blocked with WouldBlock!).
+            let mut enc = Encoder::new();
+            let mut burst = PREFACE.to_vec();
+            frame::settings(&mut burst, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut burst, 0, 2 << 20);
+            burst.extend_from_slice(&encode_get_request(&mut enc, 1, b"/p1"));
+            burst.extend_from_slice(&encode_get_request(&mut enc, 3, b"/p2"));
+            write_all(&mut client, &burst).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Drive 1: reads burst, queues >= 192 KiB output, hits WouldBlock on TX,
+            // pauses intake with `buffered_input_ready == true`, arms EPOLLOUT.
+            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(reactor.live_count(), 1);
+
+            // Client sends another frame while output is still blocked: level triggered
+            // EPOLLIN fires, cannot read or write -> reactor MUST escalate cleanly to
+            // edge triggered Tokio Driver instead of spinning at 100% CPU!
+            let extra = encode_get_request(&mut enc, 5, b"/p3");
+            write_all(&mut client, &extra).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(
+                reactor.live_count(),
+                0,
+                "stuck backpressured level triggered EPOLLIN must escalate to Tokio Driver"
+            );
+            assert_eq!(reactor.escalations, 1);
+
+            drop(client);
+            let dl_close = Instant::now() + Duration::from_secs(2);
+            while shared.connections.load(Ordering::Relaxed) > 0 || shared.admission.open() > 0 {
+                assert!(Instant::now() < dl_close, "escalated guards leaked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         });
     }
 }

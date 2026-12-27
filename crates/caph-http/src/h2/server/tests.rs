@@ -4378,4 +4378,27 @@ fn proactive_headers_intake_pause_and_frame_budget_and_helpers_preserve_hpack_an
     assert_eq!(u1 + u2, batch.len());
     assert_eq!(turn2_reqs, 200 - H2_TURN_FRAME_BUDGET);
     assert!(budget_cli.conn.failure().is_none());
+
+    // 5. `buffered_input_has_complete_frame` returns true immediately for a
+    //    9 byte oversized frame header (`frame_len > MIN_FRAME_SIZE`) so
+    //    drivers do not delay `FRAME_SIZE_ERROR` rejection waiting for body bytes.
+    let mut oversized_hdr = Vec::new();
+    frame::write_header(
+        &mut oversized_hdr,
+        (MIN_FRAME_SIZE + 1) as usize,
+        frame::DATA,
+        0,
+        1,
+    );
+    assert_eq!(oversized_hdr.len(), HEADER_LEN);
+    assert!(
+        buffered_input_has_complete_frame(&oversized_hdr),
+        "oversized 9 byte header must trigger immediate FRAME_SIZE_ERROR dispatch"
+    );
+    assert!(!buffered_input_has_complete_frame(
+        &oversized_hdr[..HEADER_LEN - 1]
+    ));
+    let mut partial_valid_hdr = Vec::new();
+    frame::write_header(&mut partial_valid_hdr, 16, frame::DATA, 0, 1);
+    assert!(!buffered_input_has_complete_frame(&partial_valid_hdr));
 }

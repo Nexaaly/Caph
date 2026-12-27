@@ -578,19 +578,31 @@ pub fn allowed_cpus() -> Vec<usize> {
     }
 }
 
-/// Pins the calling thread exclusively to logical CPU `cpu` via Linux
-/// `sched_setaffinity(0, ...)`.
-pub fn pin_current_thread_to_cpu(cpu: usize) -> io::Result<()> {
-    let bits_per_word = std::mem::size_of::<std::ffi::c_ulong>() * 8;
-    let max_cpus = MAX_CPUSET_WORDS * bits_per_word;
-    if cpu >= max_cpus {
+/// Sets the calling thread's CPU affinity mask to the exact set of logical CPU
+/// IDs in `cpus` via Linux `sched_setaffinity(0, ...)`, automatically sizing
+/// the bitmask up to 65536 CPUs.
+pub fn set_current_thread_affinity(cpus: &[usize]) -> io::Result<()> {
+    if cpus.is_empty() {
         return Err(io::Error::from_raw_os_error(ffi::EINVAL));
     }
-    let word_idx = cpu / bits_per_word;
-    let bit_idx = cpu % bits_per_word;
-    let words = (word_idx + 1).max(DEFAULT_CPUSET_WORDS);
+    let bits_per_word = std::mem::size_of::<std::ffi::c_ulong>() * 8;
+    let max_cpus = MAX_CPUSET_WORDS * bits_per_word;
+    let mut max_cpu = 0usize;
+    for &cpu in cpus {
+        if cpu >= max_cpus {
+            return Err(io::Error::from_raw_os_error(ffi::EINVAL));
+        }
+        if cpu > max_cpu {
+            max_cpu = cpu;
+        }
+    }
+    let words = (max_cpu / bits_per_word + 1).max(DEFAULT_CPUSET_WORDS);
     let mut mask: Vec<std::ffi::c_ulong> = vec![0; words];
-    mask[word_idx] = (1 as std::ffi::c_ulong) << bit_idx;
+    for &cpu in cpus {
+        let word_idx = cpu / bits_per_word;
+        let bit_idx = cpu % bits_per_word;
+        mask[word_idx] |= (1 as std::ffi::c_ulong) << bit_idx;
+    }
     let byte_len = mask.len() * std::mem::size_of::<std::ffi::c_ulong>();
     // SAFETY: `mask` is a valid initialized `cpu_set_t` buffer of `byte_len`
     // bytes (`pid = 0` targets the calling thread) and `sched_setaffinity`
@@ -599,6 +611,12 @@ pub fn pin_current_thread_to_cpu(cpu: usize) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Pins the calling thread exclusively to logical CPU `cpu` via Linux
+/// `sched_setaffinity(0, ...)`.
+pub fn pin_current_thread_to_cpu(cpu: usize) -> io::Result<()> {
+    set_current_thread_affinity(&[cpu])
 }
 
 #[cfg(test)]
@@ -944,15 +962,35 @@ mod tests {
         );
 
         let target_cpu = cpus[0];
-        let pinned_mask = std::thread::spawn(move || {
+        let full_cpus = cpus.clone();
+        let (pinned_mask, restored_mask) = std::thread::spawn(move || {
             super::pin_current_thread_to_cpu(target_cpu).unwrap();
-            super::allowed_cpus()
+            let pinned = super::allowed_cpus();
+            super::set_current_thread_affinity(&full_cpus).unwrap();
+            let restored = super::allowed_cpus();
+            (pinned, restored)
         })
         .join()
         .unwrap();
         assert_eq!(pinned_mask, vec![target_cpu]);
+        assert_eq!(
+            restored_mask, cpus,
+            "set_current_thread_affinity must restore the full inherited CPU mask"
+        );
 
-        // Out of range CPU index fails cleanly with EINVAL.
+        // Empty and out of range CPU masks fail cleanly with EINVAL.
+        assert_eq!(
+            super::set_current_thread_affinity(&[])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(super::ffi::EINVAL)
+        );
+        assert_eq!(
+            super::set_current_thread_affinity(&[usize::MAX])
+                .unwrap_err()
+                .raw_os_error(),
+            Some(super::ffi::EINVAL)
+        );
         assert_eq!(
             super::pin_current_thread_to_cpu(usize::MAX)
                 .unwrap_err()

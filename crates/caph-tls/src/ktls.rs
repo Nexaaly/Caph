@@ -1120,13 +1120,14 @@ impl<O: KtlsOps> RawKtlsStream<O> {
     /// driving the shared RFC 8446 control plane (`close_notify`, alerts,
     /// `user_canceled`, `KeyUpdate`, CCS, `MSG_CTRUNC`, `EIO`/`EBADMSG`/`EMSGSIZE`).
     ///
-    /// Returns `Ok(0)` on clean TLS `close_notify` EOF or when `max_len == 0`,
-    /// and `Err(WouldBlock)` when no decrypted application data is currently
-    /// ready.
+    /// Returns `Ok(0)` unambiguously on clean TLS `close_notify` EOF, and
+    /// `Err(WouldBlock)` when no decrypted application data is currently ready
+    /// (or defensively if called with `max_len == 0`).
     pub fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize> {
         self.core.check_fatal()?;
+        debug_assert!(max_len > 0, "try_read_vec requires nonzero max_len");
         if max_len == 0 {
-            return Ok(0);
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let fd = self.io.as_raw_fd();
         if self.core.prepare_read(fd, |ops, record_type, payload| {

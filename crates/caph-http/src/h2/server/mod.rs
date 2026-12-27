@@ -846,9 +846,11 @@ const CLOSED_MEMORY: usize = 512;
 /// Output queued beyond this pauses reading and data flushing.
 const OUTPUT_HIGH_WATER: usize = 256 * 1024;
 /// Proactive `HEADERS` intake pause watermark: once pending output reaches
-/// 192 KiB, `recv_frames` stops BEFORE decoding another `HEADERS` frame (zero
-/// HPACK mutation) while still processing control frames (`WINDOW_UPDATE`,
-/// `PING`, `RST_STREAM`, `GOAWAY`, `SETTINGS`).
+/// 192 KiB, `recv_frames` stops BEFORE decoding a `HEADERS` frame (zero HPACK
+/// state mutation). Control frames (`WINDOW_UPDATE`, `PING`, `RST_STREAM`,
+/// `GOAWAY`, `SETTINGS`) ahead of a paused `HEADERS` frame keep processing;
+/// frames queued behind it wait until pending output drains below 192 KiB
+/// (deadlock free because `out` drains on socket writability alone).
 pub const INTAKE_PAUSE_WATER: usize = 192 * 1024;
 /// Maximum HTTP/2 frames decoded in one `recv_frames` turn before returning
 /// cleanly so busy connections flush and yield fairly to sibling sockets
@@ -856,16 +858,18 @@ pub const INTAKE_PAUSE_WATER: usize = 192 * 1024;
 pub const H2_TURN_FRAME_BUDGET: usize = 128;
 
 /// Returns `true` when `buf` begins with at least one complete HTTP/2 frame
-/// (`buf.len() >= 9` and `buf.len() >= 9 + frame_length`), allowing drivers to
-/// gate record tail holds and buffered-input resume without stalling on partial
-/// frames.
+/// (`buf.len() >= 9` and `buf.len() >= 9 + frame_length`), or an oversized
+/// frame header (`frame_length > MIN_FRAME_SIZE`) that `recv_frames` rejects
+/// immediately with `FRAME_SIZE_ERROR` without waiting for payload bytes.
+/// Allows drivers to gate record tail holds and buffered input resume without
+/// stalling on partial frames.
 #[inline]
 pub fn buffered_input_has_complete_frame(buf: &[u8]) -> bool {
     if buf.len() < HEADER_LEN {
         return false;
     }
-    let frame_len = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]) as usize;
-    buf.len() >= HEADER_LEN + frame_len
+    let frame_len = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]);
+    frame_len > MIN_FRAME_SIZE || buf.len() >= HEADER_LEN + frame_len as usize
 }
 /// Bytes one stream may send before the next stream gets a turn when multiple
 /// streams are runnable.
@@ -1376,7 +1380,8 @@ impl Connection {
             }
             // Proactive HEADERS intake pause: stop cleanly before decoding a
             // new HEADERS frame when pending output already reached 192 KiB
-            // (zero HPACK state mutation, leaving control frames unblocked).
+            // (zero HPACK state mutation; control frames ahead already ran,
+            // and queued frames behind wait until `out` drains below 192 KiB).
             if self.phase == Phase::Open
                 && header.kind == frame::HEADERS
                 && self.continuation.is_none()

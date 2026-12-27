@@ -3386,8 +3386,9 @@ pub(super) fn lookup_fast_with_lease_at(
                 return None;
             }
             OracleDecision::ForceRevalidate => {
-                if let Some(entry) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
-                    entry.fast_handoff_until = None;
+                if let Some(removed) = cache.entries.remove(&lookup as &dyn SlotKeyRef) {
+                    cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes_used);
+                    cache.maybe_shrink();
                 }
                 drop(cache);
                 front_invalidate_path(q.key, q.path);
@@ -5328,99 +5329,156 @@ mod h2_gold_tests {
 
     #[test]
     fn stat_oracle_evicted_tombstone_forces_revalidation_and_404_flood_preserves_hot_refresh() {
-        let dir = std::env::temp_dir().join(format!(
-            "caph-oracle-tomb-force-reval-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("hot.txt");
-        std::fs::write(&file, b"HOT_V1").unwrap();
-        let spec = FilesSpec {
-            root: dir.clone(),
-            try_files: Vec::new(),
-            index: vec!["index.html".to_owned()],
-        };
-        let key = FileCacheKey {
-            instance: 709,
-            generation: 1,
-            site: 0,
-            route: 0,
-        };
-        let oracle = Arc::new(StatOracle::new());
-        let cache = make_worker_cache_for_test(
-            0,
-            Arc::clone(&oracle),
-            Duration::from_millis(50),
-            Duration::from_secs(2),
-        );
-        register_route_config(&cache, key, &spec, &[], None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-oracle-tomb-force-reval-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("hot.txt");
+            std::fs::write(&file, b"HOT_V1").unwrap();
+            let spec = FilesSpec {
+                root: dir.clone(),
+                try_files: Vec::new(),
+                index: vec!["index.html".to_owned()],
+            };
+            let key = FileCacheKey {
+                instance: 709,
+                generation: 1,
+                site: 0,
+                route: 0,
+            };
+            let oracle = Arc::new(StatOracle::new());
+            let cache = make_worker_cache_for_test(
+                0,
+                Arc::clone(&oracle),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+            );
+            register_route_config(&cache, key, &spec, &[], None);
 
-        let t0 = Instant::now();
-        let s0 = super::super::next_obs_seq();
-        let loaded_v1 = make_loaded_identity(&file, b"HOT_V1", t0, s0);
-        update_cache(&cache, key, b"/hot.txt", &loaded_v1, &[], &[], None);
+            let t0 = Instant::now();
+            let s0 = super::super::next_obs_seq();
+            let loaded_v1 = make_loaded_identity(&file, b"HOT_V1", t0, s0);
+            update_cache(&cache, key, b"/hot.txt", &loaded_v1, &[], &[], None);
 
-        // 1. Sustained 404 flood across unrelated paths must NOT block refreshes
-        //    of already present hot oracle entries.
-        for i in 0..4_096usize {
-            let p = format!("/missing-flood-{i}");
-            let seq = super::super::next_obs_seq();
-            oracle.record_invalidation(key, p.as_bytes(), t0, seq, None);
-        }
-        let t1 = t0 + Duration::from_millis(60);
-        let s1 = super::super::next_obs_seq();
-        let refreshed_hot = make_loaded_identity(&file, b"HOT_V1", t1, s1);
-        // Simulate a load that started BEFORE the 404 flood finished (`s0 + 1`),
-        // proving present hot slots check only their own `min_load_seq`.
-        let mut mid_refresh = refreshed_hot;
-        mid_refresh.start_seq = s0 + 1;
-        oracle.record_loaded(key, b"/hot.txt", &mid_refresh, &[], None);
-        let dec = oracle.check_or_claim_probe(
-            key,
-            b"/hot.txt",
-            loaded_v1.base_id,
-            s0,
-            &[None, None, None],
-            t1 + Duration::from_millis(5),
-            Duration::from_millis(50),
-            Duration::from_secs(2),
-            0,
-            true,
-        );
-        assert!(
-            matches!(dec, OracleDecision::FreshMatch { .. }),
-            "404 flood on unrelated paths must not suppress hot oracle refreshes"
-        );
+            // 1. Deterministically find an unrelated 404 path colliding with `/hot.txt`
+            //    in BOTH shard index and tombstone bucket, then bump that exact bucket
+            //    and confirm the present hot entry still refreshes via its own `min_load_seq`.
+            let hot_h = StatOracle::key_hash(key, b"/hot.txt");
+            let hot_shard = StatOracle::shard_index_from_hash(hot_h);
+            let hot_tomb = StatOracle::tombstone_index_from_hash(hot_h);
+            let mut collider = None;
+            for i in 0..100_000usize {
+                let p = format!("/missing-collider-{i}");
+                let h = StatOracle::key_hash(key, p.as_bytes());
+                if StatOracle::shard_index_from_hash(h) == hot_shard
+                    && StatOracle::tombstone_index_from_hash(h) == hot_tomb
+                {
+                    collider = Some(p);
+                    break;
+                }
+            }
+            let collider = collider.expect("found deterministic same shard/bucket 404 collider");
+            let mid_seq = super::super::next_obs_seq();
+            let flood_seq = super::super::next_obs_seq();
+            oracle.record_invalidation(key, collider.as_bytes(), t0, flood_seq, None);
 
-        // 2. Absent slot whose hashed tombstone floor exceeds `local_start_seq`
-        //    returns ForceRevalidate instead of serving stale via SWR.
-        let stale_file = dir.join("evicted.txt");
-        std::fs::write(&stale_file, b"OLD_V1").unwrap();
-        let s_old = super::super::next_obs_seq();
-        let loaded_old = make_loaded_identity(&stale_file, b"OLD_V1", t0, s_old);
-        // Populate local cache without populating oracle to model an evicted oracle slot.
-        lock_cache(&cache).oracle = None;
-        update_cache(&cache, key, b"/evicted.txt", &loaded_old, &[], &[], None);
-        lock_cache(&cache).oracle = Some(Arc::clone(&oracle));
+            let t1 = t0 + Duration::from_millis(60);
+            let mut mid_refresh = make_loaded_identity(&file, b"HOT_V1", t1, mid_seq);
+            mid_refresh.start_seq = mid_seq;
+            assert!(mid_refresh.start_seq < flood_seq);
+            oracle.record_loaded(key, b"/hot.txt", &mid_refresh, &[], None);
+            let dec = oracle.check_or_claim_probe(
+                key,
+                b"/hot.txt",
+                loaded_v1.base_id,
+                s0,
+                &[None, None, None],
+                t1 + Duration::from_millis(5),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+                0,
+                true,
+            );
+            assert!(
+                matches!(dec, OracleDecision::FreshMatch { .. }),
+                "exact same bucket 404 collision must not suppress hot oracle refreshes"
+            );
 
-        let inv_seq = super::super::next_obs_seq();
-        oracle.record_invalidation(key, b"/evicted.txt", t0, inv_seq, None);
-        let q = FastStaticQuery {
-            key,
-            path: b"/evicted.txt",
-            head_only: false,
-            can_stream: true,
-            accept_encoding: None,
-            encode: None,
-            rules: &[],
-        };
-        assert!(
-            lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(80)).is_none(),
-            "absent oracle slot below tombstone floor must refuse stale SWR and force revalidation"
-        );
+            // 2. Inside a Tokio runtime (`can_spawn_bg == true`), an absent oracle slot
+            //    whose hashed tombstone floor exceeds `local_start_seq` returns
+            //    `ForceRevalidate` and removes the stale local entry (without tombstoning)
+            //    so concurrent lookups also miss and coalesce on singleflight.
+            let stale_file = dir.join("evicted.txt");
+            std::fs::write(&stale_file, b"OLD_V1").unwrap();
+            let s_old = super::super::next_obs_seq();
+            let loaded_old = make_loaded_identity(&stale_file, b"OLD_V1", t0, s_old);
+            lock_cache(&cache).oracle = None;
+            update_cache(&cache, key, b"/evicted.txt", &loaded_old, &[], &[], None);
+            lock_cache(&cache).oracle = Some(Arc::clone(&oracle));
 
-        let _ = std::fs::remove_dir_all(&dir);
+            let inv_seq = super::super::next_obs_seq();
+            oracle.record_invalidation(key, b"/evicted.txt", t0, inv_seq, None);
+
+            let direct_dec = oracle.check_or_claim_probe(
+                key,
+                b"/evicted.txt",
+                loaded_old.base_id,
+                s_old,
+                &[None, None, None],
+                t0 + Duration::from_millis(80),
+                Duration::from_millis(50),
+                Duration::from_secs(2),
+                0,
+                true,
+            );
+            assert!(
+                matches!(direct_dec, OracleDecision::ForceRevalidate),
+                "absent oracle slot below tombstone floor must return ForceRevalidate"
+            );
+
+            let q = FastStaticQuery {
+                key,
+                path: b"/evicted.txt",
+                head_only: false,
+                can_stream: true,
+                accept_encoding: None,
+                encode: None,
+                rules: &[],
+            };
+            assert!(
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(80))
+                    .is_none(),
+                "ForceRevalidate must refuse stale SWR even when Tokio runtime is active"
+            );
+            // Local entry was evicted without creating a local tombstone, so a concurrent
+            // second request also misses cleanly instead of serving stale V1!
+            let lookup = LookupKey(key, b"/evicted.txt");
+            {
+                let c = lock_cache(&cache);
+                assert!(
+                    !c.entries.contains_key(&lookup as &dyn SlotKeyRef),
+                    "ForceRevalidate must remove stale local entry so concurrent requests coalesce"
+                );
+                assert!(
+                    c.tombstones.is_empty(),
+                    "ForceRevalidate must not insert a local tombstone on a bucket collision"
+                );
+            }
+            assert!(
+                lookup_fast_with_lease_at(&cache, &q, &[], t0 + Duration::from_millis(81))
+                    .is_none(),
+                "concurrent second lookup must also miss instead of serving stale V1"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]

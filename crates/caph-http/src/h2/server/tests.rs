@@ -5090,8 +5090,32 @@ fn recv_with_fast_path_capped_zero_clamps_to_one_and_preserves_continuation_acro
     assert_eq!(handled, 2);
     let _ = cli.output();
 
-    // 2. A HEADERS + CONTINUATION sequence whose output exceeds cap completes
-    //    without splitting mid CONTINUATION block.
+    // 2. A HEADERS + CONTINUATION sequence completes even when pending output
+    //    already reached the intake cap before the CONTINUATION fragment
+    //    arrives, while a subsequent fresh HEADERS frame pauses at the same cap.
+    let mut slow_req = Vec::new();
+    let mut slow_block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/slow-output-producer".as_slice()),
+        ]
+        .into_iter(),
+        &mut slow_block,
+    );
+    frame::headers(&mut slow_req, 5, &slow_block, true, 16_384);
+    let slow_used = cli
+        .conn
+        .recv_with_fast_path_capped(&slow_req, now, 16, |_, _| {});
+    assert_eq!(slow_used, slow_req.len());
+    assert!(matches!(
+        cli.conn.poll_event(),
+        Some(Event::Request { stream: 5, .. })
+    ));
+    assert_eq!(cli.conn.pending_output_len(), 0);
+
     let mut cont_block = Vec::new();
     cli.encoder.encode(
         [
@@ -5105,42 +5129,90 @@ fn recv_with_fast_path_capped_zero_clamps_to_one_and_preserves_continuation_acro
     );
     let split = cont_block.len() / 2;
     let mut cont_wire = Vec::new();
-    frame::write_header(&mut cont_wire, split, frame::HEADERS, frame::END_STREAM, 5);
+    frame::write_header(&mut cont_wire, split, frame::HEADERS, frame::END_STREAM, 7);
     cont_wire.extend_from_slice(&cont_block[..split]);
     frame::write_header(
         &mut cont_wire,
         cont_block.len() - split,
         frame::CONTINUATION,
         frame::END_HEADERS,
-        5,
+        7,
     );
     cont_wire.extend_from_slice(&cont_block[split..]);
 
+    let cap = 16usize;
     let mut cont_handled = 0usize;
-    // Feed HEADERS fragment first, then append a tiny response-like pending
-    // byte check via cap = 1 on the CONTINUATION fragment so CONTINUATION must
-    // bypass the HEADERS intake cap cleanly.
-    let u1 =
-        cli.conn
-            .recv_with_fast_path_capped(&cont_wire[..HEADER_LEN + split], now, 1, |_, resp| {
-                if resp.send_preencoded_inline(&[&head], b"ok") {
-                    cont_handled += 1;
-                }
-            });
+    // Feed the incomplete HEADERS fragment while pending output is below cap,
+    // then queue response output on stream 5 so pending_output_len() >= cap
+    // BEFORE feeding the CONTINUATION fragment.
+    let u1 = cli.conn.recv_with_fast_path_capped(
+        &cont_wire[..HEADER_LEN + split],
+        now,
+        cap,
+        |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                cont_handled += 1;
+            }
+        },
+    );
     assert_eq!(u1, HEADER_LEN + split);
     assert_eq!(cont_handled, 0);
     assert!(cli.conn.has_incomplete_headers());
 
-    let u2 =
+    assert!(
         cli.conn
-            .recv_with_fast_path_capped(&cont_wire[HEADER_LEN + split..], now, 1, |_, resp| {
-                if resp.send_preencoded_inline(&[&head], b"ok") {
-                    cont_handled += 1;
-                }
-            });
+            .send_preencoded_inline(5, &[&head], b"queued-output-past-cap", false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        cli.conn.pending_output_len() >= cap,
+        "pending output ({}) must already reach cap ({cap}) before feeding CONTINUATION",
+        cli.conn.pending_output_len()
+    );
+
+    let u2 = cli.conn.recv_with_fast_path_capped(
+        &cont_wire[HEADER_LEN + split..],
+        now,
+        cap,
+        |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                cont_handled += 1;
+            }
+        },
+    );
     assert_eq!(u2, cont_wire.len() - (HEADER_LEN + split));
     assert_eq!(cont_handled, 1);
     assert!(!cli.conn.has_incomplete_headers());
+
+    // Confirm a fresh HEADERS frame on stream 9 genuinely pauses while pending
+    // output remains at or above the same cap.
+    let mut blocked_req = Vec::new();
+    let mut blocked_block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/after-cont".as_slice()),
+        ]
+        .into_iter(),
+        &mut blocked_block,
+    );
+    frame::headers(&mut blocked_req, 9, &blocked_block, true, 16_384);
+    assert!(cli.conn.pending_output_len() >= cap);
+    let u3 = cli
+        .conn
+        .recv_with_fast_path_capped(&blocked_req, now, cap, |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                cont_handled += 1;
+            }
+        });
+    assert_eq!(
+        u3, 0,
+        "fresh HEADERS must pause once pending output already reached cap"
+    );
+    assert_eq!(cont_handled, 1);
 }
 
 #[test]

@@ -1074,7 +1074,9 @@ impl<T> H2ConnSlot<T> {
         if let Some(d) = self.write_deadline {
             consider(d);
         }
-        if let Some(d) = self.grace_deadline {
+        if !self.core.closing
+            && let Some(d) = self.grace_deadline
+        {
             consider(d);
         }
         if self.core.conn.active_streams() == 0
@@ -1836,14 +1838,15 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         }
         // Preserve the EOF drain deadline across EVERY escalation path whenever
         // `core.eof` is set so Tokio `serve_escalated` never runs without an
-        // EOF deadline.
-        let effective_eof_deadline = eof_deadline.or(slot.eof_deadline).or_else(|| {
+        // EOF deadline, preferring any stored `slot.eof_deadline` over a newly
+        // supplied fallback.
+        let effective_eof_deadline = slot.eof_deadline.or(eof_deadline).or_else(|| {
             slot.core
                 .eof
                 .then(|| deadline_after(now, slot.core.idle.min(SHUTDOWN_GRACE)))
         });
         let deadlines = EscalatedDeadlines {
-            grace_deadline: slot.grace_deadline,
+            grace_deadline: slot.grace_deadline.filter(|_| !slot.core.closing),
             eof_deadline: effective_eof_deadline,
             abort_deadline: slot.abort_deadline,
             write_deadline: slot.write_deadline,
@@ -2476,9 +2479,16 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                         return match slot.stream.try_shutdown(gather_slab) {
                             Ok(()) => PostSlotAction::Close { linger: false },
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                let eof_deadline = slot.core.eof.then(|| {
-                                    deadline_after(clock.now, slot.core.idle.min(SHUTDOWN_GRACE))
-                                });
+                                let eof_deadline = if slot.core.eof {
+                                    Some(slot.eof_deadline.unwrap_or_else(|| {
+                                        deadline_after(
+                                            clock.now,
+                                            slot.core.idle.min(SHUTDOWN_GRACE),
+                                        )
+                                    }))
+                                } else {
+                                    slot.eof_deadline
+                                };
                                 PostSlotAction::Escalate {
                                     eof_deadline,
                                     initial_event: None,
@@ -2645,9 +2655,12 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         // (`128 KiB`) used by `run_bounded_rx_phase_a` and resume at
         // `H2_REACTOR_INTAKE_RESUME` (`64 KiB`) for explicit hysteresis with
         // zero `[128 KiB, 192 KiB)` no progress epoll readiness loop.
-        let over_pause_water = !slot.core.conn.wants_read()
-            || slot.core.buffered_input_ready
-            || pending_len >= H2_REACTOR_INTAKE_CAP;
+        // Distinguish runnable buffered input (`buffered_input_ready`) from
+        // output pressure so buffered frames and locally observable TLS EOF
+        // never enter RX pause (`OutOnly`) while protocol reads are allowed
+        // and pending output is below `H2_REACTOR_INTAKE_CAP` (or at or below
+        // `H2_REACTOR_INTAKE_RESUME` when already paused).
+        let over_pause_water = !slot.core.conn.wants_read() || pending_len >= H2_REACTOR_INTAKE_CAP;
         let below_resume_water =
             slot.core.conn.wants_read() && pending_len <= H2_REACTOR_INTAKE_RESUME;
         let next_rx_paused = if was_rx_paused {
@@ -2998,6 +3011,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 Ok(TransportRead::CleanEof) => {
                     slot.core.eof = true;
                     slot.core.closing = true;
+                    slot.grace_deadline = None;
                     slot.eof_deadline = Some(deadline_after(
                         clock.now,
                         slot.core.idle.min(SHUTDOWN_GRACE),
@@ -3503,6 +3517,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                             slot.core.stall_notsent = StallNotsent::Unavailable;
                             slot.core.notsent_credited_bytes = 0;
                             slot.write_deadline = None;
+                            slot.grace_deadline = None;
                             slot.core.conn.shutdown_now();
                             need_service = true;
                         } else {
@@ -3976,6 +3991,7 @@ mod tests {
         pending_control: bool,
         tx_log: Option<TxLog>,
         log_id: usize,
+        captured_deadlines: Option<Arc<Mutex<Option<EscalatedDeadlines>>>>,
     }
 
     impl LoopbackMockTransport {
@@ -3993,6 +4009,7 @@ mod tests {
                 pending_control: false,
                 tx_log: None,
                 log_id: 0,
+                captured_deadlines: None,
             }
         }
 
@@ -4181,6 +4198,9 @@ mod tests {
             initial_events: Vec<Event>,
         ) {
             debug_assert_eq!(core.conn.terminal_pending_len(), 0);
+            if let Some(slot) = &self.captured_deadlines {
+                *slot.lock().unwrap() = Some(deadlines);
+            }
             if let Ok(tcp) = TcpStream::from_std(self.io) {
                 tokio::spawn(super::super::serve_escalated(
                     core,
@@ -6527,18 +6547,18 @@ mod tests {
                 pending_fs_streams: Vec::new(),
             };
 
-            // 1. Stalled socket + post TX RX crossing INTAKE_PAUSE_WATER must
-            //    compute `rx_paused = true` (`OutOnly`) and `requeue = false`.
+            // 1. Stalled socket + pending output reaching H2_REACTOR_INTAKE_CAP
+            //    must compute `rx_paused = true` (`OutOnly`) and `requeue = false`.
             let mut enc = Encoder::new();
             let mut req = PREFACE.to_vec();
-            frame::settings(&mut req, &[]);
+            frame::settings(&mut req, &[(setting::INITIAL_WINDOW_SIZE, 1024 * 1024)]);
             frame::window_update(&mut req, 0, 1024 * 1024);
             req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/big"));
             slot.core.input.extend_from_slice(&req);
             let _ = slot.core.process_input_with_grace(now, false);
             slot.core.conn.flush_batched();
             slot.core.buffered_input_ready = true;
-            assert!(slot.core.conn.pending_output_len() > 0);
+            assert!(slot.core.conn.pending_output_len() >= H2_REACTOR_INTAKE_CAP);
 
             match H2ReactorCore::<LoopbackMockTransport>::compute_post_slot_keep(&slot, false, true)
             {
@@ -6550,7 +6570,7 @@ mod tests {
                     assert!(need_epoll_out);
                     assert!(
                         rx_paused,
-                        "stalled TX with buffered_input_ready must pause RX"
+                        "stalled TX at or above H2_REACTOR_INTAKE_CAP must pause RX"
                     );
                     assert!(!requeue, "stalled paused slot must wait for EPOLLOUT");
                 }
@@ -7568,6 +7588,409 @@ mod tests {
             assert!(reactor.flush_batch.drain_buf.capacity() >= H2_MAX_FLUSH_SLOTS);
 
             drop(clients);
+            reactor.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn idle_closure_clears_grace_deadline_and_closing_ignores_expired_grace_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client, server, peer) = tcp_pair().await;
+            let transport = LoopbackMockTransport::new(server);
+            let block_writes = Arc::clone(&transport.block_writes_remaining);
+            let (idx, _) = reactor
+                .enroll_one(make_enrolled_mock(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            // Establish an active HTTP/2 connection so `last_fast_activity` is populated.
+            let mut enc = Encoder::new();
+            let mut init = PREFACE.to_vec();
+            frame::settings(&mut init, &[]);
+            init.extend_from_slice(&encode_get_request(&mut enc, 1, b"/idle-grace"));
+            write_all(&mut client, &init).await.unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let mut rx = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while calls.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut client, &mut rx))
+                        .await;
+            }
+            assert!(reactor.meta[idx].is_occupied());
+
+            // Block writes so final GOAWAY stays resident after idle closure,
+            // arm a soon expiring `grace_deadline`, and expire the idle timeout first.
+            block_writes.store(16, Ordering::Release);
+            let now = Instant::now();
+            let old_grace = now + Duration::from_millis(20);
+            {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                slot.core.idle = Duration::from_millis(100);
+                slot.core.last_fast_activity = Some(now - Duration::from_millis(200));
+                slot.grace_deadline = Some(old_grace);
+            }
+            reactor.update_slot_deadline(idx);
+
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(reactor.meta[idx].is_occupied());
+            {
+                let slot = reactor.slots[idx].as_deref().unwrap();
+                assert!(slot.core.closing, "idle timeout must enter final closure");
+                assert!(
+                    slot.grace_deadline.is_none(),
+                    "idle closure must clear any outstanding grace_deadline"
+                );
+                assert_eq!(slot.next_deadline(), slot.write_deadline);
+                if let Some(next_dl) = slot.next_deadline() {
+                    assert!(
+                        next_dl > old_grace,
+                        "remaining deadline after idle closure must not be the cleared grace_deadline"
+                    );
+                }
+            }
+            drop(client);
+            reactor.shutdown_drain();
+
+            // Verify defense in depth on a quiet resident closing slot (no
+            // kernel EPOLLOUT readiness): even if an expired `grace_deadline`
+            // is present while `core.closing` is true, `next_deadline()`
+            // excludes it and `poll_drive` does NOT repeatedly retrigger.
+            let calls2 = Arc::new(AtomicUsize::new(0));
+            let shared2 = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls2),
+                vec![b'G'; 128 * 1024],
+            );
+            let mut reactor2 = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client2, server2, peer2) = tcp_pair().await;
+            let (idx2, _) = reactor2
+                .enroll_one(
+                    make_enrolled_mock(&shared2, LoopbackMockTransport::new(server2), peer2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut init2 = PREFACE.to_vec();
+            frame::settings(&mut init2, &[]);
+            init2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/blocked-win"));
+            write_all(&mut client2, &init2).await.unwrap();
+            let mut rx2 = Vec::new();
+            let mut got2 = 0usize;
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while got2 < 65_535 {
+                assert!(Instant::now() < dl2);
+                let _ = drive_once(&mut reactor2, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut client2, &mut rx2))
+                        .await;
+                got2 = parse_h2_frames(&rx2)
+                    .iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                    .map(|(_, _, _, p)| p.len())
+                    .sum();
+            }
+            assert!(reactor2.meta[idx2].is_occupied());
+            assert_eq!(reactor2.meta[idx2].epoll_interest, EpollInterest::InRdhup);
+
+            let stale_past = reactor2.epoch;
+            {
+                let slot = reactor2.slots[idx2].as_deref_mut().unwrap();
+                slot.core.closing = true;
+                slot.grace_deadline = Some(stale_past);
+                slot.write_deadline = None;
+                slot.abort_deadline = None;
+                slot.core.conn.shutdown_now();
+                let pending = slot.core.conn.pending_output_len();
+                slot.core.conn.advance_output(pending);
+                assert!(
+                    slot.next_deadline().is_none(),
+                    "closing slot must exclude grace_deadline from next_deadline()"
+                );
+            }
+            reactor2.update_slot_deadline(idx2);
+            assert_eq!(reactor2.meta[idx2].next_deadline_ms, u64::MAX);
+            // Force a deadline sweep pass to confirm sweep_deadlines clears
+            // earliest_deadline_ms and does not arm an expired wakeup timer.
+            reactor2.earliest_deadline_ms = 0;
+            armed = None;
+
+            let more1 = drive_once(&mut reactor2, &mut timer, &mut armed, true).await;
+            assert!(
+                !more1,
+                "expired grace_deadline on a closing slot must not trigger reactor wakeups"
+            );
+            assert_eq!(reactor2.earliest_deadline_ms, u64::MAX);
+            assert!(armed.is_none());
+
+            let more2 = drive_once(&mut reactor2, &mut timer, &mut armed, true).await;
+            assert!(
+                !more2,
+                "subsequent poll_drive must stay idle with zero repeated wakeups"
+            );
+            assert!(armed.is_none());
+
+            drop(client2);
+            reactor2.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn buffered_input_and_local_peer_closed_progress_with_stalled_tx_below_resume_watermark() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1. Complete buffered frames below H2_REACTOR_INTAKE_RESUME (64 KiB)
+            //    must NOT pause RX or stall when TX is stalled.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'M'; 24 * 1024],
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (client, server, peer) = tcp_pair().await;
+            let transport = LoopbackMockTransport::new(server);
+            let block_writes = Arc::clone(&transport.block_writes_remaining);
+            let (idx, _) = reactor
+                .enroll_one(make_enrolled_mock(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            let mut enc = Encoder::new();
+            let mut req1 = PREFACE.to_vec();
+            frame::settings(&mut req1, &[(setting::INITIAL_WINDOW_SIZE, 1024 * 1024)]);
+            frame::window_update(&mut req1, 0, 1024 * 1024);
+            req1.extend_from_slice(&encode_get_request(&mut enc, 1, b"/first"));
+            let req2 = encode_get_request(&mut enc, 3, b"/second-buffered");
+
+            let now = Instant::now();
+            {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                slot.core.input.extend_from_slice(&req1);
+                let _ = slot.core.process_input_with_grace(now, false);
+                slot.core.conn.flush_batched();
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                let pending = slot.core.conn.pending_output_len();
+                assert!(
+                    pending > 0 && pending <= H2_REACTOR_INTAKE_RESUME,
+                    "expected pending output in (0, 64 KiB], got {pending}"
+                );
+                // Stage a complete buffered frame with `buffered_input_ready = true`
+                // while TX is stalled and connection was previously unpaused.
+                slot.core.input.extend_from_slice(&req2);
+                slot.core.buffered_input_ready = true;
+
+                match H2ReactorCore::<LoopbackMockTransport>::compute_post_slot_keep(
+                    slot, false, true,
+                ) {
+                    PostSlotAction::Keep {
+                        need_epoll_out,
+                        rx_paused,
+                        requeue,
+                    } => {
+                        assert!(need_epoll_out);
+                        assert!(
+                            !rx_paused,
+                            "buffered_input_ready below resume watermark must NOT enter RX pause"
+                        );
+                        assert!(
+                            requeue,
+                            "runnable buffered input below resume watermark must requeue locally"
+                        );
+                    }
+                    _ => panic!("expected Keep"),
+                }
+            }
+
+            // Stall TX writes and enqueue locally (no socket EPOLLIN): reactor
+            // must process the buffered stream 3 immediately without waiting
+            // for socket writability, keeping EpollInterest::RwRdhup.
+            block_writes.store(16, Ordering::Release);
+            reactor.enqueue_ready(idx, false);
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "buffered GET /second-buffered must execute immediately despite stalled TX <= 64 KiB"
+            );
+            assert!(reactor.meta[idx].is_occupied());
+            assert!(!reactor.meta[idx].rx_paused);
+            assert_eq!(reactor.meta[idx].epoll_interest, EpollInterest::RwRdhup);
+            drop(client);
+            reactor.shutdown_drain();
+
+            // 2. Locally observable TLS EOF (`peer_closed`) with stalled TX,
+            //    pending output <= 64 KiB, and `buffered_input_ready == true`
+            //    must progress immediately and escalate without waiting for EPOLLOUT.
+            let calls2 = Arc::new(AtomicUsize::new(0));
+            let shared2 = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls2),
+                vec![b'E'; 24 * 1024],
+            );
+            let mut reactor2 = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (client2, server2, peer2) = tcp_pair().await;
+            let transport2 = LoopbackMockTransport::new(server2);
+            let block_writes2 = Arc::clone(&transport2.block_writes_remaining);
+            let peer_closed2 = Arc::clone(&transport2.local_peer_closed);
+            let captured_deadlines2 = Arc::new(Mutex::new(None));
+            let mut transport2 = transport2;
+            transport2.captured_deadlines = Some(Arc::clone(&captured_deadlines2));
+            let (idx2, _) = reactor2
+                .enroll_one(
+                    make_enrolled_mock(&shared2, transport2, peer2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut init2 = PREFACE.to_vec();
+            frame::settings(&mut init2, &[(setting::INITIAL_WINDOW_SIZE, 1024 * 1024)]);
+            frame::window_update(&mut init2, 0, 1024 * 1024);
+            init2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/before-eof"));
+            let trailing_ping = {
+                let mut b = Vec::new();
+                frame::ping(&mut b, [1, 2, 3, 4, 5, 6, 7, 8], false);
+                b
+            };
+            {
+                let slot = reactor2.slots[idx2].as_deref_mut().unwrap();
+                slot.core.input.extend_from_slice(&init2);
+                let _ = slot.core.process_input_with_grace(Instant::now(), false);
+                slot.core.conn.flush_batched();
+                assert!(slot.core.conn.pending_output_len() <= H2_REACTOR_INTAKE_RESUME);
+                slot.core.input.extend_from_slice(&trailing_ping);
+                slot.core.buffered_input_ready = true;
+            }
+            peer_closed2.store(true, Ordering::Release);
+            block_writes2.store(16, Ordering::Release);
+            reactor2.enqueue_ready(idx2, false);
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while reactor2.escalations == 0 {
+                assert!(
+                    Instant::now() < dl,
+                    "locally observable peer_closed with stalled TX <= 64 KiB must progress without waiting for EPOLLOUT"
+                );
+                let _ = drive_once(&mut reactor2, &mut timer, &mut armed, true).await;
+            }
+            assert_eq!(reactor2.live_count, 0);
+            assert!(
+                captured_deadlines2
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|d| d.eof_deadline)
+                    .is_some(),
+                "escalated CleanEof slot must preserve eof_deadline"
+            );
+            drop(client2);
+            reactor2.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn blocked_try_shutdown_preserves_captured_eof_deadline_consistently() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (client, server, peer) = tcp_pair().await;
+            let mut transport = LoopbackMockTransport::new(server);
+            let captured_deadlines = Arc::new(Mutex::new(None));
+            transport.captured_deadlines = Some(Arc::clone(&captured_deadlines));
+            transport
+                .block_shutdown_remaining
+                .store(1, Ordering::Release);
+            let (idx, _) = reactor
+                .enroll_one(make_enrolled_mock(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            let captured_eof = Instant::now() + Duration::from_millis(250);
+            let clock = BatchClock::capture(reactor.epoch);
+            let mut tick_tx_bytes = 0usize;
+            let action = {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                slot.core.eof = true;
+                slot.core.closing = true;
+                slot.eof_deadline = Some(captured_eof);
+                slot.core.conn.shutdown_now();
+                // Drain GOAWAY output so `conn.is_finished() && !has_buffered_output()`
+                // enters `try_shutdown()` with `WouldBlock`.
+                let pending = slot.core.conn.pending_output_len();
+                slot.core.conn.advance_output(pending);
+                assert!(slot.core.conn.is_finished());
+                assert!(!slot.core.conn.has_buffered_output());
+
+                H2ReactorCore::<LoopbackMockTransport>::flush_slot_and_finalize(
+                    slot,
+                    &mut reactor.gather_slab,
+                    false,
+                    0,
+                    clock,
+                    &mut tick_tx_bytes,
+                )
+            };
+
+            match action {
+                PostSlotAction::Escalate {
+                    eof_deadline,
+                    initial_event,
+                } => {
+                    assert!(initial_event.is_none());
+                    assert_eq!(
+                        eof_deadline,
+                        Some(captured_eof),
+                        "blocked try_shutdown() must preserve existing slot.eof_deadline"
+                    );
+                }
+                _ => panic!("expected Escalate on blocked try_shutdown"),
+            }
+
+            // Also verify `escalate_slot()` prefers stored `slot.eof_deadline`
+            // over a later caller supplied fallback deadline.
+            let later_deadline = captured_eof + Duration::from_secs(5);
+            reactor.escalate_slot(idx, Some(later_deadline), None, clock.now);
+            let escalated = captured_deadlines
+                .lock()
+                .unwrap()
+                .expect("escalate_to_tokio must receive deadlines");
+            assert_eq!(
+                escalated.eof_deadline,
+                Some(captured_eof),
+                "escalate_slot must prefer stored slot.eof_deadline over a fresh fallback"
+            );
+            assert!(
+                escalated.grace_deadline.is_none(),
+                "closing slot must not escalate a grace_deadline"
+            );
+            drop(client);
             reactor.shutdown_drain();
         });
     }

@@ -1794,11 +1794,18 @@ pub(super) struct FileCache {
     pub(super) entries: HashMap<CacheSlotKey, CachedEntry>,
     pub(super) tombstones: HashMap<TombstoneKey, u64>,
     pub(super) tombstone_floor: u64,
-    /// Per `FileCache` monotonic invalidation epoch bumped on EVERY mutation,
-    /// replacement, deletion, invalidation, or eviction on ANY thread (including
-    /// `caph-fs-*` pool threads) so the owning worker's `thread_local!
-    /// FRONT_CACHE` clears stale entries immediately via one uncontended
-    /// `Acquire` load with zero cross worker cache line bouncing.
+    /// Per `FileCache` monotonic invalidation epoch bumped on response
+    /// affecting cache mutations (updates, replacements, removals,
+    /// invalidations, evictions, generation switches, and cache drop) as well
+    /// as relevant in flight lease cancellation (`RevalidateGuard` /
+    /// `BgRefreshGuard` drop or superseded refresh cleanup) on any thread
+    /// (including `caph-fs-*` pool threads), so the owning worker's
+    /// `thread_local! FRONT_CACHE` clears stale entries immediately via one
+    /// uncontended `Acquire` load with zero cross worker cache line bouncing.
+    /// Bookkeeping only metadata updates that leave cached response bytes and
+    /// headers valid (such as acquiring a revalidation lease, extending
+    /// `fast_handoff_until`, or advancing unchanged identity `StatOracle`
+    /// freshness timestamps) intentionally do not bump `front_epoch`.
     pub(super) front_epoch: Arc<AtomicU64>,
     loading: HashMap<CacheSlotKey, LoadingSlot>,
     #[cfg(test)]

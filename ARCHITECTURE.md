@@ -273,8 +273,8 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    skipping route config cloning on coalesced hits and pruning dead waiters immediately on stream reset,
    close, or escalation) and run asynchronously on the fallible shared bounded FS pool
    (`files::try_submit_fs_bg`, `FS_POOL_QUEUE_CAPACITY = 4096`, initialized from the pre pinning CPU affinity
-   mask and restoring that mask on `caph-fs-*` threads, falling back to `tokio::task::spawn_blocking` if zero
-   pool threads start), pushing completions onto a per worker queue and waking `H2Reactor` via its Linux
+   mask and restoring that mask on `caph-fs-*` threads, returning an explicit I/O error from `run_fs_blocking`
+   and rejecting background submissions if zero pool threads start), pushing completions onto a per worker queue and waking `H2Reactor` via its Linux
    `eventfd` (`caph-sys/src/lib.rs`); on wakeup the reactor checks slot generation and stream liveness and
    applies completions under one shared per drive `MAX_FS_COMPLETION_WAITERS_PER_DRIVE = 128` waiter budget
    so cold fan out interleaves smoothly with ready TX without escalating. Genuine slow paths (`reverseProxy`,

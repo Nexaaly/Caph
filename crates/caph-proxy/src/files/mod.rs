@@ -379,8 +379,11 @@ impl Drop for FsPool {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
+        let current = std::thread::current().id();
         for handle in handles {
-            let _ = handle.join();
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -391,6 +394,7 @@ static SHARED_FS_POOL_INIT: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 thread_local! {
     static TEST_REJECT_FS_BG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_FS_POOL_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -406,15 +410,35 @@ pub(super) fn with_test_reject_fs_bg<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn shared_fs_pool() -> Option<&'static FsPool> {
+#[cfg(test)]
+fn with_test_fail_fs_pool_init<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_FAIL_FS_POOL_INIT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_FAIL_FS_POOL_INIT.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn shared_fs_pool() -> io::Result<&'static FsPool> {
+    #[cfg(test)]
+    if TEST_FAIL_FS_POOL_INIT.with(|c| c.get()) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "simulated fs pool thread exhaustion",
+        ));
+    }
     if let Some(pool) = SHARED_FS_POOL.get() {
-        return Some(pool);
+        return Ok(pool);
     }
     let _init_guard = SHARED_FS_POOL_INIT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(pool) = SHARED_FS_POOL.get() {
-        return Some(pool);
+        return Ok(pool);
     }
     let (affinity_mask, cpus) = fs_pool_affinity_and_cpus();
     match FsPool::try_new(
@@ -424,45 +448,60 @@ fn shared_fs_pool() -> Option<&'static FsPool> {
     ) {
         Ok(pool) => {
             let _ = SHARED_FS_POOL.set(pool);
-            SHARED_FS_POOL.get()
+            Ok(SHARED_FS_POOL
+                .get()
+                .expect("shared fs pool initialized immediately above"))
         }
         Err(e) => {
             caph_obs::warn!("shared fs pool failed to initialize any worker threads: {e}");
-            None
+            Err(e)
         }
     }
 }
 
-/// Nonblocking fire and forget submission onto the process wide bounded FS
-/// blocking pool. Returns `false` immediately without blocking when the pool's
-/// bounded queue is full or the pool failed to spawn any worker threads
-/// (allowing callers' RAII guards to release leases and escalate cleanly).
+/// Fire and forget submission onto the process wide bounded FS blocking pool.
+///
+/// Once the singleton pool is initialized, steady state queue admission is
+/// nonblocking (`try_acquire_owned` on the bounded semaphore) and returns
+/// `false` immediately when the queue is full so callers' RAII guards can
+/// release leases and fall back or escalate cleanly. First use and retries
+/// after a failed initialization enter `shared_fs_pool()`, which acquires
+/// `SHARED_FS_POOL_INIT` and spawns worker threads synchronously before
+/// publishing the singleton; if zero worker threads can be spawned, submission
+/// returns `false` without publishing an empty pool.
 pub(crate) fn try_submit_fs_bg(job: impl FnOnce() + Send + 'static) -> bool {
     #[cfg(test)]
     if TEST_REJECT_FS_BG.with(|c| c.get()) {
         return false;
     }
-    let Some(pool) = shared_fs_pool() else {
+    let Ok(pool) = shared_fs_pool() else {
         return false;
     };
     pool.try_submit(job)
 }
 
+async fn run_fs_blocking_on<R: Send + 'static>(
+    pool: io::Result<&FsPool>,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> io::Result<R> {
+    match pool {
+        Ok(pool) => pool.run_blocking(f).await,
+        Err(err) => Err(err),
+    }
+}
+
 /// Executes blocking filesystem work `f` on the process wide bounded FS
-/// blocking pool (`clamp(ceil(cpus / 8), 1, 8)` threads), falling back cleanly
-/// to `tokio::task::spawn_blocking` if pool initialization could not spawn any
-/// worker threads, while remaining cleanly cancellable while awaiting a queue
-/// permit.
+/// blocking pool (`clamp(ceil(cpus / 8), 1, 8)` threads), remaining cleanly
+/// cancellable while awaiting a queue permit.
+///
+/// First use and retries after a startup failure initialize the singleton pool
+/// synchronously under `SHARED_FS_POOL_INIT`. If pool initialization cannot
+/// spawn any worker threads, this returns the resulting `io::Error` directly
+/// without panicking or falling back to `tokio::task::spawn_blocking`.
 pub(crate) async fn run_fs_blocking<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> io::Result<R> {
-    if let Some(pool) = shared_fs_pool() {
-        pool.run_blocking(f).await
-    } else {
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|_| io::Error::other("fallback blocking fs task panicked"))
-    }
+    run_fs_blocking_on(shared_fs_pool(), f).await
 }
 
 /// Global monotonic filesystem observation counter used to order cache
@@ -1167,7 +1206,7 @@ mod fs_pool_tests {
 
     use super::{
         FsPool, fs_pool_affinity_and_cpus, fs_pool_thread_count, record_pre_pin_affinity,
-        run_fs_blocking, try_submit_fs_bg,
+        run_fs_blocking, run_fs_blocking_on, try_submit_fs_bg, with_test_fail_fs_pool_init,
     };
 
     #[test]
@@ -1314,5 +1353,95 @@ mod fs_pool_tests {
             observed, initial_cpus,
             "caph-fs-* pool thread must restore the pre pinning CPU affinity mask"
         );
+    }
+
+    #[test]
+    fn run_fs_blocking_returns_err_without_panicking_when_pool_init_fails() {
+        use std::{
+            pin::pin,
+            sync::atomic::AtomicBool,
+            task::{Context, Poll, Waker},
+        };
+
+        // 1. Even with NO Tokio runtime active on this thread, `run_fs_blocking`
+        //    resolves on the first poll to `Err(WouldBlock)` without panicking
+        //    or touching `tokio::task::spawn_blocking`.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        let poll_res = with_test_fail_fs_pool_init(|| {
+            let fut = pin!(run_fs_blocking(move || {
+                ran_clone.store(true, Ordering::SeqCst);
+                42usize
+            }));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            fut.poll(&mut cx)
+        });
+        match poll_res {
+            Poll::Ready(Err(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            }
+            other => panic!("expected Poll::Ready(Err(WouldBlock)), got {other:?}"),
+        }
+        assert!(!ran.load(Ordering::SeqCst));
+
+        // 2. Background submission also rejects cleanly without running the job.
+        let bg_ran = Arc::new(AtomicBool::new(false));
+        let bg_ran_clone = Arc::clone(&bg_ran);
+        let submitted = with_test_fail_fs_pool_init(|| {
+            try_submit_fs_bg(move || {
+                bg_ran_clone.store(true, Ordering::SeqCst);
+            })
+        });
+        assert!(!submitted);
+        assert!(!bg_ran.load(Ordering::SeqCst));
+
+        // 3. Direct helper preserves exact OS error kinds from pool initialization.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(run_fs_blocking_on(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "simulated ENOMEM",
+                )),
+                || 7usize,
+            ))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn fs_pool_drop_from_own_worker_thread_skips_self_join_without_panicking() {
+        for worker_count in [1usize, 2usize] {
+            let pool = Arc::new(FsPool::try_new(worker_count, 4, None).unwrap());
+            let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+            let pool_in_job = Arc::clone(&pool);
+            assert!(pool.try_submit(move || {
+                let _ = armed_tx.send(());
+                let _ = go_rx.recv();
+                assert_eq!(
+                    Arc::strong_count(&pool_in_job),
+                    1,
+                    "worker job must drop the final Arc<FsPool>"
+                );
+                drop(pool_in_job);
+                let _ = done_tx.send(());
+            }));
+
+            armed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker job should start");
+            drop(pool);
+            let _ = go_tx.send(());
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dropping FsPool from its own worker thread must not panic on self join");
+        }
     }
 }

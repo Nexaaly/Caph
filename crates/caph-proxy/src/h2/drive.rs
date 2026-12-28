@@ -2,7 +2,7 @@
 //! (`RouteMemo`, `CodingKeyMemo`, `StaticPlanCache`, `ModulePlanSlot`),
 //! inline fast path dispatch, and single pass backward `IoSlice` record
 //! alignment shared by both Tokio `Driver` ([`super`]) and the dedicated per
-//! worker `H2KtlsReactor` ([`super::reactor`]).
+//! worker `H2Reactor` ([`super::reactor`]).
 
 use std::{
     io::IoSlice,
@@ -34,36 +34,42 @@ pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// Maximum time a slow aborted connection attempts to flush `GOAWAY(ENHANCE_YOUR_CALM)`
 /// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
 pub(super) const ABORT_FLUSH: Duration = Duration::from_millis(100);
-/// Per connection `TCP_NOTSENT_LOWAT` applied to non kTLS downstream HTTP/2
-/// sockets (64 KiB so full 128 KiB multi stream TLS bursts stay pipelined
-/// without triggering premature `EPOLLOUT` churn while bounding kernel unsent
-/// queues under slow readers).
+/// Per connection `TCP_NOTSENT_LOWAT` applied to default buffered `rustls`
+/// downstream HTTP/2 sockets (`64 KiB`, keeping full `64 KiB` plaintext /
+/// `65.6 KiB` ciphertext bursts pipelined without premature `EPOLLOUT` stalls
+/// while bounding kernel unsent queues under slow readers).
 pub(super) const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
-/// Per connection `TCP_NOTSENT_LOWAT` applied to established Linux kTLS HTTP/2
-/// sockets (128 KiB so 256 KiB kTLS bursts stay pipelined with minimal
-/// `EPOLLOUT` churn while preserving exact `SIOCOUTQNSD` slow read accounting).
+/// Per connection `TCP_NOTSENT_LOWAT` applied to opt in Linux kTLS HTTP/2
+/// sockets (`128 KiB`).
 pub(super) const H2_KTLS_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
 /// Bounded TLS write buffer limit on negotiated downstream HTTP/2 TLS streams
-/// (`144 KiB = 147,456 B`, fitting eight full `16,406 B` TLS 1.3 records =
-/// `131,248 B` plus headroom cleanly without clipping a trailing record).
-pub(super) const H2_TLS_BUFFER_LIMIT: usize = 144 * 1024;
-/// Plaintext batch cap per userspace HTTP/2 TLS write pass (`8 * 16,384 B = 128 KiB`).
-pub(super) const H2_TLS_PLAINTEXT_BATCH: usize = 128 * 1024;
-/// Plaintext batch cap per Linux kTLS HTTP/2 write pass (`16 * 16,384 B = 256 KiB`).
+/// (`68 KiB = 69,632 B`, matching `caph_tls::H2_TLS_CIPHER_SLAB`; note
+/// `rustls::ServerConnection::set_buffer_limit` caps plaintext side staging
+/// before record overhead, while normal `H2_TLS_PLAINTEXT_BATCH` `64 KiB`
+/// reactor bursts stay strictly within `68 KiB` ciphertext).
+pub(super) const H2_TLS_BUFFER_LIMIT: usize = caph_tls::H2_TLS_CIPHER_SLAB;
+/// Plaintext batch cap per userspace HTTP/2 TLS write visit (`4 * 16,384 B = 64 KiB`).
+pub(super) const H2_TLS_PLAINTEXT_BATCH: usize = 64 * 1024;
+/// Plaintext batch cap per opt in Linux kTLS HTTP/2 write pass (`16 * 16,384 B = 256 KiB`).
 pub(super) const H2_KTLS_PLAINTEXT_BATCH: usize = 256 * 1024;
 /// Maximum TLS 1.3 record plaintext payload (`16,384 B`, RFC 8446 section 5.1).
 pub(super) const H2_TLS_RECORD_LEN: usize = 16 * 1024;
-/// Upper bound for kTLS HTTP/2 receive buffer growth before `try_read_vec` / `poll_read_vec_ktls`.
-pub(super) const H2_KTLS_INPUT_CAP: usize = 64 * 1024;
+/// Strict upper bound for per connection HTTP/2 receive buffer allocation
+/// (`32 KiB`), enforced across bounded size classes `0 / 8 KiB / 16 KiB / 32 KiB`.
+pub(super) const H2_INPUT_CAP: usize = 32 * 1024;
+/// Desired contiguous spare capacity before reading into per connection `input`,
+/// triggering prefix compaction strictly before any size class growth.
+pub(super) const H2_INPUT_DESIRED_SPARE: usize = 8 * 1024;
 const _: () = assert!(H2_TLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(H2_KTLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(
     H2_TLS_BUFFER_LIMIT
         >= H2_TLS_PLAINTEXT_BATCH + (H2_TLS_PLAINTEXT_BATCH / H2_TLS_RECORD_LEN) * 22
 );
+const _: () = assert!(H2_INPUT_CAP == 32 * 1024);
 /// Maximum `IoSlice` descriptors gathered per userspace TLS or generic vectored write pass.
 pub(super) const OUTPUT_IOV_LIMIT: usize = 32;
-/// Maximum `IoSlice` descriptors gathered per Linux kTLS vectored write pass
+/// Maximum `IoSlice` descriptors gathered per vectored write pass
 /// (matching `caph_http::h2::server::OUTPUT_IOV_LIMIT` and `caph_sys::ktls::MAX_SEND_IOV`).
 pub(super) const KTLS_OUTPUT_IOV_LIMIT: usize = 64;
 const _: () = assert!(KTLS_OUTPUT_IOV_LIMIT == caph_http::h2::server::OUTPUT_IOV_LIMIT);
@@ -72,13 +78,42 @@ const _: () = assert!(KTLS_OUTPUT_IOV_LIMIT == caph_http::h2::server::OUTPUT_IOV
 /// path without inflating the caller stack frame on single slice bursts.
 pub(super) const H2_TLS_COALESCE_LIMIT: usize = 512;
 /// Idle duration with zero active streams and zero buffered or pending output
-/// after which connection local `RouteMemoL1` and `StaticPlanCache` heap
-/// allocations are released.
+/// after which connection local `RouteMemoL1`, `StaticPlanCache`, and empty
+/// receive buffer heap allocations are released.
 pub(super) const IDLE_CACHE_TRIM: Duration = Duration::from_secs(2);
-/// Bounded cooperative service iterations per `Driver::poll` / reactor slot
-/// service turn while actively making non blocking progress so peer connections
-/// on the same worker never starve.
-pub(super) const H2_SERVICE_BUDGET: usize = 8;
+/// Bounded cooperative TX quantum budget per bulk reactor slot visit (`1`
+/// `64 KiB` quantum per visit before rotating to the tail of `ready_queue`
+/// for strict FIFO fairness across slots).
+pub(super) const H2_SERVICE_BUDGET: usize = 1;
+
+/// Maps a needed receive buffer byte length to the smallest bounded HTTP/2
+/// input size class (`0 / 8 KiB / 16 KiB / 32 KiB`, capped at [`H2_INPUT_CAP`]).
+#[inline]
+pub(super) const fn next_input_class(needed: usize) -> usize {
+    if needed == 0 {
+        0
+    } else if needed <= 8 * 1024 {
+        8 * 1024
+    } else if needed <= 16 * 1024 {
+        16 * 1024
+    } else {
+        H2_INPUT_CAP
+    }
+}
+
+/// Fast path validated `serveFiles` request that missed `FRONT_CACHE` and
+/// `FILE_CACHE`, recorded during [`H2ConnCore::process_input_with_grace_and_misses`]
+/// so [`super::reactor::H2Reactor`] loads it asynchronously on the shared FS
+/// pool without escalating the HTTP/2 connection to Tokio.
+pub(super) struct StaticCacheMiss {
+    pub(super) stream_id: u32,
+    pub(super) site: usize,
+    pub(super) route: usize,
+    pub(super) head_only: bool,
+    pub(super) path: Box<[u8]>,
+    pub(super) accept_encoding: Option<Box<[u8]>>,
+    pub(super) authority: Box<[u8]>,
+}
 /// Maximum distinct origins advertised via RFC 7838 `ALTSVC` frames on one H2
 /// connection.
 pub(super) const MAX_ALTSVC_ORIGINS: usize = 16;
@@ -872,7 +907,6 @@ pub(super) enum FlushOutcome {
         wrote_bytes: usize,
         out_empty: bool,
         flush_pending: bool,
-        tail_held: bool,
     },
 }
 
@@ -895,7 +929,7 @@ pub(super) enum StallNotsent {
     Baseline(u32),
 }
 
-/// Active absolute deadlines transferred cleanly when `H2KtlsReactor` escalates
+/// Active absolute deadlines transferred cleanly when `H2Reactor` escalates
 /// a live connection to Tokio [`super::Driver`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct EscalatedDeadlines {
@@ -1253,7 +1287,7 @@ impl H2ConnCore {
             shutting_down,
             info: Arc::new(info),
             conn: Connection::new(Config::default()),
-            input: Vec::with_capacity(32 * 1024),
+            input: Vec::new(),
             input_pos: 0,
             buffered_input_ready: false,
             idle,
@@ -1293,53 +1327,75 @@ impl H2ConnCore {
 
     #[inline]
     pub(super) fn can_process_buffered_input(&self) -> bool {
+        self.can_process_buffered_input_below(caph_http::h2::server::INTAKE_PAUSE_WATER)
+    }
+
+    #[inline]
+    pub(super) fn can_process_buffered_input_below(&self, intake_cap: usize) -> bool {
         self.buffered_input_ready
             && self.conn.wants_read()
-            && self.conn.pending_output_len() < caph_http::h2::server::INTAKE_PAUSE_WATER
+            && self.conn.pending_output_len() < intake_cap
     }
 
-    /// True iff same poll kTLS/TLS record alignment may hold a `< 16 KiB` tail
-    /// until the next service iteration in THIS SAME poll/turn wake.
+    /// Moves unconsumed input bytes `self.input[self.input_pos..]` to offset 0
+    /// without reallocating, preserving byte order identically (Proof #25
+    /// `h2_input_compaction_bound`, formally verified via `nxmath` `lean_check`
+    /// Lean 4.36.0 record `94d0bb4b9a09-5cj0zgky` rather than
+    /// `verification/src/proofs.rs`).
     #[inline]
-    pub(super) fn allow_tail_hold(
-        &self,
-        service_iters: usize,
-        force_flush_tail: bool,
-        grace_active: bool,
-    ) -> bool {
-        !force_flush_tail
-            && service_iters + 1 < H2_SERVICE_BUDGET
-            && !self.closing
-            && !self.aborted_slow
-            && !grace_active
-            && !self.shutting_down
-            && !self.eof
-            && !self.conn.is_finished()
-            && self.conn.wants_read()
-            && (self.buffered_has_complete_frame() || self.conn.has_runnable_output())
-    }
-
-    /// Compacts any consumed prefix before reading from the socket so spare
-    /// capacity stays contiguous without per frame `memmove`.
-    #[inline]
-    pub(super) fn prepare_input_for_read(&mut self, max_cap: usize) -> usize {
+    pub(super) fn compact_input(&mut self) {
         if self.input_pos == self.input.len() {
             self.input.clear();
             self.input_pos = 0;
-        } else if self.input_pos > 0 && self.input.capacity() - self.input.len() < H2_TLS_RECORD_LEN
-        {
+        } else if self.input_pos > 0 {
+            let rem = self.input.len() - self.input_pos;
             self.input.copy_within(self.input_pos.., 0);
-            self.input.truncate(self.input.len() - self.input_pos);
+            self.input.truncate(rem);
             self.input_pos = 0;
         }
-        let max_add = max_cap.saturating_sub(self.input.len());
-        if self.input.capacity() - self.input.len() < H2_TLS_RECORD_LEN {
-            let want = H2_TLS_RECORD_LEN.min(max_add);
-            if want > 0 {
-                self.input.reserve(want);
+    }
+
+    /// Compacts consumed prefix bytes BEFORE growing `self.input` strictly
+    /// within bounded size classes `0 / 8 KiB / 16 KiB / 32 KiB`
+    /// ([`H2_INPUT_CAP`]) whenever `cap - len < desired`, returning the exact
+    /// byte ceiling that the caller may append without exceeding
+    /// [`H2_INPUT_CAP`] (Proof #25 `h2_input_compaction_bound`, `nxmath`
+    /// `lean_check` Lean 4.36.0 record `94d0bb4b9a09-5cj0zgky`).
+    #[inline]
+    pub(super) fn prepare_input_for_read(&mut self, desired: usize) -> usize {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        }
+        let desired = desired.min(H2_INPUT_CAP);
+        if self.input.capacity().saturating_sub(self.input.len()) < desired {
+            if self.input_pos > 0 {
+                self.compact_input();
+            }
+            let cap = self.input.capacity();
+            let len = self.input.len();
+            if cap.saturating_sub(len) < desired && cap < H2_INPUT_CAP {
+                let needed = len.saturating_add(desired).min(H2_INPUT_CAP);
+                let target = next_input_class(needed).min(H2_INPUT_CAP);
+                if target > cap {
+                    self.input.reserve_exact(target - len);
+                }
             }
         }
-        max_add
+        let cap_limit = self.input.capacity().min(H2_INPUT_CAP);
+        cap_limit.saturating_sub(self.input.len())
+    }
+
+    /// Shrinks an idle empty receive buffer cleanly back to size class `0`.
+    #[inline]
+    pub(super) fn shrink_idle_input(&mut self) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+            if self.input.capacity() > 0 {
+                self.input = Vec::new();
+            }
+        }
     }
 
     #[inline]
@@ -1349,13 +1405,16 @@ impl H2ConnCore {
 
     #[inline]
     pub(super) fn has_trimmable_caches(&self) -> bool {
-        self.route_memo.has_l1() || self.static_plans.is_some()
+        self.route_memo.has_l1()
+            || self.static_plans.is_some()
+            || (self.input_pos == self.input.len() && self.input.capacity() > 0)
     }
 
     #[inline]
     pub(super) fn trim_idle_caches(&mut self) {
         self.route_memo.clear_l1();
         self.static_plans = None;
+        self.shrink_idle_input();
         self.idle_cache_armed = false;
     }
 
@@ -1534,11 +1593,118 @@ impl H2ConnCore {
         }
     }
 
+    /// Emits a completed `200 OK` [`files::FastStaticHit`] directly onto open
+    /// stream `stream_id` inside `H2Reactor` (zero escalation, zero body copy)
+    /// and marks the stream `app_done` so `Connection` reclaims its concurrency
+    /// slot as soon as `END_STREAM` drains or the peer resets.
+    pub(super) fn emit_static_hit_on_stream(
+        &mut self,
+        stream_id: u32,
+        hit: &files::FastStaticHit,
+        head_only: bool,
+        authority: &[u8],
+        now: Instant,
+    ) -> bool {
+        if self.server.generation() != self.seen_gen {
+            self.refresh_runtime();
+        }
+        let http2_cfg = self.runtime.config.global.http2;
+        let alt_svc_val = self
+            .info
+            .alt_svc
+            .as_deref()
+            .map(|value| headers::trim_ows(value.as_bytes()));
+        let alt_svc_header = match http2_cfg.alt_svc {
+            Http2AltSvc::Header => alt_svc_val,
+            Http2AltSvc::Frame | Http2AltSvc::Off => None,
+        };
+        let alt_svc_hpack: &[u8] = if http2_cfg.alt_svc == Http2AltSvc::Header {
+            &self.alt_svc_hpack
+        } else {
+            &[]
+        };
+        let minimal_cl = http2_cfg.content_length == Http2ContentLength::Minimal;
+        let emit_altsvc_frame = http2_cfg.alt_svc == Http2AltSvc::Frame;
+
+        let body = if head_only {
+            None
+        } else {
+            hit.body.as_ref().filter(|b| !b.is_empty()).map(Arc::clone)
+        };
+        let has_body = body.is_some();
+        let include_cl = !minimal_cl || head_only || !has_body;
+        let end_stream = !has_body;
+
+        let accepted = if let Some(fields) = hit.h2_fields(include_cl, alt_svc_header) {
+            let date = caph_codec::time::http_date_now();
+            let all_fields = [(&b"date"[..], &date[..])].into_iter().chain(fields);
+            self.conn
+                .send_response(stream_id, 200, all_fields, end_stream)
+        } else {
+            let (date_buf, date_len) = caph_http::hpack::http_date_hpack_field();
+            if alt_svc_hpack.is_empty() {
+                let blocks: [&[u8]; 2] = [hit.h2_head(), &date_buf[..date_len]];
+                self.conn
+                    .send_preencoded_response(stream_id, &blocks, end_stream)
+            } else {
+                let blocks: [&[u8]; 3] = [hit.h2_head(), &date_buf[..date_len], alt_svc_hpack];
+                self.conn
+                    .send_preencoded_response(stream_id, &blocks, end_stream)
+            }
+        };
+
+        if !accepted {
+            self.conn.app_done(stream_id);
+            return false;
+        }
+        if let Some(body) = body {
+            let _ = self.conn.queue_data_shared(stream_id, body, 0);
+            let _ = self.conn.queue_end(stream_id, std::iter::empty());
+        }
+        self.conn.app_done(stream_id);
+
+        if emit_altsvc_frame
+            && let Some(val) = alt_svc_val.filter(|v| !v.is_empty())
+            && !authority.is_empty()
+            && self.sent_altsvc_origins.len() < MAX_ALTSVC_ORIGINS
+            && !self
+                .sent_altsvc_origins
+                .iter()
+                .any(|o| matches_altsvc_origin(o, self.info.tls, authority))
+            && let Some(origin) = format_altsvc_origin(self.info.tls, authority)
+            && self.conn.send_altsvc(&origin, val)
+        {
+            self.sent_altsvc_origins.push(origin);
+        }
+        self.last_fast_activity = Some(now);
+        true
+    }
+
     /// Decodes complete frames from `&self.input[self.input_pos..]` using the
     /// inline static and module fast paths when eligible, advancing
-    /// `self.input_pos` and returning the exact number of bytes consumed (`0`
-    /// triggers the caller's critical tail hold liveness guard).
+    /// `self.input_pos` and returning the exact number of bytes consumed.
     pub(super) fn process_input_with_grace(&mut self, now: Instant, grace_active: bool) -> usize {
+        self.process_input_with_grace_and_misses_capped(
+            now,
+            grace_active,
+            None,
+            caph_http::h2::server::INTAKE_PAUSE_WATER,
+        )
+    }
+
+    /// Like [`Self::process_input_with_grace`], additionally recording any fast
+    /// validated `serveFiles` cache misses into `static_misses` and capping
+    /// proactive new `HEADERS` intake at `intake_pause_water` (clamped to
+    /// `<= INTAKE_PAUSE_WATER`) so [`super::reactor::H2Reactor`] keeps
+    /// materialized `OutputQueue` depth aligned to its TX quantum.
+    pub(super) fn process_input_with_grace_and_misses_capped(
+        &mut self,
+        now: Instant,
+        grace_active: bool,
+        mut static_misses: Option<&mut Vec<StaticCacheMiss>>,
+        intake_pause_water: usize,
+    ) -> usize {
+        let intake_cap = intake_pause_water.min(caph_http::h2::server::INTAKE_PAUSE_WATER);
         if self.server.generation() != self.seen_gen {
             self.refresh_runtime();
         }
@@ -1577,7 +1743,7 @@ impl H2ConnCore {
             let mut batch_static_date: Option<([u8; 40], usize)> = None;
             let mut batch_scratch: Option<PooledModuleScratch> = None;
             self.conn
-                .recv_with_fast_path(unconsumed, now, |req, resp| {
+                .recv_with_fast_path_capped(unconsumed, now, intake_cap, |req, resp| {
                     let Some((route_id, path_hash)) =
                         route_memo.resolve_with_path_hash(runtime, info, req.authority, req.path)
                     else {
@@ -1649,6 +1815,21 @@ impl H2ConnCore {
                                 );
                             }
                             let Some(plan_outcome) = plan_outcome_opt else {
+                                if let Some(misses) = static_misses.as_mut() {
+                                    misses.push(StaticCacheMiss {
+                                        stream_id: req.stream_id,
+                                        site,
+                                        route,
+                                        head_only,
+                                        path: Box::from(req.path),
+                                        accept_encoding: req.accept_encoding.map(Box::from),
+                                        authority: if emit_altsvc_frame {
+                                            Box::from(req.authority)
+                                        } else {
+                                            Box::default()
+                                        },
+                                    });
+                                }
                                 return;
                             };
 
@@ -1973,10 +2154,10 @@ impl H2ConnCore {
         if self.input_pos == self.input.len() {
             self.input.clear();
             self.input_pos = 0;
-        } else if self.input_pos >= 16 * 1024 {
-            self.input.copy_within(self.input_pos.., 0);
-            self.input.truncate(self.input.len() - self.input_pos);
-            self.input_pos = 0;
+        } else if self.input_pos > 0
+            && self.input.capacity().saturating_sub(self.input.len()) < H2_INPUT_DESIRED_SPARE
+        {
+            self.compact_input();
         }
         if !self.conn.is_awaiting_preface() {
             self.preface_deadline = None;
@@ -1986,8 +2167,8 @@ impl H2ConnCore {
             && caph_http::h2::server::buffered_input_has_complete_frame(
                 &self.input[self.input_pos..],
             );
-        let paused_for_output = !self.conn.wants_read()
-            || self.conn.pending_output_len() >= caph_http::h2::server::INTAKE_PAUSE_WATER;
+        let paused_for_output =
+            !self.conn.wants_read() || self.conn.pending_output_len() >= intake_cap;
         if rem_len > 0 && (paused_for_output || (used > 0 && has_complete)) {
             // Output hit OUTPUT_HIGH_WATER / INTAKE_PAUSE_WATER or decode hit
             // H2_TURN_FRAME_BUDGET mid batch: keep buffered frames ready to
@@ -1997,9 +2178,6 @@ impl H2ConnCore {
             self.partial_frame_started = None;
         } else {
             self.buffered_input_ready = false;
-            if self.input.capacity() - self.input.len() < 16 * 1024 {
-                self.input.reserve(32 * 1024);
-            }
             if rem_len == 0 || self.conn.is_awaiting_preface() {
                 self.partial_frame_started = None;
             } else if used > 0 {

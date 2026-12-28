@@ -34,7 +34,7 @@ thread_local! {
     static TLS_RECORD_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-fn write_vectored_coalesced(
+pub(crate) fn write_vectored_coalesced(
     writer: &mut rustls::Writer<'_>,
     bufs: &[IoSlice<'_>],
 ) -> io::Result<usize> {
@@ -242,6 +242,45 @@ pub async fn connect<IO: AsyncRead + AsyncWrite + Unpin>(
 ) -> io::Result<ClientTls<IO>> {
     let conn = ClientConnection::new(config, server_name).map_err(io::Error::other)?;
     TlsStream::handshake(io, conn).await
+}
+
+pub(crate) struct RawServerTlsParts {
+    pub(crate) io: tokio::net::TcpStream,
+    pub(crate) conn: ServerConnection,
+    pub(crate) read_eof: bool,
+    pub(crate) peer_closed: bool,
+    pub(crate) close_sent: bool,
+    pub(crate) app_data_unflushed: bool,
+    pub(crate) pending_write_err: Option<io::ErrorKind>,
+    pub(crate) written_to_io: usize,
+}
+
+impl TlsStream<tokio::net::TcpStream, ServerConnection> {
+    pub(crate) fn into_raw_parts(self) -> RawServerTlsParts {
+        RawServerTlsParts {
+            io: self.io,
+            conn: self.conn,
+            read_eof: self.read_eof,
+            peer_closed: self.peer_closed,
+            close_sent: self.close_sent,
+            app_data_unflushed: self.app_data_unflushed,
+            pending_write_err: self.pending_write_err,
+            written_to_io: self.written_to_io,
+        }
+    }
+
+    pub(crate) fn from_raw_parts(parts: RawServerTlsParts) -> Self {
+        Self {
+            io: parts.io,
+            conn: parts.conn,
+            read_eof: parts.read_eof,
+            peer_closed: parts.peer_closed,
+            close_sent: parts.close_sent,
+            app_data_unflushed: parts.app_data_unflushed,
+            pending_write_err: parts.pending_write_err,
+            written_to_io: parts.written_to_io,
+        }
+    }
 }
 
 impl<IO> TlsStream<IO, ServerConnection> {

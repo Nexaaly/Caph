@@ -547,7 +547,7 @@ impl Workers {
         }
         let balance = Arc::new(WorkerBalance::new(slots));
         let allowed_cpus = caph_sys::allowed_cpus();
-        crate::files::record_pre_pin_parallelism(allowed_cpus.len());
+        crate::files::record_pre_pin_affinity(&allowed_cpus);
         let pin_workers = count > 1 && count == allowed_cpus.len();
         let full_mask: Option<Arc<[usize]>> =
             pin_workers.then(|| Arc::from(allowed_cpus.as_slice()));

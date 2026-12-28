@@ -49,6 +49,11 @@ use crate::{
     server::{ConnGuard, log_access, serve_request},
 };
 
+/// Bounded cooperative service passes per Tokio [`Driver::poll`] wake so
+/// escalated/fallback connections yield fairly while still completing read +
+/// flush cycles cleanly (reactor slots use `H2_SERVICE_BUDGET = 1`).
+const DRIVER_SERVICE_BUDGET: usize = 8;
+
 /// Our stream IDs are HTTP/2's 31-bit ones, widened for the shared type.
 fn id(stream: u64) -> u32 {
     stream as u32
@@ -175,7 +180,7 @@ async fn serve_escalated<S: Stream + 'static>(
     admitted: Admitted,
     conn_guard: ConnGuard,
     deadlines: EscalatedDeadlines,
-    initial_event: Option<Event>,
+    initial_events: Vec<Event>,
 ) {
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let mut shutdown_rx = core.server.shutdown_signal();
@@ -220,8 +225,22 @@ async fn serve_escalated<S: Stream + 'static>(
         shutdown_signal,
         grace_timer,
     };
-    if let Some(event) = initial_event {
+    for event in initial_events {
         driver.dispatch(event);
+    }
+    while let Some(event) = driver.core.conn.poll_event() {
+        driver.dispatch(event);
+    }
+    if driver.core.eof {
+        // Peer clean EOF was already observed before escalation (for example,
+        // a non fast request with an incomplete body followed by CleanEof in
+        // the same reactor RX pass): guarantee a bounded EOF drain timer and
+        // cancel every incomplete request stream, matching `handle_peer_eof()`.
+        if driver.eof_timer.is_none() {
+            let dur = driver.core.idle.min(SHUTDOWN_GRACE);
+            driver.eof_timer = Some(Box::pin(tokio::time::sleep(dur)));
+        }
+        driver.cancel_incomplete_streams_on_eof();
     }
     run_driver(driver).await;
 }
@@ -424,7 +443,6 @@ fn write_segmented_ktls_once<T: KtlsVectoredWrite>(
     cx: &mut Context<'_>,
     conn: &mut Connection,
     tls: &mut T,
-    allow_tail_hold: bool,
 ) -> Poll<std::io::Result<usize>> {
     let pending = conn.pending_output_len();
     let last_holder;
@@ -433,8 +451,7 @@ fn write_segmented_ktls_once<T: KtlsVectoredWrite>(
     if count == 0 {
         return Poll::Ready(Ok(0));
     }
-    let should_align = offered >= H2_TLS_RECORD_LEN && (allow_tail_hold || pending > offered);
-    if should_align {
+    if offered >= H2_TLS_RECORD_LEN && pending > offered {
         let rem = offered % H2_TLS_RECORD_LEN;
         if rem != 0 {
             let aligned = offered - rem;
@@ -450,18 +467,17 @@ fn write_segmented_ktls_once<T: KtlsVectoredWrite>(
 }
 
 /// Zero copy Linux kTLS TX path: uses direct single slice `send(2)` without
-/// `[IoSlice; 64]` stack setup when `OutputQueue` is pure inline, and writes
-/// up to 64 vectored slices / 256 KiB otherwise, applying single pass backward
-/// `IoSlice` trimming to exact `16 KiB` TLS record multiples and same poll
-/// `allow_tail_hold` without ever holding a tail across yields or stalls.
+/// `[IoSlice; 64]` stack setup when `OutputQueue` is pure inline, writes up to
+/// 64 vectored slices / 256 KiB otherwise, trims non final prefixes to `16 KiB`
+/// record multiples, and never holds a `< 16 KiB` tail across passes.
 fn flush_output_ktls<T: KtlsVectoredWrite>(
     cx: &mut Context<'_>,
     conn: &mut Connection,
     tls: &mut T,
-    allow_tail_hold: bool,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
 ) -> FlushOutcome {
+    conn.seal_terminal();
     // Capture any control plane bytes (e.g. KeyUpdate) flushed during `poll_read`.
     let mut wrote_bytes = tls.take_written_bytes();
 
@@ -482,37 +498,22 @@ fn flush_output_ktls<T: KtlsVectoredWrite>(
                     wrote_bytes,
                     out_empty: !conn.has_buffered_output(),
                     flush_pending: true,
-                    tail_held: false,
                 };
             }
         }
     }
 
     let mut flush_pending = false;
-    let mut tail_held = false;
     while conn.has_buffered_output() {
         let poll_res = if let Some(inline) = conn.inline_output_slice() {
             let mut send_len = inline.len().min(H2_KTLS_PLAINTEXT_BATCH);
-            if allow_tail_hold {
-                if inline.len() < H2_TLS_RECORD_LEN {
-                    tail_held = true;
-                    break;
-                }
-                let rem = send_len % H2_TLS_RECORD_LEN;
-                if rem != 0 {
-                    send_len -= rem;
-                }
-            } else if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
+            if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
                 send_len -= send_len % H2_TLS_RECORD_LEN;
             }
             let single = [IoSlice::new(&inline[..send_len])];
             tls.poll_write_vectored_ktls(cx, &single)
         } else {
-            if allow_tail_hold && conn.pending_output_len() < H2_TLS_RECORD_LEN {
-                tail_held = true;
-                break;
-            }
-            write_segmented_ktls_once(cx, conn, tls, allow_tail_hold)
+            write_segmented_ktls_once(cx, conn, tls)
         };
         match poll_res {
             Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
@@ -546,28 +547,20 @@ fn flush_output_ktls<T: KtlsVectoredWrite>(
         wrote_bytes,
         out_empty,
         flush_pending,
-        tail_held,
     }
 }
 
-/// Userspace `rustls` / `UnbufferedServerTls` write path with bounded `128 KiB`
-/// record aligned staging: when `allow_tail_hold` holds (more runnable output
-/// AND more service passes remain in THIS SAME poll wake), rounds each gathered
-/// batch at or above `H2_TLS_RECORD_LEN` (`16,384 B`) down to an exact multiple
-/// of `16,384 B` (even when `OUTPUT_IOV_LIMIT` truncates the gather) and holds
-/// any `< 16 KiB` tail for the next `flush_batched` pass in this same wake to
-/// reduce mid burst stub TLS records while preserving forward progress if 32
-/// tiny descriptors total `< 16 KiB`; when `!allow_tail_hold`, attempts to
-/// flush all remaining bytes without holding a tail so nothing stalls across a
-/// poll yield.
+/// Userspace `rustls` / `UnbufferedServerTls` write path with bounded `64 KiB`
+/// staging: trims non final multi batch prefixes (`pending > offered`) to exact
+/// `16 KiB` TLS record multiples without ever holding a `< 16 KiB` tail.
 fn flush_output_tls<T: StagedTlsWrite>(
     cx: &mut Context<'_>,
     conn: &mut Connection,
     tls: &mut T,
-    allow_tail_hold: bool,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
 ) -> FlushOutcome {
+    conn.seal_terminal();
     // Preserve encrypted bytes flushed to the socket inside `poll_read`
     // since the previous pass (handshake bytes were discarded once in `serve`).
     let mut wrote_bytes = tls.take_written_bytes();
@@ -592,37 +585,26 @@ fn flush_output_tls<T: StagedTlsWrite>(
                     wrote_bytes,
                     out_empty: !conn.has_buffered_output(),
                     flush_pending: true,
-                    tail_held: false,
                 };
             }
         }
     }
 
     let mut flush_pending = false;
-    let mut tail_held = false;
     while conn.has_buffered_output() {
-        let max_batch = if allow_tail_hold {
-            let pending = conn.pending_output_len();
-            if pending < H2_TLS_RECORD_LEN {
-                tail_held = true;
-                break;
-            }
-            (pending.min(H2_TLS_PLAINTEXT_BATCH) / H2_TLS_RECORD_LEN) * H2_TLS_RECORD_LEN
-        } else {
-            H2_TLS_PLAINTEXT_BATCH
-        };
+        let pending = conn.pending_output_len();
         let last_holder;
         let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
-        let (mut count, mut offered) = conn.fill_output_slices_capped(&mut slices, max_batch);
+        let (mut count, mut offered) =
+            conn.fill_output_slices_capped(&mut slices, H2_TLS_PLAINTEXT_BATCH);
         if count == 0 {
             break;
         }
-        if allow_tail_hold && offered >= H2_TLS_RECORD_LEN {
+        if offered >= H2_TLS_RECORD_LEN && pending > offered {
             let rem = offered % H2_TLS_RECORD_LEN;
             if rem != 0 {
-                // `OUTPUT_IOV_LIMIT` truncated the gathered batch mid record;
-                // trim backward in one pass to the exact 16 KiB multiple without
-                // re-gathering `OutputQueue` segments.
+                // `OUTPUT_IOV_LIMIT` truncated a multi batch gather mid record;
+                // trim backward in one pass to the exact 16 KiB multiple.
                 let aligned = offered - rem;
                 let (trimmed_count, last_keep) =
                     plan_backward_trim(&slices, count, offered, aligned);
@@ -680,7 +662,6 @@ fn flush_output_tls<T: StagedTlsWrite>(
         wrote_bytes,
         out_empty,
         flush_pending,
-        tail_held,
     }
 }
 
@@ -912,6 +893,11 @@ impl<S: Stream + 'static> Driver<S> {
         self.header_timer = None;
         self.header_deadline = None;
         self.eof_timer = Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
+        self.cancel_incomplete_streams_on_eof();
+        self.conn.shutdown_now();
+    }
+
+    fn cancel_incomplete_streams_on_eof(&mut self) {
         let incomplete: Vec<u32> = self
             .streams
             .iter()
@@ -931,7 +917,6 @@ impl<S: Stream + 'static> Driver<S> {
             }
             self.conn.reset(id, ErrorCode::Cancel);
         }
-        self.conn.shutdown_now();
     }
 
     #[cold]
@@ -989,18 +974,17 @@ impl<S: Stream + 'static> Driver<S> {
     }
 
     /// Writes pending HTTP/2 output segments via zero copy kTLS vectored sends
-    /// (`flush_output_ktls`), record aligned bounded `128 KiB` TLS staging
+    /// (`flush_output_ktls`), bounded `64 KiB` TLS staging
     /// (`flush_output_tls`), or generic vectored transport writes without
     /// copying shared `Arc<[u8]>` bodies.
     #[inline]
-    fn flush_output(&mut self, cx: &mut Context<'_>, allow_tail_hold: bool) -> FlushOutcome {
+    fn flush_output(&mut self, cx: &mut Context<'_>) -> FlushOutcome {
         if let Some(tls) = (&mut self.io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>() {
             if tls.is_ktls() {
                 return flush_output_ktls(
                     cx,
                     &mut self.core.conn,
                     tls,
-                    allow_tail_hold,
                     self.core.aborted_slow,
                     &mut self.core.force_linger_abort,
                 );
@@ -1009,7 +993,6 @@ impl<S: Stream + 'static> Driver<S> {
                 cx,
                 &mut self.core.conn,
                 tls,
-                allow_tail_hold,
                 self.core.aborted_slow,
                 &mut self.core.force_linger_abort,
             );
@@ -1021,11 +1004,11 @@ impl<S: Stream + 'static> Driver<S> {
                 cx,
                 &mut self.core.conn,
                 tls,
-                allow_tail_hold,
                 self.core.aborted_slow,
                 &mut self.core.force_linger_abort,
             );
         }
+        self.core.conn.seal_terminal();
         let mut wrote_bytes = 0usize;
         while self.core.conn.has_buffered_output() {
             let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
@@ -1073,7 +1056,6 @@ impl<S: Stream + 'static> Driver<S> {
             wrote_bytes,
             out_empty,
             flush_pending,
-            tail_held: false,
         }
     }
 
@@ -1088,7 +1070,6 @@ impl<S: Stream + 'static> Driver<S> {
     fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         let mut service_iters = 0usize;
         let mut read_would_block = false;
-        let mut force_flush_tail = false;
         loop {
             let mut progress = false;
 
@@ -1115,28 +1096,17 @@ impl<S: Stream + 'static> Driver<S> {
             // advancing output so the drain that releases `output_paused` still
             // credits `wrote_bytes` to `write_watch`.
             let read_paused = !self.conn.wants_read();
-            let allow_tail_hold = self.core.allow_tail_hold(
-                service_iters,
-                force_flush_tail,
-                self.grace_timer.is_some(),
-            );
-            let (wrote_bytes, out_empty, flush_pending, tail_held) =
-                match self.flush_output(cx, allow_tail_hold) {
-                    FlushOutcome::Done => return Poll::Ready(()),
-                    FlushOutcome::Running {
-                        wrote_bytes,
-                        out_empty,
-                        flush_pending,
-                        tail_held,
-                    } => (wrote_bytes, out_empty, flush_pending, tail_held),
-                };
-            // Separate runnable multi-quantum output (and intentional same wake
-            // record aligned tail holds) from genuine socket or flow control
-            // stalls so active bursts never allocate or churn `write_timer`.
-            let socket_stalled = (!out_empty && !tail_held) || flush_pending;
-            let runnable_output = !socket_stalled
-                && (wrote_bytes > 0 || tail_held)
-                && self.conn.has_runnable_output();
+            let (wrote_bytes, out_empty, flush_pending) = match self.flush_output(cx) {
+                FlushOutcome::Done => return Poll::Ready(()),
+                FlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty,
+                    flush_pending,
+                } => (wrote_bytes, out_empty, flush_pending),
+            };
+            let socket_stalled = !out_empty || flush_pending;
+            let runnable_output =
+                !socket_stalled && wrote_bytes > 0 && self.conn.has_runnable_output();
             if runnable_output {
                 progress = true;
             }
@@ -1159,33 +1129,28 @@ impl<S: Stream + 'static> Driver<S> {
                     wrote_bytes
                 };
                 if !genuinely_stalled {
-                    if wrote_bytes > 0 || !tail_held {
-                        let net_progress =
-                            self.take_net_progress(progress_bytes, wrote_bytes, false);
-                        if let Some(started) = self.write_stall_at.take() {
-                            if !self
-                                .write_watch
-                                .account_progress(started.elapsed(), net_progress)
-                            {
-                                self.abort_slow_connection(false);
-                                force_flush_tail = true;
-                                continue;
-                            }
-                        } else if net_progress > 0 {
-                            self.write_watch.credit_bytes(net_progress);
+                    let net_progress = self.take_net_progress(progress_bytes, wrote_bytes, false);
+                    if let Some(started) = self.write_stall_at.take() {
+                        if !self
+                            .write_watch
+                            .account_progress(started.elapsed(), net_progress)
+                        {
+                            self.abort_slow_connection(false);
+                            continue;
                         }
-                        self.disarm_write_timer();
-                        if self.conn.active_streams() == 0 {
-                            self.write_watch.reset();
-                            self.notsent_credited_bytes = 0;
-                            self.stall_notsent = StallNotsent::Unavailable;
-                        }
+                    } else if net_progress > 0 {
+                        self.write_watch.credit_bytes(net_progress);
+                    }
+                    self.disarm_write_timer();
+                    if self.conn.active_streams() == 0 {
+                        self.write_watch.reset();
+                        self.notsent_credited_bytes = 0;
+                        self.stall_notsent = StallNotsent::Unavailable;
                     }
                 } else {
                     match self.poll_write_stall(cx, socket_stalled, wrote_bytes, progress_bytes) {
                         StallPoll::Continue => {}
                         StallPoll::Aborted => {
-                            force_flush_tail = true;
                             continue;
                         }
                         StallPoll::Close => return Poll::Ready(()),
@@ -1198,13 +1163,8 @@ impl<S: Stream + 'static> Driver<S> {
                 return Poll::Ready(());
             }
 
-            // Cooperative service budget: once this connection has executed
-            // `H2_SERVICE_BUDGET` active passes, flush completed above (with
-            // `allow_tail_hold == false` guaranteed on the final pass) and
-            // yield cleanly to sibling connections on the same worker.
             service_iters += 1;
-            if service_iters >= H2_SERVICE_BUDGET {
-                debug_assert!(!tail_held);
+            if service_iters >= DRIVER_SERVICE_BUDGET {
                 let timer_fired = self.poll_timers(cx);
                 let can_process_buf = self.core.can_process_buffered_input();
                 let may_read = self.conn.wants_read()
@@ -1224,92 +1184,69 @@ impl<S: Stream + 'static> Driver<S> {
                 continue;
             }
 
-            let mut consumed_input = false;
             if self.conn.wants_read() {
                 let can_process_buffered = self.core.can_process_buffered_input()
                     || (self.core.buffered_has_complete_frame()
-                        && !force_flush_tail
                         && self.conn.pending_output_len()
                             < caph_http::h2::server::INTAKE_PAUSE_WATER);
                 if can_process_buffered {
                     self.buffered_input_ready = false;
                     let used = self.process_input(Instant::now());
                     if used > 0 {
-                        consumed_input = true;
                         progress = true;
-                    } else {
-                        // Critical liveness guard: 0 bytes consumed forces
-                        // unconditional flush of any held tail.
-                        force_flush_tail = true;
                     }
                 } else if !self.buffered_input_ready && !self.eof && !read_would_block {
-                    let was_flushed = self.io.is_flushed();
-                    let read_res = if let Some(tls) =
-                        (&mut self.io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>()
-                        && tls.is_ktls()
+                    let desired = if self.core.input.capacity() < H2_INPUT_CAP
+                        && !self.core.has_unconsumed_input()
                     {
-                        self.core.prepare_input_for_read(H2_KTLS_INPUT_CAP);
-                        debug_assert!(self.core.input.len() < self.core.input.capacity());
-                        tls.poll_read_vec_ktls(cx, &mut self.core.input)
+                        H2_INPUT_CAP
                     } else {
-                        if self.core.input_pos > 0 {
-                            if self.core.input_pos == self.core.input.len() {
-                                self.core.input.clear();
-                            } else {
-                                self.core.input.copy_within(self.core.input_pos.., 0);
-                                let new_len = self.core.input.len() - self.core.input_pos;
-                                self.core.input.truncate(new_len);
-                            }
-                            self.core.input_pos = 0;
-                        }
-                        poll_read_buf(Pin::new(&mut self.io), cx, &mut self.core.input)
+                        H2_INPUT_DESIRED_SPARE
                     };
-                    match read_res {
-                        Poll::Ready(Ok(0)) => {
-                            self.handle_peer_eof();
-                            force_flush_tail = true;
-                            progress = true;
-                        }
-                        Poll::Ready(Err(_)) => {
-                            // Transport error: nothing we write will arrive.
-                            self.eof = true;
-                            return Poll::Ready(());
-                        }
-                        Poll::Ready(Ok(_)) => {
-                            let used = self.process_input(Instant::now());
-                            if used > 0 {
-                                consumed_input = true;
-                            } else {
-                                force_flush_tail = true;
-                            }
-                            progress = true;
-                        }
-                        Poll::Pending => {
-                            read_would_block = true;
-                            if was_flushed && !self.io.is_flushed() {
-                                // A peer TLS control record (for example TLS 1.3
-                                // KeyUpdate(1)) queued an outbound control record
-                                // whose opportunistic send hit WouldBlock: loop
-                                // once more to call `flush_output` and register
-                                // WRITABLE before parking.
-                                force_flush_tail = true;
+                    let max_add = self.core.prepare_input_for_read(desired);
+                    if max_add > 0 {
+                        let was_flushed = self.io.is_flushed();
+                        let read_res = if let Some(tls) =
+                            (&mut self.io as &mut dyn Any).downcast_mut::<caph_tls::ServerTcpTls>()
+                            && tls.is_ktls()
+                        {
+                            debug_assert!(self.core.input.len() < self.core.input.capacity());
+                            tls.poll_read_vec_ktls(cx, &mut self.core.input)
+                        } else {
+                            debug_assert!(self.core.input.len() < self.core.input.capacity());
+                            poll_read_buf(Pin::new(&mut self.io), cx, &mut self.core.input)
+                        };
+                        match read_res {
+                            Poll::Ready(Ok(0)) => {
+                                self.handle_peer_eof();
                                 progress = true;
+                            }
+                            Poll::Ready(Err(_)) => {
+                                // Transport error: nothing we write will arrive.
+                                self.eof = true;
+                                return Poll::Ready(());
+                            }
+                            Poll::Ready(Ok(_)) => {
+                                let _ = self.process_input(Instant::now());
+                                progress = true;
+                            }
+                            Poll::Pending => {
+                                read_would_block = true;
+                                if was_flushed && !self.io.is_flushed() {
+                                    // A peer TLS control record (for example TLS 1.3
+                                    // KeyUpdate(1)) queued an outbound control record
+                                    // whose opportunistic send hit WouldBlock: loop
+                                    // once more to call `flush_output` and register
+                                    // WRITABLE before parking.
+                                    progress = true;
+                                }
                             }
                         }
                     }
                 }
-            }
-
-            // Critical liveness guard: NEVER exit or block while a tail is held!
-            if tail_held {
-                if !consumed_input && !runnable_output {
-                    force_flush_tail = true;
-                }
-                progress = true;
             }
 
             if !progress {
-                debug_assert!(!tail_held);
                 if self.poll_timers(cx) {
                     continue;
                 }
@@ -4154,14 +4091,12 @@ mod tests {
                 &mut conn,
                 &mut server_tls,
                 false,
-                false,
                 &mut force_linger,
             ) {
                 FlushOutcome::Running {
                     wrote_bytes,
                     out_empty,
                     flush_pending,
-                    tail_held,
                 } => {
                     assert!(
                         wrote_bytes >= 1024,
@@ -4169,7 +4104,6 @@ mod tests {
                     );
                     assert!(out_empty);
                     assert!(!flush_pending);
-                    assert!(!tail_held);
                 }
                 FlushOutcome::Done => panic!("expected FlushOutcome::Running"),
             }
@@ -5370,13 +5304,11 @@ mod tests {
                 &mut conn,
                 &mut server_tls,
                 false,
-                false,
                 &mut force_linger,
             ) {
                 FlushOutcome::Running {
                     out_empty,
                     flush_pending,
-                    tail_held,
                     ..
                 } => {
                     assert!(
@@ -5384,7 +5316,6 @@ mod tests {
                         "must report flush_pending on pending TLS records"
                     );
                     assert!(!out_empty);
-                    assert!(!tail_held);
                     assert_eq!(
                         conn.pending_output_len(),
                         pending_before,
@@ -5443,7 +5374,6 @@ mod tests {
                         task_cx,
                         &mut conn,
                         &mut server_tls,
-                        false,
                         false,
                         &mut force_linger,
                     );
@@ -6682,8 +6612,8 @@ mod tests {
                 ));
             });
 
-            // 1. Sub-record pending output (< 16 KiB) with `allow_tail_hold == true`
-            //    must hold ALL bytes without emitting a stub TLS record.
+            // 1. Sub-record pending output (< 16 KiB) flushes immediately without
+            //    holding any tail across passes.
             let pending_small = conn.pending_output_len();
             assert!(pending_small > 0 && pending_small < H2_TLS_RECORD_LEN);
             let waker = Waker::noop();
@@ -6693,7 +6623,6 @@ mod tests {
                 &mut cx,
                 &mut conn,
                 &mut server_tls,
-                true,
                 false,
                 &mut force_linger,
             ) {
@@ -6701,25 +6630,21 @@ mod tests {
                     wrote_bytes,
                     out_empty,
                     flush_pending,
-                    tail_held,
                 } => {
-                    assert_eq!(wrote_bytes, 0);
-                    assert!(!out_empty);
+                    assert!(wrote_bytes >= pending_small);
+                    assert!(out_empty);
                     assert!(!flush_pending);
-                    assert!(tail_held, "sub-record pending output must set tail_held");
                     assert_eq!(
                         conn.pending_output_len(),
-                        pending_small,
-                        "sub-record output must remain untouched when allow_tail_hold == true"
+                        0,
+                        "sub-record output must flush immediately with zero tail hold"
                     );
                 }
                 FlushOutcome::Done => panic!("expected Running"),
             }
 
-            // 2. Top up buffered output with a 32 KiB response (> 2 full records
-            //    + non-zero tail) and flush with `allow_tail_hold == true`:
-            //    must stage an EXACT multiple of 16,384 B and leave the exact
-            //    `< 16 KiB` remainder held in `conn`.
+            // 2. Follow up with a 32 KiB response (> 2 full records + non-zero
+            //    tail) and verify it drains completely in one pass.
             let req3 = get_request_frame(3, "/medium");
             let med_body: Arc<[u8]> = Arc::from(vec![b'B'; 32 * 1024]);
             conn.recv_with_fast_path(&req3, Instant::now(), |_req, resp| {
@@ -6732,16 +6657,13 @@ mod tests {
                     &mut None,
                 ));
             });
-            let pending_combined = conn.pending_output_len();
-            assert!(pending_combined > 2 * H2_TLS_RECORD_LEN);
-            let expected_tail = pending_combined % H2_TLS_RECORD_LEN;
-            assert!(expected_tail > 0 && expected_tail < H2_TLS_RECORD_LEN);
+            let pending_med = conn.pending_output_len();
+            assert!(pending_med > 2 * H2_TLS_RECORD_LEN);
 
             match flush_output_tls(
                 &mut cx,
                 &mut conn,
                 &mut server_tls,
-                true,
                 false,
                 &mut force_linger,
             ) {
@@ -6749,41 +6671,10 @@ mod tests {
                     wrote_bytes,
                     out_empty,
                     flush_pending,
-                    tail_held,
                 } => {
-                    assert!(wrote_bytes >= pending_combined - expected_tail);
-                    assert!(!out_empty);
-                    assert!(!flush_pending);
-                    assert!(tail_held);
-                    assert_eq!(
-                        conn.pending_output_len(),
-                        expected_tail,
-                        "allow_tail_hold must flush an exact multiple of 16 KiB and hold only the remainder"
-                    );
-                }
-                FlushOutcome::Done => panic!("expected Running"),
-            }
-
-            // 3. Final flush with `allow_tail_hold == false` must drain the held
-            //    tail down to 0 bytes so zero bytes ever stall across a poll yield.
-            match flush_output_tls(
-                &mut cx,
-                &mut conn,
-                &mut server_tls,
-                false,
-                false,
-                &mut force_linger,
-            ) {
-                FlushOutcome::Running {
-                    wrote_bytes,
-                    out_empty,
-                    flush_pending,
-                    tail_held,
-                } => {
-                    assert!(wrote_bytes >= expected_tail);
+                    assert!(wrote_bytes >= pending_med);
                     assert!(out_empty);
                     assert!(!flush_pending);
-                    assert!(!tail_held);
                     assert_eq!(conn.pending_output_len(), 0);
                 }
                 FlushOutcome::Done => panic!("expected Running"),
@@ -6903,44 +6794,19 @@ mod tests {
 
         let mut tls = RecordingStagedTls::default();
         let mut force_linger = false;
-        match flush_output_tls(&mut cx, &mut conn, &mut tls, true, false, &mut force_linger) {
+        match flush_output_tls(&mut cx, &mut conn, &mut tls, false, &mut force_linger) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty,
                 flush_pending,
-                tail_held,
             } => {
-                assert_eq!(tls.staged_batches, vec![65_536, 16_384]);
-                assert_eq!(wrote_bytes, 65_536 + 16_384);
-                assert!(!out_empty);
-                assert!(!flush_pending);
-                assert!(tail_held);
-                assert_eq!(conn.pending_output_len(), total_wire % H2_TLS_RECORD_LEN);
-                assert_eq!(conn.pending_output_len(), 180);
-            }
-            FlushOutcome::Done => panic!("expected Running"),
-        }
-
-        // Final unheld pass flushes the 180 B tail to zero.
-        match flush_output_tls(
-            &mut cx,
-            &mut conn,
-            &mut tls,
-            false,
-            false,
-            &mut force_linger,
-        ) {
-            FlushOutcome::Running {
-                wrote_bytes,
-                out_empty,
-                flush_pending,
-                tail_held,
-            } => {
-                assert_eq!(tls.staged_batches, vec![65_536, 16_384, 180]);
-                assert_eq!(wrote_bytes, 180);
+                // First batch trims cleanly to 64 KiB (`65_536 B`) because more
+                // bytes remain (`pending > offered`); second batch drains the
+                // remaining `16_564 B` immediately with zero tail hold!
+                assert_eq!(tls.staged_batches, vec![65_536, total_wire - 65_536]);
+                assert_eq!(wrote_bytes, total_wire);
                 assert!(out_empty);
                 assert!(!flush_pending);
-                assert!(!tail_held);
                 assert_eq!(conn.pending_output_len(), 0);
             }
             FlushOutcome::Done => panic!("expected Running"),
@@ -6987,47 +6853,17 @@ mod tests {
         assert!(total_small_wire > H2_TLS_RECORD_LEN);
 
         let mut tls_small = RecordingStagedTls::default();
-        match flush_output_tls(
-            &mut cx,
-            &mut conn,
-            &mut tls_small,
-            true,
-            false,
-            &mut force_linger,
-        ) {
+        match flush_output_tls(&mut cx, &mut conn, &mut tls_small, false, &mut force_linger) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty,
                 flush_pending,
-                tail_held,
             } => {
                 let first_32_bytes = 16 * (frame::HEADER_LEN + 512);
-                assert_eq!(tls_small.staged_batches, vec![first_32_bytes]);
-                assert_eq!(wrote_bytes, first_32_bytes);
-                assert!(!out_empty);
-                assert!(!flush_pending);
-                assert!(tail_held);
-                assert_eq!(conn.pending_output_len(), total_small_wire - first_32_bytes);
-            }
-            FlushOutcome::Done => panic!("expected Running"),
-        }
-        match flush_output_tls(
-            &mut cx,
-            &mut conn,
-            &mut tls_small,
-            false,
-            false,
-            &mut force_linger,
-        ) {
-            FlushOutcome::Running {
-                out_empty,
-                flush_pending,
-                tail_held,
-                ..
-            } => {
+                assert_eq!(tls_small.staged_batches[0], first_32_bytes);
+                assert_eq!(wrote_bytes, total_small_wire);
                 assert!(out_empty);
                 assert!(!flush_pending);
-                assert!(!tail_held);
                 assert_eq!(conn.pending_output_len(), 0);
                 assert_eq!(tls_small.wire_bytes.len(), total_small_wire);
             }
@@ -7253,14 +7089,12 @@ mod tests {
                             &mut conn2,
                             &mut server_tls2,
                             false,
-                            false,
                             &mut force_linger,
                         ) {
                             FlushOutcome::Running {
                                 wrote_bytes,
                                 out_empty: true,
                                 flush_pending: false,
-                                tail_held: false,
                             } => Poll::Ready(wrote_bytes),
                             FlushOutcome::Running { wrote_bytes, .. } if wrote_bytes > 0 => {
                                 Poll::Ready(wrote_bytes)
@@ -7832,24 +7666,15 @@ mod tests {
 
         let mut recorder = RecordingKtlsWrite::default();
         let mut force_linger = false;
-        match flush_output_ktls(
-            &mut cx,
-            &mut conn,
-            &mut recorder,
-            false,
-            false,
-            &mut force_linger,
-        ) {
+        match flush_output_ktls(&mut cx, &mut conn, &mut recorder, false, &mut force_linger) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty,
                 flush_pending,
-                tail_held,
             } => {
                 assert_eq!(wrote_bytes, total_wire);
                 assert!(out_empty);
                 assert!(!flush_pending);
-                assert!(!tail_held);
                 assert_eq!(conn.pending_output_len(), 0);
             }
             FlushOutcome::Done => panic!("expected Running"),
@@ -7912,14 +7737,12 @@ mod tests {
             &mut conn_tiny,
             &mut tiny_rec,
             false,
-            false,
             &mut force_linger,
         ) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty: true,
                 flush_pending: false,
-                tail_held: false,
             } => {
                 assert_eq!(wrote_bytes, tiny_total);
             }
@@ -7954,14 +7777,12 @@ mod tests {
             &mut conn_small,
             &mut small_rec,
             false,
-            false,
             &mut force_linger,
         ) {
             FlushOutcome::Running {
                 wrote_bytes: 0,
                 out_empty: false,
                 flush_pending: true,
-                tail_held: false,
             } => {}
             _ => panic!("expected Pending state on first call"),
         }
@@ -7970,14 +7791,12 @@ mod tests {
             &mut conn_small,
             &mut small_rec,
             false,
-            false,
             &mut force_linger,
         ) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty: true,
                 flush_pending: false,
-                tail_held: false,
             } => assert_eq!(wrote_bytes, expected_small),
             _ => panic!("expected complete drain on second call"),
         }
@@ -8433,9 +8252,8 @@ mod tests {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        // 1. Pure inline small response (< 16 KiB):
-        //    - With `allow_tail_hold = true`, holds tail cleanly (`tail_held = true`, 0 bytes sent).
-        //    - With `allow_tail_hold = false`, flushes via single slice (`bufs.len() == 1`).
+        // 1. Pure inline small response (< 16 KiB) flushes immediately via
+        //    single slice (`bufs.len() == 1`) with zero tail hold.
         let mut conn = Connection::new(Config::default());
         let mut init = PREFACE.to_vec();
         frame::settings(&mut init, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
@@ -8453,44 +8271,22 @@ mod tests {
 
         let mut rec = InlineRecorder::default();
         let mut linger = false;
-        match flush_output_ktls(&mut cx, &mut conn, &mut rec, true, false, &mut linger) {
+        match flush_output_ktls(&mut cx, &mut conn, &mut rec, false, &mut linger) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty,
                 flush_pending,
-                tail_held,
-            } => {
-                assert_eq!(wrote_bytes, 0);
-                assert!(!out_empty);
-                assert!(!flush_pending);
-                assert!(
-                    tail_held,
-                    "sub-16 KiB tail must hold when allow_tail_hold=true"
-                );
-            }
-            FlushOutcome::Done => panic!("unexpected Done"),
-        }
-        assert!(rec.batches.is_empty(), "held tail must issue zero sends");
-
-        match flush_output_ktls(&mut cx, &mut conn, &mut rec, false, false, &mut linger) {
-            FlushOutcome::Running {
-                wrote_bytes,
-                out_empty,
-                flush_pending,
-                tail_held,
             } => {
                 assert_eq!(wrote_bytes, total_small);
                 assert!(out_empty);
                 assert!(!flush_pending);
-                assert!(!tail_held);
             }
             FlushOutcome::Done => panic!("unexpected Done"),
         }
         assert_eq!(rec.batches, vec![(1, total_small)]);
 
-        // 2. Pure inline > 16 KiB non multiple (`20,000 B`):
-        //    - `allow_tail_hold = true` trims to exact `16,384 B` and holds the `3,616 B` tail.
-        //    - `allow_tail_hold = false` flushes the remaining `3,616 B` immediately.
+        // 2. Pure inline > 16 KiB non multiple (`20,000 B`) flushes completely
+        //    in one single slice call with zero tail hold.
         let mut conn2 = Connection::new(Config::default());
         let mut init2 = PREFACE.to_vec();
         frame::settings(&mut init2, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
@@ -8507,37 +8303,19 @@ mod tests {
         assert!(total_20k > H2_TLS_RECORD_LEN && !total_20k.is_multiple_of(H2_TLS_RECORD_LEN));
 
         let mut rec2 = InlineRecorder::default();
-        match flush_output_ktls(&mut cx, &mut conn2, &mut rec2, true, false, &mut linger) {
+        match flush_output_ktls(&mut cx, &mut conn2, &mut rec2, false, &mut linger) {
             FlushOutcome::Running {
                 wrote_bytes,
                 out_empty,
                 flush_pending,
-                tail_held,
             } => {
-                assert_eq!(wrote_bytes, H2_TLS_RECORD_LEN);
-                assert!(!out_empty);
-                assert!(!flush_pending);
-                assert!(tail_held);
-            }
-            FlushOutcome::Done => panic!("unexpected Done"),
-        }
-        assert_eq!(rec2.batches, vec![(1, H2_TLS_RECORD_LEN)]);
-        assert_eq!(conn2.pending_output_len(), total_20k - H2_TLS_RECORD_LEN);
-
-        match flush_output_ktls(&mut cx, &mut conn2, &mut rec2, false, false, &mut linger) {
-            FlushOutcome::Running {
-                wrote_bytes,
-                out_empty,
-                flush_pending,
-                tail_held,
-            } => {
-                assert_eq!(wrote_bytes, total_20k - H2_TLS_RECORD_LEN);
+                assert_eq!(wrote_bytes, total_20k);
                 assert!(out_empty);
                 assert!(!flush_pending);
-                assert!(!tail_held);
             }
             FlushOutcome::Done => panic!("unexpected Done"),
         }
+        assert_eq!(rec2.batches, vec![(1, total_20k)]);
         assert_eq!(rec2.wire.len(), total_20k);
     }
 

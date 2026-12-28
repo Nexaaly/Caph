@@ -1000,14 +1000,14 @@ fn drive_or_rebuild_h1_reactor(
 #[allow(clippy::too_many_arguments)]
 fn drive_or_rebuild_h2_reactor(
     worker_index: usize,
-    h2_reactor: &mut Option<crate::h2::reactor::H2KtlsReactor>,
+    h2_reactor: &mut Option<crate::h2::reactor::H2Reactor>,
     reactor_rebuild_at: &mut Option<tokio::time::Instant>,
     mut reactor_timer: Pin<&mut tokio::time::Sleep>,
     reactor_timer_armed: &mut Option<tokio::time::Instant>,
     cx: &mut std::task::Context<'_>,
     backoff: Duration,
     no_accept_or_timer_due: bool,
-    build: impl FnOnce() -> io::Result<crate::h2::reactor::H2KtlsReactor>,
+    build: impl FnOnce() -> io::Result<crate::h2::reactor::H2Reactor>,
 ) -> bool {
     let mut more_ready = false;
     if h2_reactor.is_none() {
@@ -1022,9 +1022,7 @@ fn drive_or_rebuild_h2_reactor(
                         more_ready = true;
                     }
                     Err(e) => {
-                        caph_obs::warn!(
-                            "worker {worker_index} H2 kTLS reactor rebuild failed: {e}"
-                        );
+                        caph_obs::warn!("worker {worker_index} H2 reactor rebuild failed: {e}");
                         let next = now + backoff;
                         *reactor_rebuild_at = Some(next);
                         reactor_timer.as_mut().reset(next);
@@ -1089,9 +1087,7 @@ fn drive_or_rebuild_h2_reactor(
                         more_ready = true;
                     }
                     Err(e) => {
-                        caph_obs::warn!(
-                            "worker {worker_index} H2 kTLS reactor rebuild failed: {e}"
-                        );
+                        caph_obs::warn!("worker {worker_index} H2 reactor rebuild failed: {e}");
                         let retry_at = tokio::time::Instant::now() + backoff;
                         *reactor_rebuild_at = Some(retry_at);
                         reactor_timer.as_mut().reset(retry_at);
@@ -1145,10 +1141,10 @@ async fn run_worker_accept_root_with_tick(
     let mut reactor_timer = std::pin::pin!(tokio::time::sleep_until(tokio::time::Instant::now()));
     let mut reactor_timer_armed: Option<tokio::time::Instant> = None;
     let mut h2_reactor_rebuild_at: Option<tokio::time::Instant> = None;
-    let mut h2_reactor = match crate::h2::reactor::H2KtlsReactor::new() {
+    let mut h2_reactor = match crate::h2::reactor::H2Reactor::new() {
         Ok(reactor) => Some(reactor),
         Err(e) => {
-            caph_obs::warn!("worker {worker_index} H2 kTLS reactor creation failed: {e}");
+            caph_obs::warn!("worker {worker_index} H2 reactor creation failed: {e}");
             h2_reactor_rebuild_at = Some(tokio::time::Instant::now() + REACTOR_REBUILD_BACKOFF);
             None
         }
@@ -1604,7 +1600,7 @@ async fn run_worker_accept_root_with_tick(
             cx,
             REACTOR_REBUILD_BACKOFF,
             !more_ready,
-            crate::h2::reactor::H2KtlsReactor::new,
+            crate::h2::reactor::H2Reactor::new,
         ) {
             more_ready = true;
         }

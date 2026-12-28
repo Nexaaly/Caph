@@ -294,12 +294,6 @@ fn encode_frame_header(length: usize, kind: u8, flags: u8, stream: u32) -> [u8; 
 enum OutputSegment {
     /// Byte slice `[start..end]` inside [`OutputQueue::inline`].
     Inline { start: usize, end: usize },
-    /// Zero-copy slice `[start..end]` of a shared immutable buffer (e.g. cached static file).
-    Shared {
-        data: Arc<[u8]>,
-        start: usize,
-        end: usize,
-    },
     /// Single-owner zero-copy run of one or more `DATA` frames backed by one
     /// `Arc<[u8]>`, lazily emitting `(9 B DATA header, payload chunk)` slices
     /// in [`OutputQueue::fill_slices_capped`] with arbitrary byte advancement.
@@ -322,10 +316,65 @@ enum OutputSegment {
     },
 }
 
+/// Reusable bounded staging buffer for small final `DATA(END_STREAM)` frames
+/// (`Terminal DATA Grouping`, Proof #23 `tdg_causality_and_byte_conservation`,
+/// formally verified via `nxmath` `lean_check` Lean 4.36.0 record
+/// `a4630c737fb2-94t6snab` rather than `verification/src/proofs.rs`).
+///
+/// Loaned to a connection during a synchronous receive scope via
+/// [`Connection::attach_terminal_scratch`] and always sealed before returning
+/// via [`Connection::detach_terminal_scratch`], keeping idle per connection
+/// overhead to a single `Option<Box<TerminalRun>>` (`8 B`).
+#[derive(Debug)]
+pub struct TerminalRun {
+    bytes: Vec<u8>,
+    frames: u16,
+}
+
+impl TerminalRun {
+    /// Allocates an empty terminal-DATA staging run pre-sized to
+    /// [`TERMINAL_RUN_MAX_BYTES`] (`2048 B`).
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(TERMINAL_RUN_MAX_BYTES),
+            frames: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    #[inline]
+    pub fn frames(&self) -> u16 {
+        self.frames
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.frames = 0;
+    }
+}
+
+impl Default for TerminalRun {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Two-class HTTP/2 output queue:
 /// - **Pure-inline fast mode** (`segments.is_empty()`): all pending bytes sit
 ///   contiguously in `&inline[inline_offset..]`, keeping tiny-response paths
-///   (`baseline-h2`) zero-overhead.
+///   (`baseline-h2`) zero-overhead. When a [`TerminalRun`] scratch is attached,
+///   small final `DATA(END_STREAM)` frames stage in `terminal` while `HEADERS`
+///   go into `inline`, sealing contiguously onto `inline` at any barrier.
 /// - **Segmented zero-copy mode** (`!segments.is_empty()`): mixes small
 ///   `Inline` frame headers/control frames with zero-copy `Shared` `Arc<[u8]>`
 ///   payload slices for vectored TLS writes via [`Connection::fill_output_slices`].
@@ -336,6 +385,7 @@ pub(super) struct OutputQueue {
     segments: VecDeque<OutputSegment>,
     segmented_len: usize,
     inline_segments: usize,
+    terminal: Option<Box<TerminalRun>>,
 }
 
 impl OutputQueue {
@@ -346,20 +396,118 @@ impl OutputQueue {
             segments: VecDeque::new(),
             segmented_len: 0,
             inline_segments: 0,
+            terminal: None,
         }
+    }
+
+    #[inline]
+    pub(super) fn terminal_len(&self) -> usize {
+        self.terminal.as_ref().map_or(0, |r| r.bytes.len())
+    }
+
+    /// Appends any staged terminal `DATA(END_STREAM)` frames onto `self.inline`
+    /// and clears the staging run. Idempotent and O(1) when empty or unattached.
+    #[inline]
+    pub(super) fn seal_terminal(&mut self) {
+        let Some(run) = self.terminal.as_mut() else {
+            return;
+        };
+        if run.bytes.is_empty() {
+            debug_assert_eq!(run.frames, 0);
+            return;
+        }
+        debug_assert!(
+            self.segments.is_empty(),
+            "terminal run is only ever populated in pure-inline mode"
+        );
+        self.inline.extend_from_slice(&run.bytes);
+        run.bytes.clear();
+        run.frames = 0;
+    }
+
+    #[inline]
+    pub(super) fn attach_terminal_scratch(
+        &mut self,
+        mut run: Box<TerminalRun>,
+    ) -> Option<Box<TerminalRun>> {
+        let prev = self.detach_terminal_scratch();
+        run.clear();
+        self.terminal = Some(run);
+        prev
+    }
+
+    #[inline]
+    pub(super) fn detach_terminal_scratch(&mut self) -> Option<Box<TerminalRun>> {
+        self.seal_terminal();
+        self.terminal.take()
     }
 
     #[inline]
     pub(super) fn pending_len(&self) -> usize {
-        if self.segments.is_empty() {
+        let base = if self.segments.is_empty() {
             self.inline.len() - self.inline_offset
         } else {
             self.segmented_len
+        };
+        base + self.terminal_len()
+    }
+
+    /// Writes a single-frame `HEADERS` (via `write_headers`) and a small
+    /// single-frame terminal `DATA(END_STREAM)` response.
+    ///
+    /// When a [`TerminalRun`] scratch is attached, `segments.is_empty()`, and
+    /// `1 <= body.len() <= TERMINAL_BODY_MAX`, writes `HEADERS` directly into
+    /// `self.inline` ahead of the staged `DATA(END_STREAM)` frames in
+    /// `self.terminal` (sealing any prior run first if `frames >= 128` or
+    /// `terminal.bytes.len() + 9 + body.len() > 2048`), producing grouped
+    /// `H1..Hn, D1..Dn` ordering on the wire. Otherwise seals any active run
+    /// first and emits both frames contiguously via `inline_write`.
+    #[inline]
+    pub(super) fn append_terminal_response(
+        &mut self,
+        stream_id: u32,
+        body: &[u8],
+        write_headers: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let data_wire = HEADER_LEN + body.len();
+        let can_group = self.terminal.is_some()
+            && self.segments.is_empty()
+            && !body.is_empty()
+            && body.len() <= TERMINAL_BODY_MAX
+            && data_wire <= TERMINAL_RUN_MAX_BYTES;
+        if !can_group {
+            self.inline_write(|out| {
+                write_headers(out);
+                frame::write_header(out, body.len(), frame::DATA, frame::END_STREAM, stream_id);
+                out.extend_from_slice(body);
+            });
+            return;
         }
+        if let Some(run) = self.terminal.as_ref()
+            && (run.frames >= TERMINAL_RUN_MAX_FRAMES
+                || run.bytes.len().saturating_add(data_wire) > TERMINAL_RUN_MAX_BYTES)
+        {
+            self.seal_terminal();
+        }
+        write_headers(&mut self.inline);
+        let run = self
+            .terminal
+            .as_mut()
+            .expect("terminal scratch checked Some");
+        frame::write_header(
+            &mut run.bytes,
+            body.len(),
+            frame::DATA,
+            frame::END_STREAM,
+            stream_id,
+        );
+        run.bytes.extend_from_slice(body);
+        run.frames += 1;
     }
 
     #[inline]
     pub(super) fn inline_write(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        self.seal_terminal();
         if self.segments.is_empty() {
             write(&mut self.inline);
             return;
@@ -383,45 +531,6 @@ impl OutputQueue {
         self.segmented_len += added;
     }
 
-    /// Appends `&data[start..end]` to the output queue without copying payload bytes.
-    pub(super) fn push_shared(&mut self, data: Arc<[u8]>, start: usize, end: usize) {
-        debug_assert!(start <= end && end <= data.len());
-        let len = end - start;
-        if len == 0 {
-            return;
-        }
-        if self.segments.is_empty() {
-            if self.inline_offset < self.inline.len() {
-                self.segments.push_back(OutputSegment::Inline {
-                    start: self.inline_offset,
-                    end: self.inline.len(),
-                });
-                self.segmented_len = self.inline.len() - self.inline_offset;
-                self.inline_segments = 1;
-                self.inline_offset = 0;
-            } else {
-                self.inline.clear();
-                self.inline_offset = 0;
-                self.segmented_len = 0;
-                self.inline_segments = 0;
-            }
-        }
-        if let Some(OutputSegment::Shared {
-            data: prev_data,
-            end: prev_end,
-            ..
-        }) = self.segments.back_mut()
-            && Arc::ptr_eq(prev_data, &data)
-            && *prev_end == start
-        {
-            *prev_end = end;
-        } else {
-            self.segments
-                .push_back(OutputSegment::Shared { data, start, end });
-        }
-        self.segmented_len += len;
-    }
-
     /// Appends one or more `DATA` frames covering `&data[start..end]` (with
     /// `END_STREAM` on the final frame when `end_stream` is true), retaining
     /// single ownership of `data` with zero per-frame `Arc::clone` or inline
@@ -435,6 +544,7 @@ impl OutputQueue {
         max_frame: usize,
         end_stream: bool,
     ) {
+        self.seal_terminal();
         debug_assert!(start <= end && end <= data.len());
         let total = end - start;
         if total == 0 {
@@ -482,6 +592,7 @@ impl OutputQueue {
     /// so legacy `&mut Vec<u8>` callers remain 100% consistent even if they
     /// mutate, clear, or `std::mem::take` the returned vector.
     fn linearize_mut(&mut self) -> &mut Vec<u8> {
+        self.seal_terminal();
         if self.segments.is_empty() {
             if self.inline_offset > 0 {
                 self.inline.copy_within(self.inline_offset.., 0);
@@ -495,9 +606,6 @@ impl OutputQueue {
             match seg {
                 OutputSegment::Inline { start, end } => {
                     flat.extend_from_slice(&self.inline[start..end]);
-                }
-                OutputSegment::Shared { data, start, end } => {
-                    flat.extend_from_slice(&data[start..end]);
                 }
                 OutputSegment::SharedDataRun {
                     data,
@@ -538,11 +646,19 @@ impl OutputQueue {
     #[inline]
     fn front_slice(&self) -> &[u8] {
         if self.segments.is_empty() {
-            return &self.inline[self.inline_offset..];
+            let inline = &self.inline[self.inline_offset..];
+            if !inline.is_empty() {
+                return inline;
+            }
+            if let Some(run) = self.terminal.as_ref()
+                && !run.bytes.is_empty()
+            {
+                return &run.bytes;
+            }
+            return &[];
         }
         match self.segments.front() {
             Some(OutputSegment::Inline { start, end }) => &self.inline[*start..*end],
-            Some(OutputSegment::Shared { data, start, end }) => &data[*start..*end],
             Some(OutputSegment::SharedDataRun {
                 data,
                 payload_pos,
@@ -570,6 +686,9 @@ impl OutputQueue {
 
     #[inline]
     fn inline_slice(&self) -> Option<&[u8]> {
+        if self.terminal_len() > 0 {
+            return None;
+        }
         if self.segments.is_empty() {
             let slice = &self.inline[self.inline_offset..];
             (!slice.is_empty()).then_some(slice)
@@ -604,13 +723,26 @@ impl OutputQueue {
             return (0, 0);
         }
         if self.segments.is_empty() {
+            let mut count = 0usize;
+            let mut total = 0usize;
             let slice = &self.inline[self.inline_offset..];
-            if slice.is_empty() {
-                return (0, 0);
+            if !slice.is_empty() {
+                let take = slice.len().min(max_bytes);
+                dst[count] = IoSlice::new(&slice[..take]);
+                count += 1;
+                total += take;
             }
-            let take = slice.len().min(max_bytes);
-            dst[0] = IoSlice::new(&slice[..take]);
-            return (1, take);
+            if count < dst.len()
+                && total < max_bytes
+                && let Some(run) = self.terminal.as_ref()
+                && !run.bytes.is_empty()
+            {
+                let take = run.bytes.len().min(max_bytes - total);
+                dst[count] = IoSlice::new(&run.bytes[..take]);
+                count += 1;
+                total += take;
+            }
+            return (count, total);
         }
         let mut count = 0usize;
         let mut total = 0usize;
@@ -621,15 +753,6 @@ impl OutputQueue {
             match seg {
                 OutputSegment::Inline { start, end } => {
                     let slice = &self.inline[*start..*end];
-                    if !slice.is_empty() {
-                        let take = slice.len().min(max_bytes - total);
-                        dst[count] = IoSlice::new(&slice[..take]);
-                        count += 1;
-                        total += take;
-                    }
-                }
-                OutputSegment::Shared { data, start, end } => {
-                    let slice = &data[*start..*end];
                     if !slice.is_empty() {
                         let take = slice.len().min(max_bytes - total);
                         dst[count] = IoSlice::new(&slice[..take]);
@@ -690,6 +813,7 @@ impl OutputQueue {
     }
 
     fn advance(&mut self, n: usize) {
+        self.seal_terminal();
         if self.segments.is_empty() {
             self.inline_offset = self.inline_offset.saturating_add(n).min(self.inline.len());
             self.compact_pure_inline();
@@ -708,17 +832,6 @@ impl OutputQueue {
                     } else {
                         rem -= avail;
                         self.inline_segments -= 1;
-                        true
-                    }
-                }
-                Some(OutputSegment::Shared { start, end, .. }) => {
-                    let avail = *end - *start;
-                    if rem < avail {
-                        *start += rem;
-                        rem = 0;
-                        false
-                    } else {
-                        rem -= avail;
                         true
                     }
                 }
@@ -793,7 +906,7 @@ impl OutputQueue {
         if self.inline.len() >= OUTPUT_HIGH_WATER / 2
             && let Some(first_start) = self.segments.iter().find_map(|seg| match seg {
                 &OutputSegment::Inline { start, .. } => Some(start),
-                OutputSegment::Shared { .. } | OutputSegment::SharedDataRun { .. } => None,
+                OutputSegment::SharedDataRun { .. } => None,
             })
             && first_start >= OUTPUT_HIGH_WATER / 2
         {
@@ -856,6 +969,12 @@ pub const INTAKE_PAUSE_WATER: usize = 192 * 1024;
 /// cleanly so busy connections flush and yield fairly to sibling sockets
 /// (never splitting a `HEADERS`+`CONTINUATION` sequence mid block).
 pub const H2_TURN_FRAME_BUDGET: usize = 128;
+/// Maximum staged wire bytes inside one [`TerminalRun`] before sealing.
+pub const TERMINAL_RUN_MAX_BYTES: usize = 2048;
+/// Maximum staged terminal `DATA(END_STREAM)` frames inside one [`TerminalRun`].
+pub const TERMINAL_RUN_MAX_FRAMES: u16 = H2_TURN_FRAME_BUDGET as u16;
+/// Maximum response body size eligible for bounded `Terminal DATA Grouping`.
+pub const TERMINAL_BODY_MAX: usize = 256;
 
 /// Returns `true` when `buf` begins with at least one complete HTTP/2 frame
 /// (`buf.len() >= 9` and `buf.len() >= 9 + frame_length`), or an oversized
@@ -871,15 +990,16 @@ pub fn buffered_input_has_complete_frame(buf: &[u8]) -> bool {
     let frame_len = u32::from_be_bytes([0, buf[0], buf[1], buf[2]]);
     frame_len > MIN_FRAME_SIZE || buf.len() >= HEADER_LEN + frame_len as usize
 }
-/// Bytes one stream may send before the next stream gets a turn when multiple
-/// streams are runnable.
-const QUANTUM: usize = 16 * 1024;
+/// Finish-oriented per-stream `DATA` scheduling burst when multiple streams
+/// are runnable (`80 KiB` = five 16 KiB frames) so typical `<= 67 KiB` static
+/// assets complete in 1 visit instead of fragmenting across 32-stream
+/// rotations, while larger downloads still interleave fairly.
+pub const MAX_STREAM_BURST: usize = 80 * 1024;
 /// Target payload bytes scheduled per multi stream flush pass before returning
-/// to the transport (fills up to the 256 KiB output watermark across bounded
-/// 16 KiB quanta so 64 slice kTLS HTTP/2 bursts avoid premature pass breaks).
+/// to the transport (fills up to the 256 KiB output watermark).
 const FLUSH_TARGET_BYTES: usize = 256 * 1024;
 /// Maximum round robin rounds executed in a single multi stream flush pass.
-const MAX_FLUSH_ROUNDS: usize = FLUSH_TARGET_BYTES / QUANTUM;
+const MAX_FLUSH_ROUNDS: usize = FLUSH_TARGET_BYTES / TLS_RECORD_CHUNK;
 /// Work conserving flush budget when only 1 stream is runnable so a single
 /// large static response drains 128 KiB per pass without filling the 256 KiB
 /// output watermark and starving incoming streams.
@@ -1052,10 +1172,42 @@ impl Connection {
         &self.trace
     }
 
-    /// Total unwritten wire bytes currently queued across all output segments.
+    /// Total unwritten wire bytes currently queued across all output segments
+    /// (including any staged terminal `DATA` frames).
     #[inline]
     pub fn pending_output_len(&self) -> usize {
         self.out.pending_len()
+    }
+
+    /// Wire bytes currently staged inside the attached [`TerminalRun`], or `0`
+    /// when none is attached or all frames are sealed.
+    #[inline]
+    pub fn terminal_pending_len(&self) -> usize {
+        self.out.terminal_len()
+    }
+
+    /// Attaches a worker-reusable [`TerminalRun`] scratch buffer so eligible
+    /// small final `DATA(END_STREAM)` responses group behind their `HEADERS`
+    /// (`H1..Hn, D1..Dn`). If a scratch was already attached, seals it first
+    /// and returns it empty.
+    #[inline]
+    pub fn attach_terminal_scratch(&mut self, run: Box<TerminalRun>) -> Option<Box<TerminalRun>> {
+        self.out.attach_terminal_scratch(run)
+    }
+
+    /// Seals any staged terminal `DATA(END_STREAM)` frames onto `inline` first,
+    /// then detaches and returns the empty [`TerminalRun`] scratch to the
+    /// caller.
+    #[inline]
+    pub fn detach_terminal_scratch(&mut self) -> Option<Box<TerminalRun>> {
+        self.out.detach_terminal_scratch()
+    }
+
+    /// Seals any staged terminal `DATA(END_STREAM)` frames onto `inline` while
+    /// keeping any attached [`TerminalRun`] scratch loaned to this connection.
+    #[inline]
+    pub fn seal_terminal(&mut self) {
+        self.out.seal_terminal();
     }
 
     /// True when at least one unwritten wire byte is queued for the transport.
@@ -1304,7 +1456,7 @@ impl Connection {
     /// `&input[used..]` and call again once [`Connection::wants_read`] becomes
     /// `true` without waiting for another socket read.
     pub fn recv(&mut self, input: &[u8], now: Instant) -> usize {
-        self.recv_inner(input, now, &mut fast::NoFastPath)
+        self.recv_inner(input, now, INTAKE_PAUSE_WATER, &mut fast::NoFastPath)
     }
 
     /// Consumes complete frames from `input` while [`Connection::wants_read`]
@@ -1324,23 +1476,52 @@ impl Connection {
     where
         F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),
     {
-        self.recv_inner(input, now, &mut fast::WithFastPath(on_fast))
+        self.recv_inner(
+            input,
+            now,
+            INTAKE_PAUSE_WATER,
+            &mut fast::WithFastPath(on_fast),
+        )
+    }
+
+    /// Like [`Connection::recv_with_fast_path`], additionally capping proactive
+    /// new `HEADERS` intake at `intake_pause_water` (clamped to
+    /// `1..=INTAKE_PAUSE_WATER`) so reactors with a bounded per visit TX quantum
+    /// keep materialized `OutputQueue` depth aligned to one TX quantum while
+    /// still processing leading control frames (`WINDOW_UPDATE`, `PING`,
+    /// `RST_STREAM`, `SETTINGS`, `GOAWAY`).
+    pub fn recv_with_fast_path_capped<F>(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+        intake_pause_water: usize,
+        on_fast: F,
+    ) -> usize
+    where
+        F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),
+    {
+        let cap = intake_pause_water.clamp(1, INTAKE_PAUSE_WATER);
+        self.recv_inner(input, now, cap, &mut fast::WithFastPath(on_fast))
     }
 
     fn recv_inner<H: fast::FastHook>(
         &mut self,
         input: &[u8],
         now: Instant,
+        intake_pause_water: usize,
         fast_path: &mut H,
     ) -> usize {
         let guard = BatchTraceGuard::enter(self, now);
-        guard.conn.recv_frames(input, now, fast_path)
+        guard
+            .conn
+            .recv_frames(input, now, intake_pause_water, fast_path)
     }
 
     fn recv_frames<H: fast::FastHook>(
         &mut self,
         input: &[u8],
         now: Instant,
+        intake_pause_water: usize,
         fast_path: &mut H,
     ) -> usize {
         let mut used = 0;
@@ -1379,13 +1560,14 @@ impl Connection {
                 break;
             }
             // Proactive HEADERS intake pause: stop cleanly before decoding a
-            // new HEADERS frame when pending output already reached 192 KiB
-            // (zero HPACK state mutation; control frames ahead already ran,
-            // and queued frames behind wait until `out` drains below 192 KiB).
+            // new HEADERS frame when pending output already reached the
+            // caller's intake cap (<= 192 KiB; zero HPACK state mutation;
+            // control frames ahead already ran, and queued frames behind wait
+            // until `out` drains below the cap).
             if self.phase == Phase::Open
                 && header.kind == frame::HEADERS
                 && self.continuation.is_none()
-                && self.pending_output_len() >= INTAKE_PAUSE_WATER
+                && self.pending_output_len() >= intake_pause_water
             {
                 break;
             }
@@ -1550,6 +1732,9 @@ impl Connection {
     }
 
     fn return_stream_credit(&mut self, id: u32) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         let threshold = (self.config.stream_window / 4).max(1);
         if let Some(stream) = self.streams.get_mut(&id)
             && stream.recv_open

@@ -54,6 +54,8 @@ mod ffi {
     pub const RLIMIT_NOFILE: c_int = 7;
     pub const O_NONBLOCK: c_int = 0o4000;
     pub const O_CLOEXEC: c_int = 0o2000000;
+    pub const EFD_NONBLOCK: c_int = 0o4000;
+    pub const EFD_CLOEXEC: c_int = 0o2000000;
     pub const F_SETPIPE_SZ: c_int = 1031;
     pub const F_GETPIPE_SZ: c_int = 1032;
     pub const F_GETFD: c_int = 1;
@@ -103,6 +105,9 @@ mod ffi {
             maxevents: c_int,
             timeout: c_int,
         ) -> c_int;
+        pub fn eventfd(initval: u32, flags: c_int) -> c_int;
+        pub fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn splice(
             fd_in: c_int,
             off_in: *mut i64,
@@ -242,6 +247,13 @@ impl Epoll {
         )
     }
 
+    /// Modifies an existing registration on `fd` to persistent `EPOLLOUT`
+    /// carrying `token` (`EPOLL_CTL_MOD`), pausing `EPOLLIN` and `EPOLLRDHUP`
+    /// while waiting for TCP send space to drain under output backpressure.
+    pub fn modify_out(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.control_events(ffi::EPOLL_CTL_MOD, fd, ffi::EPOLLOUT, token)
+    }
+
     /// Removes `fd` from this epoll instance (`EPOLL_CTL_DEL`), returning any
     /// OS error (for example `ENOENT` or `EBADF`).
     pub fn del(&self, fd: RawFd) -> io::Result<()> {
@@ -315,6 +327,86 @@ impl Epoll {
             return Err(io::Error::last_os_error());
         }
         Ok(n as usize)
+    }
+}
+
+/// Nonblocking, close-on-exec Linux `eventfd(2)` wakeup descriptor for
+/// cross-thread notifications into an [`Epoll`] reactor.
+pub struct EventFd(OwnedFd);
+
+impl AsRawFd for EventFd {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl EventFd {
+    /// Creates a new `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` descriptor.
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: `eventfd` returns a new owned descriptor on success or -1.
+        let fd = unsafe { ffi::eventfd(0, ffi::EFD_NONBLOCK | ffi::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: ownership of the newly created descriptor moves here once.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Increments the `eventfd` counter by `1` to wake any epoll waiter.
+    /// Treats `WouldBlock` (counter saturated) as success because the
+    /// descriptor is already readable.
+    #[inline]
+    pub fn signal(&self) -> io::Result<()> {
+        let val: u64 = 1;
+        loop {
+            // SAFETY: `val` is a valid 8-byte `u64` for the duration of `write`.
+            let rc = unsafe {
+                ffi::write(
+                    self.0.as_raw_fd(),
+                    (&val as *const u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc == std::mem::size_of::<u64>() as isize {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+
+    /// Resets and returns the current `eventfd` counter (`0` on `WouldBlock`).
+    #[inline]
+    pub fn drain(&self) -> io::Result<u64> {
+        let mut val: u64 = 0;
+        loop {
+            // SAFETY: `val` is a valid writable 8-byte `u64` for `read`.
+            let rc = unsafe {
+                ffi::read(
+                    self.0.as_raw_fd(),
+                    (&mut val as *mut u64).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc == std::mem::size_of::<u64>() as isize {
+                return Ok(val);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(0);
+            }
+            return Err(err);
+        }
     }
 }
 
@@ -1088,5 +1180,50 @@ mod tests {
         assert_eq!(events[0].token(), tok_direct);
         assert!(events[0].is_writable());
         epoll.del(c.as_raw_fd()).unwrap();
+    }
+
+    #[test]
+    fn eventfd_and_epoll_modify_out_work_nonblockingly() {
+        use std::{io::Write, os::unix::net::UnixStream};
+
+        assert_eq!(super::ffi::EFD_NONBLOCK, 0o4000, "Linux EFD_NONBLOCK");
+        assert_eq!(super::ffi::EFD_CLOEXEC, 0o2000000, "Linux EFD_CLOEXEC");
+
+        let efd = super::EventFd::new().unwrap();
+        assert_eq!(efd.drain().unwrap(), 0, "fresh eventfd drains to 0");
+
+        let epoll = super::Epoll::new().unwrap();
+        let mut events = [super::EpollEvent::default(); 4];
+        epoll
+            .add_persistent_in_rdhup(efd.as_raw_fd(), u64::MAX)
+            .unwrap();
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+
+        efd.signal().unwrap();
+        efd.signal().unwrap();
+        let n = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token(), u64::MAX);
+        assert!(events[0].is_readable());
+        assert_eq!(efd.drain().unwrap(), 2);
+        assert_eq!(epoll.wait(&mut events, 0).unwrap(), 0);
+        epoll.del(efd.as_raw_fd()).unwrap();
+
+        // `modify_out` suppresses `EPOLLIN` even when peer bytes sit unread.
+        let (a, mut b) = UnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        b.write_all(b"unread").unwrap();
+        let tok_out = (5u64 << 32) | 1;
+        epoll
+            .add_persistent_in_rdhup(a.as_raw_fd(), tok_out)
+            .unwrap();
+        epoll.modify_out(a.as_raw_fd(), tok_out).unwrap();
+        let n = epoll.wait(&mut events, 1000).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(events[0].token(), tok_out);
+        assert!(events[0].is_writable());
+        assert!(!events[0].is_readable());
+        epoll.del(a.as_raw_fd()).unwrap();
     }
 }

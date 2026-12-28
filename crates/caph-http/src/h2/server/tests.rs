@@ -3151,8 +3151,9 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
     client.conn.app_done(1);
     assert_eq!(client.conn.active_streams(), 0);
 
-    // 2. Two runnable streams (>= 2) enforce strict 16 KiB QUANTUM round robin
-    // interleaving while filling up to the 256 KiB multi round flush watermark!
+    // 2. Two runnable streams (>= 2) enforce finish-oriented 80 KiB
+    // MAX_STREAM_BURST round robin interleaving while filling up to the 256 KiB
+    // multi round flush watermark!
     client.get(3);
     client.get(5);
     client.events();
@@ -3175,22 +3176,22 @@ fn runnable_only_scheduler_preserves_multi_stream_fairness_and_work_conserving_s
         data_frames,
         vec![
             (3, 16 * 1024),
-            (5, 16 * 1024),
+            (3, 16 * 1024),
+            (3, 16 * 1024),
+            (3, 16 * 1024),
             (3, 16 * 1024),
             (5, 16 * 1024),
-            (3, 16 * 1024),
+            (5, 16 * 1024),
+            (5, 16 * 1024),
+            (5, 16 * 1024),
             (5, 16 * 1024),
             (3, 16 * 1024),
-            (5, 16 * 1024),
             (3, 16 * 1024),
-            (5, 16 * 1024),
             (3, 16 * 1024),
-            (5, 16 * 1024),
             (3, 16 * 1024),
-            (5, 16 * 1024),
             (3, 16 * 1024),
         ],
-        "multi round flush must fill up to 256 KiB watermark while interleaving strictly at 16 KiB QUANTUM"
+        "multi round flush must fill up to 256 KiB watermark while interleaving strictly at 80 KiB MAX_STREAM_BURST"
     );
     // Finish streams 3 and 5 before testing isolated blocked-queue boundedness.
     for _ in 0..4 {
@@ -4401,4 +4402,945 @@ fn proactive_headers_intake_pause_and_frame_budget_and_helpers_preserve_hpack_an
     let mut partial_valid_hdr = Vec::new();
     frame::write_header(&mut partial_valid_hdr, 16, frame::DATA, 0, 1);
     assert!(!buffered_input_has_complete_frame(&partial_valid_hdr));
+}
+
+#[test]
+fn tdg_groups_100_fast_requests_conserves_bytes_and_preserves_single_window_debit() {
+    assert_eq!(
+        std::mem::size_of::<Option<Box<TerminalRun>>>(),
+        std::mem::size_of::<usize>(),
+        "idle Option<Box<TerminalRun>> must stay pointer sized (8 B on 64-bit)"
+    );
+    assert_eq!(TERMINAL_RUN_MAX_BYTES, 2048);
+    assert_eq!(TERMINAL_RUN_MAX_FRAMES, 128);
+    assert_eq!(TERMINAL_BODY_MAX, 256);
+
+    let parse_wire = |wire: &[u8]| -> Vec<(u8, u8, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut rest = wire;
+        while rest.len() >= HEADER_LEN {
+            let hdr = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+            let end = HEADER_LEN + hdr.length as usize;
+            out.push((
+                hdr.kind,
+                hdr.flags,
+                hdr.stream,
+                rest[HEADER_LEN..end].to_vec(),
+            ));
+            rest = &rest[end..];
+        }
+        assert!(rest.is_empty(), "leftover trailing wire bytes");
+        out
+    };
+
+    // Test all three TDG wired fast-path entry points:
+    // (0) send_indexed_plan_inline, (1) send_preencoded_inline,
+    // (2) send_dynamic_headers_with_date_plan.
+    for mode in 0u8..3 {
+        let mut cli = Client::new();
+        let mut grouped_cli = Client::new();
+        // Give ample connection window so 100 responses commit cleanly.
+        let mut wu = Vec::new();
+        frame::window_update(&mut wu, 0, 1 << 20);
+        cli.conn.recv(&wu, cli.now);
+        grouped_cli.conn.recv(&wu, grouped_cli.now);
+        cli.output();
+        grouped_cli.output();
+
+        // Warm HPACK dynamic table on both connections (date + content-type)
+        // for mode 0 (indexed plan) and mode 2 (dynamic with date).
+        let date_epoch = Some(1_700_000_000i64);
+        let dyn_fields: &[(&[u8], &[u8])] = &[(&b"content-type"[..], &b"text/plain"[..])];
+
+        let mut plan_plain: Option<IndexedFieldPlan> = None;
+        let mut plan_grouped: Option<IndexedFieldPlan> = None;
+        let pre_hdr: Vec<u8> = {
+            let mut enc = Encoder::new();
+            let mut b = Vec::new();
+            enc.encode(
+                [
+                    (&b":status"[..], &b"200"[..]),
+                    (&b"content-type"[..], &b"text/plain"[..]),
+                ]
+                .into_iter(),
+                &mut b,
+            );
+            b
+        };
+        if mode == 0 || mode == 2 {
+            // Four warmups so volatile HPACK entries pass VOLATILE_ADMIT_THRESHOLD
+            // and the 4th response hits all-indexed (`plan = Some(...)`).
+            for sid in [1u32, 3, 5, 7] {
+                let mut r = Vec::new();
+                let b = cli.block(&get_fields("/baseline2?a=1&b=1"));
+                frame::headers(&mut r, sid, &b, true, 16_384);
+                cli.conn.recv_with_fast_path(&r, cli.now, |_req, resp| {
+                    assert!(resp.send_dynamic_headers_with_date_plan(
+                        200,
+                        dyn_fields.iter().copied(),
+                        date_epoch,
+                        Some(b"2"),
+                        &mut plan_plain,
+                    ));
+                });
+                grouped_cli
+                    .conn
+                    .recv_with_fast_path(&r, grouped_cli.now, |_req, resp| {
+                        assert!(resp.send_dynamic_headers_with_date_plan(
+                            200,
+                            dyn_fields.iter().copied(),
+                            date_epoch,
+                            Some(b"2"),
+                            &mut plan_grouped,
+                        ));
+                    });
+                cli.output();
+                grouped_cli.output();
+            }
+            if mode == 0 {
+                assert!(plan_plain.is_some());
+                assert!(plan_grouped.is_some());
+            }
+        }
+
+        // Build exact 100-request batch starting at stream 9.
+        let mut batch = Vec::new();
+        for i in 0..100u32 {
+            let sid = 9 + i * 2;
+            let b = cli.block(&get_fields("/baseline2?a=1&b=1"));
+            frame::headers(&mut batch, sid, &b, true, 16_384);
+        }
+
+        // Unattached baseline (interleaved H1,D1,...,H100,D100).
+        let win_before_plain = cli.conn.send_window;
+        let _ = cli.conn.take_direct_drained();
+        let used_plain = cli
+            .conn
+            .recv_with_fast_path(&batch, cli.now, |_req, resp| match mode {
+                0 => {
+                    assert!(resp.send_indexed_plan_inline(plan_plain.as_ref().unwrap(), Some(b"2")))
+                }
+                1 => assert!(resp.send_preencoded_inline(&[&pre_hdr], b"2")),
+                _ => {
+                    let mut p = None;
+                    assert!(resp.send_dynamic_headers_with_date_plan(
+                        200,
+                        dyn_fields.iter().copied(),
+                        date_epoch,
+                        Some(b"2"),
+                        &mut p,
+                    ));
+                }
+            });
+        assert_eq!(used_plain, batch.len());
+        let plain_wire = cli.conn.output().clone();
+        cli.conn.advance_output(plain_wire.len());
+
+        // Attached TDG scratch (grouped H1..H100, D1..D100).
+        assert!(
+            grouped_cli
+                .conn
+                .attach_terminal_scratch(Box::new(TerminalRun::new()))
+                .is_none()
+        );
+        let win_before_grouped = grouped_cli.conn.send_window;
+        let _ = grouped_cli.conn.take_direct_drained();
+        let used_grouped = grouped_cli.conn.recv_with_fast_path(
+            &batch,
+            grouped_cli.now,
+            |_req, resp| match mode {
+                0 => assert!(
+                    resp.send_indexed_plan_inline(plan_grouped.as_ref().unwrap(), Some(b"2"))
+                ),
+                1 => assert!(resp.send_preencoded_inline(&[&pre_hdr], b"2")),
+                _ => {
+                    let mut p = None;
+                    assert!(resp.send_dynamic_headers_with_date_plan(
+                        200,
+                        dyn_fields.iter().copied(),
+                        date_epoch,
+                        Some(b"2"),
+                        &mut p,
+                    ));
+                }
+            },
+        );
+        assert_eq!(used_grouped, batch.len());
+
+        // Before seal: terminal holds all 100 DATA frames (`100 * (9 + 1) = 1000 B`),
+        // `pending_output_len()` equals exact total logical bytes, `inline_output_slice()`
+        // returns `None` while unsealed, and `send_window` was debited ONCE right at commit.
+        assert_eq!(
+            grouped_cli.conn.terminal_pending_len(),
+            100 * (HEADER_LEN + 1)
+        );
+        assert_eq!(
+            grouped_cli.conn.pending_output_len(),
+            plain_wire.len(),
+            "mode={mode}: pending_output_len must equal exact logical wire bytes before seal"
+        );
+        assert!(
+            grouped_cli.conn.inline_output_slice().is_none(),
+            "mode={mode}: inline_output_slice must return None while terminal run is unsealed"
+        );
+        assert_eq!(
+            grouped_cli.conn.send_window,
+            win_before_grouped - 100,
+            "mode={mode}: send_window must be debited immediately on commit"
+        );
+        assert_eq!(grouped_cli.conn.send_window, cli.conn.send_window);
+        assert_eq!(win_before_plain - cli.conn.send_window, 100);
+        assert_eq!(grouped_cli.conn.take_direct_drained(), 100);
+
+        // Detach MUST seal first and return an empty reusable scratch WITHOUT re-debiting send_window!
+        let scratch = grouped_cli
+            .conn
+            .detach_terminal_scratch()
+            .expect("attached scratch returned");
+        assert!(scratch.is_empty());
+        assert_eq!(scratch.frames(), 0);
+        assert_eq!(grouped_cli.conn.terminal_pending_len(), 0);
+        assert_eq!(
+            grouped_cli.conn.send_window,
+            win_before_grouped - 100,
+            "mode={mode}: sealing/detaching must NEVER double debit send_window"
+        );
+        assert_eq!(
+            grouped_cli.conn.take_direct_drained(),
+            0,
+            "mode={mode}: sealing/detaching must NEVER double count direct_drained"
+        );
+        assert_eq!(
+            grouped_cli.conn.inline_output_slice().map(<[u8]>::len),
+            Some(plain_wire.len()),
+            "mode={mode}: sealed output must be one contiguous inline slice with exact byte conservation"
+        );
+
+        let grouped_wire = grouped_cli.conn.inline_output_slice().unwrap().to_vec();
+        grouped_cli.conn.advance_output(grouped_wire.len());
+        assert_eq!(grouped_cli.conn.pending_output_len(), 0);
+
+        // Exact wire byte conservation (mode 0 & 2 = 22.00 B/req = 2200 B).
+        assert_eq!(grouped_wire.len(), plain_wire.len());
+        if mode == 0 || mode == 2 {
+            assert_eq!(grouped_wire.len(), 100 * 22);
+        }
+
+        // Exact grouped order: H(9), H(11), ..., H(207), D(9), D(11), ..., D(207).
+        let frames = parse_wire(&grouped_wire);
+        assert_eq!(frames.len(), 200);
+        for i in 0..100usize {
+            let sid = 9 + (i as u32) * 2;
+            assert_eq!(frames[i].0, frame::HEADERS);
+            assert_eq!(frames[i].1, frame::END_HEADERS);
+            assert_eq!(frames[i].2, sid);
+
+            assert_eq!(frames[100 + i].0, frame::DATA);
+            assert_eq!(frames[100 + i].1, frame::END_STREAM);
+            assert_eq!(frames[100 + i].2, sid);
+            assert_eq!(frames[100 + i].3, b"2");
+        }
+    }
+}
+
+#[test]
+fn tdg_seals_at_every_protocol_barrier_and_capacity_bound() {
+    let parse_kinds = |wire: &[u8]| -> Vec<(u8, u8, u32, usize)> {
+        let mut out = Vec::new();
+        let mut rest = wire;
+        while rest.len() >= HEADER_LEN {
+            let hdr = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+            let end = HEADER_LEN + hdr.length as usize;
+            out.push((hdr.kind, hdr.flags, hdr.stream, hdr.length as usize));
+            rest = &rest[end..];
+        }
+        assert!(rest.is_empty());
+        out
+    };
+
+    let pre_hdr: Vec<u8> = {
+        let mut enc = Encoder::new();
+        let mut b = Vec::new();
+        enc.encode([(&b":status"[..], &b"200"[..])].into_iter(), &mut b);
+        b
+    };
+
+    // 1. Barriers: PING, SETTINGS, WINDOW_UPDATE, RST_STREAM, GOAWAY, HEAD, large DATA (>256 B).
+    let mut cli = Client::new();
+    let mut wu = Vec::new();
+    frame::window_update(&mut wu, 0, 1 << 20);
+    cli.conn.recv(&wu, cli.now);
+    cli.output();
+    cli.conn
+        .attach_terminal_scratch(Box::new(TerminalRun::new()));
+
+    let mut wire_in = Vec::new();
+    fn push_get(cli: &mut Client, buf: &mut Vec<u8>, sid: u32, path: &'static str) {
+        let b = cli.block(&get_fields(path));
+        frame::headers(buf, sid, &b, true, 16_384);
+    }
+    fn push_head(cli: &mut Client, buf: &mut Vec<u8>, sid: u32, path: &'static str) {
+        let b = cli.block(&[
+            (":method", "HEAD"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", path),
+        ]);
+        frame::headers(buf, sid, &b, true, 16_384);
+    }
+
+    // Group 1: streams 1, 3 -> PING barrier
+    push_get(&mut cli, &mut wire_in, 1, "/small");
+    push_get(&mut cli, &mut wire_in, 3, "/small");
+    frame::ping(&mut wire_in, *b"12345678", false);
+    // Group 2: streams 5, 7 -> SETTINGS barrier
+    push_get(&mut cli, &mut wire_in, 5, "/small");
+    push_get(&mut cli, &mut wire_in, 7, "/small");
+    frame::settings(&mut wire_in, &[(setting::MAX_FRAME_SIZE, 16_384)]);
+    // Group 3: streams 9, 11 -> WINDOW_UPDATE barrier
+    push_get(&mut cli, &mut wire_in, 9, "/small");
+    push_get(&mut cli, &mut wire_in, 11, "/small");
+    frame::window_update(&mut wire_in, 0, 64);
+    // Group 4: streams 13, 15 -> RST_STREAM barrier (on already-closed stream 13)
+    push_get(&mut cli, &mut wire_in, 13, "/small");
+    push_get(&mut cli, &mut wire_in, 15, "/small");
+    frame::rst_stream(&mut wire_in, 13, ErrorCode::Cancel);
+    // Group 5: streams 17, 19 -> HEAD barrier (stream 21)
+    push_get(&mut cli, &mut wire_in, 17, "/small");
+    push_get(&mut cli, &mut wire_in, 19, "/small");
+    push_head(&mut cli, &mut wire_in, 21, "/head");
+    // Group 6: streams 23, 25 -> large DATA (257 B > TERMINAL_BODY_MAX) barrier (stream 27)
+    push_get(&mut cli, &mut wire_in, 23, "/small");
+    push_get(&mut cli, &mut wire_in, 25, "/small");
+    push_get(&mut cli, &mut wire_in, 27, "/large257");
+    // Group 7: stream 29 -> GOAWAY barrier
+    push_get(&mut cli, &mut wire_in, 29, "/small");
+    frame::goaway(&mut wire_in, 29, ErrorCode::NoError);
+
+    let big_257 = vec![b'X'; TERMINAL_BODY_MAX + 1];
+    let exact_256 = vec![b'Y'; TERMINAL_BODY_MAX];
+    let used = cli
+        .conn
+        .recv_with_fast_path(&wire_in, cli.now, |req, resp| {
+            if req.path == b"/large257" {
+                assert!(resp.send_preencoded_inline(&[&pre_hdr], &big_257));
+            } else {
+                assert!(resp.send_preencoded_inline(&[&pre_hdr], b"ok"));
+            }
+        });
+    assert_eq!(used, wire_in.len());
+    // Trailing GOAWAY already sealed group 7!
+    assert_eq!(cli.conn.terminal_pending_len(), 0);
+    let scratch = cli.conn.detach_terminal_scratch().unwrap();
+    assert!(scratch.is_empty());
+
+    let out_bytes = cli.conn.inline_output_slice().unwrap().to_vec();
+    cli.conn.advance_output(out_bytes.len());
+    let kinds = parse_kinds(&out_bytes);
+    assert_eq!(
+        kinds,
+        vec![
+            // Group 1 sealed before PING ACK
+            (frame::HEADERS, frame::END_HEADERS, 1, pre_hdr.len()),
+            (frame::HEADERS, frame::END_HEADERS, 3, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 1, 2),
+            (frame::DATA, frame::END_STREAM, 3, 2),
+            (frame::PING, frame::ACK, 0, 8),
+            // Group 2 sealed before SETTINGS ACK
+            (frame::HEADERS, frame::END_HEADERS, 5, pre_hdr.len()),
+            (frame::HEADERS, frame::END_HEADERS, 7, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 5, 2),
+            (frame::DATA, frame::END_STREAM, 7, 2),
+            (frame::SETTINGS, frame::ACK, 0, 0),
+            // Group 3 sealed before WINDOW_UPDATE
+            (frame::HEADERS, frame::END_HEADERS, 9, pre_hdr.len()),
+            (frame::HEADERS, frame::END_HEADERS, 11, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 9, 2),
+            (frame::DATA, frame::END_STREAM, 11, 2),
+            // Group 4 sealed before RST_STREAM
+            (frame::HEADERS, frame::END_HEADERS, 13, pre_hdr.len()),
+            (frame::HEADERS, frame::END_HEADERS, 15, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 13, 2),
+            (frame::DATA, frame::END_STREAM, 15, 2),
+            // Group 5 sealed before HEAD END_STREAM
+            (frame::HEADERS, frame::END_HEADERS, 17, pre_hdr.len()),
+            (frame::HEADERS, frame::END_HEADERS, 19, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 17, 2),
+            (frame::DATA, frame::END_STREAM, 19, 2),
+            (
+                frame::HEADERS,
+                frame::END_HEADERS | frame::END_STREAM,
+                21,
+                pre_hdr.len()
+            ),
+            // Group 6 sealed before large 257 B response
+            (frame::HEADERS, frame::END_HEADERS, 23, pre_hdr.len()),
+            (frame::HEADERS, frame::END_HEADERS, 25, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 23, 2),
+            (frame::DATA, frame::END_STREAM, 25, 2),
+            (frame::HEADERS, frame::END_HEADERS, 27, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 27, TERMINAL_BODY_MAX + 1),
+            // Group 7 sealed by GOAWAY
+            (frame::HEADERS, frame::END_HEADERS, 29, pre_hdr.len()),
+            (frame::DATA, frame::END_STREAM, 29, 2),
+        ]
+    );
+
+    // 2. Byte-cap auto-seal (`2048 B`): each 256 B body uses 9 + 256 = 265 B;
+    //    floor(2048 / 265) = 7 responses fit per run (`1855 B`), and the 8th
+    //    (`1855 + 265 = 2120 > 2048`) seals the first 7 and starts a new run!
+    let mut cap_cli = Client::new();
+    cap_cli.conn.recv(&wu, cap_cli.now);
+    cap_cli.output();
+    cap_cli
+        .conn
+        .attach_terminal_scratch(Box::new(TerminalRun::new()));
+    let mut cap_in = Vec::new();
+    for i in 0..8u32 {
+        push_get(&mut cap_cli, &mut cap_in, 1 + i * 2, "/exact256");
+    }
+    cap_cli
+        .conn
+        .recv_with_fast_path(&cap_in, cap_cli.now, |_req, resp| {
+            assert!(resp.send_preencoded_inline(&[&pre_hdr], &exact_256));
+        });
+    assert_eq!(cap_cli.conn.terminal_pending_len(), HEADER_LEN + 256);
+    // Unsealed vectored read (`fill_output_slices_capped`) + `advance_output`
+    // must conserve 100% of bytes (7 grouped + 1 staged = 16 frames).
+    let expected_total = cap_cli.conn.pending_output_len();
+    let mut drained_wire = Vec::new();
+    let mut iov = [IoSlice::new(&[]); 8];
+    let (cnt, tot) = cap_cli.conn.fill_output_slices_capped(&mut iov, usize::MAX);
+    assert_eq!(
+        cnt, 2,
+        "unsealed pure-inline queue exposes [inline, terminal]"
+    );
+    assert_eq!(tot, expected_total);
+    for s in &iov[..cnt] {
+        drained_wire.extend_from_slice(s);
+    }
+    cap_cli.conn.advance_output(tot);
+    assert_eq!(cap_cli.conn.pending_output_len(), 0);
+    assert_eq!(cap_cli.conn.terminal_pending_len(), 0);
+    let cap_kinds = parse_kinds(&drained_wire);
+    assert_eq!(cap_kinds.len(), 16);
+    // First 7 headers, then first 7 DATA, then 8th header, then 8th DATA!
+    for i in 0..7usize {
+        assert_eq!(cap_kinds[i].0, frame::HEADERS);
+        assert_eq!(cap_kinds[i].2, 1 + (i as u32) * 2);
+        assert_eq!(cap_kinds[7 + i].0, frame::DATA);
+        assert_eq!(cap_kinds[7 + i].2, 1 + (i as u32) * 2);
+        assert_eq!(cap_kinds[7 + i].3, 256);
+    }
+    assert_eq!(cap_kinds[14].0, frame::HEADERS);
+    assert_eq!(cap_kinds[14].2, 15);
+    assert_eq!(cap_kinds[15].0, frame::DATA);
+    assert_eq!(cap_kinds[15].2, 15);
+    assert_eq!(cap_kinds[15].3, 256);
+
+    // 3. Frame-cap auto-seal (`128` frames): 128 small 1-byte responses fill
+    //    `frames == 128` (`1280 B <= 2048 B`), and response #129 seals 1..128
+    //    before starting a fresh run for #129.
+    let mut frame_cli = Client::new();
+    frame_cli.conn.recv(&wu, frame_cli.now);
+    frame_cli.output();
+    frame_cli
+        .conn
+        .attach_terminal_scratch(Box::new(TerminalRun::new()));
+    for batch_idx in 0..2u32 {
+        let mut reqs = Vec::new();
+        let count = if batch_idx == 0 { 128 } else { 1 };
+        for i in 0..count {
+            let sid = 1 + (batch_idx * 128 + i) * 2;
+            push_get(&mut frame_cli, &mut reqs, sid, "/tiny");
+        }
+        let u = frame_cli
+            .conn
+            .recv_with_fast_path(&reqs, frame_cli.now, |_req, resp| {
+                assert!(resp.send_preencoded_inline(&[&pre_hdr], b"1"));
+            });
+        assert_eq!(u, reqs.len());
+    }
+    assert_eq!(frame_cli.conn.terminal_pending_len(), HEADER_LEN + 1);
+    let scratch = frame_cli.conn.detach_terminal_scratch().unwrap();
+    assert!(scratch.is_empty());
+    let f_wire = frame_cli.conn.inline_output_slice().unwrap().to_vec();
+    frame_cli.conn.advance_output(f_wire.len());
+    let f_kinds = parse_kinds(&f_wire);
+    assert_eq!(f_kinds.len(), 258);
+    for i in 0..128usize {
+        assert_eq!(f_kinds[i].0, frame::HEADERS);
+        assert_eq!(f_kinds[128 + i].0, frame::DATA);
+    }
+    assert_eq!(f_kinds[256].0, frame::HEADERS);
+    assert_eq!(f_kinds[256].2, 257);
+    assert_eq!(f_kinds[257].0, frame::DATA);
+    assert_eq!(f_kinds[257].2, 257);
+}
+
+#[test]
+fn finish_oriented_80k_stream_burst_completes_67k_asset_in_one_visit_among_32_streams() {
+    assert_eq!(MAX_STREAM_BURST, 80 * 1024);
+    let mut cli = Client::new();
+    cli.frame(frame::SETTINGS, 0, 0, &[0, 4, 0, 16, 0, 0]); // 1 MiB stream window
+    cli.frame(frame::WINDOW_UPDATE, 0, 0, &(4u32 << 20).to_be_bytes());
+    cli.output();
+
+    // Open 32 concurrent static-h2 style streams (`-m 32`), with stream 1 =
+    // 67,294 B (`vendor.js.br`) and 31 sibling streams of 20 KiB each.
+    let vendor: Arc<[u8]> = Arc::from(vec![b'V'; 67_294]);
+    let sibling: Arc<[u8]> = Arc::from(vec![b'S'; 20 * 1024]);
+    for i in 0..32u32 {
+        let sid = 1 + i * 2;
+        cli.get(sid);
+    }
+    cli.events();
+    for i in 0..32u32 {
+        let sid = 1 + i * 2;
+        assert!(cli.conn.send_response(sid, 200, std::iter::empty(), false));
+        let body = if sid == 1 {
+            Arc::clone(&vendor)
+        } else {
+            Arc::clone(&sibling)
+        };
+        assert!(cli.conn.queue_data_shared(sid, body, 0));
+        assert!(cli.conn.queue_end(sid, std::iter::empty()));
+    }
+    cli.output();
+
+    // One flush_batched() visit must finish stream 1 completely (all 67,294 B
+    // + END_STREAM across 5 consecutive DATA frames) BEFORE rotating to stream 3!
+    cli.conn.flush_batched();
+    let frames = cli.output();
+    let data: Vec<(u32, usize, bool)> = frames
+        .iter()
+        .filter(|f| f.header.kind == frame::DATA)
+        .map(|f| {
+            (
+                f.header.stream,
+                f.payload.len(),
+                f.header.has(frame::END_STREAM),
+            )
+        })
+        .collect();
+    assert_eq!(
+        &data[..5],
+        &[
+            (1, 16_384, false),
+            (1, 16_384, false),
+            (1, 16_384, false),
+            (1, 16_384, false),
+            (1, 1_758, true),
+        ],
+        "67,294 B asset must complete in one single 80 KiB visit before rotating across 32 streams"
+    );
+    assert!(
+        data[5..].iter().all(|&(sid, _, _)| sid != 1),
+        "completed stream 1 must emit zero trailing frames"
+    );
+    assert!(
+        data[5..].iter().any(|&(sid, _, end)| sid == 3 && end),
+        "subsequent 20 KiB sibling streams also complete cleanly in the same flush pass"
+    );
+}
+
+#[test]
+fn recv_with_fast_path_capped_pauses_headers_at_custom_cap_without_stalling_control_frames() {
+    let mut cli = Client::new();
+    let body: Arc<[u8]> = Arc::from(vec![b'X'; 32 * 1024]);
+    let mut head = Vec::new();
+    let mut enc = Encoder::new();
+    enc.encode(
+        [(b":status".as_slice(), b"200".as_slice())].into_iter(),
+        &mut head,
+    );
+
+    // Widen windows so all 6 requests can emit 32 KiB bodies inline into OutputQueue.
+    let mut wire = Vec::new();
+    frame::window_update(&mut wire, 0, 1024 * 1024);
+    frame::settings(&mut wire, &[(setting::INITIAL_WINDOW_SIZE, 1024 * 1024)]);
+    for i in 0..6u32 {
+        let sid = 1 + i * 2;
+        let mut block = Vec::new();
+        cli.encoder.encode(
+            [
+                (b":method".as_slice(), b"GET".as_slice()),
+                (b":scheme".as_slice(), b"https".as_slice()),
+                (b":authority".as_slice(), b"example.com".as_slice()),
+                (b":path".as_slice(), b"/asset".as_slice()),
+            ]
+            .into_iter(),
+            &mut block,
+        );
+        frame::headers(&mut wire, sid, &block, true, 16_384);
+    }
+
+    // With a 64 KiB cap (< 192 KiB INTAKE_PAUSE_WATER), only 2 requests (64 KiB)
+    // should decode before pausing cleanly at a HEADERS frame boundary.
+    let now = Instant::now();
+    let mut handled = 0usize;
+    let used1 = cli
+        .conn
+        .recv_with_fast_path_capped(&wire, now, 64 * 1024, |_, resp| {
+            if resp.send_preencoded(&[&head], Some(Arc::clone(&body))) {
+                handled += 1;
+            }
+        });
+    assert_eq!(
+        handled, 2,
+        "64 KiB cap must pause after 2 x 32 KiB responses"
+    );
+    assert!(
+        used1 < wire.len(),
+        "remaining HEADERS frames stay unconsumed"
+    );
+    assert!(cli.conn.pending_output_len() >= 64 * 1024);
+
+    // Leading PING ahead of paused HEADERS still executes even while above cap.
+    let mut ping_then_rest = Vec::new();
+    frame::ping(&mut ping_then_rest, *b"12345678", false);
+    ping_then_rest.extend_from_slice(&wire[used1..]);
+    let used_ping =
+        cli.conn
+            .recv_with_fast_path_capped(&ping_then_rest, now, 64 * 1024, |_, resp| {
+                if resp.send_preencoded(&[&head], Some(Arc::clone(&body))) {
+                    handled += 1;
+                }
+            });
+    assert_eq!(
+        used_ping,
+        HEADER_LEN + 8,
+        "control frame must run ahead of paused HEADERS"
+    );
+    assert_eq!(handled, 2);
+
+    // Drain output and verify the remaining 4 streams decode cleanly in order.
+    let _ = cli.output();
+    let mut rem = &wire[used1..];
+    while !rem.is_empty() {
+        let u = cli
+            .conn
+            .recv_with_fast_path_capped(rem, now, 64 * 1024, |_, resp| {
+                if resp.send_preencoded(&[&head], Some(Arc::clone(&body))) {
+                    handled += 1;
+                }
+            });
+        assert!(u > 0);
+        rem = &rem[u..];
+        let _ = cli.output();
+    }
+    assert_eq!(handled, 6);
+}
+
+#[test]
+fn recv_with_fast_path_capped_zero_clamps_to_one_and_preserves_continuation_across_cap() {
+    let mut cli = Client::new();
+    let mut head = Vec::new();
+    let mut enc = Encoder::new();
+    enc.encode(
+        [(b":status".as_slice(), b"200".as_slice())].into_iter(),
+        &mut head,
+    );
+    // Drain initial server SETTINGS so pending_output_len() == 0.
+    let _ = cli.output();
+    assert_eq!(cli.conn.pending_output_len(), 0);
+
+    // 1. Passing cap == 0 clamps to 1 so fresh HEADERS still decode when output
+    //    is empty (never livelocking on `0 >= 0`), then pauses on the second
+    //    HEADERS once pending output >= 1.
+    let mut two_reqs = Vec::new();
+    for sid in [1u32, 3u32] {
+        let mut block = Vec::new();
+        cli.encoder.encode(
+            [
+                (b":method".as_slice(), b"GET".as_slice()),
+                (b":scheme".as_slice(), b"https".as_slice()),
+                (b":authority".as_slice(), b"example.com".as_slice()),
+                (b":path".as_slice(), b"/zero-cap".as_slice()),
+            ]
+            .into_iter(),
+            &mut block,
+        );
+        frame::headers(&mut two_reqs, sid, &block, true, 16_384);
+    }
+
+    let now = Instant::now();
+    let mut handled = 0usize;
+    let used = cli
+        .conn
+        .recv_with_fast_path_capped(&two_reqs, now, 0, |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                handled += 1;
+            }
+        });
+    assert_eq!(
+        handled, 1,
+        "cap == 0 must clamp to 1 and make forward progress"
+    );
+    assert!(used > 0 && used < two_reqs.len());
+    let _ = cli.output();
+    let used2 = cli
+        .conn
+        .recv_with_fast_path_capped(&two_reqs[used..], now, 0, |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                handled += 1;
+            }
+        });
+    assert_eq!(used + used2, two_reqs.len());
+    assert_eq!(handled, 2);
+    let _ = cli.output();
+
+    // 2. A HEADERS + CONTINUATION sequence completes even when pending output
+    //    already reached the intake cap before the CONTINUATION fragment
+    //    arrives, while a subsequent fresh HEADERS frame pauses at the same cap.
+    let mut slow_req = Vec::new();
+    let mut slow_block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/slow-output-producer".as_slice()),
+        ]
+        .into_iter(),
+        &mut slow_block,
+    );
+    frame::headers(&mut slow_req, 5, &slow_block, true, 16_384);
+    let slow_used = cli
+        .conn
+        .recv_with_fast_path_capped(&slow_req, now, 16, |_, _| {});
+    assert_eq!(slow_used, slow_req.len());
+    assert!(matches!(
+        cli.conn.poll_event(),
+        Some(Event::Request { stream: 5, .. })
+    ));
+    assert_eq!(cli.conn.pending_output_len(), 0);
+
+    let mut cont_block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/split-cont".as_slice()),
+        ]
+        .into_iter(),
+        &mut cont_block,
+    );
+    let split = cont_block.len() / 2;
+    let mut cont_wire = Vec::new();
+    frame::write_header(&mut cont_wire, split, frame::HEADERS, frame::END_STREAM, 7);
+    cont_wire.extend_from_slice(&cont_block[..split]);
+    frame::write_header(
+        &mut cont_wire,
+        cont_block.len() - split,
+        frame::CONTINUATION,
+        frame::END_HEADERS,
+        7,
+    );
+    cont_wire.extend_from_slice(&cont_block[split..]);
+
+    let cap = 16usize;
+    let mut cont_handled = 0usize;
+    // Feed the incomplete HEADERS fragment while pending output is below cap,
+    // then queue response output on stream 5 so pending_output_len() >= cap
+    // BEFORE feeding the CONTINUATION fragment.
+    let u1 = cli.conn.recv_with_fast_path_capped(
+        &cont_wire[..HEADER_LEN + split],
+        now,
+        cap,
+        |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                cont_handled += 1;
+            }
+        },
+    );
+    assert_eq!(u1, HEADER_LEN + split);
+    assert_eq!(cont_handled, 0);
+    assert!(cli.conn.has_incomplete_headers());
+
+    assert!(
+        cli.conn
+            .send_preencoded_inline(5, &[&head], b"queued-output-past-cap", false)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        cli.conn.pending_output_len() >= cap,
+        "pending output ({}) must already reach cap ({cap}) before feeding CONTINUATION",
+        cli.conn.pending_output_len()
+    );
+
+    let u2 = cli.conn.recv_with_fast_path_capped(
+        &cont_wire[HEADER_LEN + split..],
+        now,
+        cap,
+        |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                cont_handled += 1;
+            }
+        },
+    );
+    assert_eq!(u2, cont_wire.len() - (HEADER_LEN + split));
+    assert_eq!(cont_handled, 1);
+    assert!(!cli.conn.has_incomplete_headers());
+
+    // Confirm a fresh HEADERS frame on stream 9 genuinely pauses while pending
+    // output remains at or above the same cap.
+    let mut blocked_req = Vec::new();
+    let mut blocked_block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/after-cont".as_slice()),
+        ]
+        .into_iter(),
+        &mut blocked_block,
+    );
+    frame::headers(&mut blocked_req, 9, &blocked_block, true, 16_384);
+    assert!(cli.conn.pending_output_len() >= cap);
+    let u3 = cli
+        .conn
+        .recv_with_fast_path_capped(&blocked_req, now, cap, |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                cont_handled += 1;
+            }
+        });
+    assert_eq!(
+        u3, 0,
+        "fresh HEADERS must pause once pending output already reached cap"
+    );
+    assert_eq!(cont_handled, 1);
+}
+
+#[test]
+fn double_attach_terminal_scratch_seals_and_returns_prior_scratch_without_byte_loss() {
+    let mut cli = Client::new();
+    let _ = cli.output();
+
+    let mut head = Vec::new();
+    let mut enc = Encoder::new();
+    enc.encode(
+        [(b":status".as_slice(), b"200".as_slice())].into_iter(),
+        &mut head,
+    );
+    let mut wire = Vec::new();
+    let mut block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/tdg".as_slice()),
+        ]
+        .into_iter(),
+        &mut block,
+    );
+    frame::headers(&mut wire, 1, &block, true, 16_384);
+
+    assert!(
+        cli.conn
+            .attach_terminal_scratch(Box::new(TerminalRun::new()))
+            .is_none()
+    );
+    let mut handled = 0usize;
+    let used = cli.conn.recv_with_fast_path(&wire, cli.now, |_, resp| {
+        if resp.send_preencoded_inline(&[&head], b"hello") {
+            handled += 1;
+        }
+    });
+    assert_eq!(used, wire.len());
+    assert_eq!(handled, 1);
+    assert!(cli.conn.terminal_pending_len() > 0);
+
+    // Attaching a second TerminalRun must seal staged DATA into inline output
+    // and return the prior empty scratch with zero byte loss.
+    let prev = cli
+        .conn
+        .attach_terminal_scratch(Box::new(TerminalRun::new()))
+        .expect("previous terminal scratch returned");
+    assert!(prev.is_empty());
+    assert_eq!(cli.conn.terminal_pending_len(), 0);
+    let cur = cli
+        .conn
+        .detach_terminal_scratch()
+        .expect("second terminal scratch returned");
+    assert!(cur.is_empty());
+
+    let frames = cli.output();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert_eq!(frames[1].payload, b"hello");
+}
+
+#[test]
+fn junk_floods_emit_goaway_as_final_frame_with_no_trailing_acks_or_window_updates() {
+    // 1. PING flood: GOAWAY(ENHANCE_YOUR_CALM) must be the very last frame.
+    let mut ping_cli = Client::new();
+    let _ = ping_cli.output();
+    for _ in 0..2000 {
+        ping_cli.frame(frame::PING, 0, 0, b"flooding");
+        if ping_cli.conn.is_finished() {
+            break;
+        }
+    }
+    let ping_frames = ping_cli.output();
+    let last_ping = ping_frames.last().expect("GOAWAY emitted");
+    assert_eq!(last_ping.header.kind, frame::GOAWAY);
+    assert_eq!(goaway_code(&ping_frames), Some(ErrorCode::EnhanceYourCalm));
+
+    // 2. SETTINGS flood: GOAWAY(ENHANCE_YOUR_CALM) must not be followed by SETTINGS ACK.
+    let mut settings_cli = Client::new();
+    let _ = settings_cli.output();
+    for _ in 0..2000 {
+        settings_cli.frame(frame::SETTINGS, 0, 0, &[]);
+        if settings_cli.conn.is_finished() {
+            break;
+        }
+    }
+    let settings_frames = settings_cli.output();
+    let last_settings = settings_frames.last().expect("GOAWAY emitted");
+    assert_eq!(last_settings.header.kind, frame::GOAWAY);
+    assert_eq!(
+        goaway_code(&settings_frames),
+        Some(ErrorCode::EnhanceYourCalm)
+    );
+
+    // 3. Padded empty DATA flood crossing stream credit threshold on the exact
+    //    junk exhausting frame must not emit a trailing stream WINDOW_UPDATE.
+    //    Default `stream_window` is 256 KiB (threshold 65,536 B) and junk burst
+    //    is 1,000: 998 x 65 B + 2 x 256 B = 65,382 B (< 65,536 B), so frame
+    //    1,001 (+256 B -> 65,638 B >= 65,536 B) simultaneously exhausts junk
+    //    and crosses the stream credit threshold.
+    let mut data_cli = Client::new();
+    let _ = data_cli.output();
+    data_cli.request(
+        1,
+        &[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/"),
+        ],
+        false,
+    );
+    let _ = data_cli.output();
+    let mut pad64 = vec![64u8];
+    pad64.extend_from_slice(&[0u8; 64]);
+    let mut pad255 = vec![255u8];
+    pad255.extend_from_slice(&[0u8; 255]);
+    for i in 0..1005 {
+        let payload = if i < 998 { &pad64 } else { &pad255 };
+        data_cli.frame(frame::DATA, frame::PADDED, 1, payload);
+        if data_cli.conn.is_finished() {
+            break;
+        }
+    }
+    let data_frames = data_cli.output();
+    let last_data = data_frames.last().expect("GOAWAY emitted");
+    assert_eq!(last_data.header.kind, frame::GOAWAY);
+    assert_eq!(goaway_code(&data_frames), Some(ErrorCode::EnhanceYourCalm));
 }

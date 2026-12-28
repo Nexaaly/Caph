@@ -934,6 +934,7 @@ impl Drop for RevalidateGuard {
                 {
                     entry.inflight = None;
                     entry.fast_handoff_until = None;
+                    cache.bump_front_epoch();
                     cleared = true;
                 }
             }
@@ -976,6 +977,7 @@ impl Drop for BgRefreshGuard {
                 {
                     entry.bg_inflight = None;
                     entry.fast_handoff_until = None;
+                    cache.bump_front_epoch();
                     cleared = true;
                 }
             }
@@ -1792,9 +1794,28 @@ pub(super) struct FileCache {
     pub(super) entries: HashMap<CacheSlotKey, CachedEntry>,
     pub(super) tombstones: HashMap<TombstoneKey, u64>,
     pub(super) tombstone_floor: u64,
+    /// Per `FileCache` monotonic invalidation epoch bumped on response
+    /// affecting cache mutations (updates, replacements, removals,
+    /// invalidations, evictions, generation switches, and cache drop) as well
+    /// as relevant in flight lease cancellation (`RevalidateGuard` /
+    /// `BgRefreshGuard` drop or superseded refresh cleanup) on any thread
+    /// (including `caph-fs-*` pool threads), so the owning worker's
+    /// `thread_local! FRONT_CACHE` clears stale entries immediately via one
+    /// uncontended `Acquire` load with zero cross worker cache line bouncing.
+    /// Bookkeeping only metadata updates that leave cached response bytes and
+    /// headers valid (such as acquiring a revalidation lease, extending
+    /// `fast_handoff_until`, or advancing unchanged identity `StatOracle`
+    /// freshness timestamps) intentionally do not bump `front_epoch`.
+    pub(super) front_epoch: Arc<AtomicU64>,
     loading: HashMap<CacheSlotKey, LoadingSlot>,
     #[cfg(test)]
     pub(super) bg_spawns: usize,
+}
+
+impl Drop for FileCache {
+    fn drop(&mut self) {
+        self.front_epoch.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// Collects cold fill waiter notifications while holding `Mutex<FileCache>` and
@@ -1842,10 +1863,16 @@ impl FileCache {
             entries: HashMap::new(),
             tombstones: HashMap::new(),
             tombstone_floor: 0,
+            front_epoch: Arc::new(AtomicU64::new(0)),
             loading: HashMap::new(),
             #[cfg(test)]
             bg_spawns: 0,
         }
+    }
+
+    #[inline]
+    pub(super) fn bump_front_epoch(&self) {
+        self.front_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Synchronizes cache state to `(instance, generation)`.
@@ -1875,6 +1902,7 @@ impl FileCache {
             self.maybe_shrink();
             self.instance = instance;
             self.generation = generation;
+            self.bump_front_epoch();
         }
         true
     }
@@ -1987,6 +2015,7 @@ impl FileCache {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
             self.record_tombstone(key, path, removed.start_seq);
             self.maybe_shrink();
+            self.bump_front_epoch();
             front_invalidate_path(key, path);
         }
     }
@@ -2037,6 +2066,7 @@ impl FileCache {
         }
         self.record_tombstone(key, path, done_seq);
         self.maybe_shrink();
+        self.bump_front_epoch();
     }
 
     /// Invalidates a locally cached entry when [`StatOracle`] reports
@@ -2064,6 +2094,7 @@ impl FileCache {
         }
         self.record_tombstone(key, path, changed_seq);
         self.maybe_shrink();
+        self.bump_front_epoch();
     }
 
     fn evict_if_needed(&mut self, keep_key: FileCacheKey, keep_path: &[u8]) {
@@ -2093,15 +2124,31 @@ impl FileCache {
         }
         if evicted_any {
             self.maybe_shrink();
+            self.bump_front_epoch();
         }
     }
+}
+
+struct FrontCacheState {
+    front: StaticFrontCache<FastStaticHit>,
+    memo: AcceptEncodingMemo,
+    epoch_source: Arc<AtomicU64>,
+    seen_epoch: u64,
 }
 
 thread_local! {
     static FILE_CACHE: Arc<Mutex<FileCache>> =
         Arc::new(Mutex::new(FileCache::new(worker_cache_budget())));
-    static FRONT_CACHE: RefCell<(StaticFrontCache<FastStaticHit>, AcceptEncodingMemo)> =
-        RefCell::new((StaticFrontCache::new(), AcceptEncodingMemo::new()));
+    static FRONT_CACHE: RefCell<FrontCacheState> = RefCell::new({
+        let epoch_source = FILE_CACHE.with(|c| Arc::clone(&lock_cache(c).front_epoch));
+        let seen_epoch = epoch_source.load(Ordering::Acquire);
+        FrontCacheState {
+            front: StaticFrontCache::new(),
+            memo: AcceptEncodingMemo::new(),
+            epoch_source,
+            seen_epoch,
+        }
+    });
 }
 
 #[inline]
@@ -2242,7 +2289,7 @@ pub(super) fn negotiate_sidecars_memo(
     FRONT_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (_, sidecars, n) =
-            resolve_coding_key_and_sidecars(&mut guard.1, encode, accept_encoding);
+            resolve_coding_key_and_sidecars(&mut guard.memo, encode, accept_encoding);
         (sidecars, n)
     })
 }
@@ -2250,7 +2297,7 @@ pub(super) fn negotiate_sidecars_memo(
 /// Clears any front-cache slots matching `(key, path)` on the current thread
 /// without disturbing unrelated server instances or rolling back newer config
 /// generations.
-fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
+pub(super) fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
     let epoch = CacheEpoch::new(key.instance, key.generation);
     let (Some(site_stream), Some(site_nostream)) =
         (front_site_id(key, true), front_site_id(key, false))
@@ -2262,7 +2309,7 @@ fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return;
         };
-        let front = &mut guard.0;
+        let front = &mut guard.front;
         if front.epoch() == epoch {
             front.invalidate_path_with_hash(epoch, site_stream, path, path_hash);
             front.invalidate_path_with_hash(epoch, site_nostream, path, path_hash);
@@ -2276,20 +2323,30 @@ fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
 
 #[cfg(test)]
 pub(super) fn front_cache_len() -> usize {
-    FRONT_CACHE.with(|cell| cell.borrow().0.len())
+    FRONT_CACHE.with(|cell| {
+        let guard = cell.borrow();
+        if guard.epoch_source.load(Ordering::Acquire) != guard.seen_epoch {
+            0
+        } else {
+            guard.front.len()
+        }
+    })
 }
 
 #[cfg(test)]
 pub(super) fn front_cache_epoch() -> CacheEpoch {
-    FRONT_CACHE.with(|cell| cell.borrow().0.epoch())
+    FRONT_CACHE.with(|cell| cell.borrow().front.epoch())
 }
 
 #[cfg(test)]
 pub(super) fn front_cache_clear() {
     FRONT_CACHE.with(|cell| {
         let mut guard = cell.borrow_mut();
-        guard.0.clear();
-        guard.1.clear();
+        guard.front.clear();
+        guard.memo.clear();
+        let epoch_source = FILE_CACHE.with(|c| Arc::clone(&lock_cache(c).front_epoch));
+        guard.seen_epoch = epoch_source.load(Ordering::Acquire);
+        guard.epoch_source = epoch_source;
     });
 }
 
@@ -2746,6 +2803,12 @@ pub(super) struct FastLookupResult {
     /// True iff `FileCache` uses the standard `(1s, 2s)` intervals matching
     /// `StaticFrontCache::new()`.
     pub(super) standard_timeouts: bool,
+    /// True iff `lease` may be inserted into `FRONT_CACHE` (false when a stale
+    /// background refresh was rejected by the FS pool so no 250ms
+    /// `inflight_until` lease is cached locally).
+    pub(super) cache_in_front: bool,
+    pub(super) front_epoch: Arc<AtomicU64>,
+    pub(super) epoch_snapshot: u64,
 }
 
 /// Maximum cached static body length copied directly into HTTP/2's contiguous
@@ -2860,19 +2923,20 @@ fn lookup_fast_front_plan_inline_memo<P>(
         let mut hot_coding = None;
         let hot = FRONT_CACHE.with(|cell| {
             let guard = cell.borrow();
-            if guard.0.epoch() != epoch {
+            let live_epoch = guard.epoch_source.load(Ordering::Acquire);
+            if live_epoch != guard.seen_epoch || guard.front.epoch() != epoch {
                 return None;
             }
             let coding = match cached_coding {
                 Some(c) => c,
                 None => {
-                    let c = peek_front_coding_key(&guard.1, q.encode, q.accept_encoding)?;
+                    let c = peek_front_coding_key(&guard.memo, q.encode, q.accept_encoding)?;
                     hot_coding = Some(c);
                     c
                 }
             };
             let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
-            let (cached, _lease) = guard.0.get_with_lease(front_key, now)?;
+            let (cached, _lease) = guard.front.get_with_lease(front_key, now)?;
             project_front_hit_inline(cached, q.head_only, &mut on_front_hit)
         });
         if let Some(c) = hot_coding {
@@ -2882,13 +2946,19 @@ fn lookup_fast_front_plan_inline_memo<P>(
             return hot;
         }
 
-        // Front miss, memo miss, reload generation change, or lease expiry:
-        // sync epoch (clearing old generation immediately) and warm memo.
+        // Front miss, cross thread invalidation epoch advance, memo miss,
+        // reload generation change, or lease expiry: clear stale front entries
+        // immediately, sync epoch, and warm memo.
         let (epoch_ok, coding, sidecars, sidecar_n) = FRONT_CACHE.with(|cell| {
             let mut guard = cell.borrow_mut();
-            let epoch_ok = guard.0.sync_epoch(epoch);
+            let live_epoch = guard.epoch_source.load(Ordering::Acquire);
+            if live_epoch != guard.seen_epoch {
+                guard.front.clear();
+                guard.seen_epoch = live_epoch;
+            }
+            let epoch_ok = guard.front.sync_epoch(epoch);
             let (coding, sidecars, n) =
-                resolve_coding_key_and_sidecars(&mut guard.1, q.encode, q.accept_encoding);
+                resolve_coding_key_and_sidecars(&mut guard.memo, q.encode, q.accept_encoding);
             (epoch_ok, coding, sidecars, n)
         });
         *resolved_coding = Some(coding);
@@ -2899,13 +2969,27 @@ fn lookup_fast_front_plan_inline_memo<P>(
         let result = with_current_cache(|cache_arc| {
             lookup_fast_with_lease_at(cache_arc, q, &sidecars[..sidecar_n], now)
         })?;
-        if result.standard_timeouts {
+        if result.standard_timeouts && result.cache_in_front {
             let front_key = FrontKey::with_hash(epoch, site_id, q.path, path_hash, coding);
             FRONT_CACHE.with(|cell| {
                 let mut guard = cell.borrow_mut();
-                guard
-                    .0
-                    .insert(front_key, result.lease, result.front_hit, now);
+                let live_epoch = result.front_epoch.load(Ordering::Acquire);
+                if live_epoch == result.epoch_snapshot {
+                    if !Arc::ptr_eq(&guard.epoch_source, &result.front_epoch) {
+                        guard.front.clear();
+                        guard.epoch_source = result.front_epoch;
+                    } else if guard.seen_epoch != live_epoch {
+                        guard.front.clear();
+                    }
+                    guard.seen_epoch = live_epoch;
+                    guard
+                        .front
+                        .insert(front_key, result.lease, result.front_hit, now);
+                } else {
+                    guard.front.clear();
+                    guard.epoch_source = result.front_epoch;
+                    guard.seen_epoch = live_epoch;
+                }
             });
         }
         return Some(Some(FastStaticPlanHit::Full(result.hit)));
@@ -2969,7 +3053,6 @@ impl FastStaticQuery<'_> {
 }
 
 struct BgRefreshJob {
-    handle: tokio::runtime::Handle,
     origin_cache: Arc<Mutex<FileCache>>,
     oracle: Option<Arc<StatOracle>>,
     key: FileCacheKey,
@@ -2985,13 +3068,15 @@ struct BgRefreshJob {
 }
 
 impl BgRefreshJob {
-    fn spawn(self) {
-        let handle = self.handle.clone();
-        handle.spawn(run_bg_revalidate(self));
+    /// Submits onto the shared process wide bounded FS blocking pool. Returns
+    /// `true` iff the pool accepted the job; when `false`, `self` drops
+    /// synchronously so `bg_guard` and `oracle_guard` release their leases.
+    fn spawn(self) -> bool {
+        super::try_submit_fs_bg(move || run_bg_revalidate(self))
     }
 }
 
-async fn run_bg_revalidate(mut job: BgRefreshJob) {
+fn run_bg_revalidate(mut job: BgRefreshJob) {
     let spec = Arc::clone(&job.route_cfg.spec);
     let encode_cfg = job.route_cfg.encode.clone();
     let path_for_blocking = job.path.to_vec();
@@ -3014,24 +3099,16 @@ async fn run_bg_revalidate(mut job: BgRefreshJob) {
         if_range: None,
     };
 
-    let blocking = tokio::task::spawn_blocking(move || {
-        resolve_and_maybe_read(&ResolveInput {
-            spec: &spec,
-            path: &path_for_blocking,
-            sidecar_cands: &sidecar_buf[..sidecar_n],
-            conditions: &owned_conditions,
-            accept_encoding: None,
-            encode: encode_cfg.as_deref(),
-            can_stream,
-            hint: Some(hint),
-        })
-    })
-    .await;
-
-    let Ok(ResolveOutcome { result, done_seq }) = blocking else {
-        // JoinError on runtime shutdown or panic: RAII guards clear leases on drop.
-        return;
-    };
+    let ResolveOutcome { result, done_seq } = resolve_and_maybe_read(&ResolveInput {
+        spec: &spec,
+        path: &path_for_blocking,
+        sidecar_cands: &sidecar_buf[..sidecar_n],
+        conditions: &owned_conditions,
+        accept_encoding: None,
+        encode: encode_cfg.as_deref(),
+        can_stream,
+        hint: Some(hint),
+    });
 
     let bg_token = Some(job.bg_guard.token);
     let oracle_token = job.oracle_guard.as_ref().map(|g| g.token);
@@ -3314,10 +3391,7 @@ pub(super) fn lookup_fast_with_lease_at(
             return None;
         }
 
-        let rt_handle = route_cfg
-            .as_ref()
-            .and_then(|_| tokio::runtime::Handle::try_current().ok());
-        let can_spawn_bg = route_cfg.is_some() && rt_handle.is_some();
+        let can_spawn_bg = route_cfg.is_some();
 
         let decision = match oracle.as_ref() {
             Some(oracle_arc) => oracle_arc.check_or_claim_probe(
@@ -3389,6 +3463,7 @@ pub(super) fn lookup_fast_with_lease_at(
                 if let Some(removed) = cache.entries.remove(&lookup as &dyn SlotKeyRef) {
                     cache.total_bytes = cache.total_bytes.saturating_sub(removed.bytes_used);
                     cache.maybe_shrink();
+                    cache.bump_front_epoch();
                 }
                 drop(cache);
                 front_invalidate_path(q.key, q.path);
@@ -3414,7 +3489,7 @@ pub(super) fn lookup_fast_with_lease_at(
                     OracleDecision::ClaimedProbe(g) => Some(g),
                     _ => None,
                 };
-                if let (Some(cfg), Some(handle)) = (route_cfg, rt_handle) {
+                if let Some(cfg) = route_cfg {
                     let bg_token = cache.alloc_token();
                     let until = now + REVALIDATE_INFLIGHT_WINDOW;
                     let (hint, want_body) = {
@@ -3438,7 +3513,6 @@ pub(super) fn lookup_fast_with_lease_at(
                     let sidecar_n = sidecar_cands.len().min(sidecar_buf.len());
                     sidecar_buf[..sidecar_n].copy_from_slice(&sidecar_cands[..sidecar_n]);
                     bg_spawn = Some(BgRefreshJob {
-                        handle,
                         origin_cache: Arc::clone(cache_arc),
                         oracle: oracle.clone(),
                         key: q.key,
@@ -3471,7 +3545,9 @@ pub(super) fn lookup_fast_with_lease_at(
         }
     }
 
-    let result = {
+    let front_epoch = Arc::clone(&cache.front_epoch);
+    let epoch_snapshot = front_epoch.load(Ordering::Acquire);
+    let mut result = {
         let entry = cache.entries.get_mut(&lookup as &dyn SlotKeyRef)?;
         entry.last_used = tick;
         let lease_checked_at = if stale_active {
@@ -3514,6 +3590,9 @@ pub(super) fn lookup_fast_with_lease_at(
                     front_hit,
                     lease,
                     standard_timeouts,
+                    cache_in_front: true,
+                    front_epoch,
+                    epoch_snapshot,
                 }
             }
             SelectedFastVariant::Identity => {
@@ -3547,6 +3626,9 @@ pub(super) fn lookup_fast_with_lease_at(
                     front_hit,
                     lease,
                     standard_timeouts,
+                    cache_in_front: true,
+                    front_epoch,
+                    epoch_snapshot,
                 }
             }
         }
@@ -3554,8 +3636,13 @@ pub(super) fn lookup_fast_with_lease_at(
 
     drop(cache);
     waiters.wake();
-    if let Some(job) = bg_spawn {
-        job.spawn();
+    if let Some(job) = bg_spawn
+        && !job.spawn()
+    {
+        // Shared FS pool rejected the refresh job: BgRefreshGuard dropped
+        // synchronously, clearing bg_inflight and bumping front_epoch. Do NOT
+        // insert a 250ms inflight_until lease into FRONT_CACHE.
+        result.cache_in_front = false;
     }
     Some(result)
 }
@@ -3664,15 +3751,21 @@ fn update_cache_with_bg(
     // invalidation tombstone (or global floor), preventing zombie resurrection.
     let floor = cache.tombstone_for(key, path);
     if loaded.start_seq <= floor {
+        let mut cleared = false;
         if let Some(existing) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
             if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.inflight = None;
                 existing.fast_handoff_until = None;
+                cleared = true;
             }
             if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.bg_inflight = None;
                 existing.fast_handoff_until = None;
+                cleared = true;
             }
+        }
+        if cleared {
+            cache.bump_front_epoch();
         }
         return;
     }
@@ -3682,13 +3775,19 @@ fn update_cache_with_bg(
 
     let entry = if let Some(existing) = cache.entries.get_mut(&lookup as &dyn SlotKeyRef) {
         if existing.start_seq > loaded.start_seq {
+            let mut cleared = false;
             if guard_token.is_some_and(|t| existing.inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.inflight = None;
                 existing.fast_handoff_until = None;
+                cleared = true;
             }
             if bg_token.is_some_and(|t| existing.bg_inflight.is_some_and(|(cur, _)| cur == t)) {
                 existing.bg_inflight = None;
                 existing.fast_handoff_until = None;
+                cleared = true;
+            }
+            if cleared {
+                cache.bump_front_epoch();
             }
             return;
         }
@@ -3844,6 +3943,7 @@ fn update_cache_with_bg(
     } else {
         cache.evict_if_needed(key, path);
     }
+    cache.bump_front_epoch();
     drop(cache);
     waiters.wake();
     if bg_token.is_none()
@@ -4689,9 +4789,11 @@ mod h2_gold_tests {
                 rules: &[],
             };
 
-            // 50 inline lookups right after `revalidate` MUST ALL serve inline (ZERO misses)
-            // and spawn AT MOST ONE background refresh task!
+            // 50 inline lookups right after `revalidate` MUST ALL serve inline (ZERO misses),
+            // advance monotonically from V1 to V2 if the shared OS pool finishes during the
+            // burst, and spawn AT MOST ONE background refresh task!
             let t_stale = Instant::now();
+            let mut saw_v2 = false;
             for step in 0..50u64 {
                 let res = lookup_fast_with_lease_at(
                     &cache,
@@ -4700,7 +4802,24 @@ mod h2_gold_tests {
                     t_stale + Duration::from_micros(step * 10),
                 )
                 .expect("SWR during [revalidate, max_stale_age) must always serve inline");
-                assert_eq!(res.hit.body.as_deref(), Some(&b"BUNDLE_V1"[..]));
+                let body = res.hit.body.as_deref();
+                if step == 0 {
+                    assert_eq!(
+                        body,
+                        Some(&b"BUNDLE_V1"[..]),
+                        "first lookup must serve stale V1 immediately without blocking on disk"
+                    );
+                } else if saw_v2 {
+                    assert_eq!(
+                        body,
+                        Some(&b"BUNDLE_V2_RELOADED"[..]),
+                        "once V2 is published, lookups must never regress back to V1"
+                    );
+                } else if body == Some(&b"BUNDLE_V2_RELOADED"[..]) {
+                    saw_v2 = true;
+                } else {
+                    assert_eq!(body, Some(&b"BUNDLE_V1"[..]));
+                }
             }
             assert_eq!(
                 lock_cache(&cache).bg_spawns,
@@ -5599,6 +5718,127 @@ mod h2_gold_tests {
             "stale local entry with equal base start_seq must be evicted on sidecar Changed"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_thread_pool_mutation_deletion_and_rejected_bg_refresh_sync_front_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "caph-front-cross-thread-{}-{}",
+            std::process::id(),
+            super::super::next_obs_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.js");
+        std::fs::write(&file, b"console.log('v1');").unwrap();
+
+        let key = FileCacheKey {
+            instance: 991_001,
+            generation: 1,
+            site: 0,
+            route: 0,
+        };
+        let t0 = Instant::now();
+        let origin_cache = current_cache();
+        {
+            let mut c = lock_cache(&origin_cache);
+            *c = FileCache::new(worker_cache_budget());
+            c.bg_swr = true;
+            c.oracle = None;
+        }
+        front_cache_clear();
+
+        let spec = FilesSpec {
+            root: dir.clone(),
+            index: vec!["index.html".to_owned()],
+            try_files: Vec::new(),
+        };
+        register_route_config(&origin_cache, key, &spec, &[], None);
+
+        let s1 = super::super::next_obs_seq();
+        let v1 = make_loaded_identity(&file, b"console.log('v1');", t0, s1);
+        update_cache(&origin_cache, key, b"/app.js", &v1, &[], &[], None);
+
+        let q = FastStaticQuery {
+            key,
+            path: b"/app.js",
+            head_only: false,
+            can_stream: true,
+            accept_encoding: None,
+            encode: None,
+            rules: &[],
+        };
+        // Warm worker thread's FRONT_CACHE with V1.
+        let warm = lookup_fast_front(&q, t0 + Duration::from_millis(50))
+            .expect("warm FRONT_CACHE with V1");
+        assert_eq!(warm.body.as_deref(), Some(&b"console.log('v1');"[..]));
+        assert_eq!(front_cache_len(), 1);
+
+        // 1. Mutation from a DIFFERENT thread (simulating `caph-fs-*` pool
+        //    thread) MUST immediately invalidate this thread's FRONT_CACHE!
+        std::fs::write(&file, b"console.log('v2-cross-thread');").unwrap();
+        let s2 = super::super::next_obs_seq();
+        let v2 = make_loaded_identity(
+            &file,
+            b"console.log('v2-cross-thread');",
+            t0 + Duration::from_millis(80),
+            s2,
+        );
+        let cache_for_pool = Arc::clone(&origin_cache);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        assert!(super::super::try_submit_fs_bg(move || {
+            update_cache(&cache_for_pool, key, b"/app.js", &v2, &[], &[], None);
+            let _ = done_tx.send(());
+        }));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let after_update = lookup_fast_front(&q, t0 + Duration::from_millis(100))
+            .expect("must see V2 immediately after cross thread update");
+        assert_eq!(
+            after_update.body.as_deref(),
+            Some(&b"console.log('v2-cross-thread');"[..])
+        );
+
+        // 2. When a stale lookup triggers BgRefreshJob and the FS pool rejects
+        //    submission, FRONT_CACHE MUST NOT insert a 250ms inflight_until lease.
+        let stale_t = t0 + Duration::from_millis(1200);
+        let stale_hit = super::super::with_test_reject_fs_bg(|| lookup_fast_front(&q, stale_t))
+            .expect("stale hit still serves current request");
+        assert_eq!(
+            stale_hit.body.as_deref(),
+            Some(&b"console.log('v2-cross-thread');"[..])
+        );
+        assert_eq!(
+            front_cache_len(),
+            0,
+            "rejected BgRefreshJob must not insert a 250ms inflight lease into FRONT_CACHE"
+        );
+
+        // Rewarm FRONT_CACHE, then delete/invalidate from a `caph-fs-*` pool
+        // thread and verify immediate invalidation on the worker thread.
+        let _ = lookup_fast_front(&q, t0 + Duration::from_millis(120)).unwrap();
+        assert_eq!(front_cache_len(), 1);
+        let del_seq = super::super::next_obs_seq();
+        let cache_for_del = Arc::clone(&origin_cache);
+        let (del_tx, del_rx) = std::sync::mpsc::channel();
+        assert!(super::super::try_submit_fs_bg(move || {
+            invalidate_cache(&cache_for_del, key, b"/app.js", del_seq, None);
+            let _ = del_tx.send(());
+        }));
+        del_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(
+            lookup_fast_front(&q, t0 + Duration::from_millis(130)).is_none(),
+            "deletion on caph-fs-* pool thread must immediately invalidate worker FRONT_CACHE"
+        );
+
+        // Clean up thread local cache state for subsequent tests on this thread.
+        {
+            let mut c = lock_cache(&origin_cache);
+            *c = FileCache::new(worker_cache_budget());
+        }
+        front_cache_clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

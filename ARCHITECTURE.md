@@ -19,7 +19,7 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
  ├─ caph-dns        delegated ACME authoritative zone and bounded stub resolver         built
  ├─ caph-files      static files: try_files, index, conditional and range requests        built
  ├─ caph-codec      JSON, dates, base64, DER, DEFLATE/gzip/zlib, zstd, Brotli             built
- └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, SO_LINGER, epoll, send, kTLS)
+ └─ caph-sys        our own FFI for the few OS calls std lacks                           built (IPV6_V6ONLY, UDP bind, RLIMIT_NOFILE, TCP_USER_TIMEOUT, TCP_NOTSENT_LOWAT, SO_LINGER, epoll, eventfd, send, kTLS)
 ```
 
 `caph-cache` is a separate workspace crate depending on `caph-http` and
@@ -28,38 +28,38 @@ caph            binary: CLI, runtime, signals, admin socket, alert delivery     
 ## CLI and shell setup
 
 `caph/src/lib.rs` owns process/runtime setup and serving commands (invoked by the thin `caph/src/main.rs` binary entrypoint);
-`commands.rs` owns one-shot config checks, admin requests and completion
+`commands.rs` owns one shot config checks, admin requests and completion
 commands. `completion/` embeds the Bash script in the binary and installs
 it in the invoking user's data directory. It adds one managed loader block
 to `.bashrc` and the selected existing Bash login profile, preserving existing
-text and in-home symlinks. A login profile is created only when none exists. The effective
+text and in home symlinks. A login profile is created only when none exists. The effective
 UID comes from the small Linux FFI in `caph-sys/src/identity.rs`. Setup refuses
 files owned or writable by another user and custom completion scripts.
-Ordinary commands in a non-root Bash terminal attempt setup before dispatch;
+Ordinary commands in a non root Bash terminal attempt setup before dispatch;
 serving, help/version, translation and redirected output skip it. Completion
 setup never runs on a request path or in a service background task.
 
-## Delegated DNS-01
+## Delegated `DNS-01`
 
-`acme_dns <zone>` validates certificates over DNS-01 (RFC 8555 section 8.4) through a zone delegated to this
+`acme_dns <zone>` validates certificates over `DNS-01` (RFC 8555 section 8.4) through a zone delegated to this
 server, so wildcards need no DNS provider API and no secrets on the server:
 
 - **Answering** (`caph-proxy/src/dns.rs`, supervised as `dns`): UDP and TCP on the configured port, bound
   without `SO_REUSEPORT` and retried every 5 s while busy (which also covers `caph upgrade`, whose
   handover carries only the HTTP sockets). Each query takes a snapshot: the zone from `acme_dns` and the TXT
   values `caph-acme/src/challenge.rs` holds for `<base>.<zone>`. `caph-dns` does the wire work: the parser
-  rejects malformed names, pointers and records before policy runs; the answerer keeps AA on in-zone negative
-  replies, answers empty non-terminals with NODATA from the published owner list, returns a one-second SOA
-  with negative answers and never recurses; a per-prefix token bucket drops floods.
+  rejects malformed names, pointers and records before policy runs; the answerer keeps AA on in zone negative
+  replies, answers empty non terminals with NODATA from the published owner list, returns a one second SOA
+  with negative answers and never recurses; a per prefix token bucket drops floods.
 - **Planning** (`caph-acme/src/units.rs`, pure): each name's base, a wildcard unit `[b, *.b]` per base, an
   exact unit per exact name, and the dormant rule. `state.rs` holds units, readiness and certificates, picks
-  the next job and the method per unit, and serves each name the longest-lasting certificate covering it.
+  the next job and the method per unit, and serves each name the longest lasting certificate covering it.
 - **Readiness** (`caph-acme/src/dns01.rs`, supervised as `acme dns probe`): per base, publish a random value
   and resolve `_acme-challenge.<base>` the way the CA will; any value from the last 24 hours proves the
   chain. When it fails, `diagnose` names the first broken link (the signpost CNAME, the NS delegation, a DS
   record, the name server answering). Timeouts are inconclusive and keep the previous verdict.
 - **Ordering** (`protocol/authz.rs`): every TXT value of an order is published before any challenge is
-  triggered, since `b` and `*.b` share one owner name; a DNS failure of a dns-01 order marks the base not
+  triggered, since `b` and `*.b` share one owner name; a DNS failure of a `dns-01` order marks the base not
   ready.
 - **Guidance**: `caph check` (`caph/src/dnscheck.rs`) checks the same links, plus CAA
   (`caph-acme/src/caa.rs`, RFC 8659 and 8657), and prints the records to add; `status` shows `acme.dns`.
@@ -71,15 +71,15 @@ server, so wildcards need no DNS provider API and no secrets on the server:
 
 `caph-cache` accepts the proxy's canonical scheme, authority and target URI,
 request fields, response metadata, and an injected clock. It stores only complete
-GET or HEAD responses. A HEAD-only entry cannot answer GET. Range and 206 are
-bypassed. The shared-cache policy rejects `private`, `no-store`, `Set-Cookie`,
+GET or HEAD responses. A HEAD only entry cannot answer GET. Range and 206 are
+bypassed. The shared cache policy rejects `private`, `no-store`, `Set-Cookie`,
 and unauthorised storage of responses to `Authorization` requests. Stricter than
 RFC 9111, a request carrying `Cookie` shares only responses the origin marked
 `public` or `s-maxage` (stored or served): a personalised page whose origin
 forgot `private` never reaches another user. `Vary`
-matches nominated request fields conservatively: field names are case-insensitive,
+matches nominated request fields conservatively: field names are case insensitive,
 outer OWS is trimmed, duplicate lines are joined in order, and arbitrary field
-values are not case-folded or reordered. `Vary: *` is not stored. `caph-proxy/src/cache/`
+values are not case folded or reordered. `Vary: *` is not stored. `caph-proxy/src/cache/`
 feeds effective regenerated forwarding headers (`X-Forwarded-For`,
 `X-Forwarded-Proto`, `X-Forwarded-Host`) into `Vary` evaluation so responses
 varying on client identity never leak across visitors, `caph-cache/src/key.rs`
@@ -89,10 +89,10 @@ and `entry.rs` applies the protected end to end header list when filtering
 
 The store is sharded by the primary URI key. Each shard has a fixed slice of the
 total byte budget and a CLOCK ring (second chance, O(1) per hit; a hit only sets a
-reference bit) for complete immutable entries; the per-entry limit
+reference bit) for complete immutable entries; the per entry limit
 also bounds a streaming fill. A dropped, rejected or invalidated fill wakes its
 waiters, which can fetch independently. Unsafe successful responses cancel
-in-flight fills as well as evicting existing entries, so an old fill cannot
+in flight fills as well as evicting existing entries, so an old fill cannot
 resurrect invalidated data. No background task is started by this crate.
 
 In the proxy (`caph-proxy/src/cache/`), a site's `cache` wraps its proxy
@@ -105,7 +105,7 @@ revalidation runs `forward::exchange` (or `h2up::exchange` for an HTTP/2
 upstream, at the same points) with `Hooks`. At the response head the
 hooks invalidate after an unsafe method, update GET entries after a HEAD,
 refresh a stale entry on 304 (served instead of the 304), serve stale on a 5xx
-with stale-if-error, or begin the fill; the body then flows through `Tee`,
+with `stale-if-error`, or begin the fill; the body then flows through `Tee`,
 which copies each chunk into the fill, and only a body that ended cleanly is
 stored (a stored body is never spliced). An upstream that fails before
 answering falls back to a stale entry the same way (`fail_or_stale`).
@@ -113,7 +113,7 @@ Revalidation sends the stored validators instead of the client's, whose own
 conditionals are then answered from the refreshed entry. Invariants: a
 WebSocket upgrade never reaches the cache; nothing is sent to the client
 before the head decision, so a stored answer can still replace the
-upstream's. Within stale-while-revalidate the stale entry answers at once and
+upstream's. Within `stale-while-revalidate` the stale entry answers at once and
 `cache/background.rs` spawns the refresh under a global concurrency cap
 (`MAX_REFRESHES`): the same exchange and hooks, with a client (`Discard`) that
 keeps nothing. It transfers the `Fill` slot continuously into the spawned task
@@ -123,7 +123,7 @@ against reload and shutdown watches so an old generation is cancelled instead
 of poisoning a reused cache. Both foreground and background `Hooks` serialize
 positive cache mutations (`observe_head`, `refresh_304`, `fill.begin`,
 `writer.finish`) with `Shared::reload` via a generation guard while still
-allowing in-flight unsafe methods to invalidate retained cache entries (RFC 9111
+allowing in flight unsafe methods to invalidate retained cache entries (RFC 9111
 section 4.4).
 
 A fresh hit allocates nothing (`tests/alloc.rs` counts): the lookup borrows the
@@ -150,9 +150,12 @@ at one shard.
    (`caph-tls/src/ktls.rs`) under the header read timeout, returning a unified `ServerTcpTls`;
    `caph-tls/src/store.rs` picks the certificate from the SNI (exact, then single label wildcard) and
    refuses unknown names. On Linux, `caph-sys/src/ktls.rs` probes kernel kTLS support once at startup
-   (`probe_ktls_support`), and kTLS offload is strictly ALPN gated to `h2` (both via a bounded pre scan
-   of the `ClientHello` ALPN list and a mandatory post handshake `alpn_protocol() == Some(b"h2")` guard
-   before installing `TCP_ULP` `"tls"` plus `TLS_TX` and `TLS_RX` keys onto `KtlsStream`). `KtlsStream`
+   (`probe_ktls_support`), and kTLS offload is opt in via `CAPH_KTLS=1` and strictly ALPN gated to `h2`
+   (both via a bounded pre scan of the `ClientHello` ALPN list and a mandatory post handshake
+   `alpn_protocol() == Some(b"h2")` guard before installing `TCP_ULP` `"tls"` plus `TLS_TX` and `TLS_RX`
+   keys onto `KtlsStream`). By default, HTTP/2 TLS connections stay in userspace `rustls` and enroll into
+   `H2Reactor` as buffered `RawRustlsStream` with `GatherSlab` (`caph-tls/src/raw_rustls.rs`), avoiding
+   kernel kTLS TX overhead while retaining `KtlsStream` opt in support. `KtlsStream`
    reads directly into spare buffer capacity without `memset` (`recv_tls_record_spare`) and handles
    `close_notify`, alerts, and TLS 1.3 `KeyUpdate` rotation in safe Rust with zero `unsafe` code outside
    `caph-sys`. HTTP/1.1 TLS connections unwrap straight to buffered `ServerTls<TcpStream>`
@@ -190,7 +193,7 @@ at one shard.
    before falling through to `serve_request`.
 3. `caph-http/src/uri.rs` canonicalizes the path once: decode, remove dot segments, reject anything that
    escapes the root, smuggles a separator or encoded `?`/`#`, or hides a dot segment behind parameters (`..;`). Routing uses
-   it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding re-encodes it keeping every octet the
+   it without raw unencoded path parameters (as Java upstreams do, while keeping `%3B` literal); forwarding reencodes it keeping every octet the
    client encoded, except unreserved ones (RFC 3986 sections 2.2 and 6.2.2.2), so `%3B` is never turned
    into a parameter separator.
 4. The router picks the site by Host (exact, then wildcard). On TLS, a Host not covered by the certificate
@@ -209,59 +212,83 @@ at one shard.
    `checks.rs`) and checks out a pooled connection from `upstream.rs` (a liveness probe discards dead
    ones) or dials one (TCP or Unix domain socket via `UpstreamTarget::Unix` / `UpstreamStream::Unix`,
    skipping DNS and `splice(2)` for Unix sockets), trying other upstreams on a connect failure. `caph-proxy/src/forward.rs` writes a
-   freshly serialized request head (hop-by-hop headers stripped, `X-Forwarded-*` set, `Via` added),
-   streams the body through `caph-http/src/h1/body.rs` (decode, then re-encode; never pass the client's
+   freshly serialized request head (hop by hop headers stripped, `X-Forwarded-*` set, `Via` added),
+   streams the body through `caph-http/src/h1/body.rs` (decode, then reencode; never pass the client's
    framing through; `pump.rs`, metering slow uploads with `RateWatch` and watching the upstream for
    early responses), reads the response head, forwards up to 8 interim 1xx responses, then streams the response body
    back. Each outcome feeds the upstream's circuit breaker: 502/503/504, a response timeout or a broken
    response counts as a gateway failure, anything else closes it.
 6. The upstream connection returns to the pool only if its response framing was complete and both sides
-   allow keep-alive. The client connection loops to step 2, picking up a newer config generation if a reload
+   allow keep alive. The client connection loops to step 2, picking up a newer config generation if a reload
    happened.
 
 ## Life of a request (HTTP/2)
 
 ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cleartext HTTP/2 (h2c).
 
-1. Established Linux kTLS HTTP/2 sockets enroll conditionally from `handshake_then_serve` into each worker's
-   dedicated `H2KtlsReactor` (`caph-proxy/src/h2/reactor.rs`) via `ServerTcpTls::into_raw_ktls`
-   (`caph-tls/src/ktls.rs`, which deregisters the socket from Tokio before `epoll_ctl(ADD)` and shares the
-   full RFC 8446 control plane with `KtlsStream`), up to `MAX_H2_REACTOR_SLOTS = 4096` live connections per
-   worker while the reactor is available and shutdown has not started (otherwise falling back cleanly to Tokio
-   `Driver`, just like non kTLS userspace `rustls` sockets). `H2KtlsReactor` manages a generation tagged slab
-   (`(gen << 32) | idx`) with lazily boxed `H2ConnSlot` entries (no `H2ConnSlot` boxes allocated while idle,
-   retaining only the fixed 128 entry events box and reusable reactor container capacities), a deduplicated FIFO
-   `deferred` queue, conditional `EPOLLOUT` (armed only after real `WouldBlock` and disarmed immediately once
-   output drains), a per tick `BatchClock`, and an adaptive bounded `15 us` active `epoll_wait(0)` window
-   gated on H2 activity during that tick (`newly_enrolled > 0` or a serviced H2 slot), live slots, no live
-   `deferred` work, low byte ticks under `64 KiB` TX (counting terminal flushes), no shutdown, no pending
-   accept or timer work, and a fresh clock check confirming no deadline is due (suppressing active polling
-   automatically on bulk ticks and unrelated wakes, and sleeping at `0%` CPU when idle). Whenever a connection
-   hits an async `MuxStream` slow path (`reverseProxy`, request body, cache miss, or `access_log`), level
-   stuck backpressured `EPOLLIN`, half closed blocked EOF drain, or blocked TLS `close_notify` shutdown, the
-   reactor verifies `epoll.del(fd)` (`Ok` or `ENOENT`) strictly before calling
-   `RawKtlsStream::into_tokio_ktls` and hands the live `H2ConnCore` (`caph-proxy/src/h2/drive.rs`) plus
-   guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs`). Both engines share `H2ConnCore` and a
-   bounded cooperative budget (`H2_SERVICE_BUDGET = 8`), applying commands from active stream tasks (skipping
-   `commands.poll_recv` while no slow path streams are active), flushing queued response data up to the
-   `256 KiB` output watermark (`FLUSH_TARGET_BYTES = 256 KiB` for multi stream bursts;
-   `SINGLE_STREAM_FLUSH_BUDGET = 128 KiB` so a solo stream keeps watermark headroom for new requests),
-   dispatching protocol events, writing, then reading (skipping a redundant `recvmsg` call only on the first
-   pass while runnable output is draining, then allowing bounded reads on later passes so control frames and
-   peer EOF never starve). All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes
-   out). On Linux kTLS connections, `H2_KTLS_TCP_NOTSENT_LOWAT = 128 KiB` applies (keeping
-   `H2_TCP_NOTSENT_LOWAT = 64 KiB` on non kTLS sockets), reads fill spare buffer capacity without `memset`
-   (`recv_tls_record_spare`), pure inline output submits directly via single slice `send(2)` using
-   `Connection::inline_output_slice` without initializing `[IoSlice; 64]` on the stack, and segmented
-   output gathers up to 64 slices (`KTLS_OUTPUT_IOV_LIMIT = 64`) and `256 KiB` (`H2_KTLS_PLAINTEXT_BATCH`).
-   While more buffered frames or runnable output remain within `H2_SERVICE_BUDGET`, `allow_tail_hold` trims
-   `>= 16 KiB` batches backward in one single pass (`plan_backward_trim`) to exact `16 KiB` TLS record
-   multiples; a strict liveness guard unconditionally forces `allow_tail_hold = false` on zero byte parses,
-   stalls, shutdowns, or the final service pass so no tail can stall across a yield. On `rustls` and
-   `UnbufferedServerTls` fallback connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` to `144 KiB` (eight
-   full `16,406` byte TLS records plus framing headroom) and `flush_output_tls` applies record aligned
-   `128 KiB` staging over 32 slices using the same single pass `plan_backward_trim` and final pass flush
-   guarantee.
+1. Established HTTP/2 TLS sockets enroll conditionally from `handshake_then_serve` into each worker's
+   transport independent `H2Reactor` (`caph-proxy/src/h2/reactor.rs`) up to `MAX_H2_REACTOR_SLOTS = 4096`
+   live connections per worker while the reactor is available and shutdown has not started (otherwise falling
+   back cleanly to Tokio `Driver`). By default, `H2Reactor` unwraps buffered userspace `rustls` via
+   `ServerTcpTls::into_raw_rustls` (`caph-tls/src/raw_rustls.rs`), setting the plaintext side send buffer
+   limit `set_buffer_limit(Some(H2_TLS_CIPHER_SLAB))` (`68 KiB`, keeping normal four record `64 KiB` reactor
+   batches within `68 KiB` ciphertext) and `TCP_NOTSENT_LOWAT = 64 KiB` (`caph_sys::set_tcp_notsent_lowat`),
+   while supporting opt in `RawKtlsStream` under `CAPH_KTLS` (`"1"`, `"true"`, `"yes"`,
+   `ServerTcpTls::into_raw_ktls`) and mock transports for tests. Each worker `H2Reactor` owns ONE reusable
+   `GatherSlab` (`68 KiB`) and ONE reusable `TerminalRun` (`2048 B` scratch), never allocated per connection,
+   together with a generation tagged slab (`(gen << 32) | idx`) of lazily boxed `H2ConnSlot` entries (no
+   `H2ConnSlot` boxes allocated while idle), a unified deduplicated FIFO `ready_queue` with
+   `H2_SERVICE_BUDGET = 1` per bulk slot visit, `ACTIVE_POLL_WINDOW = Duration::ZERO` (zero busy spin and
+   zero `allow_tail_hold`), conditional `EPOLLOUT`, a per tick `BatchClock`, a `1000 us` drive wall budget
+   (`MAX_DRIVE_WALL_TIME`) across up to two productive FIFO sub rounds, and a deduplicated `FlushBatch`
+   (cap `H2_MAX_FLUSH_SLOTS = 64`, reusing preallocated storage across drains and triggering an early drain
+   immediately when inserting the sixteenth ticket at `H2_FLUSH_DRAIN_THRESHOLD = 16`). Two Phase `Ready Set
+   Flush` (`RSF`) drives every tick: in Phase A, a readable visit attaches the worker's `TerminalRun` scratch
+   to `conn`, drains RX up to `EAGAIN` (or frame, input, `TDG`, or `H2_REACTOR_INTAKE_CAP = 128 KiB` caps via
+   `Connection::recv_with_fast_path_capped`) while always continuing to drain unread `rustls` plaintext
+   (`has_buffered_plaintext()`) and locally observed TLS `close_notify` (`peer_closed()`) so pipelined small
+   responses group into `H1..Hn, D1..Dn` via `Terminal DATA Grouping` (`TDG`), then seals and detaches
+   `TerminalRun` back to the worker before leaving the slot; pure inline output below `16 KiB` with no
+   segmented `SharedDataRun` and no pending ciphertext pushes `(slot_idx, generation)` into `FlushBatch`
+   (draining early on the sixteenth entry), whereas larger or segmented output flushes immediately in
+   `64 KiB` TX quanta (`H2_TLS_PLAINTEXT_BATCH = 64 KiB` via `write_plaintext` / `write_plaintext_vectored`
+   with 16 KiB record aligned backward `IoSlice` trimming followed by `flush_ciphertext(&mut gather_slab)` on
+   `RawRustlsStream`, which coalesces tiny fragmented bursts up to `4 KiB` in `GatherSlab` and sends multi
+   record bulk ciphertext directly via zero copy nonblocking `sendmsg`, or direct single slice and vectored
+   sends on `RawKtlsStream`). In Phase B, `H2Reactor` unconditionally drains EVERY entry in `FlushBatch` at
+   the end of every sub round and tick (even when `MAX_DRIVE_WALL_TIME` fires in Phase A), skipping stale
+   entries whose generation changed. Formal proofs for `TDG` (Proof #23), `GatherSocketSink` slab bound and
+   wire conservation (Proof #24), input compaction (Proof #25), and FIFO fairness plus `FlushBatch` draining
+   (Proof #26) are verified via `nxmath` `lean_check` (Lean 4.36.0) rather than inside
+   `verification/src/proofs.rs`. Per connection receive buffers obey a strict `32 KiB` ceiling
+   (`H2_INPUT_CAP = 32 KiB`) across bounded size classes `0`, `8 KiB`, `16 KiB`, and `32 KiB`, compacting
+   consumed prefixes (`copy_within`) before growing and shrinking idle empty buffers back to `0`.
+   Backpressure stays inside `H2Reactor` without escalation: when TCP TX hits `WouldBlock` at or above
+   `H2_REACTOR_INTAKE_CAP` (`128 KiB`, aligned with bounded RX intake), the slot masks `EPOLLIN` cleanly
+   (`OutOnly`) and automatically resumes `EPOLLIN | EPOLLRDHUP` with immediate local requeue once TX drains
+   to or below `H2_REACTOR_INTAKE_RESUME` (`64 KiB`). Graceful shutdown final `GOAWAY` (`core.closing`)
+   continues reading `WINDOW_UPDATE`, `RST_STREAM`, and `PING` frames for already admitted streams until
+   completion or drain deadline expiry. Cold or stale `serveFiles` misses coalesce per worker (up to
+   `MAX_INFLIGHT_FS_WAITERS = 4096` coalesced waiters across `MAX_INFLIGHT_FS_JOBS = 256` distinct keys,
+   skipping route config cloning on coalesced hits and pruning dead waiters immediately on stream reset,
+   close, or escalation) and run asynchronously on the fallible shared bounded FS pool
+   (`files::try_submit_fs_bg`, `FS_POOL_QUEUE_CAPACITY = 4096`, initialized from the pre pinning CPU affinity
+   mask and restoring that mask on `caph-fs-*` threads, returning an explicit I/O error from `run_fs_blocking`
+   and rejecting background submissions if zero pool threads start), pushing completions onto a per worker queue and waking `H2Reactor` via its Linux
+   `eventfd` (`caph-sys/src/lib.rs`); on wakeup the reactor checks slot generation and stream liveness and
+   applies completions under one shared per drive `MAX_FS_COMPLETION_WAITERS_PER_DRIVE = 128` waiter budget
+   so cold fan out interleaves smoothly with ready TX without escalating. Genuine slow paths (`reverseProxy`,
+   streaming request bodies, `access_log`, conditional or range static requests, dynamic compression, blocked
+   half closed EOF drain, or blocked TLS shutdown) first seal and detach `TerminalRun`, verify
+   `epoll.del(fd)` (`Ok` or `ENOENT`), preserve any active EOF deadline across every escalation path, convert
+   via `into_tokio_rustls` or `into_tokio_ktls`, and hand the live `H2ConnCore` (`caph-proxy/src/h2/drive.rs`)
+   with all unconsumed `slot.input`, unread `rustls` plaintext, pending `OutputQueue` bytes, suspended static
+   miss requests, and guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs::serve_escalated`, which
+   also cancels incomplete request bodies when `core.eof` was already observed) with zero byte loss or
+   duplicate frames. All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes
+   out). On escalated or fallback Tokio `Driver` connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` (`68
+   KiB`) and flushes userspace TLS in `64 KiB` `H2_TLS_PLAINTEXT_BATCH` quanta while opt in Tokio kTLS uses
+   `256 KiB` `H2_KTLS_PLAINTEXT_BATCH` batches, both without `allow_tail_hold`.
 2. A complete request field section is HPACK decoded via a compile time 512 byte 8 bit `FAST_BYTE_LUT`
    plus 1 KiB binary trie fallback (`caph-http/src/hpack/huffman.rs`, preserving strict RFC 7541 section
    5.2 padding and EOS checks) and validated (RFC 9113 sections 8.2 and 8.3, `caph-http/src/fields.rs`).
@@ -291,23 +318,23 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    `buffered_input_ready` to drain remaining buffered frames without waiting for another socket read.
 3. Each request runs as its own task over `caph-proxy/src/mux.rs::MuxStream`, which implements
    `Downstream`; `serve_request` and every handler are the HTTP/1.1 ones. Request body chunks reach the task
-   through a shared queue, and their flow-control window returns as the handler consumes them. Response data
+   through a shared queue, and their flow control window returns as the handler consumes them. Response data
    goes back as commands; the task waits while more than 128 KiB of it is queued.
 4. When the handler returns, dropping the stream tells the connection it is done, which frees its slot in
    `max_concurrent_streams`.
 
 ## HTTP/2 to upstreams (gRPC)
 
-`caph-http/src/h2/client/` is the sans-IO upstream HTTP/2 connection: the client preface, odd-numbered
-request streams, the server's SETTINGS and flow-control windows, response and trailer validation, DATA
+`caph-http/src/h2/client/` is the sans IO upstream HTTP/2 connection: the client preface, odd numbered
+request streams, the server's SETTINGS and flow control windows, response and trailer validation, DATA
 length checks, and resets and GOAWAY retryability reported as events. `caph-proxy/src/h2up/` drives it:
 
 1. A route whose upstreams are `h2c://` or `transport http2` takes `h2up/exchange.rs` instead of the
    HTTP/1.1 flow in `forward.rs`. The request head is built by the same `headers.rs` code through a
-   `RequestSink` (`RequestFields` turns `Host` into `:authority` and drops connection-specific fields).
+   `RequestSink` (`RequestFields` turns `Host` into `:authority` and drops connection specific fields).
 2. `h2up/mod.rs::H2Conn` is one pooled connection per worker thread (`upstream.rs::H2Slot`), usable once
    the server's SETTINGS arrived. Its protocol state sits behind a mutex shared by its driver task (socket
-   I/O, dispatching events to per-stream slots) and the requests on it; `open` answers at once, so a full
+   I/O, dispatching events to per stream slots) and the requests on it; `open` answers at once, so a full
    connection passes the request on, and requests arriving while one connection is being dialed wait for
    it instead of dialing their own.
 3. `h2up/stream.rs` is one request: an `Upload` (a `BodySink` that waits while 128 KiB are queued) and a
@@ -326,14 +353,14 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
 
 ## Invariants (read before touching parsing, routing or forwarding)
 
-- **Framing is ours.** Content-Length plus Transfer-Encoding, non final `chunked`, bare CR/LF, obs-fold,
-  whitespace before a colon and duplicate differing Content-Length are all rejected (RFC 9112 sections 6.3
+- **Framing is ours.** `Content-Length` plus `Transfer-Encoding`, non final `chunked`, bare CR/LF, `obs-fold`,
+  whitespace before a colon and duplicate differing `Content-Length` are all rejected (RFC 9112 sections 6.3
   and 11). Upstream HTTP/1.1 responses likewise reject non chunked `Transfer-Encoding`, `Transfer-Encoding`
   combined with `Content-Length`, and HTTP/1.0 `Transfer-Encoding` with 502, and cap interim `1xx` heads at
   8 (`h1up.rs`). Relay paths omit `Content-Length` on `204 No Content` and emit canonical single decimal
   `Content-Length` on `HEAD` and `304` (RFC 9110 section 8.6, RFC 9113 section 8.1.1). Chunked decoding
   bounds chunk extension line length (`256` B), cumulative extension credit (`1024` B), and trailer count
-  (`64`, `caph-http/src/h1/body.rs`). Bodies are always re-framed on the way out.
+  (`64`, `caph-http/src/h1/body.rs`). Bodies are always reframed on the way out.
 - **Early upstream responses never poison the pool.** While pumping an HTTP/1.1 request body (`h1up.rs`,
   `forward.rs`), Caph watches the upstream socket for unexpected readability and rechecks `idle_and_open()`
   before returning a socket to the pool; any early response (`0.CL` or pause based desync) or dirty socket
@@ -368,7 +395,7 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   the stream's slot (MAX_STREAMS) only when both the transport and the handler are done
   (`caph-quic/src/streams/mod.rs` `pin`/`unpin`). A client cancel (RESET_STREAM, STOP_SENDING) stops the
   handler; one arriving before the request is read means the request never starts; every cancel spends
-  from the HTTP/2-sized budget and exhaustion ends the connection with H3_EXCESSIVE_LOAD
+  from the HTTP/2 sized budget and exhaustion ends the connection with H3_EXCESSIVE_LOAD
   (`caph-http/src/h3/server.rs`, attack reproduced in `caph-proxy/tests/h3_rapid_reset.rs`).
 - **A cancelled HTTP/2 or HTTP/3 request stops at once**: `forward::proxy` races the upstream exchange
   against `Downstream::cancellation`, so the upstream connection is closed (never pooled) instead of
@@ -388,7 +415,7 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   stateless Retry packets, and stateless `INVALID_TOKEN` closes only to padded (>= 1200 byte) datagrams
   with strictly smaller replies, so nothing we send amplifies. A validated Retry token proves the client
   address before TLS starts and lifts the 3x cap immediately.
-- **A server processes no 1-RTT packet before the handshake completes** (RFC 9001 section 5.7), and drops
+- **A server processes no 1 RTT packet before the handshake completes** (RFC 9001 section 5.7), and drops
   Initial keys on the first Handshake packet and Handshake keys at completion (section 4.9).
 - **Retries never duplicate work.** A connect failure may move to another upstream (`retry N`), since
   nothing was sent. A dead pooled connection is retried once only when no response byte arrived and the
@@ -396,7 +423,7 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
 - **Config is immutable once compiled.** A reload builds a new `Config` and `Runtime`; pools, health state
   and certificates live in registries outside it so they survive the swap.
 - **A response that ends with its head stays one HEADERS frame** on HTTP/2 and HTTP/3 (`BodyLength::None`
-  with `bodiless_length` `0`): a gRPC trailers-only error split into HEADERS plus an empty DATA would
+  with `bodiless_length` `0`): a gRPC trailers only error split into HEADERS plus an empty DATA would
   lose its status. HTTP/1 clients get `Content-Length: 0` instead.
 - **An extended CONNECT is the WebSocket handshake it replaces** (RFC 8441, RFC 9220): `fields.rs` accepts
   `:protocol websocket` only because we advertise SETTINGS_ENABLE_CONNECT_PROTOCOL, and rebuilds it as
@@ -411,7 +438,7 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   a changed check starts fresh. Balancers read it with one atomic load; the probes run on the main
   runtime under one supervised task, each bounded by its `timeout`.
 - **A healthy upstream's breaker costs a response two loads and no store** (`health.rs::responded`), so
-  the accounting adds no cross-core cache traffic on the hot path; the `p2c_ewma` latency average is
+  the accounting adds no cross core cache traffic on the hot path; the `p2c_ewma` latency average is
   updated only on routes that use it.
 - **Reload is atomic, ports included.** `Listeners::reload` binds every new port before the config goes
   live, so a bind failure leaves config and ports unchanged; a port switching between plain HTTP and TLS
@@ -475,8 +502,8 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   copy on HTTP/3 instead of redispatching), sanitize status and headers, and suppress bodies on `204`, `304`,
   and `205`.
 - **An issued certificate is checked before it is stored or served**: it parses, names every requested
-  identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are re-checked on
-  load, and live under a per-CA directory so a staging certificate is never served in production.
+  identifier, and matches the key we generated (`protocol.rs::check_issued`). Stored ones are rechecked on
+  load, and live under a per CA directory so a staging certificate is never served in production.
 - **Static files are contained by the file opened and hide dotfiles by default**: after `open`, the real
   path from `/proc/self/fd` must sit under the canonical root, so a symlink swapped in mid request cannot
   escape it. Any dotfile or hidden directory segment (such as `.git`, `.env`, `.htpasswd`) in either the
@@ -508,7 +535,11 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   (`ORACLE_SHARDS = 16`, bounded `50 ms` `ORACLE_WAIT_WINDOW`) that shares confirmed unchanged metadata probes
   across workers under a bounded 250 ms revalidation lease with a drop guard releasing the slot on
   cancellation; stale hits serve for at most 2 seconds (`MAX_STALE_AGE`) while revalidation runs, and disk
-  errors remove the cached entry fail closed. Base, dynamically compressed, and sidecar variants derive 128 bit
+  errors remove the cached entry fail closed. Every mutation, replacement, deletion, invalidation, or eviction
+  of `FileCache` on any thread (including `caph-fs-*` pool threads) bumps its monotonic atomic invalidation
+  epoch so the owning worker's `thread_local!` `FRONT_CACHE` clears stale entries immediately on one `Acquire`
+  load without cross worker cache line bouncing, and `FRONT_CACHE` only caches a 250 ms `inflight_until` lease
+  when the FS pool actually accepts the background refresh job. Base, dynamically compressed, and sidecar variants derive 128 bit
   strong entity tags from full local `FileIdentity` (`Validators::from_identity`,
   `Validators::for_identity_encoded`, `Validators::for_sidecar_identity`, `evaluate_representation`), with
   `HEAD` and `GET` agreeing on dynamic compression headers and validators; redeploys, metadata changes, or
@@ -528,15 +559,15 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   `accessLog off` is set.
 - **A compressed stream never sits in the encoder while we wait**: `pump.rs::pump` gives the upstream
   2 ms (`COALESCE`) to continue a burst, then flushes the encoder (gzip/deflate sync flush, a zstd block, a
-  byte-aligned Brotli meta-block) before blocking, and never writes a zero-size chunk (it would end the
-  body). This relies on `BodySource::fill` being cancellation-safe.
-- **Large plain bodies never enter user space.** A `Content-Length` body of 64 KiB or more, not re-encoded,
+  byte aligned Brotli meta block) before blocking, and never writes a zero size chunk (it would end the
+  body). This relies on `BodySource::fill` being cancellation safe.
+- **Large plain bodies never enter user space.** A `Content-Length` body of 64 KiB or more, not reencoded,
   to a plain HTTP/1.x client is spliced upstream socket → pipe → client socket (`caph-proxy/src/splice.rs`).
   The pipe is filled only when empty and drained only while it holds bytes, so a blocked splice always means
   the socket (never the pipe) is not ready and tokio's readiness stays exact. Bytes that came with the
   upstream's head go first through the normal write, joined to the response head.
 - **The admin API listens on a Unix socket only.**
-- **DNS-01 never flaps.** An exact name moves onto its base's wildcard as soon as the base is ready, and back
+- **`DNS-01` never flaps.** An exact name moves onto its base's wildcard as soon as the base is ready, and back
   to its own certificate only after 5/6 of the wildcard's life (`caph-acme/src/units.rs::dormant`), so a
   readiness blip orders nothing and no certificate is ordered twice.
 - **Names from DNS answers are escaped when printed** (`caph_dns::wire::Name`'s `Display`, RFC 1035 section
@@ -600,9 +631,10 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   on the main multi thread runtime.
 - Active TCP connections start on a compact Tokio task, proven plain HTTP/1.1 keep alive connections
   promote after `REACTOR_PROMOTE_AFTER_REQS` requests into each worker's `PlainH1Reactor` (`h1_reactor.rs`),
-  and established Linux kTLS HTTP/2 connections enroll conditionally into each worker's `H2KtlsReactor`
-  (`h2/reactor.rs`, falling back to Tokio `Driver` when the 4096 slot slab is full, the reactor is
-  unavailable, shutdown has begun, or the connection is non kTLS), both driven inside the worker accept root
+  and established HTTP/2 TLS connections enroll conditionally into each worker's transport independent
+  `H2Reactor` (`h2/reactor.rs`, defaulting to buffered `RawRustlsStream` with `GatherSlab` and supporting
+  opt in `RawKtlsStream` under `CAPH_KTLS=1`, falling back to Tokio `Driver` when the 4096 slot slab is
+  full, the reactor is unavailable, or shutdown has begun), both driven inside the worker accept root
   alongside listeners with bounded budgets, panic isolation, backoff on persistent epoll or rebuild errors,
   shutdown drain, and seamless handoff to Tokio or `idle.rs`
   (HTTP/3 connections instead run inside each worker's single task QUIC reactor, spawning tasks only for slow
@@ -616,22 +648,22 @@ Every TLS port also binds one `SO_REUSEPORT` UDP socket per worker runtime (`lis
   - warm (`idle_warm.rs`): a connection whose last pause was under 5 s keeps its Tokio registration and
     a small waker, so its next request costs no system call beyond an active connection's. After 5 s of
     quiet it cools into the cold tier; it parks warm only when its idle deadline is further away than that.
-  - cold: the registry's own epoll (level-triggered, one-shot, token = dense slot index). A slot holds the
+  - cold: the registry's own epoll (level triggered, one shot, token = dense slot index). A slot holds the
     socket, admission guard, port and a millisecond deadline; the peer address is recovered from the
     socket. An indexed deadline heap handles timeout changes after reload and inspects only its root. A
-    socket parked before keeps its disarmed registration and is re-armed (EPOLL_CTL_MOD). On readiness the
+    socket parked before keeps its disarmed registration and is rearmed (EPOLL_CTL_MOD). On readiness the
     registry reads the request itself and starts a new active task.
   The registry task sleeps until the earliest cold deadline or warm cooling, and beats at least every
   supervision tick. Shutdown and binary upgrade close parked sockets promptly (RFC 9112 section 9.6);
   active requests still drain. TLS, HTTP/2 and tunnels do not park. `struct epoll_event` is packed only
-  on x86-64 (16 bytes on aarch64); `caph-sys` follows the kernel ABI per architecture.
+  on `x86-64` (16 bytes on `aarch64`); `caph-sys` follows the kernel ABI per architecture.
 - Upstream host names are resolved by a background task; the request path never calls the resolver.
-- Long-lived tasks (accept loops, QUIC endpoints, the ACME manager, the `acme_dns` listener and readiness
+- Long lived tasks (accept loops, QUIC endpoints, the ACME manager, the `acme_dns` listener and readiness
   probe, `watch_tls_files`, upstream refresh, allocator reclaim, the admin socket, the watchdog) run under `supervise`: a panic restarts them with backoff on the same bound socket or
   shared state, each beats a heartbeat, and the watchdog marks silent ones stuck and stops feeding
-  systemd's watchdog. Per-connection tasks are plain spawns: one bad request only loses itself.
+  systemd's watchdog. Per connection tasks are plain spawns: one bad request only loses itself.
 - One ACME task (`Manager::run`) issues and renews certificates one unit at a time, and between
-  issuances fetches renewal information (RFC 9773) for each certificate when it is due. A per-name file lock
+  issuances fetches renewal information (RFC 9773) for each certificate when it is due. A per name file lock
   (`File::try_lock`) keeps two Caph processes sharing `storage` from issuing the same certificate twice.
 
 After a burst reaches at least 128 admitted connections and falls to one eighth
@@ -641,10 +673,10 @@ seconds apart and trims at least a minute apart; each trim forgets the old peak.
 The libc call runs on a blocking thread under a supervised `memory reclaim`
 task, with no request locks. It never frees live buffers, cache entries or pooled
 connections and cannot promise a return to the startup RSS: fragmentation and
-live state still occupy memory. On non-GNU Linux targets the call does nothing.
+live state still occupy memory. On non GNU Linux targets the call does nothing.
 Before starting threads the process disables transparent huge pages with
 `prctl(PR_SET_THP_DISABLE)`. On a host set to `always`, sparse live buffers can
-otherwise keep or re-promote huge regions despite freeing and trimming their
+otherwise keep or repromote huge regions despite freeing and trimming their
 other pages. This setting applies only to Caph's address space; the host
 policy is not changed. A failed prctl is reported at startup.
 
@@ -661,12 +693,12 @@ suggestion using the preferred name.
 `caph-config/src/upstreams.rs` parses app address lists separated by commas or
 whitespace. Quoted tokens remain single addresses; leading, repeated and final
 commas and empty values are rejected, preserving source positions. The existing
-Caphfile fuzz target covers this parser, with preferred-syntax corpus seeds.
+Caphfile fuzz target covers this parser, with preferred syntax corpus seeds.
 
 ## Adding a Caphfile directive
 
 `import-caddy` keeps Caddy's input language and emits preferred Caphfile names
-and comma-separated app lists. Translation and evaluation order are owned by
+and comma separated app lists. Translation and evaluation order are owned by
 `caph-config/src/caddy.rs`; `caddy/parse.rs` owns Caddy tokens and syntax,
 `caddy/proxy.rs` owns upstream options, and `caddy/words.rs` owns snippets,
 matchers, placeholders and quoting. Literal header values and response bodies

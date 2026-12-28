@@ -39,10 +39,12 @@ mod send;
 mod tests;
 
 use std::{
+    collections::VecDeque,
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -50,17 +52,18 @@ use std::{
 use caph_config::{Coding, Encode, FilesSpec, HeaderOp, RequestVars};
 use caph_files::Conditions;
 use caph_http::io::{Either, race};
+use tokio::sync::{Semaphore, oneshot};
 
 pub use self::cache::StaticH2Fields;
-pub(crate) use self::cache::record_pre_pin_parallelism;
+use self::cache::record_pre_pin_parallelism;
 #[cfg(test)]
 pub(crate) use self::cache::worker_cache_budget;
 use self::{
     cache::{
         CacheQuery, ExistingHint, FileCache, LoadGuard, PrebuiltHeads, RevalidateGuard,
-        SingleFlightLookup, current_cache, invalidate_cache, lookup_cache_singleflight,
-        lookup_fast_front, lookup_fast_front_or_plan, negotiate_sidecars_memo,
-        register_route_config, update_cache,
+        SingleFlightLookup, current_cache, front_invalidate_path, invalidate_cache,
+        lookup_cache_singleflight, lookup_fast_at, lookup_fast_front, lookup_fast_front_or_plan,
+        negotiate_sidecars_memo, register_route_config, update_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
@@ -144,6 +147,362 @@ const MAX_WORKER_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 /// Smaller per-thread budget for non-worker threads (such as main runtime
 /// threads driving HTTP/3 or test threads).
 const MAIN_THREAD_CACHE_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Maximum worker threads in the process-wide shared static filesystem pool
+/// (`clamp(ceil(cpus / 8), 1, 8)` = 8 threads on 64 cores), preventing 64
+/// pinned worker Tokio runtimes from spawning 64 separate blocking pools and
+/// glibc arenas.
+const MAX_FS_POOL_THREADS: usize = 8;
+/// Bounded queue capacity for the shared filesystem blocking pool (4096 jobs
+/// accommodates simultaneous cold static bursts across 64 pinned workers
+/// without overflowing into Tokio connection escalation).
+const FS_POOL_QUEUE_CAPACITY: usize = 4096;
+
+type FsJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[inline]
+const fn fs_pool_thread_count(cpus: usize) -> usize {
+    let scaled = cpus.div_ceil(8);
+    if scaled < 1 {
+        1
+    } else if scaled > MAX_FS_POOL_THREADS {
+        MAX_FS_POOL_THREADS
+    } else {
+        scaled
+    }
+}
+
+static PRE_PIN_AFFINITY: OnceLock<Arc<[usize]>> = OnceLock::new();
+static FS_AFFINITY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Captures the inherited process CPU affinity mask and parallelism BEFORE
+/// worker threads pin themselves to individual cores so both per worker file
+/// cache budgets and the shared `caph-fs-*` pool observe the full original
+/// cpuset (`clamp(ceil(original_cpus / 8), 1, 8)` unpinned workers) instead of
+/// a single pinned worker's 1 CPU mask.
+pub(crate) fn record_pre_pin_affinity(cpus: &[usize]) {
+    if !cpus.is_empty() {
+        record_pre_pin_parallelism(cpus.len());
+        let _ = PRE_PIN_AFFINITY.set(Arc::from(cpus));
+    }
+}
+
+fn fs_pool_affinity_and_cpus() -> (Option<Arc<[usize]>>, usize) {
+    if let Some(mask) = PRE_PIN_AFFINITY.get() {
+        return (Some(Arc::clone(mask)), mask.len().max(1));
+    }
+    let allowed = caph_sys::allowed_cpus();
+    if !allowed.is_empty() {
+        let len = allowed.len();
+        return (Some(Arc::from(allowed.as_slice())), len);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    (None, cpus.max(1))
+}
+
+struct FsPoolState {
+    queue: VecDeque<FsJob>,
+    closed: bool,
+}
+
+/// Process lifetime bounded shared filesystem blocking pool (`caph-fs-*`).
+///
+/// The process wide singleton intentionally lives for the lifetime of the
+/// server process (the OS reclaims its threads on process exit); standalone
+/// `FsPool` instances also support coordinated drain and join via [`Drop`].
+struct FsPool {
+    shared: Arc<(Mutex<FsPoolState>, Condvar)>,
+    permits: Arc<Semaphore>,
+    #[cfg(test)]
+    worker_count: usize,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl FsPool {
+    fn try_new(
+        threads: usize,
+        capacity: usize,
+        affinity_mask: Option<Arc<[usize]>>,
+    ) -> io::Result<Self> {
+        Self::try_new_with_spawner(threads, capacity, affinity_mask, |idx, entry| {
+            std::thread::Builder::new()
+                .name(format!("caph-fs-{idx}"))
+                .spawn(entry)
+        })
+    }
+
+    fn try_new_with_spawner<F>(
+        threads: usize,
+        capacity: usize,
+        affinity_mask: Option<Arc<[usize]>>,
+        mut spawn_fn: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(
+            usize,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> io::Result<std::thread::JoinHandle<()>>,
+    {
+        let threads = threads.max(1);
+        let capacity = capacity.max(1);
+        let shared: Arc<(Mutex<FsPoolState>, Condvar)> = Arc::new((
+            Mutex::new(FsPoolState {
+                queue: VecDeque::with_capacity(capacity.min(256)),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut handles = Vec::with_capacity(threads);
+        let mut last_err: Option<io::Error> = None;
+        for idx in 0..threads {
+            let worker_shared = Arc::clone(&shared);
+            let worker_mask = affinity_mask.as_ref().map(Arc::clone);
+            let entry: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                if let Some(mask) = worker_mask
+                    && let Err(e) = caph_sys::set_current_thread_affinity(&mask)
+                    && !FS_AFFINITY_WARNED.swap(true, Ordering::Relaxed)
+                {
+                    caph_obs::warn!("restoring shared fs pool CPU affinity mask failed: {e}");
+                }
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.queue.is_empty() && !guard.closed {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                        if let Some(job) = guard.queue.pop_front() {
+                            job
+                        } else {
+                            break;
+                        }
+                    };
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
+            });
+            match spawn_fn(idx, entry) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let started = handles.len();
+        if started == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::other("shared fs pool failed to spawn any worker threads")
+            }));
+        }
+        if started < threads
+            && let Some(err) = last_err
+        {
+            caph_obs::warn!(
+                "shared fs pool started {started}/{threads} worker threads (last spawn error: {err})"
+            );
+        }
+        Ok(Self {
+            shared,
+            permits: Arc::new(Semaphore::new(capacity)),
+            #[cfg(test)]
+            worker_count: started,
+            handles: Mutex::new(handles),
+        })
+    }
+
+    fn try_submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            return false;
+        };
+        self.enqueue(Box::new(move || {
+            let _permit = permit;
+            job();
+        }))
+        .is_ok()
+    }
+
+    async fn run_blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> io::Result<R> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::other("shared fs pool closed"))?;
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Box::new(move || {
+            let _permit = permit;
+            let res = f();
+            let _ = tx.send(res);
+        }))
+        .map_err(|_| io::Error::other("shared fs pool closed"))?;
+        rx.await
+            .map_err(|_| io::Error::other("shared fs pool task panicked"))
+    }
+
+    fn enqueue(&self, job: FsJob) -> Result<(), FsJob> {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.closed {
+            return Err(job);
+        }
+        guard.queue.push_back(job);
+        drop(guard);
+        cvar.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for FsPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.closed = true;
+            drop(guard);
+            cvar.notify_all();
+        }
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let current = std::thread::current().id();
+        for handle in handles {
+            if handle.thread().id() != current {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+static SHARED_FS_POOL: OnceLock<FsPool> = OnceLock::new();
+static SHARED_FS_POOL_INIT: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REJECT_FS_BG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_FS_POOL_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_test_reject_fs_bg<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_REJECT_FS_BG.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_REJECT_FS_BG.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+#[cfg(test)]
+fn with_test_fail_fs_pool_init<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_FAIL_FS_POOL_INIT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_FAIL_FS_POOL_INIT.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn shared_fs_pool() -> io::Result<&'static FsPool> {
+    #[cfg(test)]
+    if TEST_FAIL_FS_POOL_INIT.with(|c| c.get()) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "simulated fs pool thread exhaustion",
+        ));
+    }
+    if let Some(pool) = SHARED_FS_POOL.get() {
+        return Ok(pool);
+    }
+    let _init_guard = SHARED_FS_POOL_INIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pool) = SHARED_FS_POOL.get() {
+        return Ok(pool);
+    }
+    let (affinity_mask, cpus) = fs_pool_affinity_and_cpus();
+    match FsPool::try_new(
+        fs_pool_thread_count(cpus),
+        FS_POOL_QUEUE_CAPACITY,
+        affinity_mask,
+    ) {
+        Ok(pool) => {
+            let _ = SHARED_FS_POOL.set(pool);
+            Ok(SHARED_FS_POOL
+                .get()
+                .expect("shared fs pool initialized immediately above"))
+        }
+        Err(e) => {
+            caph_obs::warn!("shared fs pool failed to initialize any worker threads: {e}");
+            Err(e)
+        }
+    }
+}
+
+/// Fire and forget submission onto the process wide bounded FS blocking pool.
+///
+/// Once the singleton pool is initialized, steady state queue admission is
+/// nonblocking (`try_acquire_owned` on the bounded semaphore) and returns
+/// `false` immediately when the queue is full so callers' RAII guards can
+/// release leases and fall back or escalate cleanly. First use and retries
+/// after a failed initialization enter `shared_fs_pool()`, which acquires
+/// `SHARED_FS_POOL_INIT` and spawns worker threads synchronously before
+/// publishing the singleton; if zero worker threads can be spawned, submission
+/// returns `false` without publishing an empty pool.
+pub(crate) fn try_submit_fs_bg(job: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(test)]
+    if TEST_REJECT_FS_BG.with(|c| c.get()) {
+        return false;
+    }
+    let Ok(pool) = shared_fs_pool() else {
+        return false;
+    };
+    pool.try_submit(job)
+}
+
+async fn run_fs_blocking_on<R: Send + 'static>(
+    pool: io::Result<&FsPool>,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> io::Result<R> {
+    match pool {
+        Ok(pool) => pool.run_blocking(f).await,
+        Err(err) => Err(err),
+    }
+}
+
+/// Executes blocking filesystem work `f` on the process wide bounded FS
+/// blocking pool (`clamp(ceil(cpus / 8), 1, 8)` threads), remaining cleanly
+/// cancellable while awaiting a queue permit.
+///
+/// First use and retries after a startup failure initialize the singleton pool
+/// synchronously under `SHARED_FS_POOL_INIT`. If pool initialization cannot
+/// spawn any worker threads, this returns the resulting `io::Error` directly
+/// without panicking or falling back to `tokio::task::spawn_blocking`.
+pub(crate) async fn run_fs_blocking<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> io::Result<R> {
+    run_fs_blocking_on(shared_fs_pool(), f).await
+}
 
 /// Global monotonic filesystem observation counter used to order cache
 /// publishes and invalidations across overlapping blocking reads.
@@ -483,7 +842,7 @@ async fn serve_miss<D: Downstream>(
     let spec = request.spec.clone();
     let path = request.path.to_vec();
 
-    let ResolveOutcome { result, done_seq } = tokio::task::spawn_blocking(move || {
+    let ResolveOutcome { result, done_seq } = run_fs_blocking(move || {
         resolve_and_maybe_read(&ResolveInput {
             spec: &spec,
             path: &path,
@@ -495,8 +854,7 @@ async fn serve_miss<D: Downstream>(
             hint,
         })
     })
-    .await
-    .map_err(io::Error::other)?;
+    .await?;
 
     let guard_token = guard.as_ref().map(|g| g.token);
     let loaded = match result {
@@ -589,4 +947,501 @@ async fn serve_miss<D: Downstream>(
     }
 
     send_loaded(d, request, head_only, loaded).await
+}
+
+/// Completion outcome for an asynchronous cold or stale static file load
+/// submitted from [`crate::h2::reactor::H2Reactor`] onto the shared bounded FS
+/// pool without escalating the HTTP/2 connection to Tokio.
+pub(crate) enum H2StaticLoadOutcome {
+    /// Fresh `200 OK` cacheable static variant (`body` holds full bytes for
+    /// `GET`; `HEAD` waiters ignore `body`), with the worker's `FileCache`
+    /// already updated.
+    Hit(FastStaticHit),
+    /// Request requires the full async [`serve`] path (for example `404`,
+    /// directory redirect, `try_files` rewrite, on the fly dynamic
+    /// compression, uncached `> MAX_CACHED_FILE` streaming file, or I/O error).
+    FallbackToSlowPath,
+}
+
+/// Immediate start result of [`try_start_h2_static_load`].
+pub(crate) enum H2StaticLoadStart {
+    /// Entry was already warm in the worker's `FileCache` (e.g. just filled by
+    /// a concurrent load) and can be answered immediately with zero FS work.
+    Immediate(FastStaticHit),
+    /// Submitted cleanly onto the process wide bounded FS blocking pool via
+    /// [`try_submit_fs_bg`]; `on_complete` is guaranteed to run exactly once.
+    Submitted,
+    /// Shared FS pool queue is currently saturated or route is ineligible;
+    /// caller should fall back to Tokio escalation cleanly.
+    Fallback,
+}
+
+/// Parameters for [`try_start_h2_static_load`].
+pub(crate) struct H2StaticLoadRequest<'a> {
+    pub(crate) spec: &'a FilesSpec,
+    pub(crate) key: FileCacheKey,
+    pub(crate) path: &'a [u8],
+    pub(crate) accept_encoding: Option<&'a [u8]>,
+    pub(crate) encode: Option<&'a Encode>,
+    pub(crate) rules: &'a [HeaderOp],
+}
+
+/// Invalidates `path` in the current worker thread's lock free `FRONT_CACHE`.
+pub(crate) fn invalidate_front_cache_path(key: FileCacheKey, path: &[u8]) {
+    front_invalidate_path(key, path);
+}
+
+struct CompletionDropGuard<F: FnOnce(H2StaticLoadOutcome)> {
+    on_complete: Option<F>,
+}
+
+impl<F: FnOnce(H2StaticLoadOutcome)> CompletionDropGuard<F> {
+    fn finish(mut self, outcome: H2StaticLoadOutcome) {
+        if let Some(f) = self.on_complete.take() {
+            f(outcome);
+        }
+    }
+}
+
+impl<F: FnOnce(H2StaticLoadOutcome)> Drop for CompletionDropGuard<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_complete.take() {
+            f(H2StaticLoadOutcome::FallbackToSlowPath);
+        }
+    }
+}
+
+/// Starts a nonblocking cold or stale static file load for `H2Reactor` on the
+/// shared bounded FS blocking pool ([`try_submit_fs_bg`]), updating the
+/// originating worker's `FileCache` and `StatOracle` with the exact same
+/// single flight, sequence ordering, and `MAX_STALE_AGE` invariants as
+/// [`serve`].
+pub(crate) fn try_start_h2_static_load<F>(
+    req: &H2StaticLoadRequest<'_>,
+    on_complete: F,
+) -> H2StaticLoadStart
+where
+    F: FnOnce(H2StaticLoadOutcome) + Send + 'static,
+{
+    if !headers::is_static_response_rules(req.rules) {
+        return H2StaticLoadStart::Fallback;
+    }
+    let (sidecar_buf, sidecar_n) = negotiate_sidecars(req.encode, req.accept_encoding);
+    let sidecar_cands = &sidecar_buf[..sidecar_n];
+    let origin_cache = current_cache();
+    let conditions = Conditions {
+        method: b"GET",
+        if_match: None,
+        if_none_match: None,
+        if_modified_since: None,
+        if_unmodified_since: None,
+        range: None,
+        if_range: None,
+    };
+    let query = CacheQuery {
+        key: req.key,
+        path: req.path,
+        head_only: false,
+        can_stream: true,
+        conditions: &conditions,
+        accept_encoding: req.accept_encoding,
+        encode: req.encode,
+        sidecar_cands,
+    };
+
+    // Pass `coalesce = false` because `H2Reactor` already deduplicates all
+    // concurrent waiters per worker without blocking on an async `Notify`.
+    let (hint, mut guard, mut load_guard) =
+        match lookup_cache_singleflight(&origin_cache, &query, false) {
+            SingleFlightLookup::Hit(_) => {
+                let fast_q = FastStaticQuery {
+                    key: req.key,
+                    path: req.path,
+                    head_only: false,
+                    can_stream: true,
+                    accept_encoding: req.accept_encoding,
+                    encode: req.encode,
+                    rules: req.rules,
+                };
+                return match lookup_fast_at(
+                    &origin_cache,
+                    &fast_q,
+                    sidecar_cands,
+                    std::time::Instant::now(),
+                ) {
+                    Some(hit) => H2StaticLoadStart::Immediate(hit),
+                    None => H2StaticLoadStart::Fallback,
+                };
+            }
+            SingleFlightLookup::Miss {
+                hint,
+                guard,
+                load_guard,
+            } => (hint, guard, load_guard),
+            SingleFlightLookup::Wait(_) => (None, None, None),
+        };
+
+    let spec = req.spec.clone();
+    let cache_key = req.key;
+    let path = req.path.to_vec();
+    let accept_encoding = req.accept_encoding.map(Box::<[u8]>::from);
+    let encode_cfg = req.encode.cloned();
+    let rules: Arc<[HeaderOp]> = Arc::from(req.rules);
+    let mut on_complete_opt = Some(on_complete);
+
+    let submitted = try_submit_fs_bg(move || {
+        let done_guard = CompletionDropGuard {
+            on_complete: on_complete_opt.take(),
+        };
+        let owned_conditions = OwnedConditions {
+            method: Box::from(&b"GET"[..]),
+            if_match: None,
+            if_none_match: None,
+            if_modified_since: None,
+            if_unmodified_since: None,
+            range: None,
+            if_range: None,
+        };
+        let ResolveOutcome { result, done_seq } = resolve_and_maybe_read(&ResolveInput {
+            spec: &spec,
+            path: &path,
+            sidecar_cands: &sidecar_buf[..sidecar_n],
+            conditions: &owned_conditions,
+            accept_encoding: accept_encoding.as_deref(),
+            encode: encode_cfg.as_ref(),
+            can_stream: true,
+            hint,
+        });
+        let guard_token = guard.as_ref().map(|g| g.token);
+        let outcome = match result {
+            Ok(BlockingResult::File(loaded)) => {
+                if loaded.rewritten {
+                    invalidate_cache(
+                        &origin_cache,
+                        cache_key,
+                        &path,
+                        loaded.done_seq,
+                        guard_token,
+                    );
+                    if let Some(mut g) = guard.take() {
+                        g.disarm();
+                    }
+                    if let Some(lg) = load_guard.take() {
+                        lg.finish();
+                    }
+                    H2StaticLoadOutcome::FallbackToSlowPath
+                } else {
+                    register_route_config(
+                        &origin_cache,
+                        cache_key,
+                        &spec,
+                        &rules,
+                        encode_cfg.as_ref(),
+                    );
+                    update_cache(
+                        &origin_cache,
+                        cache_key,
+                        &path,
+                        &loaded,
+                        &sidecar_buf[..sidecar_n],
+                        &rules,
+                        guard_token,
+                    );
+                    if let Some(mut g) = guard.take() {
+                        g.disarm();
+                    }
+                    if let Some(lg) = load_guard.take() {
+                        lg.finish();
+                    }
+                    let fast_q = FastStaticQuery {
+                        key: cache_key,
+                        path: &path,
+                        head_only: false,
+                        can_stream: true,
+                        accept_encoding: accept_encoding.as_deref(),
+                        encode: encode_cfg.as_ref(),
+                        rules: &rules,
+                    };
+                    match lookup_fast_at(
+                        &origin_cache,
+                        &fast_q,
+                        &sidecar_buf[..sidecar_n],
+                        std::time::Instant::now(),
+                    ) {
+                        Some(hit) => H2StaticLoadOutcome::Hit(hit),
+                        None => H2StaticLoadOutcome::FallbackToSlowPath,
+                    }
+                }
+            }
+            Ok(
+                BlockingResult::NotFound | BlockingResult::AddSlash | BlockingResult::RemoveSlash,
+            )
+            | Err(_) => {
+                invalidate_cache(&origin_cache, cache_key, &path, done_seq, guard_token);
+                if let Some(mut g) = guard.take() {
+                    g.disarm();
+                }
+                if let Some(lg) = load_guard.take() {
+                    lg.finish();
+                }
+                H2StaticLoadOutcome::FallbackToSlowPath
+            }
+        };
+        done_guard.finish(outcome);
+    });
+
+    if submitted {
+        H2StaticLoadStart::Submitted
+    } else {
+        H2StaticLoadStart::Fallback
+    }
+}
+
+#[cfg(test)]
+mod fs_pool_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{
+        FsPool, fs_pool_affinity_and_cpus, fs_pool_thread_count, record_pre_pin_affinity,
+        run_fs_blocking, run_fs_blocking_on, try_submit_fs_bg, with_test_fail_fs_pool_init,
+    };
+
+    #[test]
+    fn fs_pool_thread_sizing_matches_clamp_ceil_cpus_div_8() {
+        assert_eq!(fs_pool_thread_count(0), 1);
+        assert_eq!(fs_pool_thread_count(1), 1);
+        assert_eq!(fs_pool_thread_count(8), 1);
+        assert_eq!(fs_pool_thread_count(9), 2);
+        assert_eq!(fs_pool_thread_count(16), 2);
+        assert_eq!(fs_pool_thread_count(32), 4);
+        assert_eq!(fs_pool_thread_count(64), 8);
+        assert_eq!(fs_pool_thread_count(128), 8);
+    }
+
+    #[test]
+    fn fs_pool_enforces_bounded_queue_and_isolates_panics() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Dedicated small pool (1 thread, capacity 2) to test exact queue bound
+            // and panic recovery deterministically.
+            let pool = FsPool::try_new(1, 2, None).unwrap();
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let started = Arc::new(AtomicUsize::new(0));
+            let s1 = Arc::clone(&started);
+            assert!(pool.try_submit(move || {
+                s1.fetch_add(1, Ordering::SeqCst);
+                let _ = gate_rx.recv();
+            }));
+            // Wait until job 1 is running so it holds permit 1.
+            while started.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // Job 2 occupies permit 2; job 3 must be rejected cleanly without blocking.
+            let ran2 = Arc::new(AtomicUsize::new(0));
+            let r2 = Arc::clone(&ran2);
+            assert!(pool.try_submit(move || {
+                r2.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(
+                !pool.try_submit(|| {}),
+                "try_submit must reject nonblockingly when bounded queue is full"
+            );
+
+            // Release job 1 and verify job 2 completes and pool accepts new jobs.
+            let _ = gate_tx.send(());
+            let val = pool.run_blocking(|| 42usize).await.unwrap();
+            assert_eq!(val, 42);
+            assert_eq!(ran2.load(Ordering::SeqCst), 1);
+
+            // A panicking task returns Err without killing the pool thread.
+            let err = pool
+                .run_blocking(|| -> usize { panic!("intentional fs pool panic") })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("panicked"));
+            assert_eq!(pool.run_blocking(|| 99usize).await.unwrap(), 99);
+
+            // Shared process-wide pool handles both async blocking and bg tasks cleanly.
+            let done = Arc::new(AtomicUsize::new(0));
+            let d = Arc::clone(&done);
+            assert!(try_submit_fs_bg(move || {
+                d.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert_eq!(run_fs_blocking(|| 7usize).await.unwrap(), 7);
+            while done.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn fs_pool_zero_worker_init_fails_cleanly_and_partial_spawn_still_runs_work() {
+        // 1. If every thread spawn fails, FsPool::try_new_with_spawner MUST
+        //    return Err instead of publishing a 0 worker pool that strands work.
+        let err = match FsPool::try_new_with_spawner(4, 16, None, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated EAGAIN",
+            ))
+        }) {
+            Ok(_) => panic!("0 spawned workers must fail cleanly"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // 2. Partial startup (1 of 4 spawns succeeds) returns a live 1 worker
+        //    pool that executes work cleanly and joins cleanly on Drop.
+        let pool = FsPool::try_new_with_spawner(4, 8, None, |idx, entry| {
+            if idx == 0 {
+                std::thread::Builder::new()
+                    .name("caph-fs-partial-0".to_owned())
+                    .spawn(entry)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated partial EAGAIN",
+                ))
+            }
+        })
+        .expect("partial startup with >= 1 worker must succeed");
+        assert_eq!(pool.worker_count, 1);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(pool.run_blocking(|| 123usize)).unwrap();
+        assert_eq!(out, 123);
+        drop(pool);
+    }
+
+    #[test]
+    fn fs_pool_captures_pre_pin_affinity_and_restores_mask_on_pool_threads() {
+        let initial_cpus = caph_sys::allowed_cpus();
+        assert!(!initial_cpus.is_empty());
+        record_pre_pin_affinity(&initial_cpus);
+        let (captured_mask, captured_cpus) = fs_pool_affinity_and_cpus();
+        assert!(captured_cpus >= 1);
+        assert!(captured_mask.is_some());
+
+        // Spawn a helper thread pinned to a single CPU and initialize a
+        // dedicated FsPool from that pinned thread using the captured original
+        // affinity mask: the pool thread must restore the full mask rather than
+        // inheriting the single pinned CPU.
+        let mask_for_pool = Arc::<[usize]>::from(initial_cpus.as_slice());
+        let expected_cpus = initial_cpus.clone();
+        let observed = std::thread::spawn(move || {
+            let _ = caph_sys::pin_current_thread_to_cpu(expected_cpus[0]);
+            let pool = FsPool::try_new(1, 4, Some(mask_for_pool)).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(pool.try_submit(move || {
+                let _ = tx.send(caph_sys::allowed_cpus());
+            }));
+            let pool_cpus = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            drop(pool);
+            pool_cpus
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            observed, initial_cpus,
+            "caph-fs-* pool thread must restore the pre pinning CPU affinity mask"
+        );
+    }
+
+    #[test]
+    fn run_fs_blocking_returns_err_without_panicking_when_pool_init_fails() {
+        use std::{
+            pin::pin,
+            sync::atomic::AtomicBool,
+            task::{Context, Poll, Waker},
+        };
+
+        // 1. Even with NO Tokio runtime active on this thread, `run_fs_blocking`
+        //    resolves on the first poll to `Err(WouldBlock)` without panicking
+        //    or touching `tokio::task::spawn_blocking`.
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_clone = Arc::clone(&ran);
+        let poll_res = with_test_fail_fs_pool_init(|| {
+            let fut = pin!(run_fs_blocking(move || {
+                ran_clone.store(true, Ordering::SeqCst);
+                42usize
+            }));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            fut.poll(&mut cx)
+        });
+        match poll_res {
+            Poll::Ready(Err(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            }
+            other => panic!("expected Poll::Ready(Err(WouldBlock)), got {other:?}"),
+        }
+        assert!(!ran.load(Ordering::SeqCst));
+
+        // 2. Background submission also rejects cleanly without running the job.
+        let bg_ran = Arc::new(AtomicBool::new(false));
+        let bg_ran_clone = Arc::clone(&bg_ran);
+        let submitted = with_test_fail_fs_pool_init(|| {
+            try_submit_fs_bg(move || {
+                bg_ran_clone.store(true, Ordering::SeqCst);
+            })
+        });
+        assert!(!submitted);
+        assert!(!bg_ran.load(Ordering::SeqCst));
+
+        // 3. Direct helper preserves exact OS error kinds from pool initialization.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(run_fs_blocking_on(
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::OutOfMemory,
+                    "simulated ENOMEM",
+                )),
+                || 7usize,
+            ))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn fs_pool_drop_from_own_worker_thread_skips_self_join_without_panicking() {
+        for worker_count in [1usize, 2usize] {
+            let pool = Arc::new(FsPool::try_new(worker_count, 4, None).unwrap());
+            let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+            let pool_in_job = Arc::clone(&pool);
+            assert!(pool.try_submit(move || {
+                let _ = armed_tx.send(());
+                let _ = go_rx.recv();
+                assert_eq!(
+                    Arc::strong_count(&pool_in_job),
+                    1,
+                    "worker job must drop the final Arc<FsPool>"
+                );
+                drop(pool_in_job);
+                let _ = done_tx.send(());
+            }));
+
+            armed_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("worker job should start");
+            drop(pool);
+            let _ = go_tx.send(());
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("dropping FsPool from its own worker thread must not panic on self join");
+        }
+    }
 }

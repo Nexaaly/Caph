@@ -299,6 +299,82 @@ impl Write for DirectNonBlockingWriter<'_> {
     }
 }
 
+/// Small multi-slice ciphertext gather ceiling (`4 KiB`): tiny fragmented TLS
+/// chunks (such as a `KeyUpdate` + small H2 response) coalesce into the
+/// worker-local [`GatherSlab`] for a single `send(2)`, while multi-record bulk
+/// TLS ciphertext (`> 4 KiB`, e.g. four `16,406 B` records) passes directly to
+/// nonblocking `sendmsg(2)` (`writev`) with zero userspace `memcpy` and zero
+/// L1d cache eviction.
+const CIPHER_GATHER_THRESHOLD: usize = 4 * 1024;
+
+struct AdaptiveCipherSinkCore<'a, S: NonBlockingSender> {
+    sender: &'a mut S,
+    slab: &'a mut Vec<u8>,
+    direct_only: &'a mut bool,
+}
+
+impl<S: NonBlockingSender> Write for AdaptiveCipherSinkCore<'_, S> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        GatherSinkCore {
+            sender: self.sender,
+            slab: self.slab,
+            direct_only: self.direct_only,
+        }
+        .write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let mut first: Option<&[u8]> = None;
+        let mut multiple = false;
+        let mut total = 0usize;
+        for slice in bufs {
+            if slice.is_empty() {
+                continue;
+            }
+            total = total.saturating_add(slice.len());
+            if first.is_none() {
+                first = Some(slice);
+            } else {
+                multiple = true;
+            }
+        }
+        let Some(first_slice) = first else {
+            return Ok(0);
+        };
+        if !multiple {
+            return self.write(first_slice);
+        }
+        if *self.direct_only || total > CIPHER_GATHER_THRESHOLD {
+            match self.sender.send_vectored(bufs) {
+                Ok(n) => {
+                    if n < total {
+                        *self.direct_only = true;
+                    }
+                    return Ok(n);
+                }
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        *self.direct_only = true;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        GatherSinkCore {
+            sender: self.sender,
+            slab: self.slab,
+            direct_only: self.direct_only,
+        }
+        .write_vectored(bufs)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Nonblocking buffered `rustls::ServerConnection` owning a deregistered
 /// `std::net::TcpStream` for direct per-worker `epoll` HTTP/2 reactors.
 ///
@@ -705,8 +781,10 @@ impl RawRustlsStream {
     }
 
     /// Flushes encrypted TLS ciphertext from `rustls` to the nonblocking TCP
-    /// socket through [`GatherSocketSink`] using the caller-provided worker
-    /// [`GatherSlab`].
+    /// socket using single-slice `send(2)`, worker-local [`GatherSlab`]
+    /// coalescing for tiny fragmented bursts (`<= 4 KiB`), and zero-copy
+    /// vectored `sendmsg(2)` for multi-record bulk ciphertext (`> 4 KiB`) or
+    /// residual `direct_only` retries.
     ///
     /// Returns the total ciphertext bytes accepted by the kernel (`Ok(n)`), or
     /// `Err(WouldBlock)` if zero bytes could be sent before the socket blocked.
@@ -718,8 +796,11 @@ impl RawRustlsStream {
         self.take_pending_write_err()?;
         let mut total_sent = 0usize;
         while self.conn.wants_write() {
-            let mut sink =
-                GatherSocketSink::new(&mut self.io, &mut slab.buf, &mut self.direct_only);
+            let mut sink = AdaptiveCipherSinkCore {
+                sender: &mut self.io,
+                slab: &mut slab.buf,
+                direct_only: &mut self.direct_only,
+            };
             match self.conn.write_tls(&mut sink) {
                 Ok(0) => {
                     if total_sent > 0 {
@@ -1395,5 +1476,63 @@ mod tests {
             let eof_buf = read_to_end_vec(&mut cli).await.unwrap();
             assert!(eof_buf.is_empty());
         });
+    }
+
+    #[test]
+    fn adaptive_cipher_sink_gathers_small_and_sends_large_vectored_zero_copy() {
+        let mut slab = GatherSlab::new();
+        let mut direct_only = false;
+
+        // 1. Small multi-slice burst (<= 4 KiB) coalesces into worker GatherSlab.
+        let mut small_sender = MockSender::new([Ok(48)]);
+        {
+            let mut sink = AdaptiveCipherSinkCore {
+                sender: &mut small_sender,
+                slab: slab.as_mut_vec(),
+                direct_only: &mut direct_only,
+            };
+            let n = sink
+                .write_vectored(&[IoSlice::new(&[1u8; 24]), IoSlice::new(&[2u8; 24])])
+                .unwrap();
+            assert_eq!(n, 48);
+        }
+        assert!(!direct_only);
+        assert!(slab.as_mut_vec().is_empty());
+        assert_eq!(small_sender.calls, vec![MockSendCall::Single(48)]);
+
+        // 2. Bulk multi-record burst (> 4 KiB) sends directly via send_vectored
+        //    with zero slab copy, flipping direct_only on short write or WouldBlock.
+        let r1 = vec![b'A'; 16_406];
+        let r2 = vec![b'B'; 16_406];
+        let mut bulk_sender = MockSender::new([Ok(32_812), Ok(10_000)]);
+        {
+            let mut sink = AdaptiveCipherSinkCore {
+                sender: &mut bulk_sender,
+                slab: slab.as_mut_vec(),
+                direct_only: &mut direct_only,
+            };
+            let n1 = sink
+                .write_vectored(&[IoSlice::new(&r1), IoSlice::new(&r2)])
+                .unwrap();
+            assert_eq!(n1, 32_812);
+            assert!(!*sink.direct_only);
+
+            let n2 = sink
+                .write_vectored(&[IoSlice::new(&r1), IoSlice::new(&r2)])
+                .unwrap();
+            assert_eq!(n2, 10_000);
+            assert!(
+                *sink.direct_only,
+                "short vectored write must flip direct_only"
+            );
+        }
+        assert!(slab.as_mut_vec().is_empty());
+        assert_eq!(
+            bulk_sender.calls,
+            vec![
+                MockSendCall::Vectored(2, 32_812),
+                MockSendCall::Vectored(2, 32_812)
+            ]
+        );
     }
 }

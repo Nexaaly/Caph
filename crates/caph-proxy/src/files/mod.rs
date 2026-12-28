@@ -153,8 +153,10 @@ const MAIN_THREAD_CACHE_BUDGET: usize = 2 * 1024 * 1024;
 /// pinned worker Tokio runtimes from spawning 64 separate blocking pools and
 /// glibc arenas.
 const MAX_FS_POOL_THREADS: usize = 8;
-/// Bounded queue capacity for the shared filesystem blocking pool.
-const FS_POOL_QUEUE_CAPACITY: usize = 1024;
+/// Bounded queue capacity for the shared filesystem blocking pool (4096 jobs
+/// accommodates simultaneous cold static bursts across 64 pinned workers
+/// without overflowing into Tokio connection escalation).
+const FS_POOL_QUEUE_CAPACITY: usize = 4096;
 
 type FsJob = Box<dyn FnOnce() + Send + 'static>;
 

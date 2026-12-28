@@ -4943,3 +4943,91 @@ fn finish_oriented_80k_stream_burst_completes_67k_asset_in_one_visit_among_32_st
         "subsequent 20 KiB sibling streams also complete cleanly in the same flush pass"
     );
 }
+
+#[test]
+fn recv_with_fast_path_capped_pauses_headers_at_custom_cap_without_stalling_control_frames() {
+    let mut cli = Client::new();
+    let body: Arc<[u8]> = Arc::from(vec![b'X'; 32 * 1024]);
+    let mut head = Vec::new();
+    let mut enc = Encoder::new();
+    enc.encode(
+        [(b":status".as_slice(), b"200".as_slice())].into_iter(),
+        &mut head,
+    );
+
+    // Widen windows so all 6 requests can emit 32 KiB bodies inline into OutputQueue.
+    let mut wire = Vec::new();
+    frame::window_update(&mut wire, 0, 1024 * 1024);
+    frame::settings(&mut wire, &[(setting::INITIAL_WINDOW_SIZE, 1024 * 1024)]);
+    for i in 0..6u32 {
+        let sid = 1 + i * 2;
+        let mut block = Vec::new();
+        cli.encoder.encode(
+            [
+                (b":method".as_slice(), b"GET".as_slice()),
+                (b":scheme".as_slice(), b"https".as_slice()),
+                (b":authority".as_slice(), b"example.com".as_slice()),
+                (b":path".as_slice(), b"/asset".as_slice()),
+            ]
+            .into_iter(),
+            &mut block,
+        );
+        frame::headers(&mut wire, sid, &block, true, 16_384);
+    }
+
+    // With a 64 KiB cap (< 192 KiB INTAKE_PAUSE_WATER), only 2 requests (64 KiB)
+    // should decode before pausing cleanly at a HEADERS frame boundary.
+    let now = Instant::now();
+    let mut handled = 0usize;
+    let used1 = cli
+        .conn
+        .recv_with_fast_path_capped(&wire, now, 64 * 1024, |_, resp| {
+            if resp.send_preencoded(&[&head], Some(Arc::clone(&body))) {
+                handled += 1;
+            }
+        });
+    assert_eq!(
+        handled, 2,
+        "64 KiB cap must pause after 2 x 32 KiB responses"
+    );
+    assert!(
+        used1 < wire.len(),
+        "remaining HEADERS frames stay unconsumed"
+    );
+    assert!(cli.conn.pending_output_len() >= 64 * 1024);
+
+    // Leading PING ahead of paused HEADERS still executes even while above cap.
+    let mut ping_then_rest = Vec::new();
+    frame::ping(&mut ping_then_rest, *b"12345678", false);
+    ping_then_rest.extend_from_slice(&wire[used1..]);
+    let used_ping =
+        cli.conn
+            .recv_with_fast_path_capped(&ping_then_rest, now, 64 * 1024, |_, resp| {
+                if resp.send_preencoded(&[&head], Some(Arc::clone(&body))) {
+                    handled += 1;
+                }
+            });
+    assert_eq!(
+        used_ping,
+        HEADER_LEN + 8,
+        "control frame must run ahead of paused HEADERS"
+    );
+    assert_eq!(handled, 2);
+
+    // Drain output and verify the remaining 4 streams decode cleanly in order.
+    let _ = cli.output();
+    let mut rem = &wire[used1..];
+    while !rem.is_empty() {
+        let u = cli
+            .conn
+            .recv_with_fast_path_capped(rem, now, 64 * 1024, |_, resp| {
+                if resp.send_preencoded(&[&head], Some(Arc::clone(&body))) {
+                    handled += 1;
+                }
+            });
+        assert!(u > 0);
+        rem = &rem[u..];
+        let _ = cli.output();
+    }
+    assert_eq!(handled, 6);
+}

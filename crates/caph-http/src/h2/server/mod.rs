@@ -1454,7 +1454,7 @@ impl Connection {
     /// `&input[used..]` and call again once [`Connection::wants_read`] becomes
     /// `true` without waiting for another socket read.
     pub fn recv(&mut self, input: &[u8], now: Instant) -> usize {
-        self.recv_inner(input, now, &mut fast::NoFastPath)
+        self.recv_inner(input, now, INTAKE_PAUSE_WATER, &mut fast::NoFastPath)
     }
 
     /// Consumes complete frames from `input` while [`Connection::wants_read`]
@@ -1474,23 +1474,52 @@ impl Connection {
     where
         F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),
     {
-        self.recv_inner(input, now, &mut fast::WithFastPath(on_fast))
+        self.recv_inner(
+            input,
+            now,
+            INTAKE_PAUSE_WATER,
+            &mut fast::WithFastPath(on_fast),
+        )
+    }
+
+    /// Like [`Connection::recv_with_fast_path`], additionally capping proactive
+    /// new `HEADERS` intake at `intake_pause_water` (clamped to
+    /// `<= INTAKE_PAUSE_WATER`) so reactors with a bounded per visit TX quantum
+    /// keep materialized `OutputQueue` depth aligned to one TX quantum while
+    /// still processing leading control frames (`WINDOW_UPDATE`, `PING`,
+    /// `RST_STREAM`, `SETTINGS`, `GOAWAY`).
+    pub fn recv_with_fast_path_capped<F>(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+        intake_pause_water: usize,
+        on_fast: F,
+    ) -> usize
+    where
+        F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),
+    {
+        let cap = intake_pause_water.min(INTAKE_PAUSE_WATER);
+        self.recv_inner(input, now, cap, &mut fast::WithFastPath(on_fast))
     }
 
     fn recv_inner<H: fast::FastHook>(
         &mut self,
         input: &[u8],
         now: Instant,
+        intake_pause_water: usize,
         fast_path: &mut H,
     ) -> usize {
         let guard = BatchTraceGuard::enter(self, now);
-        guard.conn.recv_frames(input, now, fast_path)
+        guard
+            .conn
+            .recv_frames(input, now, intake_pause_water, fast_path)
     }
 
     fn recv_frames<H: fast::FastHook>(
         &mut self,
         input: &[u8],
         now: Instant,
+        intake_pause_water: usize,
         fast_path: &mut H,
     ) -> usize {
         let mut used = 0;
@@ -1529,13 +1558,14 @@ impl Connection {
                 break;
             }
             // Proactive HEADERS intake pause: stop cleanly before decoding a
-            // new HEADERS frame when pending output already reached 192 KiB
-            // (zero HPACK state mutation; control frames ahead already ran,
-            // and queued frames behind wait until `out` drains below 192 KiB).
+            // new HEADERS frame when pending output already reached the
+            // caller's intake cap (<= 192 KiB; zero HPACK state mutation;
+            // control frames ahead already ran, and queued frames behind wait
+            // until `out` drains below the cap).
             if self.phase == Phase::Open
                 && header.kind == frame::HEADERS
                 && self.continuation.is_none()
-                && self.pending_output_len() >= INTAKE_PAUSE_WATER
+                && self.pending_output_len() >= intake_pause_water
             {
                 break;
             }

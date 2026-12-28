@@ -231,44 +231,51 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    live connections per worker while the reactor is available and shutdown has not started (otherwise falling
    back cleanly to Tokio `Driver`). By default, `H2Reactor` unwraps buffered userspace `rustls` via
    `ServerTcpTls::into_raw_rustls` (`caph-tls/src/raw_rustls.rs`), setting
-   `set_buffer_limit(Some(H2_TLS_CIPHER_SLAB))` (`68 KiB`) and `TCP_NOTSENT_LOWAT = 32 KiB`
+   `set_buffer_limit(Some(H2_TLS_CIPHER_SLAB))` (`68 KiB`) and `TCP_NOTSENT_LOWAT = 64 KiB`
    (`caph_sys::set_tcp_notsent_lowat`), while supporting opt in `RawKtlsStream` under `CAPH_KTLS=1`
    (`ServerTcpTls::into_raw_ktls`) and mock transports for tests. Each worker `H2Reactor` owns ONE reusable
    `GatherSlab` (`68 KiB`) and ONE reusable `TerminalRun` (`2048 B` scratch), never allocated per connection,
    together with a generation tagged slab (`(gen << 32) | idx`) of lazily boxed `H2ConnSlot` entries (no
    `H2ConnSlot` boxes allocated while idle), a unified deduplicated FIFO `ready_queue` with
    `H2_SERVICE_BUDGET = 1` per bulk slot visit, `ACTIVE_POLL_WINDOW = Duration::ZERO` (zero busy spin and
-   zero `allow_tail_hold`), conditional `EPOLLOUT`, a per tick `BatchClock`, and a deduplicated `FlushBatch`
-   (cap `H2_MAX_FLUSH_SLOTS = 64`). Two Phase `Ready Set Flush` (`RSF`) drives every tick: in Phase A, a
-   readable visit attaches the worker's `TerminalRun` scratch to `conn`, drains RX up to `EAGAIN` (or frame,
-   input, or `TDG` caps) while always continuing to drain unread `rustls` plaintext whenever
-   `has_buffered_plaintext()` holds so pipelined small responses group into `H1..Hn, D1..Dn` via `Terminal
-   DATA Grouping` (`TDG`), then seals and detaches `TerminalRun` back to the worker before leaving the slot;
-   pure inline output below `16 KiB` with no segmented `SharedDataRun` and no pending ciphertext pushes
-   `(slot_idx, generation)` into `FlushBatch` (draining early if the 64 slot cap fills), whereas larger or
+   zero `allow_tail_hold`), conditional `EPOLLOUT`, a per tick `BatchClock`, a `1000 us` drive wall budget
+   (`MAX_DRIVE_WALL_TIME`) across up to two productive FIFO sub rounds, and a deduplicated `FlushBatch`
+   (cap `H2_MAX_FLUSH_SLOTS = 64`, draining early at `H2_FLUSH_DRAIN_THRESHOLD = 16`). Two Phase `Ready Set
+   Flush` (`RSF`) drives every tick: in Phase A, a readable visit attaches the worker's `TerminalRun` scratch
+   to `conn`, drains RX up to `EAGAIN` (or frame, input, `TDG`, or `H2_REACTOR_INTAKE_CAP = 128 KiB` caps via
+   `Connection::recv_with_fast_path_capped`) while always continuing to drain unread `rustls` plaintext
+   whenever `has_buffered_plaintext()` holds so pipelined small responses group into `H1..Hn, D1..Dn` via
+   `Terminal DATA Grouping` (`TDG`), then seals and detaches `TerminalRun` back to the worker before leaving
+   the slot; pure inline output below `16 KiB` with no segmented `SharedDataRun` and no pending ciphertext
+   pushes `(slot_idx, generation)` into `FlushBatch` (draining early at 16 slots), whereas larger or
    segmented output flushes immediately in `64 KiB` TX quanta (`H2_TLS_PLAINTEXT_BATCH = 64 KiB` via
-   `write_plaintext` / `write_plaintext_vectored` followed by `flush_ciphertext(&mut gather_slab)` on
-   `RawRustlsStream`, or direct single slice and vectored sends on `RawKtlsStream`). In Phase B, `H2Reactor`
-   unconditionally drains EVERY entry in `FlushBatch` at the end of every tick (even when
-   `MAX_DRIVE_WALL_TIME` fires in Phase A), skipping stale entries whose generation changed. Per connection
-   receive buffers obey a strict `32 KiB` ceiling (`H2_INPUT_CAP = 32 KiB`) across bounded size classes `0`,
-   `8 KiB`, `16 KiB`, and `32 KiB`, compacting consumed prefixes (`copy_within`) before growing and shrinking
-   idle empty buffers back to `0`. Backpressure stays inside `H2Reactor` without escalation: when TCP TX hits
-   `WouldBlock` at or above `INTAKE_PAUSE_WATER` (`192 KiB`), the slot masks `EPOLLIN` cleanly (`OutOnly`)
-   and automatically resumes `EPOLLIN | EPOLLRDHUP` once TX drains to or below `INTAKE_RESUME_WATER`
-   (`128 KiB`). Cold or stale `serveFiles` misses coalesce per worker and run asynchronously on Commit 1's
-   shared bounded FS pool (`files::try_submit_fs_bg`), pushing completions onto a per worker queue and waking
-   `H2Reactor` via its Linux `eventfd` (`caph-sys/src/lib.rs`); on wakeup the reactor checks slot generation
-   and stream liveness before writing the response inline without escalating. Genuine slow paths
-   (`reverseProxy`, streaming request bodies, `access_log`, conditional or range static requests, dynamic
-   compression, blocked half closed EOF drain, or blocked TLS shutdown) first seal and detach `TerminalRun`,
-   verify `epoll.del(fd)` (`Ok` or `ENOENT`), convert via `into_tokio_rustls` or `into_tokio_ktls`, and hand
-   the live `H2ConnCore` (`caph-proxy/src/h2/drive.rs`) with all unconsumed `slot.input`, unread `rustls`
-   plaintext, pending `OutputQueue` bytes, suspended static miss requests, and guards seamlessly to Tokio
-   `Driver` (`caph-proxy/src/h2/mod.rs::serve_escalated`) with zero byte loss or duplicate frames. All wire
-   rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes out). On escalated or
-   fallback Tokio `Driver` connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` (`68 KiB`) and flushes in
-   `64 KiB` quanta without `allow_tail_hold`.
+   `write_plaintext` / `write_plaintext_vectored` with 16 KiB record aligned backward `IoSlice` trimming
+   followed by `flush_ciphertext(&mut gather_slab)` on `RawRustlsStream`, which coalesces tiny fragmented
+   bursts up to `4 KiB` in `GatherSlab` and sends multi record bulk ciphertext directly via zero copy
+   nonblocking `sendmsg`, or direct single slice and vectored sends on `RawKtlsStream`). In Phase B,
+   `H2Reactor` unconditionally drains EVERY entry in `FlushBatch` at the end of every sub round and tick
+   (even when `MAX_DRIVE_WALL_TIME` fires in Phase A), skipping stale entries whose generation changed. Per
+   connection receive buffers obey a strict `32 KiB` ceiling (`H2_INPUT_CAP = 32 KiB`) across bounded size
+   classes `0`, `8 KiB`, `16 KiB`, and `32 KiB`, compacting consumed prefixes (`copy_within`) before growing
+   and shrinking idle empty buffers back to `0`. Backpressure stays inside `H2Reactor` without escalation:
+   when TCP TX hits `WouldBlock` at or above `INTAKE_PAUSE_WATER` (`192 KiB`), the slot masks `EPOLLIN`
+   cleanly (`OutOnly`) and automatically resumes `EPOLLIN | EPOLLRDHUP` once TX drains to or below
+   `INTAKE_RESUME_WATER` (`128 KiB`). Cold or stale `serveFiles` misses coalesce per worker (up to
+   `MAX_INFLIGHT_FS_WAITERS = 4096` coalesced waiters across `MAX_INFLIGHT_FS_JOBS = 256` distinct keys,
+   skipping route config cloning on coalesced hits) and run asynchronously on the shared bounded FS pool
+   (`files::try_submit_fs_bg`, `FS_POOL_QUEUE_CAPACITY = 4096`), pushing completions onto a per worker queue
+   and waking `H2Reactor` via its Linux `eventfd` (`caph-sys/src/lib.rs`); on wakeup the reactor checks slot
+   generation and stream liveness and applies completions in bounded `MAX_FS_COMPLETION_WAITERS_PER_DRIVE =
+   128` waiter slices per drive so cold fan out interleaves smoothly with ready TX without escalating. Genuine
+   slow paths (`reverseProxy`, streaming request bodies, `access_log`, conditional or range static requests,
+   dynamic compression, blocked half closed EOF drain, or blocked TLS shutdown) first seal and detach
+   `TerminalRun`, verify `epoll.del(fd)` (`Ok` or `ENOENT`), convert via `into_tokio_rustls` or
+   `into_tokio_ktls`, and hand the live `H2ConnCore` (`caph-proxy/src/h2/drive.rs`) with all unconsumed
+   `slot.input`, unread `rustls` plaintext, pending `OutputQueue` bytes, suspended static miss requests, and
+   guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs::serve_escalated`) with zero byte loss or
+   duplicate frames. All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes
+   out). On escalated or fallback Tokio `Driver` connections, `h2::serve` sets `H2_TLS_BUFFER_LIMIT` (`68
+   KiB`) and flushes in `64 KiB` quanta without `allow_tail_hold`.
 2. A complete request field section is HPACK decoded via a compile time 512 byte 8 bit `FAST_BYTE_LUT`
    plus 1 KiB binary trie fallback (`caph-http/src/hpack/huffman.rs`, preserving strict RFC 7541 section
    5.2 padding and EOS checks) and validated (RFC 9113 sections 8.2 and 8.3, `caph-http/src/fields.rs`).

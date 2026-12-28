@@ -35,10 +35,10 @@ pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// before forcing an immediate TCP RST (`SO_LINGER(1, 0)`).
 pub(super) const ABORT_FLUSH: Duration = Duration::from_millis(100);
 /// Per connection `TCP_NOTSENT_LOWAT` applied to default buffered `rustls`
-/// downstream HTTP/2 sockets (`32 KiB`, matching
-/// `caph_sys::DEFAULT_TCP_NOTSENT_LOWAT` so slow readers hit backpressure
-/// promptly while keeping `64 KiB` TX quanta pipelined cleanly).
-pub(super) const H2_TCP_NOTSENT_LOWAT: u32 = caph_sys::DEFAULT_TCP_NOTSENT_LOWAT;
+/// downstream HTTP/2 sockets (`64 KiB`, keeping full `64 KiB` plaintext /
+/// `65.6 KiB` ciphertext bursts pipelined without premature `EPOLLOUT` stalls
+/// while bounding kernel unsent queues under slow readers).
+pub(super) const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
 /// Per connection `TCP_NOTSENT_LOWAT` applied to opt in Linux kTLS HTTP/2
 /// sockets (`128 KiB`).
 pub(super) const H2_KTLS_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
@@ -1329,9 +1329,14 @@ impl H2ConnCore {
 
     #[inline]
     pub(super) fn can_process_buffered_input(&self) -> bool {
+        self.can_process_buffered_input_below(caph_http::h2::server::INTAKE_PAUSE_WATER)
+    }
+
+    #[inline]
+    pub(super) fn can_process_buffered_input_below(&self, intake_cap: usize) -> bool {
         self.buffered_input_ready
             && self.conn.wants_read()
-            && self.conn.pending_output_len() < caph_http::h2::server::INTAKE_PAUSE_WATER
+            && self.conn.pending_output_len() < intake_cap
     }
 
     /// Moves unconsumed input bytes `self.input[self.input_pos..]` to offset 0
@@ -1677,19 +1682,27 @@ impl H2ConnCore {
     /// inline static and module fast paths when eligible, advancing
     /// `self.input_pos` and returning the exact number of bytes consumed.
     pub(super) fn process_input_with_grace(&mut self, now: Instant, grace_active: bool) -> usize {
-        self.process_input_with_grace_and_misses(now, grace_active, None)
+        self.process_input_with_grace_and_misses_capped(
+            now,
+            grace_active,
+            None,
+            caph_http::h2::server::INTAKE_PAUSE_WATER,
+        )
     }
 
     /// Like [`Self::process_input_with_grace`], additionally recording any fast
-    /// validated `serveFiles` cache misses into `static_misses` so
-    /// [`super::reactor::H2Reactor`] can resolve them asynchronously on the
-    /// shared FS pool without escalating the connection.
-    pub(super) fn process_input_with_grace_and_misses(
+    /// validated `serveFiles` cache misses into `static_misses` and capping
+    /// proactive new `HEADERS` intake at `intake_pause_water` (clamped to
+    /// `<= INTAKE_PAUSE_WATER`) so [`super::reactor::H2Reactor`] keeps
+    /// materialized `OutputQueue` depth aligned to its TX quantum.
+    pub(super) fn process_input_with_grace_and_misses_capped(
         &mut self,
         now: Instant,
         grace_active: bool,
         mut static_misses: Option<&mut Vec<StaticCacheMiss>>,
+        intake_pause_water: usize,
     ) -> usize {
+        let intake_cap = intake_pause_water.min(caph_http::h2::server::INTAKE_PAUSE_WATER);
         if self.server.generation() != self.seen_gen {
             self.refresh_runtime();
         }
@@ -1728,7 +1741,7 @@ impl H2ConnCore {
             let mut batch_static_date: Option<([u8; 40], usize)> = None;
             let mut batch_scratch: Option<PooledModuleScratch> = None;
             self.conn
-                .recv_with_fast_path(unconsumed, now, |req, resp| {
+                .recv_with_fast_path_capped(unconsumed, now, intake_cap, |req, resp| {
                     let Some((route_id, path_hash)) =
                         route_memo.resolve_with_path_hash(runtime, info, req.authority, req.path)
                     else {
@@ -2152,8 +2165,8 @@ impl H2ConnCore {
             && caph_http::h2::server::buffered_input_has_complete_frame(
                 &self.input[self.input_pos..],
             );
-        let paused_for_output = !self.conn.wants_read()
-            || self.conn.pending_output_len() >= caph_http::h2::server::INTAKE_PAUSE_WATER;
+        let paused_for_output =
+            !self.conn.wants_read() || self.conn.pending_output_len() >= intake_cap;
         if rem_len > 0 && (paused_for_output || (used > 0 && has_complete)) {
             // Output hit OUTPUT_HIGH_WATER / INTAKE_PAUSE_WATER or decode hit
             // H2_TURN_FRAME_BUDGET mid batch: keep buffered frames ready to

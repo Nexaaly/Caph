@@ -5031,3 +5031,244 @@ fn recv_with_fast_path_capped_pauses_headers_at_custom_cap_without_stalling_cont
     }
     assert_eq!(handled, 6);
 }
+
+#[test]
+fn recv_with_fast_path_capped_zero_clamps_to_one_and_preserves_continuation_across_cap() {
+    let mut cli = Client::new();
+    let mut head = Vec::new();
+    let mut enc = Encoder::new();
+    enc.encode(
+        [(b":status".as_slice(), b"200".as_slice())].into_iter(),
+        &mut head,
+    );
+    // Drain initial server SETTINGS so pending_output_len() == 0.
+    let _ = cli.output();
+    assert_eq!(cli.conn.pending_output_len(), 0);
+
+    // 1. Passing cap == 0 clamps to 1 so fresh HEADERS still decode when output
+    //    is empty (never livelocking on `0 >= 0`), then pauses on the second
+    //    HEADERS once pending output >= 1.
+    let mut two_reqs = Vec::new();
+    for sid in [1u32, 3u32] {
+        let mut block = Vec::new();
+        cli.encoder.encode(
+            [
+                (b":method".as_slice(), b"GET".as_slice()),
+                (b":scheme".as_slice(), b"https".as_slice()),
+                (b":authority".as_slice(), b"example.com".as_slice()),
+                (b":path".as_slice(), b"/zero-cap".as_slice()),
+            ]
+            .into_iter(),
+            &mut block,
+        );
+        frame::headers(&mut two_reqs, sid, &block, true, 16_384);
+    }
+
+    let now = Instant::now();
+    let mut handled = 0usize;
+    let used = cli
+        .conn
+        .recv_with_fast_path_capped(&two_reqs, now, 0, |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                handled += 1;
+            }
+        });
+    assert_eq!(
+        handled, 1,
+        "cap == 0 must clamp to 1 and make forward progress"
+    );
+    assert!(used > 0 && used < two_reqs.len());
+    let _ = cli.output();
+    let used2 = cli
+        .conn
+        .recv_with_fast_path_capped(&two_reqs[used..], now, 0, |_, resp| {
+            if resp.send_preencoded_inline(&[&head], b"ok") {
+                handled += 1;
+            }
+        });
+    assert_eq!(used + used2, two_reqs.len());
+    assert_eq!(handled, 2);
+    let _ = cli.output();
+
+    // 2. A HEADERS + CONTINUATION sequence whose output exceeds cap completes
+    //    without splitting mid CONTINUATION block.
+    let mut cont_block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/split-cont".as_slice()),
+        ]
+        .into_iter(),
+        &mut cont_block,
+    );
+    let split = cont_block.len() / 2;
+    let mut cont_wire = Vec::new();
+    frame::write_header(&mut cont_wire, split, frame::HEADERS, frame::END_STREAM, 5);
+    cont_wire.extend_from_slice(&cont_block[..split]);
+    frame::write_header(
+        &mut cont_wire,
+        cont_block.len() - split,
+        frame::CONTINUATION,
+        frame::END_HEADERS,
+        5,
+    );
+    cont_wire.extend_from_slice(&cont_block[split..]);
+
+    let mut cont_handled = 0usize;
+    // Feed HEADERS fragment first, then append a tiny response-like pending
+    // byte check via cap = 1 on the CONTINUATION fragment so CONTINUATION must
+    // bypass the HEADERS intake cap cleanly.
+    let u1 =
+        cli.conn
+            .recv_with_fast_path_capped(&cont_wire[..HEADER_LEN + split], now, 1, |_, resp| {
+                if resp.send_preencoded_inline(&[&head], b"ok") {
+                    cont_handled += 1;
+                }
+            });
+    assert_eq!(u1, HEADER_LEN + split);
+    assert_eq!(cont_handled, 0);
+    assert!(cli.conn.has_incomplete_headers());
+
+    let u2 =
+        cli.conn
+            .recv_with_fast_path_capped(&cont_wire[HEADER_LEN + split..], now, 1, |_, resp| {
+                if resp.send_preencoded_inline(&[&head], b"ok") {
+                    cont_handled += 1;
+                }
+            });
+    assert_eq!(u2, cont_wire.len() - (HEADER_LEN + split));
+    assert_eq!(cont_handled, 1);
+    assert!(!cli.conn.has_incomplete_headers());
+}
+
+#[test]
+fn double_attach_terminal_scratch_seals_and_returns_prior_scratch_without_byte_loss() {
+    let mut cli = Client::new();
+    let _ = cli.output();
+
+    let mut head = Vec::new();
+    let mut enc = Encoder::new();
+    enc.encode(
+        [(b":status".as_slice(), b"200".as_slice())].into_iter(),
+        &mut head,
+    );
+    let mut wire = Vec::new();
+    let mut block = Vec::new();
+    cli.encoder.encode(
+        [
+            (b":method".as_slice(), b"GET".as_slice()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), b"example.com".as_slice()),
+            (b":path".as_slice(), b"/tdg".as_slice()),
+        ]
+        .into_iter(),
+        &mut block,
+    );
+    frame::headers(&mut wire, 1, &block, true, 16_384);
+
+    assert!(
+        cli.conn
+            .attach_terminal_scratch(Box::new(TerminalRun::new()))
+            .is_none()
+    );
+    let mut handled = 0usize;
+    let used = cli.conn.recv_with_fast_path(&wire, cli.now, |_, resp| {
+        if resp.send_preencoded_inline(&[&head], b"hello") {
+            handled += 1;
+        }
+    });
+    assert_eq!(used, wire.len());
+    assert_eq!(handled, 1);
+    assert!(cli.conn.terminal_pending_len() > 0);
+
+    // Attaching a second TerminalRun must seal staged DATA into inline output
+    // and return the prior empty scratch with zero byte loss.
+    let prev = cli
+        .conn
+        .attach_terminal_scratch(Box::new(TerminalRun::new()))
+        .expect("previous terminal scratch returned");
+    assert!(prev.is_empty());
+    assert_eq!(cli.conn.terminal_pending_len(), 0);
+    let cur = cli
+        .conn
+        .detach_terminal_scratch()
+        .expect("second terminal scratch returned");
+    assert!(cur.is_empty());
+
+    let frames = cli.output();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].header.kind, frame::HEADERS);
+    assert_eq!(frames[1].header.kind, frame::DATA);
+    assert_eq!(frames[1].payload, b"hello");
+}
+
+#[test]
+fn junk_floods_emit_goaway_as_final_frame_with_no_trailing_acks_or_window_updates() {
+    // 1. PING flood: GOAWAY(ENHANCE_YOUR_CALM) must be the very last frame.
+    let mut ping_cli = Client::new();
+    let _ = ping_cli.output();
+    for _ in 0..2000 {
+        ping_cli.frame(frame::PING, 0, 0, b"flooding");
+        if ping_cli.conn.is_finished() {
+            break;
+        }
+    }
+    let ping_frames = ping_cli.output();
+    let last_ping = ping_frames.last().expect("GOAWAY emitted");
+    assert_eq!(last_ping.header.kind, frame::GOAWAY);
+    assert_eq!(goaway_code(&ping_frames), Some(ErrorCode::EnhanceYourCalm));
+
+    // 2. SETTINGS flood: GOAWAY(ENHANCE_YOUR_CALM) must not be followed by SETTINGS ACK.
+    let mut settings_cli = Client::new();
+    let _ = settings_cli.output();
+    for _ in 0..2000 {
+        settings_cli.frame(frame::SETTINGS, 0, 0, &[]);
+        if settings_cli.conn.is_finished() {
+            break;
+        }
+    }
+    let settings_frames = settings_cli.output();
+    let last_settings = settings_frames.last().expect("GOAWAY emitted");
+    assert_eq!(last_settings.header.kind, frame::GOAWAY);
+    assert_eq!(
+        goaway_code(&settings_frames),
+        Some(ErrorCode::EnhanceYourCalm)
+    );
+
+    // 3. Padded empty DATA flood crossing stream credit threshold on the exact
+    //    junk exhausting frame must not emit a trailing stream WINDOW_UPDATE.
+    //    Default `stream_window` is 256 KiB (threshold 65,536 B) and junk burst
+    //    is 1,000: 998 x 65 B + 2 x 256 B = 65,382 B (< 65,536 B), so frame
+    //    1,001 (+256 B -> 65,638 B >= 65,536 B) simultaneously exhausts junk
+    //    and crosses the stream credit threshold.
+    let mut data_cli = Client::new();
+    let _ = data_cli.output();
+    data_cli.request(
+        1,
+        &[
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+            (":path", "/"),
+        ],
+        false,
+    );
+    let _ = data_cli.output();
+    let mut pad64 = vec![64u8];
+    pad64.extend_from_slice(&[0u8; 64]);
+    let mut pad255 = vec![255u8];
+    pad255.extend_from_slice(&[0u8; 255]);
+    for i in 0..1005 {
+        let payload = if i < 998 { &pad64 } else { &pad255 };
+        data_cli.frame(frame::DATA, frame::PADDED, 1, payload);
+        if data_cli.conn.is_finished() {
+            break;
+        }
+    }
+    let data_frames = data_cli.output();
+    let last_data = data_frames.last().expect("GOAWAY emitted");
+    assert_eq!(last_data.header.kind, frame::GOAWAY);
+    assert_eq!(goaway_code(&data_frames), Some(ErrorCode::EnhanceYourCalm));
+}

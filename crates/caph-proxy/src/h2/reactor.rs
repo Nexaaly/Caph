@@ -15,18 +15,21 @@
 //! - Unified deduplicated FIFO `ready_queue` (`VecDeque<usize>` + per slot
 //!   `in_ready_queue: bool`) with `H2_SERVICE_BUDGET = 1` (`64 KiB` TX quantum
 //!   per bulk slot visit) and `ACTIVE_POLL_WINDOW = Duration::ZERO` (zero busy
-//!   spin, Proof #26).
+//!   spin, Proof #26 `h2_fifo_fairness_and_flush_batch_drain`, verified via
+//!   `nxmath` `lean_check` Lean 4.36.0 record `e41fd138d291-spze4g3s` rather
+//!   than `verification/src/proofs.rs`).
 //! - Two Phase `Ready Set Flush` (`RSF`): Phase A defers pure inline sub 16 KiB
 //!   outputs (`0 < pending < 16 KiB`, no segmented `SharedDataRun`, no partial
 //!   ciphertext pending) into a deduplicated worker local `FlushBatch` (cap
-//!   `H2_MAX_FLUSH_SLOTS = 64`), while bulk/segmented outputs flush immediately
-//!   using one `64 KiB` TX quantum. Phase B unconditionally drains EVERY entry
-//!   in `FlushBatch` at the end of every tick (even when `MAX_DRIVE_WALL_TIME`
-//!   triggers during Phase A), skipping stale slots whose generation changed.
+//!   `H2_MAX_FLUSH_SLOTS = 64`, draining early as soon as 16 entries are
+//!   queued), while bulk/segmented outputs flush immediately using one `64 KiB`
+//!   TX quantum. Phase B unconditionally drains EVERY entry in `FlushBatch` at
+//!   the end of every tick (even when `MAX_DRIVE_WALL_TIME` triggers during
+//!   Phase A), skipping stale slots whose generation changed.
 //! - Decoupled `EPOLLIN` under TX backpressure: NEVER escalates when `EPOLLIN`
-//!   fires while TX exceeds `INTAKE_PAUSE_WATER`; pauses reading (`EPOLLOUT`
-//!   only) with zero CPU spin and automatically resumes once TX drains to or
-//!   below `INTAKE_RESUME_WATER` (`128 KiB`).
+//!   fires while TX reaches `H2_REACTOR_INTAKE_CAP` (`128 KiB`); pauses reading
+//!   (`EPOLLOUT` only) with zero CPU spin and automatically resumes once TX
+//!   drains to or below `H2_REACTOR_INTAKE_RESUME` (`64 KiB`).
 //! - Asynchronous static file miss completion inside `H2Reactor`: cold or stale
 //!   `serveFiles` misses submit onto Commit 1's shared bounded FS pool via
 //!   `files::try_submit_fs_bg` (coalesced per `(route, path, accept-encoding)`
@@ -67,9 +70,8 @@ use tokio::io::unix::AsyncFd;
 use super::drive::{
     ABORT_FLUSH, EscalatedDeadlines, H2_INPUT_CAP, H2_INPUT_DESIRED_SPARE,
     H2_KTLS_TCP_NOTSENT_LOWAT, H2_SERVICE_BUDGET, H2_TCP_NOTSENT_LOWAT, H2_TLS_BUFFER_LIMIT,
-    H2_TLS_PLAINTEXT_BATCH, H2_TLS_RECORD_LEN, H2ConnCore, INTAKE_RESUME_WATER,
-    KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE, StallNotsent, StallPoll, StaticCacheMiss,
-    plan_backward_trim, report_connection_failure,
+    H2_TLS_PLAINTEXT_BATCH, H2_TLS_RECORD_LEN, H2ConnCore, KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE,
+    StallNotsent, StallPoll, StaticCacheMiss, plan_backward_trim, report_connection_failure,
 };
 use crate::{
     admission::Admitted,
@@ -89,7 +91,8 @@ const MAX_EPOLL_EVENTS: usize = 128;
 /// yielding to sibling accept, plain H1, TLS, and H3 work on the same worker.
 const MAX_SLOTS_PER_DRIVE: usize = 64;
 /// Maximum deduplicated Phase A deferred small inline slots buffered in
-/// `FlushBatch` (absolute cap, Proof #26).
+/// `FlushBatch` (absolute cap, Proof #26 `h2_fifo_fairness_and_flush_batch_drain`,
+/// `nxmath` `lean_check` Lean 4.36.0 record `e41fd138d291-spze4g3s`).
 const H2_MAX_FLUSH_SLOTS: usize = 64;
 /// Intermediate deferred `FlushBatch` drain threshold keeping small inline
 /// responses bounded in residence time at high connection concurrency while
@@ -105,7 +108,9 @@ const WALL_CHECK_STRIDE: usize = 4;
 /// `poll_drive` under the shared `MAX_SLOTS_PER_DRIVE` and
 /// `MAX_DRIVE_WALL_TIME` budgets.
 const MAX_PRODUCTIVE_ROUNDS: usize = 2;
-/// Active busy spin window is permanently disabled (`Duration::ZERO`, Proof #26).
+/// Active busy spin window is permanently disabled (`Duration::ZERO`, Proof #26
+/// `h2_fifo_fairness_and_flush_batch_drain`, `nxmath` `lean_check` Lean 4.36.0
+/// record `e41fd138d291-spze4g3s`).
 const ACTIVE_POLL_WINDOW: Duration = Duration::ZERO;
 /// Maximum bounded socket reads per slot visit while draining RX to `EAGAIN`.
 const MAX_RX_READS_PER_VISIT: usize = 8;
@@ -197,6 +202,13 @@ trait H2ReactorTransport: Unpin + 'static {
     /// TLS layer and drainable without a new `EPOLLIN`.
     fn has_buffered_plaintext(&self) -> bool;
 
+    /// True when the transport has already observed a clean TLS `close_notify`
+    /// alert so a follow up `try_read_into` yields `TransportRead::CleanEof`
+    /// locally without waiting for TCP FIN or another `EPOLLIN`.
+    fn peer_closed(&self) -> bool {
+        false
+    }
+
     /// True when encrypted ciphertext or TLS control records remain unsent.
     fn wants_write(&self) -> bool;
 
@@ -260,13 +272,19 @@ fn stage_segmented_raw_rustls_once(
     stream.write_plaintext_vectored(&slices[..count])
 }
 
-/// Proactive per visit `HEADERS` intake cap inside `H2Reactor` (`128 KiB` =
-/// `2 * H2_TLS_PLAINTEXT_BATCH`). Keeps two full `64 KiB` TX quanta primed
-/// so saturated `static-h2` slots fire full 16 KiB TLS records without
-/// underfeeding the worker while still letting `OutputQueue` drain cleanly to
-/// `0 B` every second visit (cutting standing queue depth and HWM memory vs
-/// `INTAKE_PAUSE_WATER = 192 KiB`, with zero impact on `< 9 KiB` `baseline-h2`).
+/// Proactive per visit `HEADERS` intake cap and TX backpressure RX pause
+/// watermark inside `H2Reactor` (`128 KiB` = `2 * H2_TLS_PLAINTEXT_BATCH`).
+/// Aligning RX execution and epoll RX pausing to the exact same threshold
+/// eliminates any `[128 KiB, 192 KiB)` no progress `EPOLLIN` readiness loop
+/// while keeping two full `64 KiB` TX quanta primed for saturated `static-h2`
+/// slots.
 const H2_REACTOR_INTAKE_CAP: usize = 2 * H2_TLS_PLAINTEXT_BATCH;
+/// Output watermark at or below which a backpressure paused `H2Reactor` slot
+/// resumes `EPOLLIN` (`64 KiB` = `1 * H2_TLS_PLAINTEXT_BATCH`, providing one
+/// full TX quantum of explicit hysteresis below `H2_REACTOR_INTAKE_CAP`).
+const H2_REACTOR_INTAKE_RESUME: usize = H2_TLS_PLAINTEXT_BATCH;
+const _: () = assert!(H2_REACTOR_INTAKE_RESUME < H2_REACTOR_INTAKE_CAP);
+const _: () = assert!(H2_REACTOR_INTAKE_CAP <= caph_http::h2::server::INTAKE_PAUSE_WATER);
 
 /// Batches up to [`H2_TLS_PLAINTEXT_BATCH`] (`64 KiB`) plaintext HTTP/2 frames
 /// into [`RawRustlsStream`] and flushes encrypted ciphertext (zero copy
@@ -386,6 +404,11 @@ impl H2ReactorTransport for RawRustlsStream {
     }
 
     #[inline]
+    fn peer_closed(&self) -> bool {
+        RawRustlsStream::peer_closed(self)
+    }
+
+    #[inline]
     fn wants_write(&self) -> bool {
         RawRustlsStream::wants_write(self)
     }
@@ -401,6 +424,11 @@ impl H2ReactorTransport for RawRustlsStream {
     }
 
     fn try_read_into(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<TransportRead> {
+        // Surface an already observed TLS `close_notify` with zero remaining
+        // plaintext locally without waiting on socket space or another read.
+        if !self.has_buffered_plaintext() && self.peer_closed() {
+            return Ok(TransportRead::CleanEof);
+        }
         if max_len == 0 {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -610,6 +638,11 @@ impl H2ReactorTransport for RawKtlsStream {
     }
 
     #[inline]
+    fn peer_closed(&self) -> bool {
+        RawKtlsStream::peer_closed(self)
+    }
+
+    #[inline]
     fn wants_write(&self) -> bool {
         RawKtlsStream::has_pending_control(self)
     }
@@ -697,6 +730,14 @@ impl H2ReactorTransport for H2Stream {
         match self {
             Self::Rustls(s) => s.has_buffered_plaintext(),
             Self::Ktls(s) => s.has_buffered_plaintext(),
+        }
+    }
+
+    #[inline]
+    fn peer_closed(&self) -> bool {
+        match self {
+            Self::Rustls(s) => s.peer_closed(),
+            Self::Ktls(s) => s.peer_closed(),
         }
     }
 
@@ -989,6 +1030,7 @@ impl H2SlotMeta {
 struct PendingFsStream {
     stream_id: u32,
     request: Box<caph_http::fields::Request>,
+    load_key: Arc<StaticLoadKey>,
 }
 
 /// Lazily `Box`ed live HTTP/2 connection state (0 live H2 conns = 0 boxes).
@@ -998,9 +1040,19 @@ struct H2ConnSlot<T> {
     admitted: Admitted,
     conn_guard: ConnGuard,
     grace_deadline: Option<Instant>,
+    eof_deadline: Option<Instant>,
     abort_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
     pending_fs_streams: Vec<PendingFsStream>,
+}
+
+impl<T: H2ReactorTransport> H2ConnSlot<T> {
+    /// True when the transport already consumed a clean TLS `close_notify`
+    /// that `H2ConnCore` has not yet observed.
+    #[inline]
+    fn has_pending_local_eof(&self) -> bool {
+        self.stream.peer_closed() && !self.core.eof
+    }
 }
 
 impl<T> H2ConnSlot<T> {
@@ -1096,14 +1148,14 @@ struct StaticWaiter {
 }
 
 struct StaticLoadCompletion {
-    key: StaticLoadKey,
+    key: Arc<StaticLoadKey>,
     outcome: H2StaticLoadOutcome,
 }
 
 /// Completed static file FS job whose coalesced waiters are applied in bounded
 /// slices across drives so large cold completion fan outs interleave with TX.
 struct PendingFsCompletion {
-    key: StaticLoadKey,
+    key: Arc<StaticLoadKey>,
     outcome: H2StaticLoadOutcome,
     waiters: VecDeque<StaticWaiter>,
     front_invalidated: bool,
@@ -1149,15 +1201,21 @@ impl FsCompletionQueue {
     }
 }
 
-/// Worker local Phase A -> Phase B deduplicated flush ticket queue (Proof #26).
+/// Worker local Phase A -> Phase B deduplicated flush ticket queue (Proof #26
+/// `h2_fifo_fairness_and_flush_batch_drain`, verified via `nxmath` `lean_check`
+/// Lean 4.36.0 record `e41fd138d291-spze4g3s`). Keeps a paired preallocated
+/// `drain_buf` swapped on every drain so steady state ticks perform zero heap
+/// allocations.
 struct FlushBatch {
     entries: Vec<(usize, u32)>,
+    drain_buf: Vec<(usize, u32)>,
 }
 
 impl FlushBatch {
     fn new() -> Self {
         Self {
             entries: Vec::with_capacity(H2_MAX_FLUSH_SLOTS),
+            drain_buf: Vec::with_capacity(H2_MAX_FLUSH_SLOTS),
         }
     }
 
@@ -1174,6 +1232,7 @@ impl FlushBatch {
     #[inline]
     fn clear(&mut self) {
         self.entries.clear();
+        self.drain_buf.clear();
     }
 }
 
@@ -1245,7 +1304,7 @@ struct H2ReactorCore<T: H2ReactorTransport = H2Stream> {
     /// ONE reusable `2048 B` TDG scratch per worker reactor.
     terminal_scratch: Option<Box<TerminalRun>>,
     /// Coalesced in flight async static file loads keyed by `(route, path, ae)`.
-    pending_static_loads: HashMap<StaticLoadKey, Vec<StaticWaiter>>,
+    pending_static_loads: HashMap<Arc<StaticLoadKey>, Vec<StaticWaiter>>,
     /// Completed static file FS loads awaiting bounded waiter application.
     pending_fs_completions: VecDeque<PendingFsCompletion>,
     inflight_fs_waiters: usize,
@@ -1427,7 +1486,9 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
     }
 
     /// Enqueues occupied slot `idx` into the unified deduplicated FIFO
-    /// `ready_queue` (`ready_queue.Nodup` + membership bit equivalence, Proof #26).
+    /// `ready_queue` (`ready_queue.Nodup` + membership bit equivalence,
+    /// Proof #26 `h2_fifo_fairness_and_flush_batch_drain`, `nxmath`
+    /// `lean_check` Lean 4.36.0 record `e41fd138d291-spze4g3s`).
     #[inline]
     fn enqueue_ready(&mut self, idx: usize, readable_or_hup: bool) {
         let Some(meta) = self.meta.get_mut(idx) else {
@@ -1514,6 +1575,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             admitted: enrolled.admitted,
             conn_guard: enrolled.conn_guard,
             grace_deadline: None,
+            eof_deadline: None,
             abort_deadline: None,
             write_deadline: None,
             pending_fs_streams: Vec::new(),
@@ -1592,8 +1654,124 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         (meta, slot, del_res)
     }
 
+    /// Removes a single cancelled stream waiter from `pending_static_loads`
+    /// (or `pending_fs_completions` if its FS job already finished and awaits
+    /// bounded application), immediately releasing its `inflight_fs_waiters`
+    /// credit.
+    fn prune_single_static_waiter(
+        &mut self,
+        slot_idx: usize,
+        generation: u32,
+        stream_id: u32,
+        load_key: &StaticLoadKey,
+    ) {
+        if let Some(waiters) = self.pending_static_loads.get_mut(load_key)
+            && let Some(pos) = waiters.iter().position(|w| {
+                w.slot_idx == slot_idx && w.generation == generation && w.stream_id == stream_id
+            })
+        {
+            waiters.remove(pos);
+            debug_assert!(self.inflight_fs_waiters >= 1);
+            self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(1);
+            return;
+        }
+        let mut drop_idx = None;
+        for (i, item) in self.pending_fs_completions.iter_mut().enumerate() {
+            if &*item.key != load_key {
+                continue;
+            }
+            if let Some(pos) = item.waiters.iter().position(|w| {
+                w.slot_idx == slot_idx && w.generation == generation && w.stream_id == stream_id
+            }) {
+                item.waiters.remove(pos);
+                debug_assert!(self.inflight_fs_waiters >= 1);
+                self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(1);
+                if item.waiters.is_empty() {
+                    if !item.front_invalidated {
+                        files::invalidate_front_cache_path(item.key.cache_key, &item.key.path);
+                        item.front_invalidated = true;
+                    }
+                    drop_idx = Some(i);
+                }
+                break;
+            }
+        }
+        if let Some(i) = drop_idx {
+            self.pending_fs_completions.remove(i);
+        }
+    }
+
+    /// Removes all pending static waiters belonging to a closing or escalating
+    /// `(slot_idx, generation)` across `pending_static_loads` and
+    /// `pending_fs_completions`, releasing their `inflight_fs_waiters` credits
+    /// immediately instead of holding cap slots under reset/reconnect churn.
+    fn prune_slot_static_waiters(
+        &mut self,
+        slot_idx: usize,
+        generation: u32,
+        pending_streams: &[PendingFsStream],
+    ) {
+        if pending_streams.is_empty() {
+            return;
+        }
+        let mut seen_ptrs: Vec<*const StaticLoadKey> =
+            Vec::with_capacity(pending_streams.len().min(8));
+        for pending in pending_streams {
+            let ptr = Arc::as_ptr(&pending.load_key);
+            if seen_ptrs.contains(&ptr) {
+                continue;
+            }
+            seen_ptrs.push(ptr);
+            let load_key = &*pending.load_key;
+            if let Some(waiters) = self.pending_static_loads.get_mut(load_key) {
+                let before = waiters.len();
+                waiters.retain(|w| !(w.slot_idx == slot_idx && w.generation == generation));
+                let removed = before - waiters.len();
+                debug_assert!(self.inflight_fs_waiters >= removed);
+                self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(removed);
+            }
+            for item in &mut self.pending_fs_completions {
+                if &*item.key != load_key {
+                    continue;
+                }
+                let before = item.waiters.len();
+                item.waiters
+                    .retain(|w| !(w.slot_idx == slot_idx && w.generation == generation));
+                let removed = before - item.waiters.len();
+                debug_assert!(self.inflight_fs_waiters >= removed);
+                self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(removed);
+                if item.waiters.is_empty() && !item.front_invalidated {
+                    files::invalidate_front_cache_path(item.key.cache_key, &item.key.path);
+                    item.front_invalidated = true;
+                }
+            }
+        }
+        self.pending_fs_completions
+            .retain(|item| !item.waiters.is_empty());
+    }
+
+    /// Discards unapplied `pending_fs_completions` when `live_count == 0`,
+    /// accurately releasing every discarded waiter from `inflight_fs_waiters`
+    /// and ensuring front cache invalidation still applies cleanly.
+    fn discard_pending_fs_completions(&mut self) {
+        while let Some(item) = self.pending_fs_completions.pop_front() {
+            let dropped = item.waiters.len();
+            debug_assert!(
+                self.inflight_fs_waiters >= dropped,
+                "inflight_fs_waiters underflow on empty reactor: {} < {}",
+                self.inflight_fs_waiters,
+                dropped
+            );
+            self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(dropped);
+            if !item.front_invalidated {
+                files::invalidate_front_cache_path(item.key.cache_key, &item.key.path);
+            }
+        }
+    }
+
     fn close_slot(&mut self, idx: usize, apply_linger: bool) {
         let (meta, slot, del_res) = self.remove_slot(idx);
+        self.prune_slot_static_waiters(idx, meta.generation, &slot.pending_fs_streams);
         if let Err(e) = del_res
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -1618,8 +1796,10 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         idx: usize,
         eof_deadline: Option<Instant>,
         initial_event: Option<Event>,
+        now: Instant,
     ) {
-        let (_meta, mut slot, del_res) = self.remove_slot(idx);
+        let (meta, mut slot, del_res) = self.remove_slot(idx);
+        self.prune_slot_static_waiters(idx, meta.generation, &slot.pending_fs_streams);
         if let Err(e) = del_res
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -1654,9 +1834,17 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         if let Some(ev) = initial_event {
             initial_events.push(ev);
         }
+        // Preserve the EOF drain deadline across EVERY escalation path whenever
+        // `core.eof` is set so Tokio `serve_escalated` never runs without an
+        // EOF deadline.
+        let effective_eof_deadline = eof_deadline.or(slot.eof_deadline).or_else(|| {
+            slot.core
+                .eof
+                .then(|| deadline_after(now, slot.core.idle.min(SHUTDOWN_GRACE)))
+        });
         let deadlines = EscalatedDeadlines {
             grace_deadline: slot.grace_deadline,
-            eof_deadline,
+            eof_deadline: effective_eof_deadline,
             abort_deadline: slot.abort_deadline,
             write_deadline: slot.write_deadline,
         };
@@ -1784,16 +1972,22 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
     }
 
     /// Drains newly completed async static file FS jobs from `eventfd` into
-    /// `self.pending_fs_completions` and applies at most
-    /// [`MAX_FS_COMPLETION_WAITERS_PER_DRIVE`] waiters per drive so cold
+    /// `self.pending_fs_completions` and applies at most `*waiter_budget`
+    /// remaining waiters across the entire `poll_drive()` invocation so cold
     /// completion bursts interleave smoothly with ready socket TX.
-    fn drain_fs_completions(&mut self, now: Instant) -> usize {
+    fn drain_fs_completions(&mut self, now: Instant, waiter_budget: &mut usize) -> usize {
         self.scratch_completions.clear();
         self.completions.drain_into(&mut self.scratch_completions);
         for StaticLoadCompletion { key, outcome } in self.scratch_completions.drain(..) {
             let Some(waiters) = self.pending_static_loads.remove(&key) else {
                 continue;
             };
+            if waiters.is_empty() {
+                if matches!(outcome, H2StaticLoadOutcome::FallbackToSlowPath) {
+                    files::invalidate_front_cache_path(key.cache_key, &key.path);
+                }
+                continue;
+            }
             self.pending_fs_completions.push_back(PendingFsCompletion {
                 key,
                 outcome,
@@ -1802,17 +1996,19 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             });
         }
         let mut applied_waiters = 0usize;
-        while applied_waiters < MAX_FS_COMPLETION_WAITERS_PER_DRIVE {
+        while *waiter_budget > 0 {
             let Some(mut item) = self.pending_fs_completions.pop_front() else {
                 break;
             };
             match &item.outcome {
                 H2StaticLoadOutcome::Hit(hit) => {
-                    while applied_waiters < MAX_FS_COMPLETION_WAITERS_PER_DRIVE {
+                    while *waiter_budget > 0 {
                         let Some(waiter) = item.waiters.pop_front() else {
                             break;
                         };
+                        debug_assert!(self.inflight_fs_waiters >= 1);
                         self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(1);
+                        *waiter_budget -= 1;
                         applied_waiters += 1;
                         if !self
                             .meta
@@ -1852,11 +2048,14 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                         files::invalidate_front_cache_path(item.key.cache_key, &item.key.path);
                         item.front_invalidated = true;
                     }
-                    while applied_waiters < MAX_FS_COMPLETION_WAITERS_PER_DRIVE {
+                    let mut escalate_target: Option<usize> = None;
+                    while *waiter_budget > 0 {
                         let Some(waiter) = item.waiters.pop_front() else {
                             break;
                         };
+                        debug_assert!(self.inflight_fs_waiters >= 1);
                         self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(1);
+                        *waiter_budget -= 1;
                         applied_waiters += 1;
                         if !self
                             .meta
@@ -1872,8 +2071,19 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                                     .any(|p| p.stream_id == waiter.stream_id)
                             });
                         if still_waiting {
-                            self.escalate_slot(waiter.slot_idx, None, None);
+                            escalate_target = Some(waiter.slot_idx);
+                            break;
                         }
+                    }
+                    if let Some(target_idx) = escalate_target {
+                        // Push remaining waiters back before `escalate_slot` so
+                        // `prune_slot_static_waiters` prunes any sibling streams
+                        // belonging to `target_idx` immediately.
+                        if !item.waiters.is_empty() {
+                            self.pending_fs_completions.push_front(item);
+                        }
+                        self.escalate_slot(target_idx, None, None, now);
+                        continue;
                     }
                 }
             }
@@ -1953,14 +2163,22 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             authority: miss.authority,
         };
 
-        if let Some(waiters) = self.pending_static_loads.get_mut(&load_key) {
+        if let Some((existing_key, _)) = self.pending_static_loads.get_key_value(&load_key) {
+            let shared_key = Arc::clone(existing_key);
+            let waiters = self
+                .pending_static_loads
+                .get_mut(&load_key)
+                .expect("checked present");
             waiters.push(waiter);
             self.inflight_fs_waiters += 1;
             let slot = self.slots[slot_idx]
                 .as_deref_mut()
                 .expect("occupied h2 reactor slot has state");
-            slot.pending_fs_streams
-                .push(PendingFsStream { stream_id, request });
+            slot.pending_fs_streams.push(PendingFsStream {
+                stream_id,
+                request,
+                load_key: shared_key,
+            });
             return Ok(());
         }
 
@@ -1994,12 +2212,13 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         };
 
         let completions = Arc::clone(&self.completions);
-        let key_for_job = load_key.clone();
+        let shared_key = Arc::new(load_key);
+        let key_for_job = Arc::clone(&shared_key);
         let start_req = H2StaticLoadRequest {
             spec: &spec,
             key: cache_key,
-            path: &load_key.path,
-            accept_encoding: load_key.accept_encoding.as_deref(),
+            path: &shared_key.path,
+            accept_encoding: shared_key.accept_encoding.as_deref(),
             encode: encode_opt.as_ref(),
             rules: &rules_arc,
         };
@@ -2027,13 +2246,17 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 {
                     self.fs_jobs_submitted += 1;
                 }
-                self.pending_static_loads.insert(load_key, vec![waiter]);
+                self.pending_static_loads
+                    .insert(Arc::clone(&shared_key), vec![waiter]);
                 self.inflight_fs_waiters += 1;
                 let slot = self.slots[slot_idx]
                     .as_deref_mut()
                     .expect("occupied h2 reactor slot has state");
-                slot.pending_fs_streams
-                    .push(PendingFsStream { stream_id, request });
+                slot.pending_fs_streams.push(PendingFsStream {
+                    stream_id,
+                    request,
+                    load_key: shared_key,
+                });
                 Ok(())
             }
             H2StaticLoadStart::Fallback => Err(Event::Request {
@@ -2045,8 +2268,14 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
     }
 
     /// Harvests ready epoll events into the unified FIFO `ready_queue` and
-    /// drains any `eventfd` async FS completions immediately.
-    fn harvest_epoll_events(&mut self, ready_count: usize, now: Instant) -> bool {
+    /// drains any `eventfd` async FS completions under the drive's shared
+    /// `fs_waiter_budget`.
+    fn harvest_epoll_events(
+        &mut self,
+        ready_count: usize,
+        now: Instant,
+        fs_waiter_budget: &mut usize,
+    ) -> bool {
         let mut saw_eventfd = false;
         let mut enqueued_any = false;
         for i in 0..ready_count {
@@ -2066,7 +2295,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 enqueued_any = true;
             }
         }
-        if saw_eventfd && self.drain_fs_completions(now) > 0 {
+        if saw_eventfd && self.drain_fs_completions(now, fs_waiter_budget) > 0 {
             enqueued_any = true;
         }
         enqueued_any
@@ -2373,11 +2602,11 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 // Half closed peer EOF still has unsent output or active streams:
                 // escalate cleanly to Tokio Driver so level triggered EPOLLRDHUP
                 // never spins while draining.
+                let eof_deadline = slot.eof_deadline.unwrap_or_else(|| {
+                    deadline_after(clock.now, slot.core.idle.min(SHUTDOWN_GRACE))
+                });
                 return PostSlotAction::Escalate {
-                    eof_deadline: Some(deadline_after(
-                        clock.now,
-                        slot.core.idle.min(SHUTDOWN_GRACE),
-                    )),
+                    eof_deadline: Some(eof_deadline),
                     initial_event: None,
                 };
             }
@@ -2388,7 +2617,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             // never depends on which `64 KiB` quantum phase `EAGAIN` struck.
             if socket_stalled
                 && slot.core.conn.has_runnable_output()
-                && slot.core.conn.pending_output_len() < caph_http::h2::server::INTAKE_PAUSE_WATER
+                && slot.core.conn.pending_output_len() < H2_REACTOR_INTAKE_CAP
             {
                 slot.core.conn.flush_batched();
             }
@@ -2412,10 +2641,15 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         let pending_len = slot.core.conn.pending_output_len();
         let out_empty = !slot.core.conn.has_buffered_output();
         let tls_wants_write = slot.stream.wants_write();
+        // Align TX backpressure pause watermark with `H2_REACTOR_INTAKE_CAP`
+        // (`128 KiB`) used by `run_bounded_rx_phase_a` and resume at
+        // `H2_REACTOR_INTAKE_RESUME` (`64 KiB`) for explicit hysteresis with
+        // zero `[128 KiB, 192 KiB)` no progress epoll readiness loop.
         let over_pause_water = !slot.core.conn.wants_read()
             || slot.core.buffered_input_ready
-            || pending_len >= caph_http::h2::server::INTAKE_PAUSE_WATER;
-        let below_resume_water = slot.core.conn.wants_read() && pending_len <= INTAKE_RESUME_WATER;
+            || pending_len >= H2_REACTOR_INTAKE_CAP;
+        let below_resume_water =
+            slot.core.conn.wants_read() && pending_len <= H2_REACTOR_INTAKE_RESUME;
         let next_rx_paused = if was_rx_paused {
             !below_resume_water && (socket_stalled || !out_empty || tls_wants_write)
         } else if socket_stalled {
@@ -2427,13 +2661,22 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         let need_epoll_out = socket_stalled;
         let has_more_tx = !socket_stalled
             && (!out_empty || slot.core.conn.has_runnable_output() || tls_wants_write);
+        // Distinguish admission closing (`core.closing` final GOAWAY) from
+        // transport EOF (`core.eof`) / hard abort (`core.aborted_slow`) so
+        // admitted streams continue consuming `WINDOW_UPDATE`, `RST_STREAM`,
+        // and `PING` frames until finished, and treat an already consumed TLS
+        // `close_notify` (`has_pending_local_eof()`) as locally readable work.
+        let local_eof_ready = slot.has_pending_local_eof();
         let has_more_rx = !next_rx_paused
-            && !slot.core.closing
+            && !slot.core.eof
+            && !slot.core.aborted_slow
+            && !slot.core.conn.is_finished()
             && slot.core.conn.wants_read()
             && (slot
                 .core
                 .can_process_buffered_input_below(H2_REACTOR_INTAKE_CAP)
-                || (slot.stream.has_buffered_plaintext() && pending_len < H2_REACTOR_INTAKE_CAP));
+                || ((slot.stream.has_buffered_plaintext() || local_eof_ready)
+                    && pending_len < H2_REACTOR_INTAKE_CAP));
         let resumed_from_pause = was_rx_paused && !next_rx_paused;
 
         PostSlotAction::Keep {
@@ -2460,7 +2703,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 eof_deadline,
                 initial_event,
             } => {
-                self.escalate_slot(idx, eof_deadline, initial_event);
+                self.escalate_slot(idx, eof_deadline, initial_event, clock.now);
                 false
             }
             PostSlotAction::DeferFlush { requeue_rx } => {
@@ -2516,9 +2759,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
     }
 
     /// Pushes `(idx, generation)` into the deduplicated `FlushBatch` (absolute
-    /// cap `H2_MAX_FLUSH_SLOTS = 64`), draining early once
-    /// `H2_FLUSH_DRAIN_THRESHOLD` (`16`) valid entries accumulate to keep
-    /// small response residence time tight at high concurrency.
+    /// cap `H2_MAX_FLUSH_SLOTS = 64`), draining immediately once inserting this
+    /// ticket brings the batch to `H2_FLUSH_DRAIN_THRESHOLD` (`16`) entries.
     fn push_flush_batch(
         &mut self,
         idx: usize,
@@ -2536,28 +2778,27 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         if self.meta[idx].in_flush_batch {
             return;
         }
+        self.meta[idx].in_flush_batch = true;
+        self.flush_batch.entries.push((idx, generation));
         let drain_at = H2_FLUSH_DRAIN_THRESHOLD.min(H2_MAX_FLUSH_SLOTS);
         if self.flush_batch.len() >= drain_at {
             self.drain_flush_batch(clock, tick_tx_bytes);
-            if !self
-                .meta
-                .get(idx)
-                .is_some_and(|m| m.is_occupied() && m.generation == generation)
-            {
-                return;
-            }
         }
-        self.meta[idx].in_flush_batch = true;
-        self.flush_batch.entries.push((idx, generation));
     }
 
     /// **Phase B (Unconditional):** Drains EVERY ticket in `FlushBatch` in FIFO
     /// order at the end of every tick (even if `MAX_DRIVE_WALL_TIME` triggered
-    /// during Phase A!), skipping stale slots whose generation changed.
+    /// during Phase A!), skipping stale slots whose generation changed and
+    /// reusing preallocated capacity across ticks with zero per tick allocation.
     fn drain_flush_batch(&mut self, clock: BatchClock, tick_tx_bytes: &mut usize) {
+        if self.flush_batch.is_empty() {
+            return;
+        }
+        let mut batch = std::mem::take(&mut self.flush_batch.drain_buf);
         while !self.flush_batch.is_empty() {
-            let batch = std::mem::take(&mut self.flush_batch.entries);
-            for (idx, generation) in batch {
+            batch.clear();
+            std::mem::swap(&mut self.flush_batch.entries, &mut batch);
+            for (idx, generation) in batch.drain(..) {
                 let Some(meta) = self.meta.get_mut(idx) else {
                     #[cfg(test)]
                     {
@@ -2601,6 +2842,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 let _ = self.apply_post_slot_action(idx, generation, action, clock, tick_tx_bytes);
             }
         }
+        self.flush_batch.drain_buf = batch;
     }
 
     fn service_slot_guarded(
@@ -2670,9 +2912,12 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         let mut fatal_err = false;
 
         while rx_reads < MAX_RX_READS_PER_VISIT && rx_bytes < H2_INPUT_CAP {
+            // Note: `slot.core.closing` (final GOAWAY admission closure) does
+            // NOT stop reading while admitted streams remain active so peers
+            // can still deliver `WINDOW_UPDATE`, `RST_STREAM`, and `PING`
+            // frames needed to drain cleanly (matching `h2/mod.rs:1169..1180`).
             if !slot.core.conn.wants_read()
                 || slot.core.eof
-                || slot.core.closing
                 || slot.core.aborted_slow
                 || slot.core.conn.is_finished()
             {
@@ -2709,11 +2954,12 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             {
                 break;
             }
-            if !allow_socket_read && !slot.stream.has_buffered_plaintext() {
+            let local_eof_ready = slot.has_pending_local_eof();
+            if !allow_socket_read && !slot.stream.has_buffered_plaintext() && !local_eof_ready {
                 break;
             }
             let max_add = slot.core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
-            if max_add == 0 {
+            if max_add == 0 && !(local_eof_ready && !slot.stream.has_buffered_plaintext()) {
                 break;
             }
             rx_reads += 1;
@@ -2752,6 +2998,10 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 Ok(TransportRead::CleanEof) => {
                     slot.core.eof = true;
                     slot.core.closing = true;
+                    slot.eof_deadline = Some(deadline_after(
+                        clock.now,
+                        slot.core.idle.min(SHUTDOWN_GRACE),
+                    ));
                     slot.core.trim_idle_caches();
                     slot.core.write_stall_at = None;
                     slot.core.was_socket_stalled = false;
@@ -2822,16 +3072,24 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     *drained_bytes = drained_bytes.saturating_add(bytes);
                 }
                 Event::Reset { stream, .. } => {
-                    let slot = self.slots[idx]
-                        .as_deref_mut()
-                        .expect("occupied h2 reactor slot has state");
-                    if let Some(pos) = slot
-                        .pending_fs_streams
-                        .iter()
-                        .position(|p| p.stream_id == stream)
-                    {
-                        slot.pending_fs_streams.remove(pos);
-                        slot.core.conn.app_done(stream);
+                    let removed_key = {
+                        let slot = self.slots[idx]
+                            .as_deref_mut()
+                            .expect("occupied h2 reactor slot has state");
+                        if let Some(pos) = slot
+                            .pending_fs_streams
+                            .iter()
+                            .position(|p| p.stream_id == stream)
+                        {
+                            let pending = slot.pending_fs_streams.remove(pos);
+                            slot.core.conn.app_done(stream);
+                            Some(pending.load_key)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(load_key) = removed_key {
+                        self.prune_single_static_waiter(idx, generation, stream, &load_key);
                     }
                 }
                 Event::Request {
@@ -2938,6 +3196,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 && slot.core.conn.pending_output_len() < H2_TLS_PLAINTEXT_BATCH
                 && (ev_readable_or_hup
                     || slot.stream.has_buffered_plaintext()
+                    || slot.has_pending_local_eof()
                     || slot
                         .core
                         .can_process_buffered_input_below(H2_REACTOR_INTAKE_CAP));
@@ -2976,7 +3235,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             }
 
             if let Some(ev) = self.drain_slot_events(idx, generation, clock, &mut drained_bytes) {
-                self.escalate_slot(idx, None, Some(ev));
+                self.escalate_slot(idx, None, Some(ev), clock.now);
                 return false;
             }
 
@@ -3011,7 +3270,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                         && (slot
                             .core
                             .can_process_buffered_input_below(H2_REACTOR_INTAKE_CAP)
-                            || slot.stream.has_buffered_plaintext());
+                            || slot.stream.has_buffered_plaintext()
+                            || slot.has_pending_local_eof());
                     PostSlotAction::DeferFlush { requeue_rx }
                 } else {
                     Self::flush_slot_and_finalize(
@@ -3072,22 +3332,28 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 let slot = self.slots[idx]
                     .as_deref()
                     .expect("occupied h2 reactor slot has state");
-                let can_rx = slot.core.conn.wants_read() && !slot.core.eof && !slot.core.closing;
+                let can_rx = slot.core.conn.wants_read()
+                    && !slot.core.eof
+                    && !slot.core.aborted_slow
+                    && !slot.core.conn.is_finished();
                 if !can_rx {
                     (false, false)
                 } else {
                     let socket_ready = ev_readable_or_hup || (was_rx_paused && !rx_paused);
+                    let local_eof_ready = slot.has_pending_local_eof();
                     let local_ready = slot.stream.has_buffered_plaintext()
+                        || local_eof_ready
                         || slot
                             .core
                             .can_process_buffered_input_below(H2_REACTOR_INTAKE_CAP);
                     if need_epoll_out {
                         (socket_ready || local_ready, socket_ready)
                     } else {
-                        // Only read on newly readable socket (e.g. RST_STREAM/PING);
-                        // queued buffered requests wait for the next FIFO turn's
-                        // RX+TX pass instead of refilling `conn.out` unflushed.
-                        (socket_ready, socket_ready)
+                        // Only read on newly readable socket (e.g. RST_STREAM/PING/WINDOW_UPDATE)
+                        // or an already consumed TLS `close_notify`; queued buffered requests
+                        // wait for the next FIFO turn's RX+TX pass instead of refilling `conn.out`
+                        // unflushed.
+                        (socket_ready || local_eof_ready, socket_ready)
                     }
                 }
             };
@@ -3111,13 +3377,13 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 }
                 if let Some(ev) = self.drain_slot_events(idx, generation, clock, &mut drained_bytes)
                 {
-                    self.escalate_slot(idx, None, Some(ev));
+                    self.escalate_slot(idx, None, Some(ev), clock.now);
                     return false;
                 }
                 let slot = self.slots[idx]
                     .as_deref_mut()
                     .expect("occupied h2 reactor slot has state");
-                if slot.core.eof || slot.core.closing || slot.core.conn.is_finished() {
+                if slot.core.eof || slot.core.aborted_slow || slot.core.conn.is_finished() {
                     action = Self::flush_slot_and_finalize(
                         slot,
                         &mut self.gather_slab,
@@ -3129,6 +3395,9 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 } else {
                     let pending_len = slot.core.conn.pending_output_len();
                     let defer_small = !need_epoll_out
+                        && !slot.core.closing
+                        && !slot.core.shutting_down
+                        && slot.grace_deadline.is_none()
                         && pending_len > 0
                         && pending_len < H2_TLS_RECORD_LEN
                         && slot.core.conn.inline_output_slice().is_some()
@@ -3139,7 +3408,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                             && (slot
                                 .core
                                 .can_process_buffered_input_below(H2_REACTOR_INTAKE_CAP)
-                                || slot.stream.has_buffered_plaintext());
+                                || slot.stream.has_buffered_plaintext()
+                                || slot.has_pending_local_eof());
                         action = PostSlotAction::DeferFlush { requeue_rx };
                     } else {
                         // Recompute pause hysteresis, epoll interest, and
@@ -3320,6 +3590,9 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
 
         let mut clock = BatchClock::capture(self.epoch);
         let drive_start = clock.now;
+        // Single shared completion waiter budget enforced across EVERY
+        // `drain_fs_completions` and `harvest_epoll_events` call in this drive.
+        let mut fs_waiter_budget = MAX_FS_COMPLETION_WAITERS_PER_DRIVE;
         let newly_enrolled = if has_pending_enroll {
             self.enroll_pending(clock.now)
         } else {
@@ -3329,13 +3602,13 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         // Drain completed async static file FS jobs in bounded waiter slices
         // before servicing slots.
         if self.completions.has_pending() || !self.pending_fs_completions.is_empty() {
-            let _ = self.drain_fs_completions(clock.now);
+            let _ = self.drain_fs_completions(clock.now, &mut fs_waiter_budget);
         }
 
         if self.live_count == 0 {
             self.ready_queue.clear();
             self.flush_batch.clear();
-            self.pending_fs_completions.clear();
+            self.discard_pending_fs_completions();
             *timer_armed = None;
             return !self.ingress.borrow().pending.is_empty();
         }
@@ -3380,7 +3653,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     Ok(n) if n > 0 => {
                         self.epoll_err_streak = 0;
                         self.epoll_retry_at_ms = None;
-                        let _ = self.harvest_epoll_events(n, clock.now);
+                        let _ = self.harvest_epoll_events(n, clock.now, &mut fs_waiter_budget);
                     }
                     Ok(_) => {
                         self.epoll_err_streak = 0;
@@ -3438,7 +3711,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     }
                 };
                 if ready_count > 0 {
-                    let _ = self.harvest_epoll_events(ready_count, clock.now);
+                    let _ =
+                        self.harvest_epoll_events(ready_count, clock.now, &mut fs_waiter_budget);
                 }
             }
         }
@@ -3499,7 +3773,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     && let Ok(n) = self.epoll_wait_zero()
                     && n > 0
                 {
-                    let _ = self.harvest_epoll_events(n, clock.now);
+                    let _ = self.harvest_epoll_events(n, clock.now, &mut fs_waiter_budget);
                 }
             }
         }
@@ -3548,6 +3822,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
         if self.live_count > 0 && !more_work && !async_fd_armed && self.epoll_retry_at_ms.is_none()
         {
             let mut zero_spins = 0u8;
+            let mut empty_harvests = 0u8;
             loop {
                 match self.epoll_fd.poll_read_ready(cx) {
                     Poll::Pending => break,
@@ -3557,6 +3832,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                             &mut self.events[..],
                         ) {
                             Ok(0) => {
+                                self.epoll_err_streak = 0;
+                                self.epoll_retry_at_ms = None;
                                 guard.clear_ready();
                                 zero_spins += 1;
                                 if zero_spins >= 4 {
@@ -3565,11 +3842,35 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                                 }
                             }
                             Ok(n) => {
+                                self.epoll_err_streak = 0;
+                                self.epoll_retry_at_ms = None;
                                 drop(guard);
-                                if self.harvest_epoll_events(n, clock.now) {
+                                if self.harvest_epoll_events(n, clock.now, &mut fs_waiter_budget) {
                                     more_work = true;
+                                    break;
                                 }
-                                break;
+                                // NEVER return `more_work == false` after
+                                // dropping `guard` without clearing readiness:
+                                // if `harvest_epoll_events` returned `false`
+                                // (e.g. spurious `eventfd` wakeup or stale
+                                // token), keep looping so `wait_zero` drains to
+                                // `Ok(0)` -> `guard.clear_ready()` ->
+                                // `poll_read_ready(cx)` registers `cx.waker()`.
+                                if self.live_count == 0 {
+                                    break;
+                                }
+                                if !self.ready_queue.is_empty()
+                                    || !self.pending_fs_completions.is_empty()
+                                    || self.completions.has_pending()
+                                {
+                                    more_work = true;
+                                    break;
+                                }
+                                empty_harvests += 1;
+                                if empty_harvests >= 4 {
+                                    more_work = true;
+                                    break;
+                                }
                             }
                             Err(e) => {
                                 drop(guard);
@@ -3619,6 +3920,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             more_work = true;
         }
         if self.live_count == 0 {
+            self.discard_pending_fs_completions();
             more_work = false;
         }
         if !self.ingress.borrow().pending.is_empty() || self.completions.has_pending() {
@@ -3665,6 +3967,7 @@ mod tests {
         io: std::net::TcpStream,
         written_to_io: usize,
         near_rekey: Arc<AtomicBool>,
+        local_peer_closed: Arc<AtomicBool>,
         flip_rekey_after_written: Option<usize>,
         total_written: usize,
         block_writes_remaining: Arc<AtomicUsize>,
@@ -3681,6 +3984,7 @@ mod tests {
                 io,
                 written_to_io: 0,
                 near_rekey: Arc::new(AtomicBool::new(false)),
+                local_peer_closed: Arc::new(AtomicBool::new(false)),
                 flip_rekey_after_written: None,
                 total_written: 0,
                 block_writes_remaining: Arc::new(AtomicUsize::new(0)),
@@ -3742,6 +4046,10 @@ mod tests {
             false
         }
 
+        fn peer_closed(&self) -> bool {
+            self.local_peer_closed.load(Ordering::Acquire)
+        }
+
         fn wants_write(&self) -> bool {
             self.pending_control
         }
@@ -3759,6 +4067,9 @@ mod tests {
             dst: &mut Vec<u8>,
             max_len: usize,
         ) -> io::Result<TransportRead> {
+            if self.local_peer_closed.load(Ordering::Acquire) {
+                return Ok(TransportRead::CleanEof);
+            }
             if max_len == 0 {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -4907,7 +5218,7 @@ mod tests {
             //    AND a completion for an already reset stream on `idx1`, verify both
             //    are discarded cleanly and `idx1` keeps serving `/b.txt`!
             let wrong_gen = reactor.meta[idx1].generation.wrapping_add(77);
-            let stale_key = StaticLoadKey {
+            let stale_key = Arc::new(StaticLoadKey {
                 cache_key: files::FileCacheKey {
                     instance: shared.current().instance,
                     generation: shared.current().generation,
@@ -4916,9 +5227,9 @@ mod tests {
                 },
                 path: Box::from(&b"/stale.txt"[..]),
                 accept_encoding: None,
-            };
+            });
             reactor.pending_static_loads.insert(
-                stale_key.clone(),
+                Arc::clone(&stale_key),
                 vec![
                     StaticWaiter {
                         slot_idx: idx1,
@@ -6210,6 +6521,7 @@ mod tests {
                 admitted: enrolled.admitted,
                 conn_guard: enrolled.conn_guard,
                 grace_deadline: None,
+                eof_deadline: None,
                 abort_deadline: None,
                 write_deadline: None,
                 pending_fs_streams: Vec::new(),
@@ -6432,6 +6744,828 @@ mod tests {
             }
             assert!(reactor.phase_b_flushes >= CONNS);
             assert_eq!(reactor.escalations, 0);
+            assert!(
+                reactor.flush_batch.entries.capacity() >= H2_MAX_FLUSH_SLOTS,
+                "FlushBatch entries must preserve preallocated capacity across drains"
+            );
+            assert!(
+                reactor.flush_batch.drain_buf.capacity() >= H2_MAX_FLUSH_SLOTS,
+                "FlushBatch drain_buf must preserve preallocated capacity across drains"
+            );
+
+            drop(clients);
+            reactor.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn async_fd_spurious_eventfd_wakeup_never_loses_subsequent_socket_readiness() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"awake".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client, server, peer) = tcp_pair().await;
+            let (_idx, _gen) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Perform handshake first so the connection is quiet and idle.
+            let mut enc = Encoder::new();
+            let mut preface = PREFACE.to_vec();
+            frame::settings(&mut preface, &[]);
+            write_all(&mut client, &preface).await.unwrap();
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let mut rx = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < dl, "timed out on handshake");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(5), read_buf(&mut client, &mut rx))
+                        .await;
+                if parse_h2_frames(&rx)
+                    .iter()
+                    .any(|(k, f, _, _)| *k == frame::SETTINGS && (*f & frame::ACK) != 0)
+                {
+                    break;
+                }
+            }
+            rx.clear();
+
+            // Inject a spurious `eventfd` wakeup with an EMPTY completion queue
+            // so `harvest_epoll_events` returns `false` inside step 5's
+            // `AsyncFd::poll_read_ready` loop. The reactor MUST drain epoll to
+            // `Ok(0)` -> `guard.clear_ready()` -> re-poll `poll_read_ready(cx)`
+            // so Tokio's `ScheduledIo` keeps the task waker registered!
+            reactor.completions.eventfd.signal().unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+
+            // Spawn a delayed client request while a real Tokio future awaits
+            // `poll_drive` wakeups ONLY via `cx.waker()` (no polling timer!).
+            let client_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let req = encode_get_request(&mut enc, 1, b"/wake");
+                write_all(&mut client, &req).await.unwrap();
+                let mut buf = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    assert!(
+                        Instant::now() < deadline,
+                        "client timed out: lost AsyncFd wakeup"
+                    );
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        read_buf(&mut client, &mut buf),
+                    )
+                    .await;
+                    if parse_h2_frames(&buf).into_iter().any(|(k, f, sid, p)| {
+                        k == frame::DATA
+                            && sid == 1
+                            && (f & frame::END_STREAM) != 0
+                            && p == b"awake"
+                    }) {
+                        return;
+                    }
+                }
+            });
+
+            // Drive reactor purely via real Tokio waker notifications until the
+            // client receives its response (a lost wakeup would hang and fail
+            // the 1s timeout!).
+            let reactor_fut = async {
+                let mut done_polls = 0usize;
+                let mut idle_parks = 0usize;
+                std::future::poll_fn(|cx| {
+                    let more = reactor.poll_drive(cx, timer.as_mut(), &mut armed, true);
+                    done_polls += 1;
+                    if calls.load(Ordering::Acquire) >= 1 && !more {
+                        return Poll::Ready((done_polls, idle_parks));
+                    }
+                    if more {
+                        cx.waker().wake_by_ref();
+                    } else {
+                        idle_parks += 1;
+                    }
+                    Poll::Pending
+                })
+                .await
+            };
+            let (_, idle_parks) = tokio::time::timeout(Duration::from_secs(2), reactor_fut)
+                .await
+                .expect("reactor MUST wake on socket readiness after spurious eventfd");
+            assert!(
+                idle_parks >= 1,
+                "reactor must have parked cleanly on AsyncFd"
+            );
+            tokio::time::timeout(Duration::from_secs(2), client_task)
+                .await
+                .expect("client received response")
+                .unwrap();
+            reactor.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn inflight_fs_waiters_does_not_leak_when_live_count_reaches_zero() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            // Simulate 200 completed coalesced waiters (> 128 per-drive cap)
+            // sitting in `pending_fs_completions` after all slots closed
+            // (`live_count == 0`).
+            let key = Arc::new(StaticLoadKey {
+                cache_key: files::FileCacheKey {
+                    instance: shared.current().instance,
+                    generation: shared.current().generation,
+                    site: 0,
+                    route: 0,
+                },
+                path: Box::from(&b"/burst.txt"[..]),
+                accept_encoding: None,
+            });
+            let mut waiters = VecDeque::with_capacity(200);
+            for i in 0..200u32 {
+                waiters.push_back(StaticWaiter {
+                    slot_idx: 0,
+                    generation: 999,
+                    stream_id: 1 + i * 2,
+                    head_only: false,
+                    authority: Box::default(),
+                });
+            }
+            reactor.pending_fs_completions.push_back(PendingFsCompletion {
+                key,
+                outcome: H2StaticLoadOutcome::FallbackToSlowPath,
+                waiters,
+                front_invalidated: false,
+            });
+            reactor.inflight_fs_waiters = 200;
+            assert_eq!(reactor.live_count, 0);
+
+            let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(!more);
+            assert!(reactor.pending_fs_completions.is_empty());
+            assert_eq!(
+                reactor.inflight_fs_waiters, 0,
+                "discarding pending_fs_completions at live_count == 0 must subtract all remaining waiters"
+            );
+        });
+    }
+
+    #[test]
+    fn escalation_after_clean_eof_cancels_incomplete_request_and_preserves_eof_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n respond 200 \"done\"\n}\n",
+                Arc::clone(&calls),
+                Vec::new(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client, server, peer) = tcp_pair().await;
+            reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Send preface + SETTINGS + incomplete POST HEADERS (`END_STREAM = false`),
+            // then immediately send TCP FIN (`CleanEof`) in the same burst so the
+            // reactor decodes the non-fast request and observes CleanEof in one
+            // bounded RX pass before escalating.
+            let mut enc = Encoder::new();
+            let mut block = Vec::new();
+            enc.encode(
+                [
+                    (b":method".as_slice(), b"POST".as_slice()),
+                    (b":scheme".as_slice(), b"https".as_slice()),
+                    (b":authority".as_slice(), b"localhost:8443".as_slice()),
+                    (b":path".as_slice(), b"/upload".as_slice()),
+                ]
+                .into_iter(),
+                &mut block,
+            );
+            let mut wire = PREFACE.to_vec();
+            frame::settings(&mut wire, &[]);
+            frame::headers(&mut wire, 1, &block, false, 16_384);
+            write_all(&mut client, &wire).await.unwrap();
+            caph_http::io::shutdown(&mut client).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(reactor.escalations, 1, "incomplete POST must escalate");
+            assert_eq!(reactor.live_count, 0);
+
+            // Escalated Tokio Driver must cancel the incomplete stream with
+            // RST_STREAM(CANCEL) and close cleanly instead of hanging forever.
+            let mut rx = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(Instant::now() < dl, "timed out waiting for escalated EOF cancel");
+                match tokio::time::timeout(Duration::from_millis(100), read_buf(&mut client, &mut rx)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) => break,
+                    Err(_) => {}
+                }
+            }
+            let frames = parse_h2_frames(&rx);
+            assert!(
+                frames.iter().any(|(k, _, sid, _)| *k == frame::RST_STREAM && *sid == 1),
+                "escalated incomplete request after CleanEof must emit RST_STREAM(CANCEL), got: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|(k, _, _, _)| *k == frame::GOAWAY),
+                "escalated CleanEof must emit GOAWAY"
+            );
+        });
+    }
+
+    #[test]
+    fn graceful_shutdown_closing_still_reads_window_update_to_drain_admitted_stream() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let big_body = vec![b'Z'; 128 * 1024];
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                big_body.clone(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client, server, peer) = tcp_pair().await;
+            let (idx, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Send GET /big WITHOUT widening flow-control windows (default 65,535 B).
+            let mut enc = Encoder::new();
+            let mut wire = PREFACE.to_vec();
+            frame::settings(&mut wire, &[]);
+            wire.extend_from_slice(&encode_get_request(&mut enc, 1, b"/big"));
+            write_all(&mut client, &wire).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let mut rx = Vec::new();
+            let mut got_bytes = 0usize;
+            let dl = Instant::now() + Duration::from_secs(2);
+            while got_bytes < 65_535 {
+                assert!(
+                    Instant::now() < dl,
+                    "timed out draining initial 65535 B window"
+                );
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut client, &mut rx))
+                        .await;
+                got_bytes = parse_h2_frames(&rx)
+                    .iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                    .map(|(_, _, _, p)| p.len())
+                    .sum();
+            }
+            assert_eq!(got_bytes, 65_535);
+            assert!(reactor.meta[idx].is_occupied());
+
+            // Simulate graceful shutdown grace deadline expiring: sets
+            // `slot.core.closing = true` and invokes `shutdown_now()` (final GOAWAY)
+            // while stream 1 is still active and blocked on peer flow control!
+            {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                slot.core.closing = true;
+                slot.grace_deadline = None;
+                slot.core.conn.shutdown_now();
+            }
+            reactor.enqueue_ready(idx, false);
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+
+            // Now client sends WINDOW_UPDATE on stream 0 and stream 1 WHILE
+            // `slot.core.closing == true`. Reactor MUST still read these control
+            // frames and drain the remaining 65,537 bytes cleanly!
+            let mut wu = Vec::new();
+            frame::window_update(&mut wu, 0, 256 * 1024);
+            frame::window_update(&mut wu, 1, 256 * 1024);
+            write_all(&mut client, &wu).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(
+                    Instant::now() < dl2,
+                    "closing slot failed to consume WINDOW_UPDATE (got {got_bytes}/{} bytes)",
+                    big_body.len()
+                );
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut client, &mut rx))
+                        .await;
+                let frames = parse_h2_frames(&rx);
+                got_bytes = frames
+                    .iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                    .map(|(_, _, _, p)| p.len())
+                    .sum();
+                let saw_end_stream = frames.iter().any(|(k, f, sid, _)| {
+                    *k == frame::DATA && *sid == 1 && (*f & frame::END_STREAM) != 0
+                });
+                if saw_end_stream && reactor.live_count == 0 {
+                    break;
+                }
+            }
+            assert_eq!(got_bytes, big_body.len());
+            assert_eq!(reactor.escalations, 0);
+        });
+    }
+
+    #[test]
+    fn backpressure_threshold_aligned_to_128kib_with_64kib_resume_hysteresis() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            // 150 KiB body sits strictly inside `[128 KiB, 192 KiB)`!
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'B'; 150 * 1024],
+            );
+            let (_c, s, peer) = tcp_pair().await;
+            let enrolled = make_enrolled_mock(&shared, LoopbackMockTransport::new(s), peer);
+            let now = Instant::now();
+            let mut slot = H2ConnSlot {
+                stream: enrolled.stream,
+                core: H2ConnCore::new(enrolled.shared, enrolled.info, now),
+                admitted: enrolled.admitted,
+                conn_guard: enrolled.conn_guard,
+                grace_deadline: None,
+                eof_deadline: None,
+                abort_deadline: None,
+                write_deadline: None,
+                pending_fs_streams: Vec::new(),
+            };
+
+            let mut enc = Encoder::new();
+            let mut req = PREFACE.to_vec();
+            frame::settings(&mut req, &[]);
+            frame::window_update(&mut req, 0, 1024 * 1024);
+            frame::settings(&mut req, &[(setting::INITIAL_WINDOW_SIZE, 1024 * 1024)]);
+            req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/mid"));
+            slot.core.input.extend_from_slice(&req);
+            let _ = slot.core.process_input_with_grace(now, false);
+            slot.core.conn.flush_batched();
+            slot.core.buffered_input_ready = false;
+
+            let pending = slot.core.conn.pending_output_len();
+            assert!(
+                (H2_REACTOR_INTAKE_CAP..caph_http::h2::server::INTAKE_PAUSE_WATER)
+                    .contains(&pending),
+                "expected pending output in [128 KiB, 192 KiB), got {pending}"
+            );
+
+            // 1. Stalled socket in `[128 KiB, 192 KiB)` MUST immediately pause RX
+            //    (`OutOnly`) so level triggered EPOLLIN cannot spin with no progress.
+            match H2ReactorCore::<LoopbackMockTransport>::compute_post_slot_keep(&slot, false, true)
+            {
+                PostSlotAction::Keep {
+                    need_epoll_out,
+                    rx_paused,
+                    requeue,
+                } => {
+                    assert!(need_epoll_out);
+                    assert!(rx_paused, "pending >= 128 KiB must pause RX on write stall");
+                    assert!(!requeue);
+                }
+                _ => panic!("expected Keep"),
+            }
+
+            // 2. Drain output to ~90 KiB (> 64 KiB resume watermark): hysteresis
+            //    keeps `rx_paused == true`.
+            slot.core.conn.advance_output(pending - 90 * 1024);
+            match H2ReactorCore::<LoopbackMockTransport>::compute_post_slot_keep(&slot, true, true)
+            {
+                PostSlotAction::Keep { rx_paused, .. } => {
+                    assert!(
+                        rx_paused,
+                        "90 KiB > 64 KiB resume water must keep RX paused"
+                    );
+                }
+                _ => panic!("expected Keep"),
+            }
+
+            // 3. Drain output to `<= 64 KiB` (`H2_REACTOR_INTAKE_RESUME`):
+            //    must resume RX (`rx_paused == false`) AND requeue locally!
+            let cur = slot.core.conn.pending_output_len();
+            slot.core
+                .conn
+                .advance_output(cur - H2_REACTOR_INTAKE_RESUME);
+            match H2ReactorCore::<LoopbackMockTransport>::compute_post_slot_keep(&slot, true, true)
+            {
+                PostSlotAction::Keep {
+                    rx_paused, requeue, ..
+                } => {
+                    assert!(!rx_paused, "pending <= 64 KiB must resume RX");
+                    assert!(
+                        requeue,
+                        "transitioning out of rx_paused must requeue locally"
+                    );
+                }
+                _ => panic!("expected Keep"),
+            }
+        });
+    }
+
+    #[test]
+    fn shared_per_drive_128_waiter_budget_enforced_across_entry_and_eventfd_harvest() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (_c, s, peer) = tcp_pair().await;
+            let (idx, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s), peer),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Put 80 stale waiters already in `pending_fs_completions` and 120
+            // stale waiters waiting in `completions` + `eventfd` (200 total).
+            let key1 = Arc::new(StaticLoadKey {
+                cache_key: files::FileCacheKey {
+                    instance: shared.current().instance,
+                    generation: shared.current().generation,
+                    site: 0,
+                    route: 0,
+                },
+                path: Box::from(&b"/part1.txt"[..]),
+                accept_encoding: None,
+            });
+            let key2 = Arc::new(StaticLoadKey {
+                cache_key: key1.cache_key,
+                path: Box::from(&b"/part2.txt"[..]),
+                accept_encoding: None,
+            });
+            let make_waiters = |n: usize, start_sid: u32| -> Vec<StaticWaiter> {
+                (0..n)
+                    .map(|i| StaticWaiter {
+                        slot_idx: idx,
+                        generation: reactor.meta[idx].generation.wrapping_add(1),
+                        stream_id: start_sid + (i as u32) * 2,
+                        head_only: false,
+                        authority: Box::default(),
+                    })
+                    .collect()
+            };
+            reactor.pending_fs_completions.push_back(PendingFsCompletion {
+                key: key1,
+                outcome: H2StaticLoadOutcome::FallbackToSlowPath,
+                waiters: VecDeque::from(make_waiters(80, 1)),
+                front_invalidated: false,
+            });
+            reactor
+                .pending_static_loads
+                .insert(Arc::clone(&key2), make_waiters(120, 201));
+            reactor.inflight_fs_waiters = 200;
+            reactor.completions.push(StaticLoadCompletion {
+                key: key2,
+                outcome: H2StaticLoadOutcome::FallbackToSlowPath,
+            });
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(more, "remaining 72 waiters must request continuation drive");
+            assert_eq!(
+                reactor.inflight_fs_waiters,
+                200 - MAX_FS_COMPLETION_WAITERS_PER_DRIVE,
+                "single poll_drive must apply strictly at most 128 waiters across entry + eventfd harvest"
+            );
+
+            // Second drive finishes the remaining 72 waiters cleanly.
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(reactor.inflight_fs_waiters, 0);
+            assert!(reactor.pending_fs_completions.is_empty());
+            reactor.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn locally_observed_peer_closed_schedules_and_dispatches_clean_eof_without_tcp_fin() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client, server, peer) = tcp_pair().await;
+            let transport = LoopbackMockTransport::new(server);
+            let peer_closed_flag = Arc::clone(&transport.local_peer_closed);
+            let (idx, _) = reactor
+                .enroll_one(make_enrolled_mock(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            // Complete handshake while keeping client TCP socket OPEN (no TCP FIN).
+            let mut preface = PREFACE.to_vec();
+            frame::settings(&mut preface, &[]);
+            write_all(&mut client, &preface).await.unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let mut rx = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut client, &mut rx))
+                        .await;
+                if parse_h2_frames(&rx)
+                    .iter()
+                    .any(|(k, f, _, _)| *k == frame::SETTINGS && (*f & frame::ACK) != 0)
+                {
+                    break;
+                }
+            }
+            rx.clear();
+
+            // Flip `peer_closed` locally (simulating already consumed TLS
+            // `close_notify` with zero buffered plaintext and NO TCP FIN!).
+            peer_closed_flag.store(true, Ordering::Release);
+            {
+                let slot = reactor.slots[idx].as_deref().unwrap();
+                assert!(slot.has_pending_local_eof());
+                match H2ReactorCore::<LoopbackMockTransport>::compute_post_slot_keep(
+                    slot, false, false,
+                ) {
+                    PostSlotAction::Keep { requeue, .. } => {
+                        assert!(
+                            requeue,
+                            "locally observable peer_closed must mark slot for immediate requeue"
+                        );
+                    }
+                    _ => panic!("expected Keep"),
+                }
+            }
+
+            // Enqueue locally (no socket EPOLLIN / no TCP FIN) and drive:
+            // reactor must dispatch CleanEof, emit GOAWAY, and close cleanly!
+            reactor.enqueue_ready(idx, false);
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(
+                reactor.live_count, 0,
+                "locally observable peer_closed must close idle H2 slot without waiting for TCP FIN"
+            );
+            let _ =
+                tokio::time::timeout(Duration::from_millis(200), read_buf(&mut client, &mut rx))
+                    .await;
+            assert!(
+                parse_h2_frames(&rx)
+                    .iter()
+                    .any(|(k, _, _, _)| *k == frame::GOAWAY),
+                "CleanEof must emit GOAWAY before closing"
+            );
+        });
+    }
+
+    #[test]
+    fn dead_static_waiters_pruned_immediately_on_reset_close_and_escalation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (_c1, s1, p1) = tcp_pair().await;
+            let (_c2, s2, p2) = tcp_pair().await;
+            let (idx1, gen1) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
+                    Instant::now(),
+                )
+                .unwrap();
+            let (idx2, gen2) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let load_key = Arc::new(StaticLoadKey {
+                cache_key: files::FileCacheKey {
+                    instance: shared.current().instance,
+                    generation: shared.current().generation,
+                    site: 0,
+                    route: 0,
+                },
+                path: Box::from(&b"/slow-disk.bin"[..]),
+                accept_encoding: None,
+            });
+            let dummy_req = || {
+                let mut head = caph_http::h1::head::RequestHead::new();
+                head.parse(
+                    b"GET /slow-disk.bin HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    &caph_http::h1::head::Limits::default(),
+                )
+                .unwrap();
+                Box::new(caph_http::fields::Request {
+                    head,
+                    content_length: None,
+                    websocket: false,
+                })
+            };
+
+            let waiters = vec![
+                StaticWaiter {
+                    slot_idx: idx1,
+                    generation: gen1,
+                    stream_id: 1,
+                    head_only: false,
+                    authority: Box::default(),
+                },
+                StaticWaiter {
+                    slot_idx: idx1,
+                    generation: gen1,
+                    stream_id: 3,
+                    head_only: false,
+                    authority: Box::default(),
+                },
+                StaticWaiter {
+                    slot_idx: idx2,
+                    generation: gen2,
+                    stream_id: 1,
+                    head_only: false,
+                    authority: Box::default(),
+                },
+                StaticWaiter {
+                    slot_idx: idx2,
+                    generation: gen2,
+                    stream_id: 3,
+                    head_only: false,
+                    authority: Box::default(),
+                },
+            ];
+            reactor
+                .pending_static_loads
+                .insert(Arc::clone(&load_key), waiters);
+            reactor.inflight_fs_waiters = 4;
+            for &(idx, sid) in &[(idx1, 1u32), (idx1, 3), (idx2, 1), (idx2, 3)] {
+                reactor.slots[idx]
+                    .as_deref_mut()
+                    .unwrap()
+                    .pending_fs_streams
+                    .push(PendingFsStream {
+                        stream_id: sid,
+                        request: dummy_req(),
+                        load_key: Arc::clone(&load_key),
+                    });
+            }
+
+            // 1. Single stream reset prunes exact waiter immediately.
+            let removed_key = {
+                let slot = reactor.slots[idx1].as_deref_mut().unwrap();
+                let pos = slot
+                    .pending_fs_streams
+                    .iter()
+                    .position(|p| p.stream_id == 1)
+                    .unwrap();
+                slot.pending_fs_streams.remove(pos).load_key
+            };
+            reactor.prune_single_static_waiter(idx1, gen1, 1, &removed_key);
+            assert_eq!(reactor.inflight_fs_waiters, 3);
+            assert_eq!(reactor.pending_static_loads[&load_key].len(), 3);
+
+            // 2. Closing slot `idx1` prunes its remaining waiter (stream 3) immediately.
+            reactor.close_slot(idx1, false);
+            assert_eq!(reactor.inflight_fs_waiters, 2);
+            assert_eq!(reactor.pending_static_loads[&load_key].len(), 2);
+
+            // 3. Escalating slot `idx2` prunes BOTH of its waiters immediately.
+            reactor.escalate_slot(idx2, None, None, Instant::now());
+            assert_eq!(reactor.inflight_fs_waiters, 0);
+            assert!(reactor.pending_static_loads[&load_key].is_empty());
+
+            // Late FS completion for the now-empty key discards cleanly with zero underflow.
+            reactor.completions.push(StaticLoadCompletion {
+                key: Arc::clone(&load_key),
+                outcome: H2StaticLoadOutcome::FallbackToSlowPath,
+            });
+            let mut budget = MAX_FS_COMPLETION_WAITERS_PER_DRIVE;
+            let applied = reactor.drain_fs_completions(Instant::now(), &mut budget);
+            assert_eq!(applied, 0);
+            assert_eq!(reactor.inflight_fs_waiters, 0);
+            assert!(reactor.pending_static_loads.is_empty());
+        });
+    }
+
+    #[test]
+    fn flush_batch_drains_immediately_on_sixteenth_insertion_without_realloc() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(32).unwrap();
+            let mut clients = Vec::new();
+            let mut enrolled_slots = Vec::new();
+            for _ in 0..H2_FLUSH_DRAIN_THRESHOLD {
+                let (c, s, peer) = tcp_pair().await;
+                let (idx, generation) = reactor
+                    .enroll_one(
+                        make_enrolled_mock(&shared, LoopbackMockTransport::new(s), peer),
+                        Instant::now(),
+                    )
+                    .unwrap();
+                enrolled_slots.push((idx, generation));
+                clients.push(c);
+            }
+
+            let clock = BatchClock::capture(reactor.epoch);
+            let mut tx_bytes = 0usize;
+            for &(idx, generation) in &enrolled_slots[..H2_FLUSH_DRAIN_THRESHOLD - 1] {
+                reactor.push_flush_batch(idx, generation, clock, &mut tx_bytes);
+            }
+            assert_eq!(
+                reactor.flush_batch.len(),
+                H2_FLUSH_DRAIN_THRESHOLD - 1,
+                "first 15 insertions stay buffered in FlushBatch"
+            );
+
+            // Inserting the 16th entry MUST trigger immediate early drain!
+            let (idx16, gen16) = enrolled_slots[H2_FLUSH_DRAIN_THRESHOLD - 1];
+            reactor.push_flush_batch(idx16, gen16, clock, &mut tx_bytes);
+            assert!(
+                reactor.flush_batch.is_empty(),
+                "inserting the 16th ticket must immediately trigger early drain"
+            );
+            assert!(reactor.flush_batch.entries.capacity() >= H2_MAX_FLUSH_SLOTS);
+            assert!(reactor.flush_batch.drain_buf.capacity() >= H2_MAX_FLUSH_SLOTS);
 
             drop(clients);
             reactor.shutdown_drain();

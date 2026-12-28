@@ -43,8 +43,10 @@ pub(super) const H2_TCP_NOTSENT_LOWAT: u32 = 64 * 1024;
 /// sockets (`128 KiB`).
 pub(super) const H2_KTLS_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
 /// Bounded TLS write buffer limit on negotiated downstream HTTP/2 TLS streams
-/// (`68 KiB = 69,632 B`, matching `caph_tls::H2_TLS_CIPHER_SLAB` to fit four
-/// full `16,406 B` TLS 1.3 records plus headroom inside Zen 2 L2 cache).
+/// (`68 KiB = 69,632 B`, matching `caph_tls::H2_TLS_CIPHER_SLAB`; note
+/// `rustls::ServerConnection::set_buffer_limit` caps plaintext side staging
+/// before record overhead, while normal `H2_TLS_PLAINTEXT_BATCH` `64 KiB`
+/// reactor bursts stay strictly within `68 KiB` ciphertext).
 pub(super) const H2_TLS_BUFFER_LIMIT: usize = caph_tls::H2_TLS_CIPHER_SLAB;
 /// Plaintext batch cap per userspace HTTP/2 TLS write visit (`4 * 16,384 B = 64 KiB`).
 pub(super) const H2_TLS_PLAINTEXT_BATCH: usize = 64 * 1024;
@@ -58,9 +60,6 @@ pub(super) const H2_INPUT_CAP: usize = 32 * 1024;
 /// Desired contiguous spare capacity before reading into per connection `input`,
 /// triggering prefix compaction strictly before any size class growth.
 pub(super) const H2_INPUT_DESIRED_SPARE: usize = 8 * 1024;
-/// Output watermark at or below which paused HTTP/2 RX resumes cleanly
-/// (`128 KiB = OUTPUT_HIGH_WATER / 2`).
-pub(super) const INTAKE_RESUME_WATER: usize = 128 * 1024;
 const _: () = assert!(H2_TLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(H2_KTLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(
@@ -68,7 +67,6 @@ const _: () = assert!(
         >= H2_TLS_PLAINTEXT_BATCH + (H2_TLS_PLAINTEXT_BATCH / H2_TLS_RECORD_LEN) * 22
 );
 const _: () = assert!(H2_INPUT_CAP == 32 * 1024);
-const _: () = assert!(INTAKE_RESUME_WATER < caph_http::h2::server::INTAKE_PAUSE_WATER);
 /// Maximum `IoSlice` descriptors gathered per userspace TLS or generic vectored write pass.
 pub(super) const OUTPUT_IOV_LIMIT: usize = 32;
 /// Maximum `IoSlice` descriptors gathered per vectored write pass
@@ -1340,7 +1338,10 @@ impl H2ConnCore {
     }
 
     /// Moves unconsumed input bytes `self.input[self.input_pos..]` to offset 0
-    /// without reallocating, preserving byte order identically (Proof #25).
+    /// without reallocating, preserving byte order identically (Proof #25
+    /// `h2_input_compaction_bound`, formally verified via `nxmath` `lean_check`
+    /// Lean 4.36.0 record `94d0bb4b9a09-5cj0zgky` rather than
+    /// `verification/src/proofs.rs`).
     #[inline]
     pub(super) fn compact_input(&mut self) {
         if self.input_pos == self.input.len() {
@@ -1358,7 +1359,8 @@ impl H2ConnCore {
     /// within bounded size classes `0 / 8 KiB / 16 KiB / 32 KiB`
     /// ([`H2_INPUT_CAP`]) whenever `cap - len < desired`, returning the exact
     /// byte ceiling that the caller may append without exceeding
-    /// [`H2_INPUT_CAP`] (Proof #25).
+    /// [`H2_INPUT_CAP`] (Proof #25 `h2_input_compaction_bound`, `nxmath`
+    /// `lean_check` Lean 4.36.0 record `94d0bb4b9a09-5cj0zgky`).
     #[inline]
     pub(super) fn prepare_input_for_read(&mut self, desired: usize) -> usize {
         if self.input_pos == self.input.len() {

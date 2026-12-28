@@ -228,6 +228,20 @@ async fn serve_escalated<S: Stream + 'static>(
     for event in initial_events {
         driver.dispatch(event);
     }
+    while let Some(event) = driver.core.conn.poll_event() {
+        driver.dispatch(event);
+    }
+    if driver.core.eof {
+        // Peer clean EOF was already observed before escalation (for example,
+        // a non fast request with an incomplete body followed by CleanEof in
+        // the same reactor RX pass): guarantee a bounded EOF drain timer and
+        // cancel every incomplete request stream, matching `handle_peer_eof()`.
+        if driver.eof_timer.is_none() {
+            let dur = driver.core.idle.min(SHUTDOWN_GRACE);
+            driver.eof_timer = Some(Box::pin(tokio::time::sleep(dur)));
+        }
+        driver.cancel_incomplete_streams_on_eof();
+    }
     run_driver(driver).await;
 }
 
@@ -879,6 +893,11 @@ impl<S: Stream + 'static> Driver<S> {
         self.header_timer = None;
         self.header_deadline = None;
         self.eof_timer = Some(Box::pin(tokio::time::sleep(self.idle.min(SHUTDOWN_GRACE))));
+        self.cancel_incomplete_streams_on_eof();
+        self.conn.shutdown_now();
+    }
+
+    fn cancel_incomplete_streams_on_eof(&mut self) {
         let incomplete: Vec<u32> = self
             .streams
             .iter()
@@ -898,7 +917,6 @@ impl<S: Stream + 'static> Driver<S> {
             }
             self.conn.reset(id, ErrorCode::Cancel);
         }
-        self.conn.shutdown_now();
     }
 
     #[cold]

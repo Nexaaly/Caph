@@ -522,6 +522,9 @@ impl Connection {
             self.phase = Phase::Open;
         } else {
             self.spend_junk(now);
+            if self.phase == Phase::Failed {
+                return;
+            }
         }
         for entry in payload.as_chunks::<6>().0 {
             let id = u16::from_be_bytes([entry[0], entry[1]]);
@@ -589,6 +592,9 @@ impl Connection {
             return;
         }
         self.spend_junk(now);
+        if self.phase == Phase::Failed {
+            return;
+        }
         self.out.inline_write(|out| frame::ping(out, opaque, true));
     }
 

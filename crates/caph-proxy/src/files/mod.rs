@@ -44,7 +44,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -55,7 +55,7 @@ use caph_http::io::{Either, race};
 use tokio::sync::{Semaphore, oneshot};
 
 pub use self::cache::StaticH2Fields;
-pub(crate) use self::cache::record_pre_pin_parallelism;
+use self::cache::record_pre_pin_parallelism;
 #[cfg(test)]
 pub(crate) use self::cache::worker_cache_budget;
 use self::{
@@ -172,49 +172,147 @@ const fn fs_pool_thread_count(cpus: usize) -> usize {
     }
 }
 
+static PRE_PIN_AFFINITY: OnceLock<Arc<[usize]>> = OnceLock::new();
+static FS_AFFINITY_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Captures the inherited process CPU affinity mask and parallelism BEFORE
+/// worker threads pin themselves to individual cores so both per worker file
+/// cache budgets and the shared `caph-fs-*` pool observe the full original
+/// cpuset (`clamp(ceil(original_cpus / 8), 1, 8)` unpinned workers) instead of
+/// a single pinned worker's 1 CPU mask.
+pub(crate) fn record_pre_pin_affinity(cpus: &[usize]) {
+    if !cpus.is_empty() {
+        record_pre_pin_parallelism(cpus.len());
+        let _ = PRE_PIN_AFFINITY.set(Arc::from(cpus));
+    }
+}
+
+fn fs_pool_affinity_and_cpus() -> (Option<Arc<[usize]>>, usize) {
+    if let Some(mask) = PRE_PIN_AFFINITY.get() {
+        return (Some(Arc::clone(mask)), mask.len().max(1));
+    }
+    let allowed = caph_sys::allowed_cpus();
+    if !allowed.is_empty() {
+        let len = allowed.len();
+        return (Some(Arc::from(allowed.as_slice())), len);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    (None, cpus.max(1))
+}
+
+struct FsPoolState {
+    queue: VecDeque<FsJob>,
+    closed: bool,
+}
+
+/// Process lifetime bounded shared filesystem blocking pool (`caph-fs-*`).
+///
+/// The process wide singleton intentionally lives for the lifetime of the
+/// server process (the OS reclaims its threads on process exit); standalone
+/// `FsPool` instances also support coordinated drain and join via [`Drop`].
 struct FsPool {
-    queue: Arc<(Mutex<VecDeque<FsJob>>, Condvar)>,
+    shared: Arc<(Mutex<FsPoolState>, Condvar)>,
     permits: Arc<Semaphore>,
+    #[cfg(test)]
+    worker_count: usize,
+    handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl FsPool {
-    fn new(threads: usize, capacity: usize) -> Self {
+    fn try_new(
+        threads: usize,
+        capacity: usize,
+        affinity_mask: Option<Arc<[usize]>>,
+    ) -> io::Result<Self> {
+        Self::try_new_with_spawner(threads, capacity, affinity_mask, |idx, entry| {
+            std::thread::Builder::new()
+                .name(format!("caph-fs-{idx}"))
+                .spawn(entry)
+        })
+    }
+
+    fn try_new_with_spawner<F>(
+        threads: usize,
+        capacity: usize,
+        affinity_mask: Option<Arc<[usize]>>,
+        mut spawn_fn: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(
+            usize,
+            Box<dyn FnOnce() + Send + 'static>,
+        ) -> io::Result<std::thread::JoinHandle<()>>,
+    {
         let threads = threads.max(1);
         let capacity = capacity.max(1);
-        let queue: Arc<(Mutex<VecDeque<FsJob>>, Condvar)> = Arc::new((
-            Mutex::new(VecDeque::with_capacity(capacity.min(256))),
+        let shared: Arc<(Mutex<FsPoolState>, Condvar)> = Arc::new((
+            Mutex::new(FsPoolState {
+                queue: VecDeque::with_capacity(capacity.min(256)),
+                closed: false,
+            }),
             Condvar::new(),
         ));
+        let mut handles = Vec::with_capacity(threads);
+        let mut last_err: Option<io::Error> = None;
         for idx in 0..threads {
-            let shared = Arc::clone(&queue);
-            let _ = std::thread::Builder::new()
-                .name(format!("caph-fs-{idx}"))
-                .spawn(move || {
-                    let (lock, cvar) = &*shared;
-                    loop {
-                        let job = {
-                            let mut guard = match lock.lock() {
+            let worker_shared = Arc::clone(&shared);
+            let worker_mask = affinity_mask.as_ref().map(Arc::clone);
+            let entry: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                if let Some(mask) = worker_mask
+                    && let Err(e) = caph_sys::set_current_thread_affinity(&mask)
+                    && !FS_AFFINITY_WARNED.swap(true, Ordering::Relaxed)
+                {
+                    caph_obs::warn!("restoring shared fs pool CPU affinity mask failed: {e}");
+                }
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        while guard.queue.is_empty() && !guard.closed {
+                            guard = match cvar.wait(guard) {
                                 Ok(g) => g,
                                 Err(poisoned) => poisoned.into_inner(),
                             };
-                            while guard.is_empty() {
-                                guard = match cvar.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(poisoned) => poisoned.into_inner(),
-                                };
-                            }
-                            guard.pop_front()
-                        };
-                        if let Some(job) = job {
-                            let _ = catch_unwind(AssertUnwindSafe(job));
                         }
-                    }
-                });
+                        if let Some(job) = guard.queue.pop_front() {
+                            job
+                        } else {
+                            break;
+                        }
+                    };
+                    let _ = catch_unwind(AssertUnwindSafe(job));
+                }
+            });
+            match spawn_fn(idx, entry) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => last_err = Some(e),
+            }
         }
-        Self {
-            queue,
+        let started = handles.len();
+        if started == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                io::Error::other("shared fs pool failed to spawn any worker threads")
+            }));
+        }
+        if started < threads
+            && let Some(err) = last_err
+        {
+            caph_obs::warn!(
+                "shared fs pool started {started}/{threads} worker threads (last spawn error: {err})"
+            );
+        }
+        Ok(Self {
+            shared,
             permits: Arc::new(Semaphore::new(capacity)),
-        }
+            #[cfg(test)]
+            worker_count: started,
+            handles: Mutex::new(handles),
+        })
     }
 
     fn try_submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
@@ -224,8 +322,8 @@ impl FsPool {
         self.enqueue(Box::new(move || {
             let _permit = permit;
             job();
-        }));
-        true
+        }))
+        .is_ok()
     }
 
     async fn run_blocking<R: Send + 'static>(
@@ -241,48 +339,130 @@ impl FsPool {
             let _permit = permit;
             let res = f();
             let _ = tx.send(res);
-        }));
+        }))
+        .map_err(|_| io::Error::other("shared fs pool closed"))?;
         rx.await
             .map_err(|_| io::Error::other("shared fs pool task panicked"))
     }
 
-    fn enqueue(&self, job: FsJob) {
-        let (lock, cvar) = &*self.queue;
+    fn enqueue(&self, job: FsJob) -> Result<(), FsJob> {
+        let (lock, cvar) = &*self.shared;
         let mut guard = match lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.push_back(job);
+        if guard.closed {
+            return Err(job);
+        }
+        guard.queue.push_back(job);
         drop(guard);
         cvar.notify_one();
+        Ok(())
     }
 }
 
-fn shared_fs_pool() -> &'static FsPool {
-    static POOL: OnceLock<FsPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let cpus = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1);
-        FsPool::new(fs_pool_thread_count(cpus), FS_POOL_QUEUE_CAPACITY)
-    })
+impl Drop for FsPool {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.closed = true;
+            drop(guard);
+            cvar.notify_all();
+        }
+        let handles = std::mem::take(
+            &mut *self
+                .handles
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
 }
 
-/// Nonblocking fire-and-forget submission onto the process-wide bounded FS
+static SHARED_FS_POOL: OnceLock<FsPool> = OnceLock::new();
+static SHARED_FS_POOL_INIT: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    static TEST_REJECT_FS_BG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_test_reject_fs_bg<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_REJECT_FS_BG.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_REJECT_FS_BG.with(|c| c.replace(true));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn shared_fs_pool() -> Option<&'static FsPool> {
+    if let Some(pool) = SHARED_FS_POOL.get() {
+        return Some(pool);
+    }
+    let _init_guard = SHARED_FS_POOL_INIT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pool) = SHARED_FS_POOL.get() {
+        return Some(pool);
+    }
+    let (affinity_mask, cpus) = fs_pool_affinity_and_cpus();
+    match FsPool::try_new(
+        fs_pool_thread_count(cpus),
+        FS_POOL_QUEUE_CAPACITY,
+        affinity_mask,
+    ) {
+        Ok(pool) => {
+            let _ = SHARED_FS_POOL.set(pool);
+            SHARED_FS_POOL.get()
+        }
+        Err(e) => {
+            caph_obs::warn!("shared fs pool failed to initialize any worker threads: {e}");
+            None
+        }
+    }
+}
+
+/// Nonblocking fire and forget submission onto the process wide bounded FS
 /// blocking pool. Returns `false` immediately without blocking when the pool's
-/// bounded queue is full (allowing callers' RAII guards to release leases).
+/// bounded queue is full or the pool failed to spawn any worker threads
+/// (allowing callers' RAII guards to release leases and escalate cleanly).
 pub(crate) fn try_submit_fs_bg(job: impl FnOnce() + Send + 'static) -> bool {
-    shared_fs_pool().try_submit(job)
+    #[cfg(test)]
+    if TEST_REJECT_FS_BG.with(|c| c.get()) {
+        return false;
+    }
+    let Some(pool) = shared_fs_pool() else {
+        return false;
+    };
+    pool.try_submit(job)
 }
 
-/// Executes blocking filesystem work `f` on the process-wide bounded FS
-/// blocking pool (`clamp(ceil(cpus / 8), 1, 8)` threads), returning once the
-/// result is ready while remaining cleanly cancellable while awaiting a queue
+/// Executes blocking filesystem work `f` on the process wide bounded FS
+/// blocking pool (`clamp(ceil(cpus / 8), 1, 8)` threads), falling back cleanly
+/// to `tokio::task::spawn_blocking` if pool initialization could not spawn any
+/// worker threads, while remaining cleanly cancellable while awaiting a queue
 /// permit.
 pub(crate) async fn run_fs_blocking<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> io::Result<R> {
-    shared_fs_pool().run_blocking(f).await
+    if let Some(pool) = shared_fs_pool() {
+        pool.run_blocking(f).await
+    } else {
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|_| io::Error::other("fallback blocking fs task panicked"))
+    }
 }
 
 /// Global monotonic filesystem observation counter used to order cache
@@ -985,7 +1165,10 @@ mod fs_pool_tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use super::{FsPool, fs_pool_thread_count, run_fs_blocking, try_submit_fs_bg};
+    use super::{
+        FsPool, fs_pool_affinity_and_cpus, fs_pool_thread_count, record_pre_pin_affinity,
+        run_fs_blocking, try_submit_fs_bg,
+    };
 
     #[test]
     fn fs_pool_thread_sizing_matches_clamp_ceil_cpus_div_8() {
@@ -1008,7 +1191,7 @@ mod fs_pool_tests {
         rt.block_on(async {
             // Dedicated small pool (1 thread, capacity 2) to test exact queue bound
             // and panic recovery deterministically.
-            let pool = FsPool::new(1, 2);
+            let pool = FsPool::try_new(1, 2, None).unwrap();
             let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
             let started = Arc::new(AtomicUsize::new(0));
             let s1 = Arc::clone(&started);
@@ -1056,5 +1239,80 @@ mod fs_pool_tests {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         });
+    }
+
+    #[test]
+    fn fs_pool_zero_worker_init_fails_cleanly_and_partial_spawn_still_runs_work() {
+        // 1. If every thread spawn fails, FsPool::try_new_with_spawner MUST
+        //    return Err instead of publishing a 0 worker pool that strands work.
+        let err = match FsPool::try_new_with_spawner(4, 16, None, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "simulated EAGAIN",
+            ))
+        }) {
+            Ok(_) => panic!("0 spawned workers must fail cleanly"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // 2. Partial startup (1 of 4 spawns succeeds) returns a live 1 worker
+        //    pool that executes work cleanly and joins cleanly on Drop.
+        let pool = FsPool::try_new_with_spawner(4, 8, None, |idx, entry| {
+            if idx == 0 {
+                std::thread::Builder::new()
+                    .name("caph-fs-partial-0".to_owned())
+                    .spawn(entry)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated partial EAGAIN",
+                ))
+            }
+        })
+        .expect("partial startup with >= 1 worker must succeed");
+        assert_eq!(pool.worker_count, 1);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(pool.run_blocking(|| 123usize)).unwrap();
+        assert_eq!(out, 123);
+        drop(pool);
+    }
+
+    #[test]
+    fn fs_pool_captures_pre_pin_affinity_and_restores_mask_on_pool_threads() {
+        let initial_cpus = caph_sys::allowed_cpus();
+        assert!(!initial_cpus.is_empty());
+        record_pre_pin_affinity(&initial_cpus);
+        let (captured_mask, captured_cpus) = fs_pool_affinity_and_cpus();
+        assert!(captured_cpus >= 1);
+        assert!(captured_mask.is_some());
+
+        // Spawn a helper thread pinned to a single CPU and initialize a
+        // dedicated FsPool from that pinned thread using the captured original
+        // affinity mask: the pool thread must restore the full mask rather than
+        // inheriting the single pinned CPU.
+        let mask_for_pool = Arc::<[usize]>::from(initial_cpus.as_slice());
+        let expected_cpus = initial_cpus.clone();
+        let observed = std::thread::spawn(move || {
+            let _ = caph_sys::pin_current_thread_to_cpu(expected_cpus[0]);
+            let pool = FsPool::try_new(1, 4, Some(mask_for_pool)).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(pool.try_submit(move || {
+                let _ = tx.send(caph_sys::allowed_cpus());
+            }));
+            let pool_cpus = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            drop(pool);
+            pool_cpus
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            observed, initial_cpus,
+            "caph-fs-* pool thread must restore the pre pinning CPU affinity mask"
+        );
     }
 }

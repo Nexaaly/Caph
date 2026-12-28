@@ -317,11 +317,13 @@ enum OutputSegment {
 }
 
 /// Reusable bounded staging buffer for small final `DATA(END_STREAM)` frames
-/// (`Terminal DATA Grouping`).
+/// (`Terminal DATA Grouping`, Proof #23 `tdg_causality_and_byte_conservation`,
+/// formally verified via `nxmath` `lean_check` Lean 4.36.0 record
+/// `a4630c737fb2-94t6snab` rather than `verification/src/proofs.rs`).
 ///
 /// Loaned to a connection during a synchronous receive scope via
 /// [`Connection::attach_terminal_scratch`] and always sealed before returning
-/// via [`Connection::detach_terminal_scratch`], keeping idle per-connection
+/// via [`Connection::detach_terminal_scratch`], keeping idle per connection
 /// overhead to a single `Option<Box<TerminalRun>>` (`8 B`).
 #[derive(Debug)]
 pub struct TerminalRun {
@@ -1484,7 +1486,7 @@ impl Connection {
 
     /// Like [`Connection::recv_with_fast_path`], additionally capping proactive
     /// new `HEADERS` intake at `intake_pause_water` (clamped to
-    /// `<= INTAKE_PAUSE_WATER`) so reactors with a bounded per visit TX quantum
+    /// `1..=INTAKE_PAUSE_WATER`) so reactors with a bounded per visit TX quantum
     /// keep materialized `OutputQueue` depth aligned to one TX quantum while
     /// still processing leading control frames (`WINDOW_UPDATE`, `PING`,
     /// `RST_STREAM`, `SETTINGS`, `GOAWAY`).
@@ -1498,7 +1500,7 @@ impl Connection {
     where
         F: FnMut(&FastH2Request<'_>, &mut FastH2Responder<'_>),
     {
-        let cap = intake_pause_water.min(INTAKE_PAUSE_WATER);
+        let cap = intake_pause_water.clamp(1, INTAKE_PAUSE_WATER);
         self.recv_inner(input, now, cap, &mut fast::WithFastPath(on_fast))
     }
 
@@ -1730,6 +1732,9 @@ impl Connection {
     }
 
     fn return_stream_credit(&mut self, id: u32) {
+        if self.phase == Phase::Failed {
+            return;
+        }
         let threshold = (self.config.stream_window / 4).max(1);
         if let Some(stream) = self.streams.get_mut(&id)
             && stream.recv_open

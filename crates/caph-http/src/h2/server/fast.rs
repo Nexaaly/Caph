@@ -323,11 +323,11 @@ impl<'a> FastH2Responder<'a> {
         self.handled = true;
 
         let body_len_usize = bytes.len();
-        let body_len = body_len_usize as i64;
         let data_wire = self.conn.data_wire_len(body_len_usize);
         let total_wire = headers_wire.saturating_add(data_wire);
 
-        if self.conn.can_bypass_ready(body_len_usize)
+        if let Ok(body_len) = i64::try_from(body_len_usize)
+            && self.conn.can_bypass_ready(body_len_usize)
             && body_len <= self.conn.peer_window
             && body_len <= self.conn.send_window
             && self.conn.pending_output_len().saturating_add(total_wire) <= OUTPUT_HIGH_WATER
@@ -778,7 +778,6 @@ impl<'a> FastH2Responder<'a> {
         self.handled = true;
 
         let body_len_usize = bytes.len();
-        let body_len = body_len_usize as i64;
         let data_wire = self.conn.data_wire_len(body_len_usize);
         let fits_output = if pending
             .saturating_add(headers_bound)
@@ -793,7 +792,8 @@ impl<'a> FastH2Responder<'a> {
             pending.saturating_add(tight).saturating_add(data_wire) <= OUTPUT_HIGH_WATER
         };
 
-        if fits_output
+        if let Ok(body_len) = i64::try_from(body_len_usize)
+            && fits_output
             && self.conn.can_bypass_ready(body_len_usize)
             && body_len <= self.conn.peer_window
             && body_len <= self.conn.send_window
@@ -895,14 +895,14 @@ impl<'a> FastH2Responder<'a> {
         self.handled = true;
 
         let body_len_usize = bytes.len();
-        let body_len = body_len_usize as i64;
         let data_wire = self.conn.data_wire_len(body_len_usize);
         let fits_output = pending
             .saturating_add(headers_wire)
             .saturating_add(data_wire)
             <= OUTPUT_HIGH_WATER;
 
-        if fits_output
+        if let Ok(body_len) = i64::try_from(body_len_usize)
+            && fits_output
             && self.conn.can_bypass_ready(body_len_usize)
             && body_len <= self.conn.peer_window
             && body_len <= self.conn.send_window
@@ -995,13 +995,13 @@ impl<'a> FastH2Responder<'a> {
         self.handled = true;
 
         let body_len_usize = bytes.len();
-        let body_len = body_len_usize as i64;
         let data_wire = self.conn.data_wire_len(body_len_usize);
 
-        if pending
-            .saturating_add(headers_wire)
-            .saturating_add(data_wire)
-            <= OUTPUT_HIGH_WATER
+        if let Ok(body_len) = i64::try_from(body_len_usize)
+            && pending
+                .saturating_add(headers_wire)
+                .saturating_add(data_wire)
+                <= OUTPUT_HIGH_WATER
             && self.conn.can_bypass_ready(body_len_usize)
             && body_len <= self.conn.peer_window
             && body_len <= self.conn.send_window

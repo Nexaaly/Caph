@@ -20,10 +20,20 @@ use crate::{
     stream::{RawServerTlsParts, ServerTls, write_vectored_coalesced},
 };
 
-/// Per-worker reusable ciphertext gather slab size (`68 KiB = 69,632 B`),
+/// Per worker reusable ciphertext gather slab size (`68 KiB = 69,632 B`),
 /// sized to coalesce four full 16 KiB TLS 1.3 records (`4 * 16,406 = 65,624 B`)
 /// plus framing headroom into one nonblocking `send(2)` while keeping two Zen 2
 /// SMT siblings inside their shared 512 KiB L2 cache.
+///
+/// Proof #24 (`gather_sink_wire_conservation_and_bound`, formally verified via
+/// `nxmath` `lean_check` Lean 4.36.0 record `c9dda3b962b6-3rncffuh` rather than
+/// `verification/src/proofs.rs`) proves wire byte conservation and the
+/// `<= H2_TLS_CIPHER_SLAB` gather slab bound for [`GatherSocketSink`]. Note
+/// that `rustls::ServerConnection::set_buffer_limit(Some(H2_TLS_CIPHER_SLAB))`
+/// caps the plaintext side staging budget before record framing overhead; the
+/// HTTP/2 reactor stages at most `64 KiB` plaintext (four records) after
+/// draining residual ciphertext first, keeping normal 4 record reactor batches
+/// strictly within `68 KiB`.
 pub const H2_TLS_CIPHER_SLAB: usize = 68 * 1024;
 
 /// Reusable worker-local ciphertext gather slab passed to
@@ -299,12 +309,15 @@ impl Write for DirectNonBlockingWriter<'_> {
     }
 }
 
-/// Small multi-slice ciphertext gather ceiling (`4 KiB`): tiny fragmented TLS
-/// chunks (such as a `KeyUpdate` + small H2 response) coalesce into the
-/// worker-local [`GatherSlab`] for a single `send(2)`, while multi-record bulk
-/// TLS ciphertext (`> 4 KiB`, e.g. four `16,406 B` records) passes directly to
-/// nonblocking `sendmsg(2)` (`writev`) with zero userspace `memcpy` and zero
-/// L1d cache eviction.
+/// Small multi slice ciphertext gather ceiling (`4 KiB`): tiny fragmented TLS
+/// chunks (such as a `KeyUpdate` plus a small H2 response) coalesce into the
+/// worker local [`GatherSlab`] via [`GatherSinkCore`] (Proof #24, `nxmath`
+/// `lean_check` Lean 4.36.0 record `c9dda3b962b6-3rncffuh`) for a single
+/// `send(2)`, while multi record bulk TLS ciphertext (`> 4 KiB`, for example
+/// four `16,406 B` records) bypasses the slab directly to nonblocking
+/// `sendmsg(2)` (`writev`) with zero userspace `memcpy`, keeping the gather
+/// slab empty (`0 <= H2_TLS_CIPHER_SLAB`) while returning the exact kernel byte
+/// count.
 const CIPHER_GATHER_THRESHOLD: usize = 4 * 1024;
 
 struct AdaptiveCipherSinkCore<'a, S: NonBlockingSender> {
@@ -402,10 +415,12 @@ impl AsRawFd for RawRustlsStream {
 }
 
 impl RawRustlsStream {
-    /// Deregisters `stream`'s Tokio `TcpStream`, sets rustls's send buffer
-    /// limit to [`H2_TLS_CIPHER_SLAB`] (`68 KiB`), and preserves all unread
-    /// TLS RX bytes, buffered plaintext, buffered ciphertext, session tickets,
-    /// `KeyUpdate`, and `close_notify` state.
+    /// Deregisters `stream`'s Tokio `TcpStream`, sets rustls's plaintext side
+    /// send buffer limit to [`H2_TLS_CIPHER_SLAB`] (`68 KiB`, keeping normal
+    /// four record `64 KiB` reactor plaintext bursts within `68 KiB`
+    /// ciphertext), and preserves all unread TLS RX bytes, buffered plaintext,
+    /// buffered ciphertext, session tickets, `KeyUpdate`, and `close_notify`
+    /// state.
     pub(crate) fn from_server_tls(stream: ServerTls<TokioTcpStream>) -> io::Result<Self> {
         let mut parts = stream.into_raw_parts();
         let io = parts.io.into_std()?;
@@ -532,7 +547,18 @@ impl RawRustlsStream {
 
     /// Queues a TLS 1.3 `KeyUpdate` (RFC 8446 section 4.6.3) to rotate traffic
     /// keys on the next flush.
+    ///
+    /// Rejects key rotation once local `close_notify` has been queued
+    /// (RFC 8446 section 6.1) or when a latched transport write error is
+    /// pending.
     pub fn refresh_traffic_keys(&mut self) -> io::Result<()> {
+        self.take_pending_write_err()?;
+        if self.close_sent {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "cannot refresh traffic keys after TLS close_notify",
+            ));
+        }
         self.conn.refresh_traffic_keys().map_err(io::Error::other)
     }
 
@@ -841,6 +867,10 @@ impl RawRustlsStream {
                 self.conn.writer().flush()?;
                 if self.conn.wants_write() {
                     self.flush_ciphertext(slab)?;
+                    if self.pending_write_err.is_some() {
+                        let _ = self.io.shutdown(Shutdown::Write);
+                        return self.take_pending_write_err();
+                    }
                     if self.conn.wants_write() {
                         return Err(io::ErrorKind::WouldBlock.into());
                     }
@@ -852,6 +882,10 @@ impl RawRustlsStream {
         }
         let flush_res = if self.conn.wants_write() {
             match self.flush_ciphertext(slab) {
+                Ok(_) if self.pending_write_err.is_some() => {
+                    let _ = self.io.shutdown(Shutdown::Write);
+                    self.take_pending_write_err()
+                }
                 Ok(_) if self.conn.wants_write() => return Err(io::ErrorKind::WouldBlock.into()),
                 Ok(_) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
@@ -1534,5 +1568,44 @@ mod tests {
                 MockSendCall::Vectored(2, 32_812)
             ]
         );
+    }
+
+    #[test]
+    fn refresh_traffic_keys_rejects_after_close_notify_and_latched_write_error() {
+        block_on(async {
+            // 1. Latched pending_write_err must surface immediately from
+            //    refresh_traffic_keys instead of rotating keys.
+            let (mut raw_err, _cli_err) = raw_pair().await;
+            raw_err.pending_write_err = Some(io::ErrorKind::WriteZero);
+            let err = raw_err
+                .refresh_traffic_keys()
+                .expect_err("latched write error must fail refresh_traffic_keys");
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+
+            // 2. Once close_notify is queued (`close_sent = true`),
+            //    refresh_traffic_keys must refuse with BrokenPipe so no
+            //    KeyUpdate record can ever be appended after close_notify.
+            let (mut raw_closed, _cli_closed) = raw_pair().await;
+            raw_closed.close_sent = true;
+            let err = raw_closed
+                .refresh_traffic_keys()
+                .expect_err("close_sent must reject refresh_traffic_keys");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        });
+    }
+
+    #[test]
+    fn try_shutdown_surfaces_latched_write_zero_immediately_without_wouldblock() {
+        block_on(async {
+            let (mut raw, _cli) = raw_pair().await;
+            let mut slab = GatherSlab::new();
+            assert_eq!(raw.write_plaintext(b"pending-body").unwrap(), 12);
+            assert!(raw.wants_write());
+            raw.pending_write_err = Some(io::ErrorKind::WriteZero);
+            let err = raw
+                .try_shutdown(&mut slab)
+                .expect_err("try_shutdown must surface latched WriteZero");
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        });
     }
 }

@@ -114,13 +114,14 @@ fn ktls_env_enabled(val: Option<&OsStr>) -> bool {
     )
 }
 
-/// Returns whether explicit Linux kTLS opt in (`CAPH_KTLS=1`) is enabled for
-/// this process.
+/// Returns whether explicit Linux kTLS opt in (`CAPH_KTLS` set to `"1"`,
+/// `"true"`, `"TRUE"`, `"yes"`, or `"YES"`, cached process wide via `OnceLock`)
+/// is enabled for this process.
 ///
 /// Linux software kTLS is gated off by default so HTTP/2 uses buffered
 /// userspace `rustls::ServerConnection` (`aws-lc-rs`), avoiding kernel
 /// `tls_sw_sendmsg` overhead and cgroup `tls_rec` memory amplification while
-/// keeping kTLS cleanly available when explicitly requested via `CAPH_KTLS=1`.
+/// keeping kTLS cleanly available when explicitly requested via `CAPH_KTLS`.
 pub fn ktls_opt_in() -> bool {
     static OPT_IN: OnceLock<bool> = OnceLock::new();
     *OPT_IN.get_or_init(|| ktls_env_enabled(std::env::var_os("CAPH_KTLS").as_deref()))
@@ -134,9 +135,10 @@ pub fn kernel_support() -> KtlsSupport {
 
 /// Returns effective Linux kernel kTLS capability details for this process.
 ///
-/// Linux software kTLS is gated off by default; unless `CAPH_KTLS=1` is set in
-/// the environment, returns [`KtlsSupport::disabled`] so HTTP/2 stays on
-/// buffered `rustls::ServerConnection`.
+/// Linux software kTLS is gated off by default; unless `CAPH_KTLS` enables opt
+/// in (`"1"`, `"true"`, `"TRUE"`, `"yes"`, or `"YES"`), returns
+/// [`KtlsSupport::disabled`] so HTTP/2 stays on buffered
+/// `rustls::ServerConnection`.
 pub fn support() -> KtlsSupport {
     if !ktls_opt_in() {
         return KtlsSupport::disabled();
@@ -1283,6 +1285,11 @@ impl<O: KtlsOps> RawKtlsStream<O> {
             .send_vectored_nonblocking(self.io.as_raw_fd(), bufs)?;
         self.core.record_app_tx(n);
         Ok(n)
+    }
+
+    #[inline]
+    pub fn peer_closed(&self) -> bool {
+        self.core.peer_closed
     }
 
     /// Nonblocking graceful TLS shutdown: flushes pending control/staged

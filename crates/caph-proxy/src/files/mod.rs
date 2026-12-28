@@ -39,9 +39,11 @@ mod send;
 mod tests;
 
 use std::{
+    collections::VecDeque,
     io,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -50,6 +52,7 @@ use std::{
 use caph_config::{Coding, Encode, FilesSpec, HeaderOp, RequestVars};
 use caph_files::Conditions;
 use caph_http::io::{Either, race};
+use tokio::sync::{Semaphore, oneshot};
 
 pub use self::cache::StaticH2Fields;
 pub(crate) use self::cache::record_pre_pin_parallelism;
@@ -144,6 +147,141 @@ const MAX_WORKER_CACHE_BUDGET: usize = 16 * 1024 * 1024;
 /// Smaller per-thread budget for non-worker threads (such as main runtime
 /// threads driving HTTP/3 or test threads).
 const MAIN_THREAD_CACHE_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Maximum worker threads in the process-wide shared static filesystem pool
+/// (`clamp(ceil(cpus / 8), 1, 8)` = 8 threads on 64 cores), preventing 64
+/// pinned worker Tokio runtimes from spawning 64 separate blocking pools and
+/// glibc arenas.
+const MAX_FS_POOL_THREADS: usize = 8;
+/// Bounded queue capacity for the shared filesystem blocking pool.
+const FS_POOL_QUEUE_CAPACITY: usize = 1024;
+
+type FsJob = Box<dyn FnOnce() + Send + 'static>;
+
+#[inline]
+const fn fs_pool_thread_count(cpus: usize) -> usize {
+    let scaled = cpus.div_ceil(8);
+    if scaled < 1 {
+        1
+    } else if scaled > MAX_FS_POOL_THREADS {
+        MAX_FS_POOL_THREADS
+    } else {
+        scaled
+    }
+}
+
+struct FsPool {
+    queue: Arc<(Mutex<VecDeque<FsJob>>, Condvar)>,
+    permits: Arc<Semaphore>,
+}
+
+impl FsPool {
+    fn new(threads: usize, capacity: usize) -> Self {
+        let threads = threads.max(1);
+        let capacity = capacity.max(1);
+        let queue: Arc<(Mutex<VecDeque<FsJob>>, Condvar)> = Arc::new((
+            Mutex::new(VecDeque::with_capacity(capacity.min(256))),
+            Condvar::new(),
+        ));
+        for idx in 0..threads {
+            let shared = Arc::clone(&queue);
+            let _ = std::thread::Builder::new()
+                .name(format!("caph-fs-{idx}"))
+                .spawn(move || {
+                    let (lock, cvar) = &*shared;
+                    loop {
+                        let job = {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            while guard.is_empty() {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(poisoned) => poisoned.into_inner(),
+                                };
+                            }
+                            guard.pop_front()
+                        };
+                        if let Some(job) = job {
+                            let _ = catch_unwind(AssertUnwindSafe(job));
+                        }
+                    }
+                });
+        }
+        Self {
+            queue,
+            permits: Arc::new(Semaphore::new(capacity)),
+        }
+    }
+
+    fn try_submit(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+            return false;
+        };
+        self.enqueue(Box::new(move || {
+            let _permit = permit;
+            job();
+        }));
+        true
+    }
+
+    async fn run_blocking<R: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> io::Result<R> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| io::Error::other("shared fs pool closed"))?;
+        let (tx, rx) = oneshot::channel();
+        self.enqueue(Box::new(move || {
+            let _permit = permit;
+            let res = f();
+            let _ = tx.send(res);
+        }));
+        rx.await
+            .map_err(|_| io::Error::other("shared fs pool task panicked"))
+    }
+
+    fn enqueue(&self, job: FsJob) {
+        let (lock, cvar) = &*self.queue;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push_back(job);
+        drop(guard);
+        cvar.notify_one();
+    }
+}
+
+fn shared_fs_pool() -> &'static FsPool {
+    static POOL: OnceLock<FsPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        FsPool::new(fs_pool_thread_count(cpus), FS_POOL_QUEUE_CAPACITY)
+    })
+}
+
+/// Nonblocking fire-and-forget submission onto the process-wide bounded FS
+/// blocking pool. Returns `false` immediately without blocking when the pool's
+/// bounded queue is full (allowing callers' RAII guards to release leases).
+pub(crate) fn try_submit_fs_bg(job: impl FnOnce() + Send + 'static) -> bool {
+    shared_fs_pool().try_submit(job)
+}
+
+/// Executes blocking filesystem work `f` on the process-wide bounded FS
+/// blocking pool (`clamp(ceil(cpus / 8), 1, 8)` threads), returning once the
+/// result is ready while remaining cleanly cancellable while awaiting a queue
+/// permit.
+pub(crate) async fn run_fs_blocking<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+) -> io::Result<R> {
+    shared_fs_pool().run_blocking(f).await
+}
 
 /// Global monotonic filesystem observation counter used to order cache
 /// publishes and invalidations across overlapping blocking reads.
@@ -483,7 +621,7 @@ async fn serve_miss<D: Downstream>(
     let spec = request.spec.clone();
     let path = request.path.to_vec();
 
-    let ResolveOutcome { result, done_seq } = tokio::task::spawn_blocking(move || {
+    let ResolveOutcome { result, done_seq } = run_fs_blocking(move || {
         resolve_and_maybe_read(&ResolveInput {
             spec: &spec,
             path: &path,
@@ -495,8 +633,7 @@ async fn serve_miss<D: Downstream>(
             hint,
         })
     })
-    .await
-    .map_err(io::Error::other)?;
+    .await?;
 
     let guard_token = guard.as_ref().map(|g| g.token);
     let loaded = match result {
@@ -589,4 +726,85 @@ async fn serve_miss<D: Downstream>(
     }
 
     send_loaded(d, request, head_only, loaded).await
+}
+
+#[cfg(test)]
+mod fs_pool_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{FsPool, fs_pool_thread_count, run_fs_blocking, try_submit_fs_bg};
+
+    #[test]
+    fn fs_pool_thread_sizing_matches_clamp_ceil_cpus_div_8() {
+        assert_eq!(fs_pool_thread_count(0), 1);
+        assert_eq!(fs_pool_thread_count(1), 1);
+        assert_eq!(fs_pool_thread_count(8), 1);
+        assert_eq!(fs_pool_thread_count(9), 2);
+        assert_eq!(fs_pool_thread_count(16), 2);
+        assert_eq!(fs_pool_thread_count(32), 4);
+        assert_eq!(fs_pool_thread_count(64), 8);
+        assert_eq!(fs_pool_thread_count(128), 8);
+    }
+
+    #[test]
+    fn fs_pool_enforces_bounded_queue_and_isolates_panics() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Dedicated small pool (1 thread, capacity 2) to test exact queue bound
+            // and panic recovery deterministically.
+            let pool = FsPool::new(1, 2);
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+            let started = Arc::new(AtomicUsize::new(0));
+            let s1 = Arc::clone(&started);
+            assert!(pool.try_submit(move || {
+                s1.fetch_add(1, Ordering::SeqCst);
+                let _ = gate_rx.recv();
+            }));
+            // Wait until job 1 is running so it holds permit 1.
+            while started.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            // Job 2 occupies permit 2; job 3 must be rejected cleanly without blocking.
+            let ran2 = Arc::new(AtomicUsize::new(0));
+            let r2 = Arc::clone(&ran2);
+            assert!(pool.try_submit(move || {
+                r2.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(
+                !pool.try_submit(|| {}),
+                "try_submit must reject nonblockingly when bounded queue is full"
+            );
+
+            // Release job 1 and verify job 2 completes and pool accepts new jobs.
+            let _ = gate_tx.send(());
+            let val = pool.run_blocking(|| 42usize).await.unwrap();
+            assert_eq!(val, 42);
+            assert_eq!(ran2.load(Ordering::SeqCst), 1);
+
+            // A panicking task returns Err without killing the pool thread.
+            let err = pool
+                .run_blocking(|| -> usize { panic!("intentional fs pool panic") })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("panicked"));
+            assert_eq!(pool.run_blocking(|| 99usize).await.unwrap(), 99);
+
+            // Shared process-wide pool handles both async blocking and bg tasks cleanly.
+            let done = Arc::new(AtomicUsize::new(0));
+            let d = Arc::clone(&done);
+            assert!(try_submit_fs_bg(move || {
+                d.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert_eq!(run_fs_blocking(|| 7usize).await.unwrap(), 7);
+            while done.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+    }
 }

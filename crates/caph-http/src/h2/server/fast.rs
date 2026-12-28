@@ -415,9 +415,7 @@ impl<'a> FastH2Responder<'a> {
 
         self.handled = true;
         self.conn
-            .write_preencoded_headers(self.stream_id, blocks, false);
-        self.conn
-            .write_data_frames_end_stream(self.stream_id, payload);
+            .write_preencoded_headers_and_data_inline(self.stream_id, blocks, payload);
         self.conn.send_window -= body_len;
         self.conn.record_bypass(payload.len());
         self.direct_bytes = payload.len();
@@ -576,16 +574,14 @@ impl<'a> FastH2Responder<'a> {
 
         self.handled = true;
 
-        *plan_out = self.conn.write_dynamic_headers_tracked(
+        *plan_out = self.conn.write_dynamic_headers_and_data_inline_tracked(
             self.stream_id,
             status,
             fields,
             date_epoch,
             false,
-            false,
+            payload,
         );
-        self.conn
-            .write_data_frames_end_stream(self.stream_id, payload);
         self.conn.send_window -= body_len;
         self.conn.record_bypass(payload.len());
         self.direct_bytes = payload.len();
@@ -661,11 +657,9 @@ impl<'a> FastH2Responder<'a> {
         let max_frame = self.conn.peer_max_frame;
         let sid = self.stream_id;
         if block.len() <= max_frame && payload.len() <= max_frame {
-            self.conn.out.inline_write(|out| {
+            self.conn.out.append_terminal_response(sid, payload, |out| {
                 frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, sid);
                 out.extend_from_slice(block);
-                frame::write_header(out, payload.len(), frame::DATA, frame::END_STREAM, sid);
-                out.extend_from_slice(payload);
             });
             self.conn.trace.record(
                 "tx HEADERS stream={a} plan={b}",

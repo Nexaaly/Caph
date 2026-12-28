@@ -2969,7 +2969,6 @@ impl FastStaticQuery<'_> {
 }
 
 struct BgRefreshJob {
-    handle: tokio::runtime::Handle,
     origin_cache: Arc<Mutex<FileCache>>,
     oracle: Option<Arc<StatOracle>>,
     key: FileCacheKey,
@@ -2986,12 +2985,15 @@ struct BgRefreshJob {
 
 impl BgRefreshJob {
     fn spawn(self) {
-        let handle = self.handle.clone();
-        handle.spawn(run_bg_revalidate(self));
+        // Submit straight to the shared process-wide bounded FS blocking pool
+        // (zero per-worker Tokio blocking pool or task allocation). If the
+        // bounded queue is saturated, `self` drops cleanly here so its RAII
+        // `bg_guard` and `oracle_guard` release their leases immediately.
+        let _ = super::try_submit_fs_bg(move || run_bg_revalidate(self));
     }
 }
 
-async fn run_bg_revalidate(mut job: BgRefreshJob) {
+fn run_bg_revalidate(mut job: BgRefreshJob) {
     let spec = Arc::clone(&job.route_cfg.spec);
     let encode_cfg = job.route_cfg.encode.clone();
     let path_for_blocking = job.path.to_vec();
@@ -3014,24 +3016,16 @@ async fn run_bg_revalidate(mut job: BgRefreshJob) {
         if_range: None,
     };
 
-    let blocking = tokio::task::spawn_blocking(move || {
-        resolve_and_maybe_read(&ResolveInput {
-            spec: &spec,
-            path: &path_for_blocking,
-            sidecar_cands: &sidecar_buf[..sidecar_n],
-            conditions: &owned_conditions,
-            accept_encoding: None,
-            encode: encode_cfg.as_deref(),
-            can_stream,
-            hint: Some(hint),
-        })
-    })
-    .await;
-
-    let Ok(ResolveOutcome { result, done_seq }) = blocking else {
-        // JoinError on runtime shutdown or panic: RAII guards clear leases on drop.
-        return;
-    };
+    let ResolveOutcome { result, done_seq } = resolve_and_maybe_read(&ResolveInput {
+        spec: &spec,
+        path: &path_for_blocking,
+        sidecar_cands: &sidecar_buf[..sidecar_n],
+        conditions: &owned_conditions,
+        accept_encoding: None,
+        encode: encode_cfg.as_deref(),
+        can_stream,
+        hint: Some(hint),
+    });
 
     let bg_token = Some(job.bg_guard.token);
     let oracle_token = job.oracle_guard.as_ref().map(|g| g.token);
@@ -3314,10 +3308,7 @@ pub(super) fn lookup_fast_with_lease_at(
             return None;
         }
 
-        let rt_handle = route_cfg
-            .as_ref()
-            .and_then(|_| tokio::runtime::Handle::try_current().ok());
-        let can_spawn_bg = route_cfg.is_some() && rt_handle.is_some();
+        let can_spawn_bg = route_cfg.is_some();
 
         let decision = match oracle.as_ref() {
             Some(oracle_arc) => oracle_arc.check_or_claim_probe(
@@ -3414,7 +3405,7 @@ pub(super) fn lookup_fast_with_lease_at(
                     OracleDecision::ClaimedProbe(g) => Some(g),
                     _ => None,
                 };
-                if let (Some(cfg), Some(handle)) = (route_cfg, rt_handle) {
+                if let Some(cfg) = route_cfg {
                     let bg_token = cache.alloc_token();
                     let until = now + REVALIDATE_INFLIGHT_WINDOW;
                     let (hint, want_body) = {
@@ -3438,7 +3429,6 @@ pub(super) fn lookup_fast_with_lease_at(
                     let sidecar_n = sidecar_cands.len().min(sidecar_buf.len());
                     sidecar_buf[..sidecar_n].copy_from_slice(&sidecar_cands[..sidecar_n]);
                     bg_spawn = Some(BgRefreshJob {
-                        handle,
                         origin_cache: Arc::clone(cache_arc),
                         oracle: oracle.clone(),
                         key: q.key,
@@ -4689,9 +4679,11 @@ mod h2_gold_tests {
                 rules: &[],
             };
 
-            // 50 inline lookups right after `revalidate` MUST ALL serve inline (ZERO misses)
-            // and spawn AT MOST ONE background refresh task!
+            // 50 inline lookups right after `revalidate` MUST ALL serve inline (ZERO misses),
+            // advance monotonically from V1 to V2 if the shared OS pool finishes during the
+            // burst, and spawn AT MOST ONE background refresh task!
             let t_stale = Instant::now();
+            let mut saw_v2 = false;
             for step in 0..50u64 {
                 let res = lookup_fast_with_lease_at(
                     &cache,
@@ -4700,7 +4692,24 @@ mod h2_gold_tests {
                     t_stale + Duration::from_micros(step * 10),
                 )
                 .expect("SWR during [revalidate, max_stale_age) must always serve inline");
-                assert_eq!(res.hit.body.as_deref(), Some(&b"BUNDLE_V1"[..]));
+                let body = res.hit.body.as_deref();
+                if step == 0 {
+                    assert_eq!(
+                        body,
+                        Some(&b"BUNDLE_V1"[..]),
+                        "first lookup must serve stale V1 immediately without blocking on disk"
+                    );
+                } else if saw_v2 {
+                    assert_eq!(
+                        body,
+                        Some(&b"BUNDLE_V2_RELOADED"[..]),
+                        "once V2 is published, lookups must never regress back to V1"
+                    );
+                } else if body == Some(&b"BUNDLE_V2_RELOADED"[..]) {
+                    saw_v2 = true;
+                } else {
+                    assert_eq!(body, Some(&b"BUNDLE_V1"[..]));
+                }
             }
             assert_eq!(
                 lock_cache(&cache).bg_spawns,

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use super::{
     ChunkBytes, ClosedBy, Connection, End, Event, FLUSH_TARGET_BYTES, MAX_FLUSH_ROUNDS,
-    OUTPUT_HIGH_WATER, PendingChunk, Phase, QUANTUM, SINGLE_STREAM_FLUSH_BUDGET, Stream,
+    MAX_STREAM_BURST, OUTPUT_HIGH_WATER, PendingChunk, Phase, SINGLE_STREAM_FLUSH_BUDGET, Stream,
+    TLS_RECORD_CHUNK,
     fast::{IndexedFieldPlan, MAX_INDEXED_PLAN_BYTES},
 };
 use crate::{
@@ -320,6 +321,54 @@ impl Connection {
         plan
     }
 
+    pub(super) fn write_dynamic_headers_and_data_inline_tracked<'f>(
+        &mut self,
+        id: u32,
+        status: u16,
+        fields: impl Iterator<Item = (&'f [u8], &'f [u8])>,
+        date_epoch: Option<i64>,
+        stable_representation: bool,
+        payload: &[u8],
+    ) -> Option<IndexedFieldPlan> {
+        self.block.clear();
+        let all_indexed = self.encoder.encode_response_tracked(
+            status,
+            fields,
+            date_epoch,
+            stable_representation,
+            &mut self.block,
+        );
+        let plan = if all_indexed && self.block.len() <= MAX_INDEXED_PLAN_BYTES {
+            IndexedFieldPlan::from_encoded(
+                self.encoder.encoder_id(),
+                self.encoder.table_epoch(),
+                date_epoch,
+                &self.block,
+            )
+        } else {
+            None
+        };
+        let max_frame = self.peer_max_frame.max(1);
+        if self.block.len() <= max_frame && payload.len() <= max_frame {
+            let block = &self.block;
+            self.out.append_terminal_response(id, payload, |out| {
+                frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, id);
+                out.extend_from_slice(block);
+            });
+        } else {
+            let block = &self.block;
+            self.out
+                .inline_write(|out| frame::headers(out, id, block, false, max_frame));
+            self.write_data_frames_end_stream(id, payload);
+        }
+        self.trace.record(
+            "tx HEADERS stream={a} status={b}",
+            u64::from(id),
+            u64::from(status),
+        );
+        plan
+    }
+
     pub(super) fn write_indexed_plan_headers(
         &mut self,
         id: u32,
@@ -383,7 +432,7 @@ impl Connection {
         let max_frame = self.peer_max_frame.max(1);
         if total_len <= max_frame && payload.len() <= max_frame {
             let update_slice = &self.block;
-            self.out.inline_write(|out| {
+            self.out.append_terminal_response(id, payload, |out| {
                 frame::write_header(out, total_len, frame::HEADERS, frame::END_HEADERS, id);
                 if update_len > 0 {
                     out.extend_from_slice(update_slice);
@@ -391,8 +440,6 @@ impl Connection {
                 for block in blocks {
                     out.extend_from_slice(block);
                 }
-                frame::write_header(out, payload.len(), frame::DATA, frame::END_STREAM, id);
-                out.extend_from_slice(payload);
             });
         } else {
             if total_len <= max_frame {
@@ -663,6 +710,7 @@ impl Connection {
             self.reset_bypass_if_idle();
             return;
         }
+        self.out.seal_terminal();
         let solo_stream = self.ready.len() == 1;
         let pass_target = if solo_stream {
             SINGLE_STREAM_FLUSH_BUDGET
@@ -694,13 +742,13 @@ impl Connection {
                 && self.pending_output_len() < OUTPUT_HIGH_WATER
             {
                 // Once a multi stream flush pass has already queued data, stop
-                // before starting another full quantum turn that would cross
-                // `OUTPUT_HIGH_WATER` and emit a tiny trailing fragment.
+                // before starting another turn when less than one full record
+                // chunk fits under `OUTPUT_HIGH_WATER`.
                 if !solo_stream
                     && flushed_payload > 0
                     && self
                         .pending_output_len()
-                        .saturating_add(QUANTUM + frame::HEADER_LEN)
+                        .saturating_add(TLS_RECORD_CHUNK + frame::HEADER_LEN)
                         > OUTPUT_HIGH_WATER
                 {
                     hit_output_cap = true;
@@ -714,7 +762,7 @@ impl Connection {
                 let stream_budget = if solo_stream {
                     SINGLE_STREAM_FLUSH_BUDGET
                 } else {
-                    QUANTUM
+                    MAX_STREAM_BURST
                 };
                 let Some(stream) = self.streams.get_mut(&id) else {
                     continue;
@@ -739,21 +787,30 @@ impl Connection {
                             hit_output_cap = true;
                             break;
                         }
-                        let max_payload_for_out = wire_headroom - frame::HEADER_LEN;
                         let slice_len = front.data.len();
                         let seg_start = front.start;
                         let remaining = slice_len - seg_start;
-                        let n = remaining
-                            .min(available as usize)
-                            .min(max_frame)
-                            .min(stream_budget - sent)
-                            .min(max_payload_for_out);
-                        let seg_end = seg_start + n;
-                        let chunk_done = seg_end == slice_len;
-                        let last = chunk_done && stream.pending.len() == 1;
-                        let end_here = last && matches!(stream.end, Some(End::Plain));
+                        let min_full = max_frame.min(TLS_RECORD_CHUNK);
+                        if !solo_stream
+                            && sent > 0
+                            && remaining >= min_full
+                            && wire_headroom < min_full + frame::HEADER_LEN
+                        {
+                            hit_output_cap = true;
+                            break;
+                        }
                         match &front.data {
                             ChunkBytes::Owned(buf) => {
+                                let max_payload_for_out = wire_headroom - frame::HEADER_LEN;
+                                let n = remaining
+                                    .min(available as usize)
+                                    .min(max_frame)
+                                    .min(stream_budget - sent)
+                                    .min(max_payload_for_out);
+                                let seg_end = seg_start + n;
+                                let chunk_done = seg_end == slice_len;
+                                let last = chunk_done && stream.pending.len() == 1;
+                                let end_here = last && matches!(stream.end, Some(End::Plain));
                                 self.out.inline_write(|out| {
                                     frame::data(out, id, &buf[seg_start..seg_end], end_here);
                                 });
@@ -762,32 +819,63 @@ impl Connection {
                                 } else if let Some(front) = stream.pending.front_mut() {
                                     front.start = seg_end;
                                 }
+                                stream.send_window -= n as i64;
+                                self.send_window -= n as i64;
+                                sent += n;
+                                if end_here {
+                                    stream.end = None;
+                                    finished = true;
+                                    break;
+                                }
                             }
                             ChunkBytes::Shared(arc) => {
-                                let flags = if end_here { frame::END_STREAM } else { 0 };
-                                self.out.inline_write(|out| {
-                                    frame::write_header(out, n, frame::DATA, flags, id);
-                                });
+                                let full_wire = max_frame.saturating_add(frame::HEADER_LEN);
+                                let full_frames = wire_headroom / full_wire;
+                                let rem_wire = wire_headroom % full_wire;
+                                let rem_payload = rem_wire.saturating_sub(frame::HEADER_LEN);
+                                let full_payload = full_frames.saturating_mul(max_frame);
+                                let max_payload_for_out = if !solo_stream
+                                    && full_frames > 0
+                                    && remaining.saturating_sub(full_payload) >= min_full
+                                    && rem_payload < min_full
+                                {
+                                    full_payload
+                                } else {
+                                    full_payload.saturating_add(rem_payload)
+                                };
+                                let n = remaining
+                                    .min(available as usize)
+                                    .min(stream_budget - sent)
+                                    .min(max_payload_for_out);
+                                let seg_end = seg_start + n;
+                                let chunk_done = seg_end == slice_len;
+                                let last = chunk_done && stream.pending.len() == 1;
+                                let end_here = last && matches!(stream.end, Some(End::Plain));
                                 if chunk_done {
                                     let popped = stream.pending.pop_front().expect("checked front");
                                     if let ChunkBytes::Shared(owned_arc) = popped.data {
-                                        self.out.push_shared(owned_arc, seg_start, seg_end);
+                                        self.out.push_shared_data_run(
+                                            id, owned_arc, seg_start, seg_end, max_frame, end_here,
+                                        );
                                     }
                                 } else {
-                                    self.out.push_shared(Arc::clone(arc), seg_start, seg_end);
+                                    let arc_clone = Arc::clone(arc);
+                                    self.out.push_shared_data_run(
+                                        id, arc_clone, seg_start, seg_end, max_frame, end_here,
+                                    );
                                     if let Some(front) = stream.pending.front_mut() {
                                         front.start = seg_end;
                                     }
                                 }
+                                stream.send_window -= n as i64;
+                                self.send_window -= n as i64;
+                                sent += n;
+                                if end_here {
+                                    stream.end = None;
+                                    finished = true;
+                                    break;
+                                }
                             }
-                        }
-                        stream.send_window -= n as i64;
-                        self.send_window -= n as i64;
-                        sent += n;
-                        if end_here {
-                            stream.end = None;
-                            finished = true;
-                            break;
                         }
                         continue;
                     }
@@ -1331,7 +1419,7 @@ mod tests {
             }
         };
 
-        // Phase 1: Flush until initial 65,535-byte connection window is exhausted.
+        // Phase 1a: Flush until initial 65,535-byte connection window is exhausted.
         for _ in 0..8 {
             drain_step(
                 &mut conn,
@@ -1348,9 +1436,23 @@ mod tests {
             "must stop cleanly at initial 65,535-byte flow-control window"
         );
         assert!(ended.is_empty(), "no stream may end before full body fits");
+
+        // Phase 1b: Grant 40,000 bytes of connection window so blocked stream 3
+        // advances ahead of stream 1, verifying fair interleaving across bursts.
+        let mut wu_phase1 = Vec::new();
+        frame::window_update(&mut wu_phase1, 0, 40_000);
+        assert_eq!(conn.recv(&wu_phase1, Instant::now()), wu_phase1.len());
+        drain_step(
+            &mut conn,
+            &mut bodies,
+            &mut ended,
+            &mut drained,
+            &mut frame_order,
+            &mut saw_reset3,
+        );
         assert!(
             frame_order.windows(2).any(|w| w[0] != w[1]),
-            "streams must interleave by QUANTUM: {frame_order:?}"
+            "streams must interleave across bursts/windows: {frame_order:?}"
         );
         for (&s, body) in &bodies {
             assert_eq!(drained.get(&s).copied().unwrap_or(0), body.len());
@@ -1475,7 +1577,7 @@ mod tests {
         let mut winners = Vec::new();
         for _ in 0..8 {
             let mut wu = Vec::new();
-            frame::window_update(&mut wu, 0, QUANTUM as u32);
+            frame::window_update(&mut wu, 0, TLS_RECORD_CHUNK as u32);
             assert_eq!(conn.recv(&wu, now), wu.len());
             conn.flush();
             let mut wire = Vec::new();
@@ -1498,8 +1600,8 @@ mod tests {
         }
         assert_eq!(
             winners,
-            vec![1, 3, 1, 3, 1, 3, 1, 3],
-            "repeated 16 KiB connection WINDOW_UPDATEs must alternate streams 1 and 3 fairly"
+            vec![3, 1, 3, 1, 3, 1, 3, 1],
+            "repeated 16 KiB connection WINDOW_UPDATEs must alternate streams 3 and 1 fairly after stream 1 spent the initial 65,535 B window"
         );
 
         // Also check 3 streams with 24 KiB (1.5 * QUANTUM) updates: every stream
@@ -1620,8 +1722,9 @@ mod tests {
             out
         };
 
-        // (a1) Three 17 KiB streams (51 KiB total): single flush completes ALL three
-        // across 2 rounds without leaving a fragmented 3 KiB tail pass.
+        // (a1) Three 17 KiB streams (51 KiB total): with finish-oriented 80 KiB
+        // MAX_STREAM_BURST, each 17 KiB stream completes in one visit and all
+        // three finish in a single flush pass.
         let mut conn = make_conn(&[1, 3, 5]);
         for id in [1u32, 3, 5] {
             assert!(conn.send_response(id, 200, std::iter::empty(), false));
@@ -1635,18 +1738,18 @@ mod tests {
             frames,
             vec![
                 (1, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (5, 16 * 1024, false),
                 (1, 1024, true),
+                (3, 16 * 1024, false),
                 (3, 1024, true),
+                (5, 16 * 1024, false),
                 (5, 1024, true),
             ],
-            "3 x 17 KiB streams must finish in one multi-round flush pass"
+            "3 x 17 KiB streams must each finish in one burst within one flush pass"
         );
         assert!(!conn.has_runnable_output());
 
         // (a2) One small stream (2 KiB) + one large stream (256 KiB): multi round
-        // fills 242 KiB (2 KiB + 15 full 16 KiB quanta) in one flush call before
+        // fills 242 KiB (2 KiB + 15 full 16 KiB frames) in one flush call before
         // stopping ahead of OUTPUT_HIGH_WATER without a tiny trailing fragment,
         // leaving 16 KiB on stream 3 still runnable.
         let mut conn2 = make_conn(&[1, 3]);
@@ -1660,16 +1763,16 @@ mod tests {
         conn2.flush();
         let frames2 = parse_data_frames(&mut conn2);
         let total2: usize = frames2.iter().map(|&(_, len, _)| len).sum();
-        assert_eq!(total2, 2 * 1024 + 15 * QUANTUM);
+        assert_eq!(total2, 2 * 1024 + 15 * TLS_RECORD_CHUNK);
         let mut expected_frames2 = vec![(1, 2 * 1024, true)];
         expected_frames2.extend(std::iter::repeat_n((3, 16 * 1024, false), 15));
         assert_eq!(frames2, expected_frames2);
         assert!(conn2.has_runnable_output());
 
-        // (b) Six 48 KiB streams (288 KiB total): first flush fills 15 quanta
-        // (240 KiB, rotating fairly across all 6 streams before stopping cleanly
-        // ahead of OUTPUT_HIGH_WATER), second pass drains the remaining 48 KiB
-        // with zero starvation.
+        // (b) Six 48 KiB streams (288 KiB total): with finish-oriented 80 KiB
+        // MAX_STREAM_BURST, first flush finishes streams 1, 3, 5, 7, 9 cleanly
+        // (240 KiB, stopping ahead of OUTPUT_HIGH_WATER), and second pass
+        // completes stream 11 with zero starvation.
         let ids6 = [1u32, 3, 5, 7, 9, 11];
         let mut conn6 = make_conn(&ids6);
         for id in ids6 {
@@ -1684,28 +1787,28 @@ mod tests {
             parse_data_frames(&mut conn6),
             vec![
                 (1, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (5, 16 * 1024, false),
-                (7, 16 * 1024, false),
-                (9, 16 * 1024, false),
-                (11, 16 * 1024, false),
                 (1, 16 * 1024, false),
-                (3, 16 * 1024, false),
-                (5, 16 * 1024, false),
-                (7, 16 * 1024, false),
-                (9, 16 * 1024, false),
-                (11, 16 * 1024, false),
                 (1, 16 * 1024, true),
+                (3, 16 * 1024, false),
+                (3, 16 * 1024, false),
                 (3, 16 * 1024, true),
+                (5, 16 * 1024, false),
+                (5, 16 * 1024, false),
                 (5, 16 * 1024, true),
+                (7, 16 * 1024, false),
+                (7, 16 * 1024, false),
+                (7, 16 * 1024, true),
+                (9, 16 * 1024, false),
+                (9, 16 * 1024, false),
+                (9, 16 * 1024, true),
             ]
         );
         conn6.flush();
         assert_eq!(
             parse_data_frames(&mut conn6),
             vec![
-                (7, 16 * 1024, true),
-                (9, 16 * 1024, true),
+                (11, 16 * 1024, false),
+                (11, 16 * 1024, false),
                 (11, 16 * 1024, true),
             ]
         );
@@ -1716,7 +1819,7 @@ mod tests {
         assert!(conn_cap.send_response(1, 200, std::iter::empty(), false));
         assert!(conn_cap.send_response(3, 200, std::iter::empty(), false));
         conn_cap.advance_output(conn_cap.pending_output_len());
-        // Pre-fill output queue to leave room for exactly two 16 KiB turns (36 KiB headroom).
+        // Pre-fill output queue to leave room for exactly two 16 KiB frames (36 KiB headroom).
         let prefill_len = OUTPUT_HIGH_WATER - (36 * 1024);
         conn_cap
             .out
@@ -1729,8 +1832,8 @@ mod tests {
         conn_cap.flush();
         assert_eq!(
             conn_cap.pending_output_len(),
-            prefill_len + 2 * (QUANTUM + frame::HEADER_LEN),
-            "multi-round flush must stop before a third quantum crosses OUTPUT_HIGH_WATER"
+            prefill_len + 2 * (TLS_RECORD_CHUNK + frame::HEADER_LEN),
+            "multi-round flush must stop before a third full frame crosses OUTPUT_HIGH_WATER"
         );
         assert!(conn_cap.pending_output_len() <= OUTPUT_HIGH_WATER);
         // Pre-fill to exact OUTPUT_HIGH_WATER: flush must emit 0 bytes with zero spin.
@@ -1928,7 +2031,7 @@ mod tests {
             // Exact headroom for one 16 KiB frame on stream 1 plus 16,393 bytes
             // for stream 3 (fits one 16 KiB frame, NOT two 8 KiB frames with two
             // 9 byte headers!).
-            let headroom = 2 * (QUANTUM + frame::HEADER_LEN);
+            let headroom = 2 * (TLS_RECORD_CHUNK + frame::HEADER_LEN);
             let prefill = OUTPUT_HIGH_WATER - headroom;
             conn.out
                 .inline_write(|buf| buf.resize(buf.len() + prefill, 0));

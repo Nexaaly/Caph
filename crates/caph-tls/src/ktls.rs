@@ -6,11 +6,12 @@
 
 use std::{
     cell::RefCell,
+    ffi::OsStr,
     future::poll_fn,
     io::{self, IoSlice},
     os::fd::{AsRawFd, RawFd},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
 };
 
@@ -32,7 +33,10 @@ use tokio::{
     net::TcpStream,
 };
 
-use crate::stream::{ServerTls, accept_with_prefix};
+use crate::{
+    raw_rustls::RawRustlsStream,
+    stream::{ServerTls, accept_with_prefix},
+};
 
 /// Proactive TLS 1.3 TX key update threshold (`1 << 23`), strictly below the
 /// `1 << 24` AES GCM confidentiality limit enforced by RFC 8446 / rustls.
@@ -103,9 +107,41 @@ thread_local! {
     static KTLS_RX_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Returns cached Linux kernel kTLS capability details probed once per process.
-pub fn support() -> KtlsSupport {
+fn ktls_env_enabled(val: Option<&OsStr>) -> bool {
+    matches!(
+        val.and_then(OsStr::to_str),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+/// Returns whether explicit Linux kTLS opt in (`CAPH_KTLS=1`) is enabled for
+/// this process.
+///
+/// Linux software kTLS is gated off by default so HTTP/2 uses buffered
+/// userspace `rustls::ServerConnection` (`aws-lc-rs`), avoiding kernel
+/// `tls_sw_sendmsg` overhead and cgroup `tls_rec` memory amplification while
+/// keeping kTLS cleanly available when explicitly requested via `CAPH_KTLS=1`.
+pub fn ktls_opt_in() -> bool {
+    static OPT_IN: OnceLock<bool> = OnceLock::new();
+    *OPT_IN.get_or_init(|| ktls_env_enabled(std::env::var_os("CAPH_KTLS").as_deref()))
+}
+
+/// Returns raw cached Linux kernel kTLS capability details probed once per
+/// process, independent of the `CAPH_KTLS` opt in policy.
+pub fn kernel_support() -> KtlsSupport {
     caph_sys::ktls::probe_ktls_support()
+}
+
+/// Returns effective Linux kernel kTLS capability details for this process.
+///
+/// Linux software kTLS is gated off by default; unless `CAPH_KTLS=1` is set in
+/// the environment, returns [`KtlsSupport::disabled`] so HTTP/2 stays on
+/// buffered `rustls::ServerConnection`.
+pub fn support() -> KtlsSupport {
+    if !ktls_opt_in() {
+        return KtlsSupport::disabled();
+    }
+    kernel_support()
 }
 
 /// Low level kTLS socket operations abstracted behind a trait so the full
@@ -2579,6 +2615,29 @@ impl ServerTcpTls {
         match self.inner {
             ServerTcpTlsInner::Rustls(s) => Ok(*s),
             other => Err(Self { inner: other }),
+        }
+    }
+
+    /// Unwraps an established buffered `rustls` stream into a raw nonblocking
+    /// [`RawRustlsStream`] by deregistering its socket from Tokio first
+    /// (`TcpStream::into_std`) and configuring the `68 KiB`
+    /// [`crate::raw_rustls::H2_TLS_CIPHER_SLAB`] buffer limit while preserving
+    /// all unread TLS RX bytes, buffered plaintext, buffered ciphertext,
+    /// session tickets, `KeyUpdate`, and `close_notify` state.
+    ///
+    /// Returns `Ok(Ok(raw))` on success, `Ok(Err(e))` if `TcpStream::into_std`
+    /// fails, or `Err(self)` untouched for `Ktls` / `Unbuffered` variants.
+    #[allow(clippy::result_large_err)]
+    pub fn into_raw_rustls(self) -> Result<io::Result<RawRustlsStream>, Self> {
+        match self.inner {
+            ServerTcpTlsInner::Rustls(s) => Ok(RawRustlsStream::from_server_tls(*s)),
+            other => Err(Self { inner: other }),
+        }
+    }
+
+    pub(crate) fn from_rustls(stream: ServerTls<TcpStream>) -> Self {
+        Self {
+            inner: ServerTcpTlsInner::Rustls(Box::new(stream)),
         }
     }
 
@@ -7147,5 +7206,23 @@ mod tests {
                     .expect("non kTLS fallback must return Err(self)");
             }
         });
+    }
+
+    #[test]
+    fn ktls_opt_in_env_gate_defaults_off_and_parses_explicit_opt_in() {
+        assert!(!ktls_env_enabled(None));
+        assert!(!ktls_env_enabled(Some(OsStr::new(""))));
+        assert!(!ktls_env_enabled(Some(OsStr::new("0"))));
+        assert!(!ktls_env_enabled(Some(OsStr::new("false"))));
+        assert!(!ktls_env_enabled(Some(OsStr::new("no"))));
+        assert!(ktls_env_enabled(Some(OsStr::new("1"))));
+        assert!(ktls_env_enabled(Some(OsStr::new("true"))));
+        assert!(ktls_env_enabled(Some(OsStr::new("TRUE"))));
+        assert!(ktls_env_enabled(Some(OsStr::new("yes"))));
+        assert!(ktls_env_enabled(Some(OsStr::new("YES"))));
+
+        if !ktls_opt_in() {
+            assert_eq!(support(), KtlsSupport::disabled());
+        }
     }
 }

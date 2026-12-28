@@ -23,6 +23,7 @@ use crate::{
 
 impl Connection {
     pub(super) fn on_data(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+        self.out.seal_terminal();
         let id = header.stream;
         if id == 0 {
             return self.connection_error(ErrorCode::Protocol);
@@ -140,6 +141,7 @@ impl Connection {
                 fast_path,
             );
         } else {
+            self.out.seal_terminal();
             if fragment.len() > self.config.max_field_block {
                 return self.connection_error(ErrorCode::EnhanceYourCalm);
             }
@@ -161,6 +163,7 @@ impl Connection {
         now: Instant,
         fast_path: &mut H,
     ) {
+        self.out.seal_terminal();
         let Some(mut pending) = self.continuation.take() else {
             // Section 6.10: CONTINUATION must follow HEADERS without END_HEADERS.
             return self.connection_error(ErrorCode::Protocol);
@@ -339,6 +342,7 @@ impl Connection {
     }
 
     fn open_slow_stream(&mut self, id: u32, end_stream: bool, fields: &FieldList, now: Instant) {
+        self.out.seal_terminal();
         match request::to_http1(fields, end_stream, true, &mut self.scratch) {
             Err(_) => self.stream_error(id, ErrorCode::Protocol, now),
             Ok(request) => {
@@ -464,6 +468,7 @@ impl Connection {
     }
 
     pub(super) fn on_rst_stream(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+        self.out.seal_terminal();
         let id = header.stream;
         if payload.len() != 4 {
             return self.connection_error(ErrorCode::FrameSize);
@@ -500,6 +505,7 @@ impl Connection {
     }
 
     pub(super) fn on_settings(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+        self.out.seal_terminal();
         if header.stream != 0 {
             return self.connection_error(ErrorCode::Protocol);
         }
@@ -564,6 +570,7 @@ impl Connection {
     }
 
     pub(super) fn on_ping(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+        self.out.seal_terminal();
         if header.stream != 0 {
             return self.connection_error(ErrorCode::Protocol);
         }
@@ -586,6 +593,7 @@ impl Connection {
     }
 
     pub(super) fn on_goaway(&mut self, header: FrameHeader, payload: &[u8]) {
+        self.out.seal_terminal();
         if header.stream != 0 {
             return self.connection_error(ErrorCode::Protocol);
         }
@@ -600,6 +608,7 @@ impl Connection {
     }
 
     pub(super) fn on_window_update(&mut self, header: FrameHeader, payload: &[u8], now: Instant) {
+        self.out.seal_terminal();
         let Ok(bytes) = <[u8; 4]>::try_from(payload) else {
             return self.connection_error(ErrorCode::FrameSize);
         };

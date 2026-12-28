@@ -61,9 +61,9 @@ pub(crate) use self::cache::worker_cache_budget;
 use self::{
     cache::{
         CacheQuery, ExistingHint, FileCache, LoadGuard, PrebuiltHeads, RevalidateGuard,
-        SingleFlightLookup, current_cache, invalidate_cache, lookup_cache_singleflight,
-        lookup_fast_front, lookup_fast_front_or_plan, negotiate_sidecars_memo,
-        register_route_config, update_cache,
+        SingleFlightLookup, current_cache, front_invalidate_path, invalidate_cache,
+        lookup_cache_singleflight, lookup_fast_at, lookup_fast_front, lookup_fast_front_or_plan,
+        negotiate_sidecars_memo, register_route_config, update_cache,
     },
     resolve::{
         BlockingResult, OwnedConditions, ResolveInput, ResolveOutcome, resolve_and_maybe_read,
@@ -726,6 +726,254 @@ async fn serve_miss<D: Downstream>(
     }
 
     send_loaded(d, request, head_only, loaded).await
+}
+
+/// Completion outcome for an asynchronous cold or stale static file load
+/// submitted from [`crate::h2::reactor::H2Reactor`] onto the shared bounded FS
+/// pool without escalating the HTTP/2 connection to Tokio.
+pub(crate) enum H2StaticLoadOutcome {
+    /// Fresh `200 OK` cacheable static variant (`body` holds full bytes for
+    /// `GET`; `HEAD` waiters ignore `body`), with the worker's `FileCache`
+    /// already updated.
+    Hit(FastStaticHit),
+    /// Request requires the full async [`serve`] path (for example `404`,
+    /// directory redirect, `try_files` rewrite, on the fly dynamic
+    /// compression, uncached `> MAX_CACHED_FILE` streaming file, or I/O error).
+    FallbackToSlowPath,
+}
+
+/// Immediate start result of [`try_start_h2_static_load`].
+pub(crate) enum H2StaticLoadStart {
+    /// Entry was already warm in the worker's `FileCache` (e.g. just filled by
+    /// a concurrent load) and can be answered immediately with zero FS work.
+    Immediate(FastStaticHit),
+    /// Submitted cleanly onto the process wide bounded FS blocking pool via
+    /// [`try_submit_fs_bg`]; `on_complete` is guaranteed to run exactly once.
+    Submitted,
+    /// Shared FS pool queue is currently saturated or route is ineligible;
+    /// caller should fall back to Tokio escalation cleanly.
+    Fallback,
+}
+
+/// Parameters for [`try_start_h2_static_load`].
+pub(crate) struct H2StaticLoadRequest<'a> {
+    pub(crate) spec: &'a FilesSpec,
+    pub(crate) key: FileCacheKey,
+    pub(crate) path: &'a [u8],
+    pub(crate) accept_encoding: Option<&'a [u8]>,
+    pub(crate) encode: Option<&'a Encode>,
+    pub(crate) rules: &'a [HeaderOp],
+}
+
+/// Invalidates `path` in the current worker thread's lock free `FRONT_CACHE`.
+pub(crate) fn invalidate_front_cache_path(key: FileCacheKey, path: &[u8]) {
+    front_invalidate_path(key, path);
+}
+
+struct CompletionDropGuard<F: FnOnce(H2StaticLoadOutcome)> {
+    on_complete: Option<F>,
+}
+
+impl<F: FnOnce(H2StaticLoadOutcome)> CompletionDropGuard<F> {
+    fn finish(mut self, outcome: H2StaticLoadOutcome) {
+        if let Some(f) = self.on_complete.take() {
+            f(outcome);
+        }
+    }
+}
+
+impl<F: FnOnce(H2StaticLoadOutcome)> Drop for CompletionDropGuard<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_complete.take() {
+            f(H2StaticLoadOutcome::FallbackToSlowPath);
+        }
+    }
+}
+
+/// Starts a nonblocking cold or stale static file load for `H2Reactor` on the
+/// shared bounded FS blocking pool ([`try_submit_fs_bg`]), updating the
+/// originating worker's `FileCache` and `StatOracle` with the exact same
+/// single flight, sequence ordering, and `MAX_STALE_AGE` invariants as
+/// [`serve`].
+pub(crate) fn try_start_h2_static_load<F>(
+    req: &H2StaticLoadRequest<'_>,
+    on_complete: F,
+) -> H2StaticLoadStart
+where
+    F: FnOnce(H2StaticLoadOutcome) + Send + 'static,
+{
+    if !headers::is_static_response_rules(req.rules) {
+        return H2StaticLoadStart::Fallback;
+    }
+    let (sidecar_buf, sidecar_n) = negotiate_sidecars(req.encode, req.accept_encoding);
+    let sidecar_cands = &sidecar_buf[..sidecar_n];
+    let origin_cache = current_cache();
+    let conditions = Conditions {
+        method: b"GET",
+        if_match: None,
+        if_none_match: None,
+        if_modified_since: None,
+        if_unmodified_since: None,
+        range: None,
+        if_range: None,
+    };
+    let query = CacheQuery {
+        key: req.key,
+        path: req.path,
+        head_only: false,
+        can_stream: true,
+        conditions: &conditions,
+        accept_encoding: req.accept_encoding,
+        encode: req.encode,
+        sidecar_cands,
+    };
+
+    // Pass `coalesce = false` because `H2Reactor` already deduplicates all
+    // concurrent waiters per worker without blocking on an async `Notify`.
+    let (hint, mut guard, mut load_guard) =
+        match lookup_cache_singleflight(&origin_cache, &query, false) {
+            SingleFlightLookup::Hit(_) => {
+                let fast_q = FastStaticQuery {
+                    key: req.key,
+                    path: req.path,
+                    head_only: false,
+                    can_stream: true,
+                    accept_encoding: req.accept_encoding,
+                    encode: req.encode,
+                    rules: req.rules,
+                };
+                return match lookup_fast_at(
+                    &origin_cache,
+                    &fast_q,
+                    sidecar_cands,
+                    std::time::Instant::now(),
+                ) {
+                    Some(hit) => H2StaticLoadStart::Immediate(hit),
+                    None => H2StaticLoadStart::Fallback,
+                };
+            }
+            SingleFlightLookup::Miss {
+                hint,
+                guard,
+                load_guard,
+            } => (hint, guard, load_guard),
+            SingleFlightLookup::Wait(_) => (None, None, None),
+        };
+
+    let spec = req.spec.clone();
+    let cache_key = req.key;
+    let path = req.path.to_vec();
+    let accept_encoding = req.accept_encoding.map(Box::<[u8]>::from);
+    let encode_cfg = req.encode.cloned();
+    let rules: Arc<[HeaderOp]> = Arc::from(req.rules);
+    let mut on_complete_opt = Some(on_complete);
+
+    let submitted = try_submit_fs_bg(move || {
+        let done_guard = CompletionDropGuard {
+            on_complete: on_complete_opt.take(),
+        };
+        let owned_conditions = OwnedConditions {
+            method: Box::from(&b"GET"[..]),
+            if_match: None,
+            if_none_match: None,
+            if_modified_since: None,
+            if_unmodified_since: None,
+            range: None,
+            if_range: None,
+        };
+        let ResolveOutcome { result, done_seq } = resolve_and_maybe_read(&ResolveInput {
+            spec: &spec,
+            path: &path,
+            sidecar_cands: &sidecar_buf[..sidecar_n],
+            conditions: &owned_conditions,
+            accept_encoding: accept_encoding.as_deref(),
+            encode: encode_cfg.as_ref(),
+            can_stream: true,
+            hint,
+        });
+        let guard_token = guard.as_ref().map(|g| g.token);
+        let outcome = match result {
+            Ok(BlockingResult::File(loaded)) => {
+                if loaded.rewritten {
+                    invalidate_cache(
+                        &origin_cache,
+                        cache_key,
+                        &path,
+                        loaded.done_seq,
+                        guard_token,
+                    );
+                    if let Some(mut g) = guard.take() {
+                        g.disarm();
+                    }
+                    if let Some(lg) = load_guard.take() {
+                        lg.finish();
+                    }
+                    H2StaticLoadOutcome::FallbackToSlowPath
+                } else {
+                    register_route_config(
+                        &origin_cache,
+                        cache_key,
+                        &spec,
+                        &rules,
+                        encode_cfg.as_ref(),
+                    );
+                    update_cache(
+                        &origin_cache,
+                        cache_key,
+                        &path,
+                        &loaded,
+                        &sidecar_buf[..sidecar_n],
+                        &rules,
+                        guard_token,
+                    );
+                    if let Some(mut g) = guard.take() {
+                        g.disarm();
+                    }
+                    if let Some(lg) = load_guard.take() {
+                        lg.finish();
+                    }
+                    let fast_q = FastStaticQuery {
+                        key: cache_key,
+                        path: &path,
+                        head_only: false,
+                        can_stream: true,
+                        accept_encoding: accept_encoding.as_deref(),
+                        encode: encode_cfg.as_ref(),
+                        rules: &rules,
+                    };
+                    match lookup_fast_at(
+                        &origin_cache,
+                        &fast_q,
+                        &sidecar_buf[..sidecar_n],
+                        std::time::Instant::now(),
+                    ) {
+                        Some(hit) => H2StaticLoadOutcome::Hit(hit),
+                        None => H2StaticLoadOutcome::FallbackToSlowPath,
+                    }
+                }
+            }
+            Ok(
+                BlockingResult::NotFound | BlockingResult::AddSlash | BlockingResult::RemoveSlash,
+            )
+            | Err(_) => {
+                invalidate_cache(&origin_cache, cache_key, &path, done_seq, guard_token);
+                if let Some(mut g) = guard.take() {
+                    g.disarm();
+                }
+                if let Some(lg) = load_guard.take() {
+                    lg.finish();
+                }
+                H2StaticLoadOutcome::FallbackToSlowPath
+            }
+        };
+        done_guard.finish(outcome);
+    });
+
+    if submitted {
+        H2StaticLoadStart::Submitted
+    } else {
+        H2StaticLoadStart::Fallback
+    }
 }
 
 #[cfg(test)]

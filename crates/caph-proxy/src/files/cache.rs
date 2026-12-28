@@ -2250,7 +2250,7 @@ pub(super) fn negotiate_sidecars_memo(
 /// Clears any front-cache slots matching `(key, path)` on the current thread
 /// without disturbing unrelated server instances or rolling back newer config
 /// generations.
-fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
+pub(super) fn front_invalidate_path(key: FileCacheKey, path: &[u8]) {
     let epoch = CacheEpoch::new(key.instance, key.generation);
     let (Some(site_stream), Some(site_nostream)) =
         (front_site_id(key, true), front_site_id(key, false))

@@ -1,89 +1,120 @@
-//! Dedicated per worker active HTTP/2 Linux kTLS epoll slab reactor
-//! (`H2KtlsReactor`).
+//! Dedicated per worker transport independent active HTTP/2 epoll slab reactor
+//! (`H2Reactor`).
 //!
 //! Integrated directly into each worker's `run_worker_accept_root` alongside
 //! `PlainH1Reactor` via Tokio `AsyncFd<caph_sys::Epoll>`:
-//! - Generation tagged 64 bit epoll tokens (`(gen << 32) | idx`, nonzero
-//!   wrapping 32 bit `gen`) preventing ABA mutation on closed or reused slots.
-//! - Compact `H2SlotMeta` table paired with lazily `Box`ed `H2ConnSlot<T>`
-//!   storage so 0 live H2 connections allocate 0 `H2ConnSlot` boxes (retaining
-//!   only the fixed 128 entry events box and reused slab vector capacity).
-//! - Deduplicated FIFO `deferred: VecDeque<(usize, u32)>` with per slot
-//!   `in_deferred` membership and amortized O(1) tombstone compaction.
-//! - Conditional `EPOLLOUT`: enrolls with persistent `EPOLLIN | EPOLLRDHUP`,
-//!   switches to `EPOLLIN | EPOLLOUT | EPOLLRDHUP` ONLY after real `WouldBlock`
-//!   on write or control flush, and switches back to `EPOLLIN | EPOLLRDHUP`
-//!   immediately when output drains.
-//! - `BatchClock`: captures `Instant::now()` ONCE per reactor tick instead of
-//!   per read/write `clock_gettime`.
-//! - Adaptive bounded `15 us` active `epoll_wait(0)` window gated strictly on
-//!   `live_slots > 0 && h2_activity_this_tick && no live deferred work &&
-//!   tick_tx_bytes < 64 KiB && !shutdown && no_accept_or_timer_due` and a fresh
-//!   clock check confirming no deadline is due, cutting wakeup latency on low
-//!   byte multiplexed workloads (`baseline-h2`), automatically suppressing
-//!   spinning on bulk workloads (`static-h2`) and unrelated wakes, and sleeping
-//!   at `0%` CPU when idle.
-//! - Seamless zero loss escalation to Tokio [`super::Driver`] (`epoll.del(fd)`
-//!   verified `Ok` or `ENOENT` strictly BEFORE `RawKtlsStream::into_tokio_ktls()`)
-//!   whenever a request needs an async `MuxStream` slow path (`reverseProxy`,
-//!   `POST`, cache miss, `access_log`), level stuck backpressured `EPOLLIN`,
-//!   half closed blocked EOF drain, or blocked TLS `close_notify` shutdown.
+//! - Defaults to buffered userspace `rustls::ServerConnection`
+//!   ([`RawRustlsStream`]) with `set_buffer_limit(68 KiB)`, `TCP_NOTSENT_LOWAT
+//!   = 32 KiB`, and ONE reusable per worker [`GatherSlab`] (`68 KiB`), while
+//!   retaining opt in Linux kTLS ([`RawKtlsStream`] under `CAPH_KTLS=1`) and
+//!   loopback mock transports behind [`H2ReactorTransport`].
+//! - ONE reusable per worker [`TerminalRun`] (`2048 B`) scratch loaned during
+//!   each slot's bounded Phase A RX drain so pipelined small responses group
+//!   into `H1..Hn, D1..Dn` via Commit 1's `TDG`, then sealed and detached back
+//!   to the worker before leaving the slot.
+//! - Unified deduplicated FIFO `ready_queue` (`VecDeque<usize>` + per slot
+//!   `in_ready_queue: bool`) with `H2_SERVICE_BUDGET = 1` (`64 KiB` TX quantum
+//!   per bulk slot visit) and `ACTIVE_POLL_WINDOW = Duration::ZERO` (zero busy
+//!   spin, Proof #26).
+//! - Two Phase `Ready Set Flush` (`RSF`): Phase A defers pure inline sub 16 KiB
+//!   outputs (`0 < pending < 16 KiB`, no segmented `SharedDataRun`, no partial
+//!   ciphertext pending) into a deduplicated worker local `FlushBatch` (cap
+//!   `H2_MAX_FLUSH_SLOTS = 64`), while bulk/segmented outputs flush immediately
+//!   using one `64 KiB` TX quantum. Phase B unconditionally drains EVERY entry
+//!   in `FlushBatch` at the end of every tick (even when `MAX_DRIVE_WALL_TIME`
+//!   triggers during Phase A), skipping stale slots whose generation changed.
+//! - Decoupled `EPOLLIN` under TX backpressure: NEVER escalates when `EPOLLIN`
+//!   fires while TX exceeds `INTAKE_PAUSE_WATER`; pauses reading (`EPOLLOUT`
+//!   only) with zero CPU spin and automatically resumes once TX drains to or
+//!   below `INTAKE_RESUME_WATER` (`128 KiB`).
+//! - Asynchronous static file miss completion inside `H2Reactor`: cold or stale
+//!   `serveFiles` misses submit onto Commit 1's shared bounded FS pool via
+//!   `files::try_submit_fs_bg` (coalesced per `(route, path, accept-encoding)`
+//!   with bounded in flight caps) and wake the reactor via its Linux `eventfd`,
+//!   verifying `(slot_idx, generation)` and stream liveness before writing the
+//!   response directly onto the live HTTP/2 connection with zero escalation.
+//! - Seamless zero byte loss escalation to Tokio [`super::Driver`] ONLY for
+//!   genuine slow paths (`reverseProxy`, request bodies, `access_log`,
+//!   conditional/range requests, `> 512 KiB` disk streaming, dynamic
+//!   compression, half closed blocked EOF drain, or blocked `try_shutdown`),
+//!   strictly calling `detach_terminal_scratch()` / `seal_terminal()` and
+//!   `epoll.del(fd)` BEFORE `into_tokio_rustls()` / `into_tokio_ktls()`.
 
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::Future,
     io::{self, IoSlice},
     os::fd::{AsRawFd, RawFd},
     pin::Pin,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
-use caph_http::h2::{Connection, Event};
-use caph_sys::{Epoll, EpollEvent};
-use caph_tls::{RawKtlsStream, ServerTcpTls};
+use caph_config::Handler;
+use caph_http::h2::{Connection, Event, server::TerminalRun};
+use caph_sys::{Epoll, EpollEvent, EventFd};
+use caph_tls::{
+    GatherSlab, H2_TLS_CIPHER_SLAB, RawKtlsStream, RawRustlsStream, ServerTcpTls, TlsReadEvent,
+};
 use tokio::io::unix::AsyncFd;
 
 use super::drive::{
-    ABORT_FLUSH, EscalatedDeadlines, H2_KTLS_INPUT_CAP, H2_KTLS_PLAINTEXT_BATCH,
-    H2_KTLS_TCP_NOTSENT_LOWAT, H2_SERVICE_BUDGET, H2_TLS_BUFFER_LIMIT, H2_TLS_RECORD_LEN,
-    H2ConnCore, KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE, StallNotsent, StallPoll, plan_backward_trim,
-    report_connection_failure,
+    ABORT_FLUSH, EscalatedDeadlines, H2_INPUT_CAP, H2_INPUT_DESIRED_SPARE,
+    H2_KTLS_TCP_NOTSENT_LOWAT, H2_SERVICE_BUDGET, H2_TCP_NOTSENT_LOWAT, H2_TLS_BUFFER_LIMIT,
+    H2_TLS_PLAINTEXT_BATCH, H2_TLS_RECORD_LEN, H2ConnCore, INTAKE_RESUME_WATER,
+    KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE, StallNotsent, StallPoll, StaticCacheMiss,
+    plan_backward_trim, report_connection_failure,
 };
 use crate::{
-    admission::Admitted, conn::deadline_after, downstream::ConnInfo, runtime::Shared,
+    admission::Admitted,
+    conn::deadline_after,
+    downstream::ConnInfo,
+    files::{self, H2StaticLoadOutcome, H2StaticLoadRequest, H2StaticLoadStart},
+    runtime::Shared,
     server::ConnGuard,
 };
 
-/// Maximum active kTLS HTTP/2 connections held in one worker's `H2KtlsReactor`
-/// slab; excess connections seamlessly fall back to Tokio `h2::serve`.
+/// Maximum active HTTP/2 connections held in one worker's `H2Reactor` slab;
+/// excess connections seamlessly fall back to Tokio `h2::serve`.
 const MAX_H2_REACTOR_SLOTS: usize = 4096;
 /// Maximum epoll events retrieved per `epoll_wait(0)` call.
 const MAX_EPOLL_EVENTS: usize = 128;
-/// Maximum ready/deferred H2 slots serviced in one `poll_drive` batch before
+/// Maximum ready H2 slots serviced in one `poll_drive` Phase A batch before
 /// yielding to sibling accept, plain H1, TLS, and H3 work on the same worker.
 const MAX_SLOTS_PER_DRIVE: usize = 64;
-/// Maximum deferred slots drained in Step 1 so deep deferred queues never
-/// starve newly ready Step 2 epoll sockets.
-const MAX_DEFERRED_PER_DRIVE: usize = 32;
-/// Maximum wall time spent in one `poll_drive` batch before yielding.
+/// Maximum deduplicated Phase A deferred small inline slots buffered in
+/// `FlushBatch` before flushing early (Proof #26).
+const H2_MAX_FLUSH_SLOTS: usize = 64;
+/// Maximum wall time spent in one `poll_drive` Phase A batch before stopping
+/// new Phase A admissions (Phase B ALWAYS drains `FlushBatch` unconditionally).
 const MAX_DRIVE_WALL_TIME: Duration = Duration::from_micros(250);
-/// Bounded adaptive active `epoll_wait(0)` window (`15 us`) used only on low
-/// byte active ticks (`tick_tx_bytes < ACTIVE_POLL_TX_THRESHOLD`) when no
-/// deferred work, accept work, shutdown, or due timer is pending.
-const ACTIVE_POLL_WINDOW: Duration = Duration::from_micros(15);
-/// Per tick TX byte threshold (`64 KiB`) at or above which the active poll
-/// spin window is automatically suppressed (preventing wasted CPU on bulk
-/// `static-h2` traffic).
-const ACTIVE_POLL_TX_THRESHOLD: usize = 64 * 1024;
+/// Active busy spin window is permanently disabled (`Duration::ZERO`, Proof #26).
+const ACTIVE_POLL_WINDOW: Duration = Duration::ZERO;
+/// Maximum bounded socket reads per slot visit while draining RX to `EAGAIN`.
+const MAX_RX_READS_PER_VISIT: usize = 8;
+/// Maximum TLS control progress steps (`TlsReadEvent::Progress`) per read step.
+const MAX_TLS_PROGRESS_STEPS: usize = 16;
+/// Maximum distinct in flight async static file FS jobs per worker reactor.
+const MAX_INFLIGHT_FS_JOBS: usize = 256;
+/// Maximum total coalesced static file stream waiters across one worker reactor.
+const MAX_INFLIGHT_FS_WAITERS: usize = 1024;
+/// Reserved 64 bit epoll token for the worker's `eventfd` wakeup descriptor
+/// (cannot collide with any `encode_token(idx < 4096, gen)`).
+const EVENTFD_TOKEN: u64 = u64::MAX;
 /// Maximum consecutive non EINTR epoll errors retried immediately before
 /// backing off to a timer tick.
 const MAX_CONSECUTIVE_EPOLL_ERRS: u8 = 4;
 /// Timer backoff delay (ms) after persistent non EINTR epoll errors.
 const EPOLL_ERR_BACKOFF_MS: u64 = 10;
+
+const _: () = assert!(H2_SERVICE_BUDGET == 1);
+const _: () = assert!(ACTIVE_POLL_WINDOW.is_zero());
 
 /// Packs `(slot_idx, nonzero_gen)` into a 64 bit epoll token.
 #[inline]
@@ -116,29 +147,59 @@ impl BatchClock {
     }
 }
 
-/// Nonblocking kTLS transport contract driven by [`H2Reactor`]. Implemented for
-/// [`RawKtlsStream`] in production and for loopback mock transports in unit
-/// tests so every reactor invariant runs on hosts with or without `tls.ko`.
+/// Nonblocking RX step outcome returned by [`H2ReactorTransport::try_read_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportRead {
+    /// Decrypted HTTP/2 plaintext bytes appended to `dst`.
+    Bytes(usize),
+    /// Clean TLS `close_notify` (or clean transport EOF on mock sockets).
+    CleanEof,
+    /// TLS control plane progress (such as `KeyUpdate` or partial TLS record)
+    /// with no application plaintext yielded yet.
+    ControlProgress,
+}
+
+/// Result of flushing at most one `64 KiB` TX quantum on a reactor transport.
+enum RawFlushOutcome {
+    Done {
+        wrote_bytes: usize,
+    },
+    Running {
+        wrote_bytes: usize,
+        out_empty: bool,
+        flush_pending: bool,
+    },
+}
+
+/// Nonblocking transport contract driven by [`H2ReactorCore`]. Implemented for
+/// [`RawRustlsStream`] (primary default), [`RawKtlsStream`] (opt in
+/// `CAPH_KTLS=1`), [`H2Stream`] (unified production enum), and loopback mock
+/// transports in unit tests.
 trait H2ReactorTransport: Unpin + 'static {
     fn as_raw_fd(&self) -> RawFd;
 
-    fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize>;
+    /// True when decrypted application plaintext is already buffered inside the
+    /// TLS layer and drainable without a new `EPOLLIN`.
+    fn has_buffered_plaintext(&self) -> bool;
 
-    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize>;
-
-    fn try_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize>;
-
-    fn try_flush_control(&mut self) -> io::Result<()>;
-
-    fn try_shutdown(&mut self) -> io::Result<()>;
+    /// True when encrypted ciphertext or TLS control records remain unsent.
+    fn wants_write(&self) -> bool;
 
     fn near_rekey_limit(&self) -> bool;
 
-    fn has_pending_control(&self) -> bool;
-
-    fn take_written_bytes(&mut self) -> usize;
-
     fn unsent_bytes(&self) -> io::Result<usize>;
+
+    fn try_read_into(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<TransportRead>;
+
+    fn flush_output_quantum(
+        &mut self,
+        conn: &mut Connection,
+        gather_slab: &mut GatherSlab,
+        aborted_slow: bool,
+        force_linger_abort: &mut bool,
+    ) -> RawFlushOutcome;
+
+    fn try_shutdown(&mut self, gather_slab: &mut GatherSlab) -> io::Result<()>;
 
     /// Hands ownership of the already deregistered transport and live
     /// [`H2ConnCore`] to Tokio's async HTTP/2 [`super::Driver`].
@@ -148,8 +209,354 @@ trait H2ReactorTransport: Unpin + 'static {
         admitted: Admitted,
         conn_guard: ConnGuard,
         deadlines: EscalatedDeadlines,
-        initial_event: Option<Event>,
+        initial_events: Vec<Event>,
     );
+}
+
+/// Segmented vectored plaintext staging into [`RawRustlsStream`], kept
+/// `#[inline(never)]` so pure inline single slice bursts skip `[IoSlice; 64]`
+/// stack setup.
+#[inline(never)]
+fn stage_segmented_raw_rustls_once(
+    conn: &mut Connection,
+    stream: &mut RawRustlsStream,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+    let (count, _offered) = conn.fill_output_slices_capped(&mut slices, max_bytes);
+    if count == 0 {
+        return Ok(0);
+    }
+    stream.write_plaintext_vectored(&slices[..count])
+}
+
+/// Batches up to [`H2_TLS_PLAINTEXT_BATCH`] (`64 KiB`) plaintext HTTP/2 frames
+/// into [`RawRustlsStream`] and flushes encrypted ciphertext through the
+/// worker's reusable `68 KiB` [`GatherSlab`].
+fn flush_output_raw_rustls(
+    conn: &mut Connection,
+    stream: &mut RawRustlsStream,
+    gather_slab: &mut GatherSlab,
+    aborted_slow: bool,
+    force_linger_abort: &mut bool,
+) -> RawFlushOutcome {
+    conn.seal_terminal();
+    let mut wrote_bytes = stream.take_written_bytes();
+
+    // Drain any residual ciphertext or queued TLS control reply (e.g. KeyUpdate)
+    // FIRST before encrypting additional plaintext so ciphertext stays bounded
+    // within `H2_TLS_CIPHER_SLAB` (`68 KiB`).
+    if stream.wants_write() {
+        match stream.flush_ciphertext(gather_slab) {
+            Ok(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if stream.wants_write() {
+                    return RawFlushOutcome::Running {
+                        wrote_bytes,
+                        out_empty: !conn.has_buffered_output(),
+                        flush_pending: true,
+                    };
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wrote_bytes += stream.take_written_bytes();
+                return RawFlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty: !conn.has_buffered_output(),
+                    flush_pending: true,
+                };
+            }
+            Err(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+        }
+    }
+
+    let mut staged_plaintext = 0usize;
+    while conn.has_buffered_output() && staged_plaintext < H2_TLS_PLAINTEXT_BATCH {
+        let room = H2_TLS_PLAINTEXT_BATCH - staged_plaintext;
+        let write_res = if let Some(inline) = conn.inline_output_slice() {
+            let send_len = inline.len().min(room);
+            stream.write_plaintext(&inline[..send_len])
+        } else {
+            stage_segmented_raw_rustls_once(conn, stream, room)
+        };
+        match write_res {
+            Ok(0) => break,
+            Ok(n) => {
+                conn.advance_output(n);
+                staged_plaintext += n;
+            }
+            Err(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+        }
+    }
+
+    let mut flush_pending = false;
+    if stream.wants_write() {
+        match stream.flush_ciphertext(gather_slab) {
+            Ok(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if stream.wants_write() {
+                    flush_pending = true;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wrote_bytes += stream.take_written_bytes();
+                flush_pending = true;
+            }
+            Err(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+        }
+    }
+
+    let out_empty = !conn.has_buffered_output();
+    if out_empty && !flush_pending && !stream.wants_write() && conn.is_finished() {
+        return RawFlushOutcome::Done { wrote_bytes };
+    }
+    RawFlushOutcome::Running {
+        wrote_bytes,
+        out_empty,
+        flush_pending,
+    }
+}
+
+impl H2ReactorTransport for RawRustlsStream {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        RawRustlsStream::as_raw_fd(self)
+    }
+
+    #[inline]
+    fn has_buffered_plaintext(&self) -> bool {
+        RawRustlsStream::has_buffered_plaintext(self)
+    }
+
+    #[inline]
+    fn wants_write(&self) -> bool {
+        RawRustlsStream::wants_write(self)
+    }
+
+    #[inline]
+    fn near_rekey_limit(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn unsent_bytes(&self) -> io::Result<usize> {
+        RawRustlsStream::unsent_bytes(self)
+    }
+
+    fn try_read_into(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<TransportRead> {
+        if max_len == 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        // Always drain already decrypted `rustls` plaintext first, even when
+        // no new `EPOLLIN` arrived (`!wants_read()` while buffer is nonempty).
+        if self.has_buffered_plaintext() {
+            let n = self.drain_plaintext_into(dst, max_len)?;
+            if n > 0 {
+                return Ok(TransportRead::Bytes(n));
+            }
+            if self.peer_closed() {
+                return Ok(TransportRead::CleanEof);
+            }
+        }
+        for _ in 0..MAX_TLS_PROGRESS_STEPS {
+            match self.try_read_tls_and_process()? {
+                TlsReadEvent::PlaintextAvailable(_) => {
+                    let n = self.drain_plaintext_into(dst, max_len)?;
+                    if n > 0 {
+                        return Ok(TransportRead::Bytes(n));
+                    }
+                    if self.peer_closed() {
+                        return Ok(TransportRead::CleanEof);
+                    }
+                }
+                TlsReadEvent::CleanEof => return Ok(TransportRead::CleanEof),
+                TlsReadEvent::Progress => {
+                    // Surface immediately if a TLS 1.3 `KeyUpdate` queued
+                    // outbound control records so the reactor flushes promptly.
+                    if self.wants_write() {
+                        return Ok(TransportRead::ControlProgress);
+                    }
+                }
+            }
+        }
+        Ok(TransportRead::ControlProgress)
+    }
+
+    fn flush_output_quantum(
+        &mut self,
+        conn: &mut Connection,
+        gather_slab: &mut GatherSlab,
+        aborted_slow: bool,
+        force_linger_abort: &mut bool,
+    ) -> RawFlushOutcome {
+        flush_output_raw_rustls(conn, self, gather_slab, aborted_slow, force_linger_abort)
+    }
+
+    #[inline]
+    fn try_shutdown(&mut self, gather_slab: &mut GatherSlab) -> io::Result<()> {
+        RawRustlsStream::try_shutdown(self, gather_slab)
+    }
+
+    fn escalate_to_tokio(
+        self,
+        core: H2ConnCore,
+        admitted: Admitted,
+        conn_guard: ConnGuard,
+        deadlines: EscalatedDeadlines,
+        initial_events: Vec<Event>,
+    ) {
+        debug_assert_eq!(core.conn.terminal_pending_len(), 0);
+        match self.into_tokio_rustls() {
+            Ok(tls) => {
+                tokio::spawn(super::serve_escalated(
+                    core,
+                    tls,
+                    admitted,
+                    conn_guard,
+                    deadlines,
+                    initial_events,
+                ));
+            }
+            Err(e) => {
+                caph_obs::warn!("h2 reactor escalation into_tokio_rustls failed: {e}");
+            }
+        }
+    }
+}
+
+/// Segmented vectored raw kTLS TX helper kept `#[inline(never)]` so pure
+/// inline single slice sends never reserve `[IoSlice; 64]` on the stack.
+#[inline(never)]
+fn write_segmented_raw_ktls_once(
+    conn: &mut Connection,
+    stream: &mut RawKtlsStream,
+    max_bytes: usize,
+) -> io::Result<usize> {
+    let pending = conn.pending_output_len();
+    let last_holder;
+    let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+    let (mut count, offered) = conn.fill_output_slices_capped(&mut slices, max_bytes);
+    if count == 0 {
+        return Ok(0);
+    }
+    if offered >= H2_TLS_RECORD_LEN && pending > offered {
+        let rem = offered % H2_TLS_RECORD_LEN;
+        if rem != 0 {
+            let aligned = offered - rem;
+            let (trimmed_count, last_keep) = plan_backward_trim(&slices, count, offered, aligned);
+            count = trimmed_count;
+            if count > 0 && last_keep < slices[count - 1].len() {
+                last_holder = slices[count - 1];
+                slices[count - 1] = IoSlice::new(&last_holder[..last_keep]);
+            }
+        }
+    }
+    stream.try_write_vectored(&slices[..count])
+}
+
+/// Bounded `64 KiB` quantum nonblocking kTLS TX flush (`CAPH_KTLS=1` opt in)
+/// with zero `allow_tail_hold`.
+fn flush_output_raw_ktls(
+    conn: &mut Connection,
+    stream: &mut RawKtlsStream,
+    aborted_slow: bool,
+    force_linger_abort: &mut bool,
+) -> RawFlushOutcome {
+    conn.seal_terminal();
+    let mut wrote_bytes = stream.take_written_bytes();
+
+    if stream.has_pending_control() {
+        match stream.try_flush_control() {
+            Ok(()) => {
+                wrote_bytes += stream.take_written_bytes();
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wrote_bytes += stream.take_written_bytes();
+                return RawFlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty: !conn.has_buffered_output(),
+                    flush_pending: true,
+                };
+            }
+            Err(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+        }
+    }
+
+    let mut flush_pending = false;
+    let mut sent_plaintext = 0usize;
+    while conn.has_buffered_output() && sent_plaintext < H2_TLS_PLAINTEXT_BATCH {
+        let room = H2_TLS_PLAINTEXT_BATCH - sent_plaintext;
+        let write_res = if let Some(inline) = conn.inline_output_slice() {
+            let mut send_len = inline.len().min(room);
+            if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
+                send_len -= send_len % H2_TLS_RECORD_LEN;
+            }
+            stream.try_write(&inline[..send_len])
+        } else {
+            write_segmented_raw_ktls_once(conn, stream, room)
+        };
+        match write_res {
+            Ok(0) => {
+                wrote_bytes += stream.take_written_bytes();
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+            Ok(n) => {
+                conn.advance_output(n);
+                sent_plaintext += n;
+                let io_bytes = stream.take_written_bytes();
+                wrote_bytes += io_bytes.max(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wrote_bytes += stream.take_written_bytes();
+                flush_pending = true;
+                break;
+            }
+            Err(_) => {
+                wrote_bytes += stream.take_written_bytes();
+                if aborted_slow {
+                    *force_linger_abort = true;
+                }
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+        }
+    }
+
+    let out_empty = !conn.has_buffered_output();
+    if out_empty && !flush_pending && !stream.has_pending_control() && conn.is_finished() {
+        return RawFlushOutcome::Done { wrote_bytes };
+    }
+    RawFlushOutcome::Running {
+        wrote_bytes,
+        out_empty,
+        flush_pending,
+    }
 }
 
 impl H2ReactorTransport for RawKtlsStream {
@@ -159,28 +566,13 @@ impl H2ReactorTransport for RawKtlsStream {
     }
 
     #[inline]
-    fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize> {
-        RawKtlsStream::try_read_vec(self, dst, max_len)
+    fn has_buffered_plaintext(&self) -> bool {
+        false
     }
 
     #[inline]
-    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        RawKtlsStream::try_write(self, buf)
-    }
-
-    #[inline]
-    fn try_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        RawKtlsStream::try_write_vectored(self, bufs)
-    }
-
-    #[inline]
-    fn try_flush_control(&mut self) -> io::Result<()> {
-        RawKtlsStream::try_flush_control(self)
-    }
-
-    #[inline]
-    fn try_shutdown(&mut self) -> io::Result<()> {
-        RawKtlsStream::try_shutdown(self)
+    fn wants_write(&self) -> bool {
+        RawKtlsStream::has_pending_control(self)
     }
 
     #[inline]
@@ -189,18 +581,31 @@ impl H2ReactorTransport for RawKtlsStream {
     }
 
     #[inline]
-    fn has_pending_control(&self) -> bool {
-        RawKtlsStream::has_pending_control(self)
-    }
-
-    #[inline]
-    fn take_written_bytes(&mut self) -> usize {
-        RawKtlsStream::take_written_bytes(self)
-    }
-
-    #[inline]
     fn unsent_bytes(&self) -> io::Result<usize> {
         RawKtlsStream::unsent_bytes(self)
+    }
+
+    #[inline]
+    fn try_read_into(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<TransportRead> {
+        match RawKtlsStream::try_read_vec(self, dst, max_len)? {
+            0 => Ok(TransportRead::CleanEof),
+            n => Ok(TransportRead::Bytes(n)),
+        }
+    }
+
+    fn flush_output_quantum(
+        &mut self,
+        conn: &mut Connection,
+        _gather_slab: &mut GatherSlab,
+        aborted_slow: bool,
+        force_linger_abort: &mut bool,
+    ) -> RawFlushOutcome {
+        flush_output_raw_ktls(conn, self, aborted_slow, force_linger_abort)
+    }
+
+    #[inline]
+    fn try_shutdown(&mut self, _gather_slab: &mut GatherSlab) -> io::Result<()> {
+        RawKtlsStream::try_shutdown(self)
     }
 
     fn escalate_to_tokio(
@@ -209,8 +614,9 @@ impl H2ReactorTransport for RawKtlsStream {
         admitted: Admitted,
         conn_guard: ConnGuard,
         deadlines: EscalatedDeadlines,
-        initial_event: Option<Event>,
+        initial_events: Vec<Event>,
     ) {
+        debug_assert_eq!(core.conn.terminal_pending_len(), 0);
         match self.into_tokio_ktls() {
             Ok(tls) => {
                 tokio::spawn(super::serve_escalated(
@@ -219,7 +625,7 @@ impl H2ReactorTransport for RawKtlsStream {
                     admitted,
                     conn_guard,
                     deadlines,
-                    initial_event,
+                    initial_events,
                 ));
             }
             Err(e) => {
@@ -229,9 +635,112 @@ impl H2ReactorTransport for RawKtlsStream {
     }
 }
 
-/// Established kTLS HTTP/2 connection queued for enrollment on the current
-/// worker's [`H2KtlsReactor`].
-pub(crate) struct EnrolledH2Conn<T = RawKtlsStream> {
+/// Production HTTP/2 reactor transport: defaults to buffered userspace
+/// [`RawRustlsStream`] while keeping opt in [`RawKtlsStream`] (`CAPH_KTLS=1`)
+/// cleanly supported inside the same worker [`H2Reactor`].
+#[allow(clippy::large_enum_variant)]
+enum H2Stream {
+    Rustls(RawRustlsStream),
+    Ktls(Box<RawKtlsStream>),
+}
+
+impl H2ReactorTransport for H2Stream {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Rustls(s) => s.as_raw_fd(),
+            Self::Ktls(s) => s.as_raw_fd(),
+        }
+    }
+
+    #[inline]
+    fn has_buffered_plaintext(&self) -> bool {
+        match self {
+            Self::Rustls(s) => s.has_buffered_plaintext(),
+            Self::Ktls(s) => s.has_buffered_plaintext(),
+        }
+    }
+
+    #[inline]
+    fn wants_write(&self) -> bool {
+        match self {
+            Self::Rustls(s) => s.wants_write(),
+            Self::Ktls(s) => s.wants_write(),
+        }
+    }
+
+    #[inline]
+    fn near_rekey_limit(&self) -> bool {
+        match self {
+            Self::Rustls(s) => s.near_rekey_limit(),
+            Self::Ktls(s) => s.near_rekey_limit(),
+        }
+    }
+
+    #[inline]
+    fn unsent_bytes(&self) -> io::Result<usize> {
+        match self {
+            Self::Rustls(s) => s.unsent_bytes(),
+            Self::Ktls(s) => s.unsent_bytes(),
+        }
+    }
+
+    #[inline]
+    fn try_read_into(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<TransportRead> {
+        match self {
+            Self::Rustls(s) => s.try_read_into(dst, max_len),
+            Self::Ktls(s) => s.try_read_into(dst, max_len),
+        }
+    }
+
+    #[inline]
+    fn flush_output_quantum(
+        &mut self,
+        conn: &mut Connection,
+        gather_slab: &mut GatherSlab,
+        aborted_slow: bool,
+        force_linger_abort: &mut bool,
+    ) -> RawFlushOutcome {
+        match self {
+            Self::Rustls(s) => {
+                s.flush_output_quantum(conn, gather_slab, aborted_slow, force_linger_abort)
+            }
+            Self::Ktls(s) => {
+                s.flush_output_quantum(conn, gather_slab, aborted_slow, force_linger_abort)
+            }
+        }
+    }
+
+    #[inline]
+    fn try_shutdown(&mut self, gather_slab: &mut GatherSlab) -> io::Result<()> {
+        match self {
+            Self::Rustls(s) => s.try_shutdown(gather_slab),
+            Self::Ktls(s) => H2ReactorTransport::try_shutdown(&mut **s, gather_slab),
+        }
+    }
+
+    fn escalate_to_tokio(
+        self,
+        core: H2ConnCore,
+        admitted: Admitted,
+        conn_guard: ConnGuard,
+        deadlines: EscalatedDeadlines,
+        initial_events: Vec<Event>,
+    ) {
+        match self {
+            Self::Rustls(s) => {
+                s.escalate_to_tokio(core, admitted, conn_guard, deadlines, initial_events)
+            }
+            Self::Ktls(s) => {
+                s.escalate_to_tokio(core, admitted, conn_guard, deadlines, initial_events)
+            }
+        }
+    }
+}
+
+/// Established HTTP/2 connection queued for enrollment on the current worker's
+/// [`H2Reactor`].
+struct EnrolledH2Conn<T = H2Stream> {
     stream: T,
     shared: Arc<Shared>,
     info: ConnInfo,
@@ -239,7 +748,7 @@ pub(crate) struct EnrolledH2Conn<T = RawKtlsStream> {
     conn_guard: ConnGuard,
 }
 
-struct H2ReactorIngress<T = RawKtlsStream> {
+struct H2ReactorIngress<T = H2Stream> {
     pending: Vec<EnrolledH2Conn<T>>,
     root_waker: Option<Waker>,
     active: bool,
@@ -265,12 +774,12 @@ impl<T> H2ReactorIngress<T> {
 }
 
 thread_local! {
-    static H2_WORKER_INGRESS: RefCell<Option<Rc<RefCell<H2ReactorIngress<RawKtlsStream>>>>> =
+    static H2_WORKER_INGRESS: RefCell<Option<Rc<RefCell<H2ReactorIngress<H2Stream>>>>> =
         const { RefCell::new(None) };
 }
 
 struct H2ReactorScope {
-    ingress: Option<Rc<RefCell<H2ReactorIngress<RawKtlsStream>>>>,
+    ingress: Option<Rc<RefCell<H2ReactorIngress<H2Stream>>>>,
 }
 
 impl Drop for H2ReactorScope {
@@ -294,13 +803,17 @@ impl Drop for H2ReactorScope {
 }
 
 /// Attempts to enroll an established `h2` TLS connection onto the current
-/// worker's [`H2KtlsReactor`].
+/// worker's [`H2Reactor`].
+///
+/// Defaults to [`ServerTcpTls::into_raw_rustls`] (configuring `68 KiB`
+/// `H2_TLS_CIPHER_SLAB` buffer limit and `TCP_NOTSENT_LOWAT = 32 KiB`), while
+/// supporting opt in Linux kTLS (`CAPH_KTLS=1`) via
+/// [`ServerTcpTls::into_raw_ktls`].
 ///
 /// Returns `None` when the reactor took ownership (or the fd failed
 /// deregistration cleanly, dropping all guards), or `Some((tls, info, admitted,
-/// conn_guard))` untouched when the connection is not kTLS (e.g. userspace
-/// `rustls`), no reactor is active on this thread, the slab is full, or
-/// shutdown has begun.
+/// conn_guard))` untouched when no reactor is active on this thread, the slab
+/// is full, shutdown has begun, or the TLS variant is an unsupported fallback.
 pub(crate) fn try_enroll(
     shared: Arc<Shared>,
     mut tls: ServerTcpTls,
@@ -308,7 +821,7 @@ pub(crate) fn try_enroll(
     admitted: Admitted,
     conn_guard: ConnGuard,
 ) -> Option<(ServerTcpTls, ConnInfo, Admitted, ConnGuard)> {
-    if !tls.is_ktls() || shared.is_shutting_down() {
+    if shared.is_shutting_down() {
         return Some((tls, info, admitted, conn_guard));
     }
     let reserved = H2_WORKER_INGRESS.with(|slot| {
@@ -325,28 +838,52 @@ pub(crate) fn try_enroll(
         return Some((tls, info, admitted, conn_guard));
     };
 
-    tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
-    let _ = tls.take_written_bytes();
+    let is_ktls = tls.is_ktls();
     let fd = tls.get_ref().as_raw_fd();
-    let _ = caph_sys::set_tcp_notsent_lowat(fd, H2_KTLS_TCP_NOTSENT_LOWAT);
+    let lowat = if is_ktls {
+        H2_KTLS_TCP_NOTSENT_LOWAT
+    } else {
+        H2_TCP_NOTSENT_LOWAT
+    };
+    let _ = caph_sys::set_tcp_notsent_lowat(fd, lowat);
 
-    // Strictly deregister from Tokio BEFORE enrolling in the reactor epoll
-    // (`slot_owner_unique`).
-    let raw = match tls.into_raw_ktls() {
-        Ok(Ok(raw)) => raw,
-        Ok(Err(e)) => {
-            caph_obs::warn!("h2 reactor enrollment into_raw_ktls failed: {e}");
-            ingress.borrow_mut().capacity_remaining += 1;
-            return None;
+    // Strictly deregister from Tokio BEFORE enrolling in the reactor epoll.
+    let stream = if !is_ktls {
+        let _ = tls.take_written_bytes();
+        match tls.into_raw_rustls() {
+            Ok(Ok(mut raw)) => {
+                raw.set_buffer_limit(Some(H2_TLS_CIPHER_SLAB));
+                H2Stream::Rustls(raw)
+            }
+            Ok(Err(e)) => {
+                caph_obs::warn!("h2 reactor enrollment into_raw_rustls failed: {e}");
+                ingress.borrow_mut().capacity_remaining += 1;
+                return None;
+            }
+            Err(tls) => {
+                ingress.borrow_mut().capacity_remaining += 1;
+                return Some((tls, info, admitted, conn_guard));
+            }
         }
-        Err(tls) => {
-            ingress.borrow_mut().capacity_remaining += 1;
-            return Some((tls, info, admitted, conn_guard));
+    } else {
+        tls.set_buffer_limit(Some(H2_TLS_BUFFER_LIMIT));
+        let _ = tls.take_written_bytes();
+        match tls.into_raw_ktls() {
+            Ok(Ok(raw)) => H2Stream::Ktls(Box::new(raw)),
+            Ok(Err(e)) => {
+                caph_obs::warn!("h2 reactor enrollment into_raw_ktls failed: {e}");
+                ingress.borrow_mut().capacity_remaining += 1;
+                return None;
+            }
+            Err(tls) => {
+                ingress.borrow_mut().capacity_remaining += 1;
+                return Some((tls, info, admitted, conn_guard));
+            }
         }
     };
 
     let enrolled = EnrolledH2Conn {
-        stream: raw,
+        stream,
         shared,
         info,
         admitted,
@@ -367,15 +904,24 @@ pub(crate) fn try_enroll(
     None
 }
 
-/// Compact per slot scheduling and generation metadata (`32 B`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EpollInterest {
+    InRdhup,
+    RwRdhup,
+    OutOnly,
+}
+
+/// Compact per slot scheduling, backpressure, and generation metadata.
 struct H2SlotMeta {
     next_deadline_ms: u64,
     fd: RawFd,
     generation: u32,
     shared_idx: u16,
-    in_deferred: bool,
-    deferred_readable_or_hup: bool,
-    epoll_out_armed: bool,
+    in_ready_queue: bool,
+    in_flush_batch: bool,
+    rx_paused: bool,
+    pending_readable_or_hup: bool,
+    epoll_interest: EpollInterest,
 }
 
 impl H2SlotMeta {
@@ -385,9 +931,11 @@ impl H2SlotMeta {
             fd: -1,
             generation: 0,
             shared_idx: 0,
-            in_deferred: false,
-            deferred_readable_or_hup: false,
-            epoll_out_armed: false,
+            in_ready_queue: false,
+            in_flush_batch: false,
+            rx_paused: false,
+            pending_readable_or_hup: false,
+            epoll_interest: EpollInterest::InRdhup,
         }
     }
 
@@ -397,7 +945,14 @@ impl H2SlotMeta {
     }
 }
 
-/// Lazily `Box`ed live HTTP/2 kTLS connection state (0 live H2 conns = 0 boxes).
+/// In flight cold/stale `serveFiles` stream suspended inside `H2Reactor` while
+/// the shared bounded FS pool loads the file off the worker thread.
+struct PendingFsStream {
+    stream_id: u32,
+    request: Box<caph_http::fields::Request>,
+}
+
+/// Lazily `Box`ed live HTTP/2 connection state (0 live H2 conns = 0 boxes).
 struct H2ConnSlot<T> {
     stream: T,
     core: H2ConnCore,
@@ -406,6 +961,7 @@ struct H2ConnSlot<T> {
     grace_deadline: Option<Instant>,
     abort_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
+    pending_fs_streams: Vec<PendingFsStream>,
 }
 
 impl<T> H2ConnSlot<T> {
@@ -483,162 +1039,126 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
-/// Segmented vectored raw kTLS TX helper kept `#[inline(never)]` so the pure
-/// inline single slice fast path never reserves a 1 KiB `[IoSlice; 64]` stack
-/// frame.
-#[inline(never)]
-fn write_segmented_raw_ktls_once<T: H2ReactorTransport>(
-    conn: &mut Connection,
-    stream: &mut T,
-    allow_tail_hold: bool,
-) -> io::Result<usize> {
-    let pending = conn.pending_output_len();
-    let last_holder;
-    let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
-    let (mut count, offered) = conn.fill_output_slices_capped(&mut slices, H2_KTLS_PLAINTEXT_BATCH);
-    if count == 0 {
-        return Ok(0);
-    }
-    let should_align = offered >= H2_TLS_RECORD_LEN && (allow_tail_hold || pending > offered);
-    if should_align {
-        let rem = offered % H2_TLS_RECORD_LEN;
-        if rem != 0 {
-            let aligned = offered - rem;
-            let (trimmed_count, last_keep) = plan_backward_trim(&slices, count, offered, aligned);
-            count = trimmed_count;
-            if count > 0 && last_keep < slices[count - 1].len() {
-                last_holder = slices[count - 1];
-                slices[count - 1] = IoSlice::new(&last_holder[..last_keep]);
-            }
-        }
-    }
-    stream.try_write_vectored(&slices[..count])
+/// Coalescing key for in flight static file FS pool loads on one worker reactor.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StaticLoadKey {
+    cache_key: files::FileCacheKey,
+    path: Box<[u8]>,
+    accept_encoding: Option<Box<[u8]>>,
 }
 
-enum RawFlushOutcome {
-    Done {
-        wrote_bytes: usize,
+/// Generation and stream tagged waiter suspended on an in flight FS pool load.
+struct StaticWaiter {
+    slot_idx: usize,
+    generation: u32,
+    stream_id: u32,
+    head_only: bool,
+    authority: Box<[u8]>,
+}
+
+struct StaticLoadCompletion {
+    key: StaticLoadKey,
+    outcome: H2StaticLoadOutcome,
+}
+
+/// Cross thread per worker completion queue backed by Linux `eventfd(2)` with
+/// coalesced wakeup signaling (zero lost wakeups via `SeqCst` handshake).
+struct FsCompletionQueue {
+    eventfd: EventFd,
+    armed: AtomicBool,
+    queue: Mutex<VecDeque<StaticLoadCompletion>>,
+}
+
+impl FsCompletionQueue {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            eventfd: EventFd::new()?,
+            armed: AtomicBool::new(false),
+            queue: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn push(&self, completion: StaticLoadCompletion) {
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+            q.push_back(completion);
+        }
+        if !self.armed.swap(true, Ordering::SeqCst) {
+            let _ = self.eventfd.signal();
+        }
+    }
+
+    fn drain_into(&self, dst: &mut Vec<StaticLoadCompletion>) {
+        let _ = self.eventfd.drain();
+        self.armed.store(false, Ordering::SeqCst);
+        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        dst.extend(q.drain(..));
+    }
+
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.armed.load(Ordering::Acquire)
+    }
+}
+
+/// Worker local Phase A -> Phase B deduplicated flush ticket queue (Proof #26).
+struct FlushBatch {
+    entries: Vec<(usize, u32)>,
+}
+
+impl FlushBatch {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(H2_MAX_FLUSH_SLOTS),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+enum PostSlotAction {
+    Keep {
+        need_epoll_out: bool,
+        rx_paused: bool,
+        requeue: bool,
     },
-    Running {
-        wrote_bytes: usize,
-        out_empty: bool,
-        flush_pending: bool,
-        tail_held: bool,
+    DeferFlush {
+        requeue_rx: bool,
+    },
+    Close {
+        linger: bool,
+    },
+    Escalate {
+        eof_deadline: Option<Instant>,
+        initial_event: Option<Event>,
     },
 }
 
-/// Zero copy nonblocking kTLS TX flush for [`H2Reactor`]: pure inline single
-/// slice `send(2)` without `[IoSlice; 64]` stack init, single pass backward
-/// `IoSlice` trim to `16 KiB` multiples, and same poll `allow_tail_hold`.
-fn flush_output_raw_ktls<T: H2ReactorTransport>(
-    conn: &mut Connection,
-    stream: &mut T,
-    allow_tail_hold: bool,
-    aborted_slow: bool,
-    force_linger_abort: &mut bool,
-) -> RawFlushOutcome {
-    let mut wrote_bytes = stream.take_written_bytes();
+/// Dedicated per worker transport independent active HTTP/2 epoll slab reactor
+/// defaulting to buffered [`RawRustlsStream`] with opt in [`RawKtlsStream`].
+pub(crate) struct H2Reactor(H2ReactorCore<H2Stream>);
 
-    if stream.has_pending_control() {
-        match stream.try_flush_control() {
-            Ok(()) => {
-                wrote_bytes += stream.take_written_bytes();
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                wrote_bytes += stream.take_written_bytes();
-                return RawFlushOutcome::Running {
-                    wrote_bytes,
-                    out_empty: !conn.has_buffered_output(),
-                    flush_pending: true,
-                    tail_held: false,
-                };
-            }
-            Err(_) => {
-                wrote_bytes += stream.take_written_bytes();
-                if aborted_slow {
-                    *force_linger_abort = true;
-                }
-                return RawFlushOutcome::Done { wrote_bytes };
-            }
-        }
-    }
-
-    let mut flush_pending = false;
-    let mut tail_held = false;
-    while conn.has_buffered_output() {
-        let write_res = if let Some(inline) = conn.inline_output_slice() {
-            let mut send_len = inline.len().min(H2_KTLS_PLAINTEXT_BATCH);
-            if allow_tail_hold {
-                if inline.len() < H2_TLS_RECORD_LEN {
-                    tail_held = true;
-                    break;
-                }
-                let rem = send_len % H2_TLS_RECORD_LEN;
-                if rem != 0 {
-                    send_len -= rem;
-                }
-            } else if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
-                send_len -= send_len % H2_TLS_RECORD_LEN;
-            }
-            stream.try_write(&inline[..send_len])
-        } else {
-            if allow_tail_hold && conn.pending_output_len() < H2_TLS_RECORD_LEN {
-                tail_held = true;
-                break;
-            }
-            write_segmented_raw_ktls_once(conn, stream, allow_tail_hold)
-        };
-        match write_res {
-            Ok(0) => {
-                wrote_bytes += stream.take_written_bytes();
-                if aborted_slow {
-                    *force_linger_abort = true;
-                }
-                return RawFlushOutcome::Done { wrote_bytes };
-            }
-            Ok(n) => {
-                conn.advance_output(n);
-                let io_bytes = stream.take_written_bytes();
-                wrote_bytes += io_bytes.max(n);
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                wrote_bytes += stream.take_written_bytes();
-                flush_pending = true;
-                break;
-            }
-            Err(_) => {
-                wrote_bytes += stream.take_written_bytes();
-                if aborted_slow {
-                    *force_linger_abort = true;
-                }
-                return RawFlushOutcome::Done { wrote_bytes };
-            }
-        }
-    }
-
-    let out_empty = !conn.has_buffered_output();
-    if out_empty && !flush_pending && !stream.has_pending_control() && conn.is_finished() {
-        return RawFlushOutcome::Done { wrote_bytes };
-    }
-    RawFlushOutcome::Running {
-        wrote_bytes,
-        out_empty,
-        flush_pending,
-        tail_held,
-    }
-}
-
-/// Dedicated per worker active HTTP/2 kTLS epoll slab reactor.
-pub(crate) struct H2KtlsReactor(H2Reactor<RawKtlsStream>);
-
-impl H2KtlsReactor {
-    /// Creates a new per worker `H2KtlsReactor` and installs its thread local
+impl H2Reactor {
+    /// Creates a new per worker `H2Reactor` and installs its thread local
     /// enrollment queue for the lifetime of this reactor.
     pub(crate) fn new() -> io::Result<Self> {
-        H2Reactor::new().map(Self)
+        H2ReactorCore::new().map(Self)
     }
 
-    /// Drives one bounded batch of active HTTP/2 kTLS connections inside
+    /// Drives one bounded batch of active HTTP/2 connections inside
     /// `run_worker_accept_root`.
     pub(crate) fn poll_drive(
         &mut self,
@@ -657,17 +1177,31 @@ impl H2KtlsReactor {
     }
 }
 
-/// Generic HTTP/2 epoll slab reactor monomorphized over [`RawKtlsStream`] in
-/// production and over loopback test transports in unit tests.
-struct H2Reactor<T: H2ReactorTransport = RawKtlsStream> {
+/// Transport independent HTTP/2 epoll slab reactor monomorphized over
+/// [`H2Stream`] in production and over [`RawRustlsStream`], [`RawKtlsStream`],
+/// or loopback mock transports in unit tests.
+struct H2ReactorCore<T: H2ReactorTransport = H2Stream> {
     epoll_fd: AsyncFd<Epoll>,
+    completions: Arc<FsCompletionQueue>,
     epoch: Instant,
     meta: Vec<H2SlotMeta>,
     slots: Vec<Option<Box<H2ConnSlot<T>>>>,
     free_list: Vec<usize>,
     shareds: Vec<ReactorShared>,
-    deferred: VecDeque<(usize, u32)>,
-    stale_deferred: usize,
+    /// Unified deduplicated FIFO ready queue (`in_ready_queue` membership).
+    ready_queue: VecDeque<usize>,
+    /// Worker local Phase A -> Phase B deduplicated small inline flush queue.
+    flush_batch: FlushBatch,
+    /// ONE reusable `68 KiB` ciphertext gather slab per worker reactor.
+    gather_slab: GatherSlab,
+    /// ONE reusable `2048 B` TDG scratch per worker reactor.
+    terminal_scratch: Option<Box<TerminalRun>>,
+    /// Coalesced in flight async static file loads keyed by `(route, path, ae)`.
+    pending_static_loads: HashMap<StaticLoadKey, Vec<StaticWaiter>>,
+    inflight_fs_waiters: usize,
+    /// Reusable worker local scratch buffers avoiding per tick heap allocations.
+    scratch_static_misses: Vec<StaticCacheMiss>,
+    scratch_completions: Vec<StaticLoadCompletion>,
     events: Box<[EpollEvent; MAX_EPOLL_EVENTS]>,
     ingress: Rc<RefCell<H2ReactorIngress<T>>>,
     _scope: H2ReactorScope,
@@ -676,24 +1210,27 @@ struct H2Reactor<T: H2ReactorTransport = RawKtlsStream> {
     earliest_deadline_ms: u64,
     max_slots: usize,
     max_drive_wall_time: Duration,
-    active_poll_window: Duration,
     epoll_err_streak: u8,
     epoll_retry_at_ms: Option<u64>,
-    #[cfg(test)]
-    active_poll_entered: usize,
     #[cfg(test)]
     epoll_out_arms: usize,
     #[cfg(test)]
     epoll_out_disarms: usize,
     #[cfg(test)]
     escalations: usize,
+    #[cfg(test)]
+    fs_jobs_submitted: usize,
+    #[cfg(test)]
+    phase_b_flushes: usize,
+    #[cfg(test)]
+    stale_flush_skips: usize,
 }
 
-impl H2Reactor<RawKtlsStream> {
-    /// Creates a new per worker `H2KtlsReactor` and installs its thread local
-    /// enrollment queue for the lifetime of this reactor.
+impl H2ReactorCore<H2Stream> {
     pub(crate) fn new() -> io::Result<Self> {
         let epoll = Epoll::new()?;
+        let completions = Arc::new(FsCompletionQueue::new()?);
+        epoll.add_persistent_in_rdhup(completions.eventfd.as_raw_fd(), EVENTFD_TOKEN)?;
         let epoll_fd = AsyncFd::new(epoll)?;
         let ingress = Rc::new(RefCell::new(H2ReactorIngress::new(MAX_H2_REACTOR_SLOTS)));
         H2_WORKER_INGRESS.with(|slot| {
@@ -704,6 +1241,7 @@ impl H2Reactor<RawKtlsStream> {
         };
         Ok(Self::from_parts(
             epoll_fd,
+            completions,
             ingress,
             scope,
             MAX_H2_REACTOR_SLOTS,
@@ -711,22 +1249,30 @@ impl H2Reactor<RawKtlsStream> {
     }
 }
 
-impl<T: H2ReactorTransport> H2Reactor<T> {
+impl<T: H2ReactorTransport> H2ReactorCore<T> {
     fn from_parts(
         epoll_fd: AsyncFd<Epoll>,
+        completions: Arc<FsCompletionQueue>,
         ingress: Rc<RefCell<H2ReactorIngress<T>>>,
         scope: H2ReactorScope,
         max_slots: usize,
     ) -> Self {
         Self {
             epoll_fd,
+            completions,
             epoch: Instant::now(),
             meta: Vec::new(),
             slots: Vec::new(),
             free_list: Vec::new(),
             shareds: Vec::new(),
-            deferred: VecDeque::new(),
-            stale_deferred: 0,
+            ready_queue: VecDeque::new(),
+            flush_batch: FlushBatch::new(),
+            gather_slab: GatherSlab::new(),
+            terminal_scratch: Some(Box::new(TerminalRun::new())),
+            pending_static_loads: HashMap::new(),
+            inflight_fs_waiters: 0,
+            scratch_static_misses: Vec::new(),
+            scratch_completions: Vec::new(),
             events: Box::new([EpollEvent::default(); MAX_EPOLL_EVENTS]),
             ingress,
             _scope: scope,
@@ -735,27 +1281,38 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             earliest_deadline_ms: u64::MAX,
             max_slots,
             max_drive_wall_time: MAX_DRIVE_WALL_TIME,
-            active_poll_window: ACTIVE_POLL_WINDOW,
             epoll_err_streak: 0,
             epoll_retry_at_ms: None,
-            #[cfg(test)]
-            active_poll_entered: 0,
             #[cfg(test)]
             epoll_out_arms: 0,
             #[cfg(test)]
             epoll_out_disarms: 0,
             #[cfg(test)]
             escalations: 0,
+            #[cfg(test)]
+            fs_jobs_submitted: 0,
+            #[cfg(test)]
+            phase_b_flushes: 0,
+            #[cfg(test)]
+            stale_flush_skips: 0,
         }
     }
 
     #[cfg(test)]
     fn new_detached(max_slots: usize) -> io::Result<Self> {
         let epoll = Epoll::new()?;
+        let completions = Arc::new(FsCompletionQueue::new()?);
+        epoll.add_persistent_in_rdhup(completions.eventfd.as_raw_fd(), EVENTFD_TOKEN)?;
         let epoll_fd = AsyncFd::new(epoll)?;
         let ingress = Rc::new(RefCell::new(H2ReactorIngress::new(max_slots)));
         let scope = H2ReactorScope { ingress: None };
-        Ok(Self::from_parts(epoll_fd, ingress, scope, max_slots))
+        Ok(Self::from_parts(
+            epoll_fd,
+            completions,
+            ingress,
+            scope,
+            max_slots,
+        ))
     }
 
     #[cfg(test)]
@@ -818,33 +1375,32 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         idx as u16
     }
 
-    /// Deduplicates `deferred` membership per live slot (`deferred_unique`).
+    /// Enqueues occupied slot `idx` into the unified deduplicated FIFO
+    /// `ready_queue` (`ready_queue.Nodup` + membership bit equivalence, Proof #26).
     #[inline]
-    fn enqueue_deferred(&mut self, idx: usize, generation: u32, readable_or_hup: bool) {
+    fn enqueue_ready(&mut self, idx: usize, readable_or_hup: bool) {
         let Some(meta) = self.meta.get_mut(idx) else {
             return;
         };
-        if !meta.is_occupied() || meta.generation != generation {
+        if !meta.is_occupied() {
             return;
         }
         if readable_or_hup {
-            meta.deferred_readable_or_hup = true;
+            meta.pending_readable_or_hup = true;
         }
-        if !meta.in_deferred {
-            meta.in_deferred = true;
-            self.deferred.push_back((idx, generation));
+        if !meta.in_ready_queue {
+            meta.in_ready_queue = true;
+            self.ready_queue.push_back(idx);
         }
     }
 
-    fn maybe_compact_deferred(&mut self) {
-        if self.stale_deferred > 0 && self.stale_deferred.saturating_mul(2) >= self.deferred.len() {
-            let meta = &self.meta;
-            self.deferred.retain(|&(idx, generation)| {
-                meta.get(idx)
-                    .is_some_and(|m| m.is_occupied() && m.generation == generation && m.in_deferred)
-            });
-            self.stale_deferred = 0;
-        }
+    #[inline]
+    fn pop_ready(&mut self) -> Option<(usize, u32)> {
+        let idx = self.ready_queue.pop_front()?;
+        let meta = &mut self.meta[idx];
+        debug_assert!(meta.is_occupied() && meta.in_ready_queue);
+        meta.in_ready_queue = false;
+        Some((idx, meta.generation))
     }
 
     fn enroll_one(&mut self, enrolled: EnrolledH2Conn<T>, now: Instant) -> Option<(usize, u32)> {
@@ -856,7 +1412,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 enrolled.admitted,
                 enrolled.conn_guard,
                 EscalatedDeadlines::default(),
-                None,
+                Vec::new(),
             );
             return None;
         }
@@ -868,7 +1424,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 enrolled.admitted,
                 enrolled.conn_guard,
                 EscalatedDeadlines::default(),
-                None,
+                Vec::new(),
             );
             return None;
         }
@@ -894,7 +1450,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 enrolled.admitted,
                 enrolled.conn_guard,
                 EscalatedDeadlines::default(),
-                None,
+                Vec::new(),
             );
             return None;
         }
@@ -909,6 +1465,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             grace_deadline: None,
             abort_deadline: None,
             write_deadline: None,
+            pending_fs_streams: Vec::new(),
         });
         let next_deadline_ms = slot
             .next_deadline()
@@ -919,9 +1476,11 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             fd,
             generation,
             shared_idx,
-            in_deferred: false,
-            deferred_readable_or_hup: false,
-            epoll_out_armed: false,
+            in_ready_queue: false,
+            in_flush_batch: false,
+            rx_paused: false,
+            pending_readable_or_hup: false,
+            epoll_interest: EpollInterest::InRdhup,
         };
         self.slots[idx] = Some(slot);
         self.live_count += 1;
@@ -941,38 +1500,41 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         };
         let mut added = 0usize;
         for conn in pending {
-            if let Some((idx, generation)) = self.enroll_one(conn, now) {
-                self.enqueue_deferred(idx, generation, false);
+            if let Some((idx, _generation)) = self.enroll_one(conn, now) {
+                self.enqueue_ready(idx, true);
                 added += 1;
             }
         }
         added
     }
 
-    /// Atomically removes slot `idx`, deregistering `fd` from epoll STRICTLY
-    /// FIRST (`slot_owner_unique`) before returning ownership of `H2ConnSlot`
-    /// along with the `epoll.del` result.
+    /// Atomically removes slot `idx`, detaching any loaned `TerminalRun`
+    /// scratch and deregistering `fd` from epoll STRICTLY FIRST before
+    /// returning ownership of `H2ConnSlot` along with the `epoll.del` result.
     fn remove_slot(&mut self, idx: usize) -> (H2SlotMeta, Box<H2ConnSlot<T>>, io::Result<()>) {
         let meta = std::mem::replace(&mut self.meta[idx], H2SlotMeta::vacant());
         debug_assert!(meta.is_occupied(), "removing vacant h2 reactor slot");
         let del_res = self.epoll_fd.get_ref().del(meta.fd);
-        let slot = self.slots[idx]
+        let mut slot = self.slots[idx]
             .take()
             .expect("occupied h2 reactor slot has state");
+        if let Some(scratch) = slot.core.conn.detach_terminal_scratch() {
+            self.terminal_scratch = Some(scratch);
+        }
+        slot.core.conn.seal_terminal();
         if let Some(shared_entry) = self.shareds.get_mut(usize::from(meta.shared_idx)) {
             shared_entry.live_slots = shared_entry.live_slots.saturating_sub(1);
         }
-        if meta.in_deferred {
-            self.stale_deferred += 1;
+        if meta.in_ready_queue
+            && let Some(pos) = self.ready_queue.iter().position(|&i| i == idx)
+        {
+            self.ready_queue.remove(pos);
         }
         self.live_count = self.live_count.saturating_sub(1);
         if self.live_count == 0 {
             self.shareds.clear();
-            self.deferred.clear();
-            self.stale_deferred = 0;
+            self.ready_queue.clear();
             self.earliest_deadline_ms = u64::MAX;
-        } else {
-            self.maybe_compact_deferred();
         }
         self.free_list.push(idx);
         self.ingress.borrow_mut().capacity_remaining += 1;
@@ -1006,7 +1568,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         eof_deadline: Option<Instant>,
         initial_event: Option<Event>,
     ) {
-        let (_meta, slot, del_res) = self.remove_slot(idx);
+        let (_meta, mut slot, del_res) = self.remove_slot(idx);
         if let Err(e) = del_res
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -1028,6 +1590,19 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         {
             self.escalations += 1;
         }
+        let mut initial_events = Vec::with_capacity(
+            slot.pending_fs_streams.len() + usize::from(initial_event.is_some()),
+        );
+        for pending in slot.pending_fs_streams.drain(..) {
+            initial_events.push(Event::Request {
+                stream: pending.stream_id,
+                request: pending.request,
+                end_stream: true,
+            });
+        }
+        if let Some(ev) = initial_event {
+            initial_events.push(ev);
+        }
         let deadlines = EscalatedDeadlines {
             grace_deadline: slot.grace_deadline,
             eof_deadline,
@@ -1039,28 +1614,32 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             slot.admitted,
             slot.conn_guard,
             deadlines,
-            initial_event,
+            initial_events,
         );
     }
 
     /// Closes every live connection cleanly on worker shutdown (deregistering
     /// every fd from epoll before dropping transports and linear guards).
     pub(crate) fn shutdown_drain(&mut self) {
-        let now = Instant::now();
         let pending = {
             let mut ing = self.ingress.borrow_mut();
             std::mem::take(&mut ing.pending)
         };
         drop(pending);
+        self.ready_queue.clear();
+        self.flush_batch.clear();
+        for meta in &mut self.meta {
+            meta.in_ready_queue = false;
+            meta.in_flush_batch = false;
+        }
         for idx in 0..self.meta.len() {
             if self.meta[idx].is_occupied() {
                 self.close_slot(idx, false);
             }
         }
-        let _ = now;
         self.shareds.clear();
-        self.deferred.clear();
-        self.stale_deferred = 0;
+        self.pending_static_loads.clear();
+        self.inflight_fs_waiters = 0;
         self.earliest_deadline_ms = u64::MAX;
         self.epoll_err_streak = 0;
         self.epoll_retry_at_ms = None;
@@ -1085,28 +1664,33 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         any_shutting_down
     }
 
-    fn update_slot_epoll_out(&mut self, idx: usize, need_out: bool) -> bool {
+    fn update_slot_epoll_interest(&mut self, idx: usize, desired: EpollInterest) -> bool {
         let meta = &mut self.meta[idx];
-        if need_out == meta.epoll_out_armed {
+        let prev = meta.epoll_interest;
+        if desired == prev {
             return true;
         }
         let token = encode_token(idx, meta.generation);
-        let res = if need_out {
-            #[cfg(test)]
-            {
-                self.epoll_out_arms += 1;
-            }
-            self.epoll_fd.get_ref().modify_rw_rdhup(meta.fd, token)
-        } else {
-            #[cfg(test)]
-            {
-                self.epoll_out_disarms += 1;
-            }
-            self.epoll_fd.get_ref().modify_in_rdhup(meta.fd, token)
+        let fd = meta.fd;
+        let res = match desired {
+            EpollInterest::InRdhup => self.epoll_fd.get_ref().modify_in_rdhup(fd, token),
+            EpollInterest::RwRdhup => self.epoll_fd.get_ref().modify_rw_rdhup(fd, token),
+            EpollInterest::OutOnly => self.epoll_fd.get_ref().modify_out(fd, token),
         };
         match res {
             Ok(()) => {
-                self.meta[idx].epoll_out_armed = need_out;
+                let prev_out = matches!(prev, EpollInterest::RwRdhup | EpollInterest::OutOnly);
+                let next_out = matches!(desired, EpollInterest::RwRdhup | EpollInterest::OutOnly);
+                #[cfg(test)]
+                {
+                    if !prev_out && next_out {
+                        self.epoll_out_arms += 1;
+                    } else if prev_out && !next_out {
+                        self.epoll_out_disarms += 1;
+                    }
+                }
+                let _ = (prev_out, next_out);
+                self.meta[idx].epoll_interest = desired;
                 true
             }
             Err(_) => false,
@@ -1145,6 +1729,256 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         } else {
             *more_work = true;
         }
+    }
+
+    /// Drains completed async static file FS jobs woken via `eventfd`,
+    /// validating `(slot_idx, generation)` and stream liveness before writing
+    /// each response directly inside `H2Reactor`.
+    fn drain_fs_completions(&mut self, now: Instant) -> usize {
+        self.scratch_completions.clear();
+        self.completions.drain_into(&mut self.scratch_completions);
+        if self.scratch_completions.is_empty() {
+            return 0;
+        }
+        let completed = std::mem::take(&mut self.scratch_completions);
+        let count = completed.len();
+        for StaticLoadCompletion { key, outcome } in completed {
+            let Some(waiters) = self.pending_static_loads.remove(&key) else {
+                continue;
+            };
+            self.inflight_fs_waiters = self.inflight_fs_waiters.saturating_sub(waiters.len());
+            match outcome {
+                H2StaticLoadOutcome::Hit(hit) => {
+                    for waiter in waiters {
+                        if !self
+                            .meta
+                            .get(waiter.slot_idx)
+                            .is_some_and(|m| m.is_occupied() && m.generation == waiter.generation)
+                        {
+                            continue;
+                        }
+                        let applied = {
+                            let slot = self.slots[waiter.slot_idx]
+                                .as_deref_mut()
+                                .expect("occupied h2 reactor slot has state");
+                            let Some(pos) = slot
+                                .pending_fs_streams
+                                .iter()
+                                .position(|p| p.stream_id == waiter.stream_id)
+                            else {
+                                // Stream already reset or closed while FS load was in flight.
+                                continue;
+                            };
+                            slot.pending_fs_streams.remove(pos);
+                            slot.core.emit_static_hit_on_stream(
+                                waiter.stream_id,
+                                &hit,
+                                waiter.head_only,
+                                &waiter.authority,
+                                now,
+                            )
+                        };
+                        if applied {
+                            self.enqueue_ready(waiter.slot_idx, false);
+                        }
+                    }
+                }
+                H2StaticLoadOutcome::FallbackToSlowPath => {
+                    files::invalidate_front_cache_path(key.cache_key, &key.path);
+                    for waiter in waiters {
+                        if !self
+                            .meta
+                            .get(waiter.slot_idx)
+                            .is_some_and(|m| m.is_occupied() && m.generation == waiter.generation)
+                        {
+                            continue;
+                        }
+                        let still_waiting =
+                            self.slots[waiter.slot_idx].as_deref().is_some_and(|slot| {
+                                slot.pending_fs_streams
+                                    .iter()
+                                    .any(|p| p.stream_id == waiter.stream_id)
+                            });
+                        if still_waiting {
+                            self.escalate_slot(waiter.slot_idx, None, None);
+                        }
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// Submits or coalesces a fast validated cold/stale `serveFiles` miss onto
+    /// Commit 1's shared bounded FS pool (`try_submit_fs_bg`), returning
+    /// `Ok(())` when handled inside `H2Reactor` or `Err(Event::Request)` if
+    /// capacity/pool limits require clean Tokio escalation.
+    fn try_submit_static_miss(
+        &mut self,
+        slot_idx: usize,
+        generation: u32,
+        miss: StaticCacheMiss,
+        request: Box<caph_http::fields::Request>,
+        now: Instant,
+    ) -> Result<(), Event> {
+        let stream_id = miss.stream_id;
+        let (cache_key, spec, encode_opt, rules_arc) = {
+            let slot = self.slots[slot_idx]
+                .as_deref()
+                .expect("occupied h2 reactor slot has state");
+            let runtime = &slot.core.runtime;
+            let Some(site_cfg) = runtime.config.sites.get(miss.site) else {
+                return Err(Event::Request {
+                    stream: stream_id,
+                    request,
+                    end_stream: true,
+                });
+            };
+            let Some(route_cfg) = site_cfg.routes.get(miss.route) else {
+                return Err(Event::Request {
+                    stream: stream_id,
+                    request,
+                    end_stream: true,
+                });
+            };
+            let Handler::Files(spec) = &route_cfg.handler else {
+                return Err(Event::Request {
+                    stream: stream_id,
+                    request,
+                    end_stream: true,
+                });
+            };
+            let cache_key = files::FileCacheKey {
+                instance: runtime.instance,
+                generation: runtime.generation,
+                site: miss.site,
+                route: miss.route,
+            };
+            (
+                cache_key,
+                spec.clone(),
+                site_cfg.encode.clone(),
+                Arc::<[caph_config::HeaderOp]>::from(site_cfg.response_headers.as_slice()),
+            )
+        };
+
+        if self.inflight_fs_waiters >= MAX_INFLIGHT_FS_WAITERS {
+            return Err(Event::Request {
+                stream: stream_id,
+                request,
+                end_stream: true,
+            });
+        }
+
+        let load_key = StaticLoadKey {
+            cache_key,
+            path: miss.path,
+            accept_encoding: miss.accept_encoding,
+        };
+        let waiter = StaticWaiter {
+            slot_idx,
+            generation,
+            stream_id,
+            head_only: miss.head_only,
+            authority: miss.authority,
+        };
+
+        if let Some(waiters) = self.pending_static_loads.get_mut(&load_key) {
+            waiters.push(waiter);
+            self.inflight_fs_waiters += 1;
+            let slot = self.slots[slot_idx]
+                .as_deref_mut()
+                .expect("occupied h2 reactor slot has state");
+            slot.pending_fs_streams
+                .push(PendingFsStream { stream_id, request });
+            return Ok(());
+        }
+
+        if self.pending_static_loads.len() >= MAX_INFLIGHT_FS_JOBS {
+            return Err(Event::Request {
+                stream: stream_id,
+                request,
+                end_stream: true,
+            });
+        }
+
+        let completions = Arc::clone(&self.completions);
+        let key_for_job = load_key.clone();
+        let start_req = H2StaticLoadRequest {
+            spec: &spec,
+            key: cache_key,
+            path: &load_key.path,
+            accept_encoding: load_key.accept_encoding.as_deref(),
+            encode: encode_opt.as_ref(),
+            rules: &rules_arc,
+        };
+        match files::try_start_h2_static_load(&start_req, move |outcome| {
+            completions.push(StaticLoadCompletion {
+                key: key_for_job,
+                outcome,
+            });
+        }) {
+            H2StaticLoadStart::Immediate(hit) => {
+                let slot = self.slots[slot_idx]
+                    .as_deref_mut()
+                    .expect("occupied h2 reactor slot has state");
+                let _ = slot.core.emit_static_hit_on_stream(
+                    stream_id,
+                    &hit,
+                    waiter.head_only,
+                    &waiter.authority,
+                    now,
+                );
+                Ok(())
+            }
+            H2StaticLoadStart::Submitted => {
+                #[cfg(test)]
+                {
+                    self.fs_jobs_submitted += 1;
+                }
+                self.pending_static_loads.insert(load_key, vec![waiter]);
+                self.inflight_fs_waiters += 1;
+                let slot = self.slots[slot_idx]
+                    .as_deref_mut()
+                    .expect("occupied h2 reactor slot has state");
+                slot.pending_fs_streams
+                    .push(PendingFsStream { stream_id, request });
+                Ok(())
+            }
+            H2StaticLoadStart::Fallback => Err(Event::Request {
+                stream: stream_id,
+                request,
+                end_stream: true,
+            }),
+        }
+    }
+
+    /// Harvests ready epoll events into the unified FIFO `ready_queue` and
+    /// drains any `eventfd` async FS completions immediately.
+    fn harvest_epoll_events(&mut self, ready_count: usize, now: Instant) -> bool {
+        let mut saw_eventfd = false;
+        let mut enqueued_any = false;
+        for i in 0..ready_count {
+            let ev = self.events[i];
+            if ev.token() == EVENTFD_TOKEN {
+                saw_eventfd = true;
+                continue;
+            }
+            let (idx, generation) = decode_token(ev.token());
+            let readable_or_hup = ev.is_readable() || ev.is_error_or_hup();
+            if self
+                .meta
+                .get(idx)
+                .is_some_and(|m| m.is_occupied() && m.generation == generation)
+            {
+                self.enqueue_ready(idx, readable_or_hup);
+                enqueued_any = true;
+            }
+        }
+        if saw_eventfd && self.drain_fs_completions(now) > 0 {
+            enqueued_any = true;
+        }
+        enqueued_any
     }
 
     fn handle_write_stall(
@@ -1286,27 +2120,396 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         StallPoll::Continue
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Runs ONE `64 KiB` TX quantum flush and finalizes write stall accounting,
+    /// post flush `near_rekey_limit()`, clean shutdown, `rx_paused` hysteresis,
+    /// and re enqueue decision. Shared identically by Phase A immediate TX and
+    /// Phase B `FlushBatch` drain.
+    fn flush_slot_and_finalize(
+        slot: &mut H2ConnSlot<T>,
+        gather_slab: &mut GatherSlab,
+        was_rx_paused: bool,
+        drained_bytes: usize,
+        clock: BatchClock,
+        tick_tx_bytes: &mut usize,
+    ) -> PostSlotAction {
+        let mut attempts = 0u8;
+        loop {
+            attempts += 1;
+            let read_paused = !slot.core.conn.wants_read();
+            let (wrote_bytes, out_empty, flush_pending) = match slot.stream.flush_output_quantum(
+                &mut slot.core.conn,
+                gather_slab,
+                slot.core.aborted_slow,
+                &mut slot.core.force_linger_abort,
+            ) {
+                RawFlushOutcome::Done { wrote_bytes } => {
+                    if wrote_bytes > 0 {
+                        *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
+                    }
+                    if slot.core.force_linger_abort {
+                        return PostSlotAction::Close { linger: true };
+                    }
+                    if slot.core.conn.is_finished()
+                        && !slot.core.conn.has_buffered_output()
+                        && !slot.stream.wants_write()
+                    {
+                        return match slot.stream.try_shutdown(gather_slab) {
+                            Ok(()) => PostSlotAction::Close { linger: false },
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                let eof_deadline = slot.core.eof.then(|| {
+                                    deadline_after(clock.now, slot.core.idle.min(SHUTDOWN_GRACE))
+                                });
+                                PostSlotAction::Escalate {
+                                    eof_deadline,
+                                    initial_event: None,
+                                }
+                            }
+                            Err(_) => PostSlotAction::Close {
+                                linger: slot.core.aborted_slow,
+                            },
+                        };
+                    }
+                    return PostSlotAction::Close {
+                        linger: slot.core.force_linger_abort,
+                    };
+                }
+                RawFlushOutcome::Running {
+                    wrote_bytes,
+                    out_empty,
+                    flush_pending,
+                } => (wrote_bytes, out_empty, flush_pending),
+            };
+
+            if wrote_bytes > 0 {
+                *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
+            }
+
+            // A `64 KiB` quantum cap that wrote cleanly without `WouldBlock`
+            // is NOT stalled (`flush_pending == false`): it simply yields to
+            // the tail of `ready_queue` for round robin FIFO fairness!
+            let socket_stalled = flush_pending;
+            let runnable_output = !socket_stalled
+                && (!out_empty || (wrote_bytes > 0 && slot.core.conn.has_runnable_output()));
+
+            if slot.core.aborted_slow {
+                if let Some(dl) = slot.abort_deadline
+                    && clock.now >= dl
+                {
+                    slot.core.force_linger_abort = true;
+                    return PostSlotAction::Close { linger: true };
+                }
+            } else {
+                let pending_output = slot.core.conn.has_pending_output();
+                let genuinely_stalled = socket_stalled || (pending_output && !runnable_output);
+                let was_socket_stalled = slot.core.was_socket_stalled;
+                slot.core.was_socket_stalled = socket_stalled;
+                let progress_bytes = if genuinely_stalled
+                    && !socket_stalled
+                    && !was_socket_stalled
+                    && !read_paused
+                {
+                    drained_bytes
+                } else {
+                    wrote_bytes
+                };
+                if !genuinely_stalled {
+                    let net_progress = slot.core.take_net_progress_with(
+                        progress_bytes,
+                        wrote_bytes,
+                        false,
+                        || slot.stream.unsent_bytes().ok().map(|n| n as u32),
+                    );
+                    if let Some(started) = slot.core.write_stall_at.take() {
+                        if !slot.core.write_watch.account_progress(
+                            clock.now.saturating_duration_since(started),
+                            net_progress,
+                        ) {
+                            slot.core.mark_aborted_slow(false);
+                            slot.write_deadline = None;
+                            slot.abort_deadline = Some(deadline_after(clock.now, ABORT_FLUSH));
+                            if attempts < 2 {
+                                continue;
+                            }
+                        }
+                    } else if net_progress > 0 {
+                        slot.core.write_watch.credit_bytes(net_progress);
+                    }
+                    slot.write_deadline = None;
+                    if slot.core.conn.active_streams() == 0 {
+                        slot.core.write_watch.reset();
+                        slot.core.notsent_credited_bytes = 0;
+                        slot.core.stall_notsent = StallNotsent::Unavailable;
+                    }
+                } else {
+                    match Self::handle_write_stall(
+                        slot,
+                        clock.now,
+                        socket_stalled,
+                        wrote_bytes,
+                        progress_bytes,
+                    ) {
+                        StallPoll::Continue => {}
+                        StallPoll::Aborted => {
+                            if attempts < 2 {
+                                continue;
+                            }
+                        }
+                        StallPoll::Close => {
+                            return PostSlotAction::Close {
+                                linger: slot.core.force_linger_abort,
+                            };
+                        }
+                    }
+                }
+            }
+
+            // Recheck `near_rekey_limit()` after flushing output so a TX burst
+            // crossing the confidentiality lead window emits graceful `GOAWAY`
+            // on the very same turn.
+            if slot.grace_deadline.is_none()
+                && !slot.core.closing
+                && !slot.core.aborted_slow
+                && slot.stream.near_rekey_limit()
+            {
+                slot.core.conn.shutdown();
+                slot.grace_deadline = Some(deadline_after(clock.now, SHUTDOWN_GRACE));
+                if !socket_stalled && attempts < 2 {
+                    continue;
+                }
+            }
+
+            if slot.core.eof {
+                // Half closed peer EOF still has unsent output or active streams:
+                // escalate cleanly to Tokio Driver so level triggered EPOLLRDHUP
+                // never spins while draining.
+                return PostSlotAction::Escalate {
+                    eof_deadline: Some(deadline_after(
+                        clock.now,
+                        slot.core.idle.min(SHUTDOWN_GRACE),
+                    )),
+                    initial_event: None,
+                };
+            }
+
+            // If TCP TX stalled while additional runnable response data is
+            // queued in `conn.streams`, materialize up to the `OUTPUT_HIGH_WATER`
+            // / `SINGLE_STREAM_FLUSH_BUDGET` cap so backpressure detection
+            // never depends on which `64 KiB` quantum phase `EAGAIN` struck.
+            if socket_stalled
+                && slot.core.conn.has_runnable_output()
+                && slot.core.conn.pending_output_len() < caph_http::h2::server::INTAKE_PAUSE_WATER
+            {
+                slot.core.conn.flush_batched();
+            }
+
+            // Decouple `EPOLLIN` from TX backlog (NEVER escalate on backpressure!):
+            // pause RX (`OutOnly`) while TCP TX is blocked and output is at or
+            // above `INTAKE_PAUSE_WATER` (or buffered intake paused), and keep
+            // RX paused with hysteresis until TX drains to or below
+            // `INTAKE_RESUME_WATER`.
+            let over_pause_water = !slot.core.conn.wants_read()
+                || slot.core.buffered_input_ready
+                || slot.core.conn.pending_output_len() >= caph_http::h2::server::INTAKE_PAUSE_WATER;
+            let below_resume_water = slot.core.conn.wants_read()
+                && slot.core.conn.pending_output_len() <= INTAKE_RESUME_WATER;
+            let next_rx_paused = if was_rx_paused {
+                !below_resume_water && (socket_stalled || !out_empty || slot.stream.wants_write())
+            } else if socket_stalled {
+                over_pause_water
+            } else {
+                false
+            };
+
+            let need_epoll_out = socket_stalled || slot.stream.wants_write();
+            let has_more_tx = !socket_stalled
+                && (!out_empty
+                    || slot.core.conn.has_runnable_output()
+                    || slot.stream.wants_write());
+            let has_more_rx = !next_rx_paused
+                && !slot.core.closing
+                && slot.core.conn.wants_read()
+                && (slot.core.can_process_buffered_input()
+                    || (slot.stream.has_buffered_plaintext()
+                        && slot.core.conn.pending_output_len()
+                            < caph_http::h2::server::INTAKE_PAUSE_WATER));
+            let resumed_from_pause = was_rx_paused && !next_rx_paused;
+
+            return PostSlotAction::Keep {
+                need_epoll_out,
+                rx_paused: next_rx_paused,
+                requeue: has_more_tx || has_more_rx || resumed_from_pause,
+            };
+        }
+    }
+
+    fn apply_post_slot_action(
+        &mut self,
+        idx: usize,
+        generation: u32,
+        action: PostSlotAction,
+        clock: BatchClock,
+        tick_tx_bytes: &mut usize,
+    ) -> bool {
+        match action {
+            PostSlotAction::Close { linger } => {
+                self.close_slot(idx, linger);
+                false
+            }
+            PostSlotAction::Escalate {
+                eof_deadline,
+                initial_event,
+            } => {
+                self.escalate_slot(idx, eof_deadline, initial_event);
+                false
+            }
+            PostSlotAction::DeferFlush { requeue_rx } => {
+                // Intentional Phase A hold: never arm EPOLLOUT or write stall.
+                if self.meta[idx].rx_paused {
+                    self.meta[idx].rx_paused = false;
+                }
+                if !self.update_slot_epoll_interest(idx, EpollInterest::InRdhup) {
+                    self.close_slot(idx, false);
+                    return false;
+                }
+                self.update_slot_deadline(idx);
+                self.push_flush_batch(idx, generation, clock, tick_tx_bytes);
+                if requeue_rx
+                    && self
+                        .meta
+                        .get(idx)
+                        .is_some_and(|m| m.is_occupied() && m.generation == generation)
+                {
+                    self.enqueue_ready(idx, false);
+                    true
+                } else {
+                    false
+                }
+            }
+            PostSlotAction::Keep {
+                need_epoll_out,
+                rx_paused,
+                requeue,
+            } => {
+                self.meta[idx].rx_paused = rx_paused;
+                let desired = if rx_paused {
+                    EpollInterest::OutOnly
+                } else if need_epoll_out {
+                    EpollInterest::RwRdhup
+                } else {
+                    EpollInterest::InRdhup
+                };
+                if !self.update_slot_epoll_interest(idx, desired) {
+                    self.close_slot(idx, false);
+                    return false;
+                }
+                self.update_slot_deadline(idx);
+                if requeue {
+                    self.enqueue_ready(idx, false);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    /// Pushes `(idx, generation)` into the deduplicated `FlushBatch` (cap
+    /// `H2_MAX_FLUSH_SLOTS = 64`), draining early if full.
+    fn push_flush_batch(
+        &mut self,
+        idx: usize,
+        generation: u32,
+        clock: BatchClock,
+        tick_tx_bytes: &mut usize,
+    ) {
+        if !self
+            .meta
+            .get(idx)
+            .is_some_and(|m| m.is_occupied() && m.generation == generation)
+        {
+            return;
+        }
+        if self.meta[idx].in_flush_batch {
+            return;
+        }
+        if self.flush_batch.len() >= H2_MAX_FLUSH_SLOTS {
+            self.drain_flush_batch(clock, tick_tx_bytes);
+            if !self
+                .meta
+                .get(idx)
+                .is_some_and(|m| m.is_occupied() && m.generation == generation)
+            {
+                return;
+            }
+        }
+        self.meta[idx].in_flush_batch = true;
+        self.flush_batch.entries.push((idx, generation));
+    }
+
+    /// **Phase B (Unconditional):** Drains EVERY ticket in `FlushBatch` in FIFO
+    /// order at the end of every tick (even if `MAX_DRIVE_WALL_TIME` triggered
+    /// during Phase A!), skipping stale slots whose generation changed.
+    fn drain_flush_batch(&mut self, clock: BatchClock, tick_tx_bytes: &mut usize) {
+        while !self.flush_batch.is_empty() {
+            let batch = std::mem::take(&mut self.flush_batch.entries);
+            for (idx, generation) in batch {
+                let Some(meta) = self.meta.get_mut(idx) else {
+                    #[cfg(test)]
+                    {
+                        self.stale_flush_skips += 1;
+                    }
+                    continue;
+                };
+                if !meta.is_occupied() || meta.generation != generation {
+                    #[cfg(test)]
+                    {
+                        self.stale_flush_skips += 1;
+                    }
+                    continue;
+                }
+                meta.in_flush_batch = false;
+                let was_rx_paused = meta.rx_paused;
+                let action = {
+                    let slot = self.slots[idx]
+                        .as_deref_mut()
+                        .expect("occupied h2 reactor slot has state");
+                    if !slot.core.conn.has_buffered_output()
+                        && !slot.stream.wants_write()
+                        && !slot.core.conn.is_finished()
+                    {
+                        continue;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.phase_b_flushes += 1;
+                    }
+                    let drained_bytes = slot.core.conn.take_direct_drained();
+                    Self::flush_slot_and_finalize(
+                        slot,
+                        &mut self.gather_slab,
+                        was_rx_paused,
+                        drained_bytes,
+                        clock,
+                        tick_tx_bytes,
+                    )
+                };
+                let _ = self.apply_post_slot_action(idx, generation, action, clock, tick_tx_bytes);
+            }
+        }
+    }
+
     fn service_slot_guarded(
         &mut self,
         idx: usize,
         generation: u32,
-        ev_readable_or_hup: bool,
         clock: BatchClock,
         budget_remaining: &mut usize,
         tick_tx_bytes: &mut usize,
     ) -> bool {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.service_slot(
-                idx,
-                generation,
-                ev_readable_or_hup,
-                clock,
-                budget_remaining,
-                tick_tx_bytes,
-            )
+            self.service_slot_phase_a(idx, generation, clock, budget_remaining, tick_tx_bytes)
         })) {
-            Ok(deferred) => deferred,
+            Ok(requeued) => requeued,
             Err(payload) => {
                 let msg = panic_payload_message(&*payload);
                 caph_obs::trace::anomaly(
@@ -1329,29 +2532,256 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 {
                     self.close_slot(idx, false);
                 }
+                if self.terminal_scratch.is_none() {
+                    self.terminal_scratch = Some(Box::new(TerminalRun::new()));
+                }
+                self.scratch_static_misses.clear();
                 false
             }
         }
     }
 
-    /// Services one live HTTP/2 kTLS slot up to [`H2_SERVICE_BUDGET`]
-    /// cooperative passes. Returns `true` if the slot was re queued in
-    /// `self.deferred` for fairness.
-    fn service_slot(
+    /// Runs bounded Phase A RX drain with the worker's `TerminalRun` scratch
+    /// attached so pipelined small responses group into `H1..Hn, D1..Dn`, then
+    /// unconditionally seals & detaches `TerminalRun` back to the worker.
+    /// Returns `Err(())` if the transport encountered a fatal read error.
+    fn run_bounded_rx_phase_a(
+        slot: &mut H2ConnSlot<T>,
+        terminal_scratch: &mut Option<Box<TerminalRun>>,
+        static_misses: &mut Vec<StaticCacheMiss>,
+        clock: BatchClock,
+    ) -> Result<bool, ()> {
+        static_misses.clear();
+        let grace_active = slot.grace_deadline.is_some();
+        if let Some(scratch) = terminal_scratch.take() {
+            let prev = slot.core.conn.attach_terminal_scratch(scratch);
+            debug_assert!(prev.is_none());
+        }
+
+        let mut rx_bytes = 0usize;
+        let mut rx_reads = 0usize;
+        let mut rx_control_progress = false;
+        let mut fatal_err = false;
+
+        while rx_reads < MAX_RX_READS_PER_VISIT && rx_bytes < H2_INPUT_CAP {
+            if !slot.core.conn.wants_read()
+                || slot.core.eof
+                || slot.core.closing
+                || slot.core.aborted_slow
+                || slot.core.conn.is_finished()
+            {
+                break;
+            }
+            let can_process_buffered = slot.core.can_process_buffered_input()
+                || (slot.core.buffered_has_complete_frame()
+                    && slot.core.conn.pending_output_len()
+                        < caph_http::h2::server::INTAKE_PAUSE_WATER);
+            if can_process_buffered {
+                slot.core.buffered_input_ready = false;
+                let used = slot.core.process_input_with_grace_and_misses(
+                    clock.now,
+                    grace_active,
+                    Some(static_misses),
+                );
+                if used == 0 {
+                    break;
+                }
+                if slot.core.conn.pending_output_len() >= caph_http::h2::server::INTAKE_PAUSE_WATER
+                    || slot.core.buffered_input_ready
+                {
+                    break;
+                }
+                continue;
+            }
+            if slot.core.buffered_input_ready
+                || slot.core.conn.pending_output_len() >= caph_http::h2::server::INTAKE_PAUSE_WATER
+            {
+                break;
+            }
+            let max_add = slot.core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
+            if max_add == 0 {
+                break;
+            }
+            rx_reads += 1;
+            match slot.stream.try_read_into(&mut slot.core.input, max_add) {
+                Ok(TransportRead::Bytes(n)) => {
+                    rx_bytes = rx_bytes.saturating_add(n);
+                    let used = slot.core.process_input_with_grace_and_misses(
+                        clock.now,
+                        grace_active,
+                        Some(static_misses),
+                    );
+                    if used == 0
+                        || slot.core.buffered_input_ready
+                        || slot.core.conn.pending_output_len()
+                            >= caph_http::h2::server::INTAKE_PAUSE_WATER
+                    {
+                        break;
+                    }
+                    // If output already crossed 16 KiB (bulk static workload)
+                    // or became segmented (`SharedDataRun`), stop RX draining
+                    // promptly so the `64 KiB` TX quantum fires immediately.
+                    if slot.core.conn.pending_output_len() >= H2_TLS_RECORD_LEN
+                        || (slot.core.conn.has_buffered_output()
+                            && slot.core.conn.inline_output_slice().is_none())
+                    {
+                        break;
+                    }
+                }
+                Ok(TransportRead::ControlProgress) => {
+                    rx_control_progress = true;
+                    if slot.stream.wants_write() {
+                        break;
+                    }
+                }
+                Ok(TransportRead::CleanEof) => {
+                    slot.core.eof = true;
+                    slot.core.closing = true;
+                    slot.core.trim_idle_caches();
+                    slot.core.write_stall_at = None;
+                    slot.core.was_socket_stalled = false;
+                    slot.core.stall_notsent = StallNotsent::Unavailable;
+                    slot.core.notsent_credited_bytes = 0;
+                    slot.write_deadline = None;
+                    slot.core.partial_frame_started = None;
+                    slot.core.conn.shutdown_now();
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(_) => {
+                    slot.core.eof = true;
+                    fatal_err = true;
+                    break;
+                }
+            }
+        }
+
+        // Unconditionally seal and detach the worker's `TerminalRun` scratch
+        // BEFORE leaving the RX scope.
+        if let Some(scratch) = slot.core.conn.detach_terminal_scratch() {
+            *terminal_scratch = Some(scratch);
+        }
+        slot.core.conn.seal_terminal();
+
+        if fatal_err {
+            Err(())
+        } else {
+            Ok(rx_control_progress)
+        }
+    }
+
+    /// Drains protocol events from `slot.core.conn`, handling `GoAway`,
+    /// `Drained`, `Reset` (cleaning up `pending_fs_streams`), and fast
+    /// validated cold/stale `serveFiles` misses asynchronously inside
+    /// `H2Reactor`. Returns `Some(Event)` ONLY when a genuine slow path
+    /// requires escalation to Tokio `Driver`.
+    fn drain_slot_events(
         &mut self,
         idx: usize,
         generation: u32,
-        ev_readable_or_hup: bool,
+        clock: BatchClock,
+        drained_bytes: &mut usize,
+    ) -> Option<Event> {
+        let mut misses = std::mem::take(&mut self.scratch_static_misses);
+        let mut escalate_ev = None;
+        loop {
+            let ev = {
+                let slot = self.slots[idx]
+                    .as_deref_mut()
+                    .expect("occupied h2 reactor slot has state");
+                slot.core.conn.poll_event()
+            };
+            let Some(event) = ev else {
+                break;
+            };
+            match event {
+                Event::GoAway { code } => {
+                    let slot = self.slots[idx]
+                        .as_deref_mut()
+                        .expect("occupied h2 reactor slot has state");
+                    slot.core.dispatch_goaway(code);
+                }
+                Event::Drained { bytes, .. } => {
+                    *drained_bytes = drained_bytes.saturating_add(bytes);
+                }
+                Event::Reset { stream, .. } => {
+                    let slot = self.slots[idx]
+                        .as_deref_mut()
+                        .expect("occupied h2 reactor slot has state");
+                    if let Some(pos) = slot
+                        .pending_fs_streams
+                        .iter()
+                        .position(|p| p.stream_id == stream)
+                    {
+                        slot.pending_fs_streams.remove(pos);
+                        slot.core.conn.app_done(stream);
+                    }
+                }
+                Event::Request {
+                    stream,
+                    request,
+                    end_stream,
+                } => {
+                    if end_stream
+                        && let Some(pos) = misses.iter().position(|m| m.stream_id == stream)
+                    {
+                        let miss = misses.remove(pos);
+                        if let Err(ev) =
+                            self.try_submit_static_miss(idx, generation, miss, request, clock.now)
+                        {
+                            escalate_ev = Some(ev);
+                            break;
+                        }
+                    } else {
+                        escalate_ev = Some(Event::Request {
+                            stream,
+                            request,
+                            end_stream,
+                        });
+                        break;
+                    }
+                }
+                other => {
+                    escalate_ev = Some(other);
+                    break;
+                }
+            }
+        }
+        misses.clear();
+        self.scratch_static_misses = misses;
+        escalate_ev
+    }
+
+    /// **Phase A:** Services one ready HTTP/2 slot (`H2_SERVICE_BUDGET = 1`).
+    ///
+    /// - Idle/request arrival slots (`!had_pending_tx`): attach `TerminalRun`,
+    ///   drain RX to `EAGAIN` (grouping `H1..Hn, D1..Dn` via `TDG`), detach &
+    ///   seal `TerminalRun`, then defer pure inline `< 16 KiB` outputs into
+    ///   `FlushBatch` (Phase B) or flush bulk/segmented outputs immediately
+    ///   using one `64 KiB` TX quantum.
+    /// - Bulk continuation / `EPOLLOUT` slots (`had_pending_tx`): flush one
+    ///   `64 KiB` TX quantum immediately (`H2_SERVICE_BUDGET = 1`) and also
+    ///   service readable/buffered RX when present so `PING`, `RST_STREAM`,
+    ///   and `WINDOW_UPDATE` never starve.
+    fn service_slot_phase_a(
+        &mut self,
+        idx: usize,
+        generation: u32,
         clock: BatchClock,
         budget_remaining: &mut usize,
         tick_tx_bytes: &mut usize,
     ) -> bool {
-        let Some(meta) = self.meta.get(idx) else {
+        let Some(meta) = self.meta.get_mut(idx) else {
             return false;
         };
         if !meta.is_occupied() || meta.generation != generation {
             return false;
         }
+        let was_rx_paused = meta.rx_paused;
+        let ev_readable_or_hup = meta.pending_readable_or_hup;
+        meta.pending_readable_or_hup = false;
         let shared_shutting_down = self
             .shareds
             .get(usize::from(meta.shared_idx))
@@ -1359,25 +2789,10 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
 
         *budget_remaining = budget_remaining.saturating_sub(1);
 
-        enum PostSlotAction {
-            Keep {
-                need_epoll_out: bool,
-                defer: bool,
-            },
-            Close {
-                linger: bool,
-            },
-            Escalate {
-                eof_deadline: Option<Instant>,
-                initial_event: Option<Event>,
-            },
-        }
-
-        let action = {
+        let (had_pending_tx, abort_expired) = {
             let slot = self.slots[idx]
                 .as_deref_mut()
                 .expect("occupied h2 reactor slot has state");
-
             if shared_shutting_down {
                 slot.core.shutting_down = true;
             }
@@ -1389,396 +2804,219 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                 slot.core.conn.shutdown();
                 slot.grace_deadline = Some(deadline_after(clock.now, SHUTDOWN_GRACE));
             }
-
-            let mut service_iters = 0usize;
-            let mut read_would_block = false;
-            let mut force_flush_tail = false;
-            let mut read_any_bytes = false;
-            let mut wrote_any_bytes = false;
-            let mut final_socket_stalled = false;
-            let mut final_defer = false;
-            let mut terminal_action: Option<PostSlotAction> = None;
-
-            if slot.abort_deadline.is_some_and(|dl| clock.now >= dl) {
+            let abort_expired = slot.abort_deadline.is_some_and(|dl| clock.now >= dl);
+            if abort_expired {
                 slot.core.force_linger_abort = true;
-                terminal_action = Some(PostSlotAction::Close { linger: true });
             }
-
-            while terminal_action.is_none() {
-                let mut progress = false;
-
-                slot.core.conn.flush_batched();
-                slot.core.flush_pending_altsvc();
-                let direct_drained = slot.core.conn.take_direct_drained();
-                let drained_bytes = direct_drained;
-
-                let mut escalate_ev: Option<Event> = None;
-                while let Some(event) = slot.core.conn.poll_event() {
-                    match event {
-                        Event::GoAway { code } => {
-                            slot.core.dispatch_goaway(code);
-                            progress = true;
-                        }
-                        other => {
-                            // Slow path stream (`reverseProxy`, `POST`,
-                            // cache miss, `access_log`, etc.): escalate
-                            // seamlessly to Tokio `Driver`.
-                            escalate_ev = Some(other);
-                            break;
-                        }
-                    }
-                }
-                if let Some(ev) = escalate_ev {
-                    terminal_action = Some(PostSlotAction::Escalate {
-                        eof_deadline: None,
-                        initial_event: Some(ev),
-                    });
-                    break;
-                }
-
-                let read_paused = !slot.core.conn.wants_read();
-                let allow_tail_hold = slot.core.allow_tail_hold(
-                    service_iters,
-                    force_flush_tail,
-                    slot.grace_deadline.is_some(),
-                );
-                let (wrote_bytes, out_empty, flush_pending, tail_held) = match flush_output_raw_ktls(
-                    &mut slot.core.conn,
-                    &mut slot.stream,
-                    allow_tail_hold,
-                    slot.core.aborted_slow,
-                    &mut slot.core.force_linger_abort,
-                ) {
-                    RawFlushOutcome::Done { wrote_bytes } => {
-                        if wrote_bytes > 0 {
-                            wrote_any_bytes = true;
-                            *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
-                        }
-                        if slot.core.force_linger_abort {
-                            terminal_action = Some(PostSlotAction::Close { linger: true });
-                        } else if slot.core.conn.is_finished()
-                            && !slot.core.conn.has_buffered_output()
-                            && !slot.stream.has_pending_control()
-                        {
-                            match slot.stream.try_shutdown() {
-                                Ok(()) => {
-                                    terminal_action = Some(PostSlotAction::Close { linger: false });
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                    // Escalate cleanly to edge triggered Tokio
-                                    // `serve_escalated` so blocked `close_notify`
-                                    // shutdown never spins on level triggered
-                                    // `EPOLLIN` / `EPOLLRDHUP`.
-                                    let eof_deadline = slot.core.eof.then(|| {
-                                        deadline_after(
-                                            clock.now,
-                                            slot.core.idle.min(SHUTDOWN_GRACE),
-                                        )
-                                    });
-                                    terminal_action = Some(PostSlotAction::Escalate {
-                                        eof_deadline,
-                                        initial_event: None,
-                                    });
-                                }
-                                Err(_) => {
-                                    terminal_action = Some(PostSlotAction::Close {
-                                        linger: slot.core.aborted_slow,
-                                    });
-                                }
-                            }
-                        } else {
-                            terminal_action = Some(PostSlotAction::Close {
-                                linger: slot.core.force_linger_abort,
-                            });
-                        }
-                        break;
-                    }
-                    RawFlushOutcome::Running {
-                        wrote_bytes,
-                        out_empty,
-                        flush_pending,
-                        tail_held,
-                    } => (wrote_bytes, out_empty, flush_pending, tail_held),
-                };
-
-                if wrote_bytes > 0 {
-                    wrote_any_bytes = true;
-                    *tick_tx_bytes = tick_tx_bytes.saturating_add(wrote_bytes);
-                }
-
-                let socket_stalled = (!out_empty && !tail_held) || flush_pending;
-                final_socket_stalled = socket_stalled;
-                let runnable_output = !socket_stalled
-                    && (wrote_bytes > 0 || tail_held)
-                    && slot.core.conn.has_runnable_output();
-                if runnable_output {
-                    progress = true;
-                }
-
-                if slot.core.aborted_slow {
-                    if let Some(dl) = slot.abort_deadline
-                        && clock.now >= dl
-                    {
-                        slot.core.force_linger_abort = true;
-                        terminal_action = Some(PostSlotAction::Close { linger: true });
-                        break;
-                    }
-                } else {
-                    let pending_output = slot.core.conn.has_pending_output();
-                    let genuinely_stalled = socket_stalled || (pending_output && !runnable_output);
-                    let was_socket_stalled = slot.core.was_socket_stalled;
-                    slot.core.was_socket_stalled = socket_stalled;
-                    let progress_bytes = if genuinely_stalled
-                        && !socket_stalled
-                        && !was_socket_stalled
-                        && !read_paused
-                    {
-                        drained_bytes
-                    } else {
-                        wrote_bytes
-                    };
-                    if !genuinely_stalled {
-                        if wrote_bytes > 0 || !tail_held {
-                            let net_progress = slot.core.take_net_progress_with(
-                                progress_bytes,
-                                wrote_bytes,
-                                false,
-                                || slot.stream.unsent_bytes().ok().map(|n| n as u32),
-                            );
-                            if let Some(started) = slot.core.write_stall_at.take() {
-                                if !slot.core.write_watch.account_progress(
-                                    clock.now.saturating_duration_since(started),
-                                    net_progress,
-                                ) {
-                                    slot.core.mark_aborted_slow(false);
-                                    slot.write_deadline = None;
-                                    slot.abort_deadline =
-                                        Some(deadline_after(clock.now, ABORT_FLUSH));
-                                    force_flush_tail = true;
-                                    continue;
-                                }
-                            } else if net_progress > 0 {
-                                slot.core.write_watch.credit_bytes(net_progress);
-                            }
-                            slot.write_deadline = None;
-                            if slot.core.conn.active_streams() == 0 {
-                                slot.core.write_watch.reset();
-                                slot.core.notsent_credited_bytes = 0;
-                                slot.core.stall_notsent = StallNotsent::Unavailable;
-                            }
-                        }
-                    } else {
-                        match Self::handle_write_stall(
-                            slot,
-                            clock.now,
-                            socket_stalled,
-                            wrote_bytes,
-                            progress_bytes,
-                        ) {
-                            StallPoll::Continue => {}
-                            StallPoll::Aborted => {
-                                force_flush_tail = true;
-                                continue;
-                            }
-                            StallPoll::Close => {
-                                terminal_action = Some(PostSlotAction::Close {
-                                    linger: slot.core.force_linger_abort,
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // Recheck `near_rekey_limit()` after flushing output so a TX
-                // burst that crosses the confidentiality lead window emits
-                // graceful `GOAWAY` immediately on the same turn.
-                if slot.grace_deadline.is_none()
-                    && !slot.core.closing
-                    && !slot.core.aborted_slow
-                    && slot.stream.near_rekey_limit()
-                {
-                    slot.core.conn.shutdown();
-                    slot.grace_deadline = Some(deadline_after(clock.now, SHUTDOWN_GRACE));
-                    force_flush_tail = true;
-                    progress = true;
-                    if !socket_stalled {
-                        service_iters += 1;
-                        if service_iters >= H2_SERVICE_BUDGET {
-                            debug_assert!(!tail_held);
-                            final_defer = true;
-                            break;
-                        }
-                        continue;
-                    }
-                }
-
-                service_iters += 1;
-                if service_iters >= H2_SERVICE_BUDGET {
-                    debug_assert!(!tail_held);
-                    let can_process_buf = slot.core.can_process_buffered_input();
-                    let may_continue = progress
-                        || runnable_output
-                        || (slot.core.conn.wants_read()
-                            && (can_process_buf
-                                || (!slot.core.buffered_input_ready
-                                    && !slot.core.eof
-                                    && !read_would_block)));
-                    if may_continue {
-                        final_defer = true;
-                    }
-                    break;
-                }
-
-                // Skip wasted `recvmsg -> EAGAIN` on pass 1 while runnable
-                // output is draining, then allow bounded reads on later passes
-                // so RST_STREAM, PING, GOAWAY, WINDOW_UPDATE, KeyUpdate, and
-                // close_notify never starve.
-                if runnable_output && service_iters == 1 {
-                    continue;
-                }
-
-                let mut consumed_input = false;
-                if slot.core.conn.wants_read() {
-                    let can_process_buffered = slot.core.can_process_buffered_input()
-                        || (slot.core.buffered_has_complete_frame()
-                            && !force_flush_tail
-                            && slot.core.conn.pending_output_len()
-                                < caph_http::h2::server::INTAKE_PAUSE_WATER);
-                    if can_process_buffered {
-                        slot.core.buffered_input_ready = false;
-                        let used = slot
-                            .core
-                            .process_input_with_grace(clock.now, slot.grace_deadline.is_some());
-                        if used > 0 {
-                            consumed_input = true;
-                            progress = true;
-                        } else {
-                            force_flush_tail = true;
-                        }
-                    } else if !slot.core.buffered_input_ready && !slot.core.eof && !read_would_block
-                    {
-                        let max_add = slot.core.prepare_input_for_read(H2_KTLS_INPUT_CAP);
-                        if max_add > 0 {
-                            match slot.stream.try_read_vec(&mut slot.core.input, max_add) {
-                                Ok(0) => {
-                                    slot.core.eof = true;
-                                    slot.core.closing = true;
-                                    slot.core.trim_idle_caches();
-                                    slot.core.write_stall_at = None;
-                                    slot.core.was_socket_stalled = false;
-                                    slot.core.stall_notsent = StallNotsent::Unavailable;
-                                    slot.core.notsent_credited_bytes = 0;
-                                    slot.write_deadline = None;
-                                    slot.core.partial_frame_started = None;
-                                    slot.core.conn.shutdown_now();
-                                    force_flush_tail = true;
-                                    progress = true;
-                                }
-                                Ok(_) => {
-                                    read_any_bytes = true;
-                                    let used = slot.core.process_input_with_grace(
-                                        clock.now,
-                                        slot.grace_deadline.is_some(),
-                                    );
-                                    if used > 0 {
-                                        consumed_input = true;
-                                    } else {
-                                        force_flush_tail = true;
-                                    }
-                                    progress = true;
-                                }
-                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                    read_would_block = true;
-                                }
-                                Err(_) => {
-                                    slot.core.eof = true;
-                                    terminal_action = Some(PostSlotAction::Close { linger: false });
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Critical liveness guard: NEVER break out while a tail is held!
-                if tail_held {
-                    if !consumed_input && !runnable_output {
-                        force_flush_tail = true;
-                    }
-                    progress = true;
-                }
-
-                if !progress {
-                    debug_assert!(!tail_held);
-                    break;
-                }
-            }
-
-            if let Some(act) = terminal_action {
-                act
-            } else if slot.core.eof {
-                // Half closed peer EOF still has unsent output: escalate to
-                // edge triggered Tokio Driver so level triggered EPOLLRDHUP
-                // never busy spins.
-                PostSlotAction::Escalate {
-                    eof_deadline: Some(deadline_after(
-                        clock.now,
-                        slot.core.idle.min(SHUTDOWN_GRACE),
-                    )),
-                    initial_event: None,
-                }
-            } else if final_socket_stalled
-                && ev_readable_or_hup
-                && !read_any_bytes
-                && !wrote_any_bytes
-                && !read_would_block
-            {
-                // Level triggered EPOLLIN/EPOLLRDHUP could not be drained while
-                // output is TCP backpressured: escalate to edge triggered Tokio
-                // Driver with zero spin.
-                PostSlotAction::Escalate {
-                    eof_deadline: None,
-                    initial_event: None,
-                }
-            } else {
-                let need_epoll_out = final_socket_stalled || slot.stream.has_pending_control();
-                PostSlotAction::Keep {
-                    need_epoll_out,
-                    defer: final_defer,
-                }
-            }
+            let had_tx = slot.stream.wants_write()
+                || slot.core.conn.has_buffered_output()
+                || slot.core.conn.has_runnable_output();
+            (had_tx, abort_expired)
         };
 
-        match action {
-            PostSlotAction::Close { linger } => {
-                self.close_slot(idx, linger);
-                false
+        if abort_expired {
+            self.close_slot(idx, true);
+            return false;
+        }
+
+        let mut drained_bytes = 0usize;
+
+        if !had_pending_tx {
+            // Request arrival path (baseline-h2 + fresh static-h2 bursts):
+            // bounded RX drain with `TerminalRun` scratch attached -> TDG ->
+            // RSF Phase A defer or immediate `64 KiB` TX quantum.
+            let rx_res = {
+                let slot = self.slots[idx]
+                    .as_deref_mut()
+                    .expect("occupied h2 reactor slot has state");
+                Self::run_bounded_rx_phase_a(
+                    slot,
+                    &mut self.terminal_scratch,
+                    &mut self.scratch_static_misses,
+                    clock,
+                )
+            };
+            if rx_res.is_err() {
+                self.scratch_static_misses.clear();
+                self.close_slot(idx, false);
+                return false;
             }
-            PostSlotAction::Escalate {
-                eof_deadline,
-                initial_event,
-            } => {
-                self.escalate_slot(idx, eof_deadline, initial_event);
-                false
+
+            if let Some(ev) = self.drain_slot_events(idx, generation, clock, &mut drained_bytes) {
+                self.escalate_slot(idx, None, Some(ev));
+                return false;
             }
-            PostSlotAction::Keep {
-                need_epoll_out,
-                defer,
-            } => {
-                if !self.update_slot_epoll_out(idx, need_epoll_out) {
+
+            let action = {
+                let slot = self.slots[idx]
+                    .as_deref_mut()
+                    .expect("occupied h2 reactor slot has state");
+                if slot.core.conn.has_runnable_output() {
+                    slot.core.conn.flush_batched();
+                }
+                if !slot.core.pending_altsvc_origins.is_empty() {
+                    slot.core.flush_pending_altsvc();
+                }
+                drained_bytes = drained_bytes.saturating_add(slot.core.conn.take_direct_drained());
+
+                let pending_len = slot.core.conn.pending_output_len();
+                let can_defer_flush = pending_len > 0
+                    && pending_len < H2_TLS_RECORD_LEN
+                    && slot.core.conn.inline_output_slice().is_some()
+                    && !slot.stream.wants_write()
+                    && !slot.core.closing
+                    && !slot.core.aborted_slow
+                    && !slot.core.eof
+                    && !slot.core.shutting_down
+                    && slot.grace_deadline.is_none()
+                    && !slot.core.conn.is_finished()
+                    && !slot.core.conn.has_runnable_output()
+                    && !slot.stream.near_rekey_limit();
+
+                if can_defer_flush {
+                    let requeue_rx = slot.core.conn.wants_read()
+                        && (slot.core.can_process_buffered_input()
+                            || slot.stream.has_buffered_plaintext());
+                    PostSlotAction::DeferFlush { requeue_rx }
+                } else {
+                    Self::flush_slot_and_finalize(
+                        slot,
+                        &mut self.gather_slab,
+                        was_rx_paused,
+                        drained_bytes,
+                        clock,
+                        tick_tx_bytes,
+                    )
+                }
+            };
+            return self.apply_post_slot_action(idx, generation, action, clock, tick_tx_bytes);
+        }
+
+        // Bulk TX continuation / EPOLLOUT path (`H2_SERVICE_BUDGET = 1`):
+        // materialize runnable output up to watermark if needed, flush ONE
+        // `64 KiB` TX quantum immediately, and service readable/buffered RX
+        // whenever present so control frames (PING/RST_STREAM/WINDOW_UPDATE)
+        // never starve.
+        {
+            let slot = self.slots[idx]
+                .as_deref_mut()
+                .expect("occupied h2 reactor slot has state");
+            if slot.core.conn.has_runnable_output()
+                && slot.core.conn.pending_output_len() < H2_TLS_PLAINTEXT_BATCH
+            {
+                slot.core.conn.flush_batched();
+            }
+            if !slot.core.pending_altsvc_origins.is_empty() {
+                slot.core.flush_pending_altsvc();
+            }
+            drained_bytes = drained_bytes.saturating_add(slot.core.conn.take_direct_drained());
+        }
+
+        let mut action = {
+            let slot = self.slots[idx]
+                .as_deref_mut()
+                .expect("occupied h2 reactor slot has state");
+            Self::flush_slot_and_finalize(
+                slot,
+                &mut self.gather_slab,
+                was_rx_paused,
+                drained_bytes,
+                clock,
+                tick_tx_bytes,
+            )
+        };
+
+        // If the slot stayed alive and is not RX paused, service any readable
+        // socket / buffered plaintext / buffered frames right away so control
+        // frames (PING, RST_STREAM, WINDOW_UPDATE) and pipelined bursts make
+        // immediate progress alongside bulk TX.
+        if let PostSlotAction::Keep {
+            need_epoll_out,
+            rx_paused,
+            requeue,
+        } = action
+        {
+            let should_rx = !rx_paused && {
+                let slot = self.slots[idx]
+                    .as_deref()
+                    .expect("occupied h2 reactor slot has state");
+                slot.core.conn.wants_read()
+                    && !slot.core.eof
+                    && !slot.core.closing
+                    && (ev_readable_or_hup
+                        || slot.stream.has_buffered_plaintext()
+                        || slot.core.can_process_buffered_input()
+                        || (was_rx_paused && !rx_paused))
+            };
+            if should_rx {
+                let rx_res = {
+                    let slot = self.slots[idx]
+                        .as_deref_mut()
+                        .expect("occupied h2 reactor slot has state");
+                    Self::run_bounded_rx_phase_a(
+                        slot,
+                        &mut self.terminal_scratch,
+                        &mut self.scratch_static_misses,
+                        clock,
+                    )
+                };
+                if rx_res.is_err() {
+                    self.scratch_static_misses.clear();
                     self.close_slot(idx, false);
                     return false;
                 }
-                self.update_slot_deadline(idx);
-                if defer {
-                    self.enqueue_deferred(idx, generation, false);
-                    true
+                if let Some(ev) = self.drain_slot_events(idx, generation, clock, &mut drained_bytes)
+                {
+                    self.escalate_slot(idx, None, Some(ev));
+                    return false;
+                }
+                let slot = self.slots[idx]
+                    .as_deref_mut()
+                    .expect("occupied h2 reactor slot has state");
+                if slot.core.eof || slot.core.closing || slot.core.conn.is_finished() {
+                    action = Self::flush_slot_and_finalize(
+                        slot,
+                        &mut self.gather_slab,
+                        rx_paused,
+                        drained_bytes,
+                        clock,
+                        tick_tx_bytes,
+                    );
                 } else {
-                    false
+                    let pending_len = slot.core.conn.pending_output_len();
+                    let defer_small = !need_epoll_out
+                        && pending_len > 0
+                        && pending_len < H2_TLS_RECORD_LEN
+                        && slot.core.conn.inline_output_slice().is_some()
+                        && !slot.stream.wants_write()
+                        && !slot.core.conn.has_runnable_output();
+                    if defer_small {
+                        let requeue_rx = slot.core.conn.wants_read()
+                            && (slot.core.can_process_buffered_input()
+                                || slot.stream.has_buffered_plaintext());
+                        action = PostSlotAction::DeferFlush { requeue_rx };
+                    } else {
+                        let more_after_rx = !need_epoll_out
+                            && (slot.core.conn.has_buffered_output()
+                                || slot.core.conn.has_runnable_output()
+                                || slot.stream.wants_write());
+                        let more_rx = !rx_paused
+                            && slot.core.conn.wants_read()
+                            && (slot.core.can_process_buffered_input()
+                                || (slot.stream.has_buffered_plaintext()
+                                    && slot.core.conn.pending_output_len()
+                                        < caph_http::h2::server::INTAKE_PAUSE_WATER));
+                        action = PostSlotAction::Keep {
+                            need_epoll_out: need_epoll_out || slot.stream.wants_write(),
+                            rx_paused,
+                            requeue: requeue || more_after_rx || more_rx,
+                        };
+                    }
                 }
             }
         }
+
+        self.apply_post_slot_action(idx, generation, action, clock, tick_tx_bytes)
     }
 
     fn sweep_deadlines(
@@ -1885,7 +3123,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                     }
                 } else {
                     self.update_slot_deadline(idx);
-                    self.enqueue_deferred(idx, generation, false);
+                    self.enqueue_ready(idx, false);
                     earliest = earliest.min(self.meta[idx].next_deadline_ms);
                 }
                 continue;
@@ -1895,7 +3133,6 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                     let _ = self.service_slot_guarded(
                         idx,
                         generation,
-                        false,
                         clock,
                         budget_remaining,
                         tick_tx_bytes,
@@ -1907,10 +3144,8 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                         earliest = earliest.min(self.meta[idx].next_deadline_ms);
                     }
                 } else {
-                    // Shared drive budget or wall clock cap hit: defer cleanly
-                    // into deduplicated `self.deferred` without allocating.
                     self.update_slot_deadline(idx);
-                    self.enqueue_deferred(idx, generation, false);
+                    self.enqueue_ready(idx, false);
                     earliest = earliest.min(self.meta[idx].next_deadline_ms);
                 }
             } else {
@@ -1921,52 +3156,7 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         self.earliest_deadline_ms = earliest;
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_epoll_events(
-        &mut self,
-        ready_count: usize,
-        drive_start: Instant,
-        clock: BatchClock,
-        budget_remaining: &mut usize,
-        wall_hit: &mut bool,
-        tick_tx_bytes: &mut usize,
-        more_work: &mut bool,
-    ) {
-        for i in 0..ready_count {
-            let ev = self.events[i];
-            let (idx, generation) = decode_token(ev.token());
-            let readable_or_hup = ev.is_readable() || ev.is_error_or_hup();
-            if self
-                .meta
-                .get(idx)
-                .is_some_and(|m| m.is_occupied() && m.generation == generation && m.in_deferred)
-            {
-                self.enqueue_deferred(idx, generation, readable_or_hup);
-                *more_work = true;
-                continue;
-            }
-            if *budget_remaining == 0 || *wall_hit {
-                self.enqueue_deferred(idx, generation, readable_or_hup);
-                *more_work = true;
-                continue;
-            }
-            if self.service_slot_guarded(
-                idx,
-                generation,
-                readable_or_hup,
-                clock,
-                budget_remaining,
-                tick_tx_bytes,
-            ) {
-                *more_work = true;
-            }
-            if (i & 7) == 7 && drive_start.elapsed() >= self.max_drive_wall_time {
-                *wall_hit = true;
-            }
-        }
-    }
-
-    /// Drives one bounded batch of active HTTP/2 kTLS connections inside
+    /// Drives one bounded batch of active HTTP/2 connections inside
     /// `run_worker_accept_root`. Returns `true` when more reactor work remains
     /// and the caller should schedule another poll.
     pub(crate) fn poll_drive(
@@ -1974,18 +3164,23 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         cx: &mut Context<'_>,
         mut timer: Pin<&mut tokio::time::Sleep>,
         timer_armed: &mut Option<tokio::time::Instant>,
-        no_accept_or_timer_due: bool,
+        _no_accept_or_timer_due: bool,
     ) -> bool {
         self.ingress.borrow_mut().register_waker(cx.waker());
         let mut clock = BatchClock::capture(self.epoch);
         let drive_start = clock.now;
         let newly_enrolled = self.enroll_pending(clock.now);
 
+        // Drain any completed async static file FS jobs before servicing slots.
+        if self.completions.has_pending() {
+            let _ = self.drain_fs_completions(clock.now);
+        }
+
         if self.live_count == 0 {
-            self.deferred.clear();
-            self.stale_deferred = 0;
+            self.ready_queue.clear();
+            self.flush_batch.clear();
             *timer_armed = None;
-            return false;
+            return !self.ingress.borrow().pending.is_empty();
         }
 
         let any_shutting_down = self.refresh_shareds(cx);
@@ -1994,8 +3189,6 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         let mut more_work = false;
         let mut wall_hit = false;
 
-        // If any shared entered graceful shutdown, trigger two step GOAWAY
-        // across its live slots right away.
         if any_shutting_down {
             for idx in 0..self.meta.len() {
                 if !self.meta[idx].is_occupied() {
@@ -2010,56 +3203,13 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                         .as_deref()
                         .is_some_and(|s| !s.core.shutting_down)
                 {
-                    let generation = self.meta[idx].generation;
-                    self.enqueue_deferred(idx, generation, false);
+                    self.enqueue_ready(idx, false);
                 }
             }
         }
 
-        // 1. Drain deduplicated FIFO `deferred` slots up to `MAX_DEFERRED_PER_DRIVE`
-        //    so deep deferred bursts never starve newly ready Step 2 epoll sockets.
-        let step1_cap = MAX_DEFERRED_PER_DRIVE.min(budget_remaining);
-        let mut deferred_budget = step1_cap;
-        let deferred_len = self.deferred.len();
-        for _ in 0..deferred_len {
-            if deferred_budget == 0 || wall_hit {
-                more_work = true;
-                break;
-            }
-            let Some((idx, generation)) = self.deferred.pop_front() else {
-                break;
-            };
-            let readable_or_hup = match self.meta.get_mut(idx) {
-                Some(meta) if meta.is_occupied() && meta.generation == generation => {
-                    let rh = meta.deferred_readable_or_hup;
-                    meta.in_deferred = false;
-                    meta.deferred_readable_or_hup = false;
-                    rh
-                }
-                _ => {
-                    self.stale_deferred = self.stale_deferred.saturating_sub(1);
-                    continue;
-                }
-            };
-            if self.service_slot_guarded(
-                idx,
-                generation,
-                readable_or_hup,
-                clock,
-                &mut deferred_budget,
-                &mut tick_tx_bytes,
-            ) {
-                more_work = true;
-            }
-            if drive_start.elapsed() >= self.max_drive_wall_time {
-                wall_hit = true;
-            }
-        }
-        budget_remaining -= step1_cap - deferred_budget;
-
-        // 2. Drain epoll ready sockets (also polling directly when newly
-        //    enrolled sockets may already hold buffered ClientPreface bytes
-        //    before Tokio's outer epoll has observed the new inner edge).
+        // 1. Harvest epoll events (sockets + `eventfd`) into unified FIFO `ready_queue`
+        //    so newly ready sockets rotate fairly alongside returning bulk slots.
         if let Some(retry_at) = self.epoll_retry_at_ms
             && clock.now_ms >= retry_at
         {
@@ -2068,170 +3218,139 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
         let epoll_backed_off = self.epoll_retry_at_ms.is_some();
         let mut async_fd_armed = false;
         if self.live_count > 0 && !epoll_backed_off {
-            if budget_remaining > 0 && !wall_hit {
-                if newly_enrolled > 0 {
-                    match self.epoll_wait_zero() {
-                        Ok(n) if n > 0 => {
-                            self.epoll_err_streak = 0;
-                            self.epoll_retry_at_ms = None;
-                            self.dispatch_epoll_events(
-                                n,
-                                drive_start,
-                                clock,
-                                &mut budget_remaining,
-                                &mut wall_hit,
-                                &mut tick_tx_bytes,
-                                &mut more_work,
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            caph_obs::warn!("h2 reactor epoll_wait failed: {e}");
-                            self.record_epoll_err(clock, &mut more_work);
-                        }
+            if newly_enrolled > 0 || !self.ready_queue.is_empty() {
+                match self.epoll_wait_zero() {
+                    Ok(n) if n > 0 => {
+                        self.epoll_err_streak = 0;
+                        self.epoll_retry_at_ms = None;
+                        let _ = self.harvest_epoll_events(n, clock.now);
                     }
-                }
-                if self.live_count > 0
-                    && budget_remaining > 0
-                    && !wall_hit
-                    && self.epoll_retry_at_ms.is_none()
-                {
-                    let mut zero_spins = 0u8;
-                    let ready_count = loop {
-                        match self.epoll_fd.poll_read_ready(cx) {
-                            Poll::Pending => {
-                                self.epoll_err_streak = 0;
-                                self.epoll_retry_at_ms = None;
-                                async_fd_armed = true;
-                                break 0;
-                            }
-                            Poll::Ready(Ok(mut guard)) => {
-                                match Self::wait_zero_retry_eintr(
-                                    self.epoll_fd.get_ref(),
-                                    &mut self.events[..],
-                                ) {
-                                    Ok(0) => {
-                                        self.epoll_err_streak = 0;
-                                        self.epoll_retry_at_ms = None;
-                                        guard.clear_ready();
-                                        zero_spins += 1;
-                                        if zero_spins >= 4 {
-                                            more_work = true;
-                                            break 0;
-                                        }
-                                        continue;
-                                    }
-                                    Ok(n) => {
-                                        self.epoll_err_streak = 0;
-                                        self.epoll_retry_at_ms = None;
-                                        break n;
-                                    }
-                                    Err(e) => {
-                                        drop(guard);
-                                        caph_obs::warn!("h2 reactor epoll_wait failed: {e}");
-                                        self.record_epoll_err(clock, &mut more_work);
-                                        break 0;
-                                    }
-                                }
-                            }
-                            Poll::Ready(Err(e)) => {
-                                caph_obs::warn!("h2 reactor AsyncFd readiness failed: {e}");
-                                self.record_epoll_err(clock, &mut more_work);
-                                break 0;
-                            }
-                        }
-                    };
-                    if ready_count > 0 {
-                        self.dispatch_epoll_events(
-                            ready_count,
-                            drive_start,
-                            clock,
-                            &mut budget_remaining,
-                            &mut wall_hit,
-                            &mut tick_tx_bytes,
-                            &mut more_work,
-                        );
+                    Ok(_) => {
+                        self.epoll_err_streak = 0;
+                        self.epoll_retry_at_ms = None;
+                    }
+                    Err(e) => {
+                        caph_obs::warn!("h2 reactor epoll_wait failed: {e}");
+                        self.record_epoll_err(clock, &mut more_work);
                     }
                 }
             } else {
+                let mut zero_spins = 0u8;
+                let ready_count = loop {
+                    match self.epoll_fd.poll_read_ready(cx) {
+                        Poll::Pending => {
+                            self.epoll_err_streak = 0;
+                            self.epoll_retry_at_ms = None;
+                            async_fd_armed = true;
+                            break 0;
+                        }
+                        Poll::Ready(Ok(mut guard)) => {
+                            match Self::wait_zero_retry_eintr(
+                                self.epoll_fd.get_ref(),
+                                &mut self.events[..],
+                            ) {
+                                Ok(0) => {
+                                    self.epoll_err_streak = 0;
+                                    self.epoll_retry_at_ms = None;
+                                    guard.clear_ready();
+                                    zero_spins += 1;
+                                    if zero_spins >= 4 {
+                                        more_work = true;
+                                        break 0;
+                                    }
+                                    continue;
+                                }
+                                Ok(n) => {
+                                    self.epoll_err_streak = 0;
+                                    self.epoll_retry_at_ms = None;
+                                    break n;
+                                }
+                                Err(e) => {
+                                    drop(guard);
+                                    caph_obs::warn!("h2 reactor epoll_wait failed: {e}");
+                                    self.record_epoll_err(clock, &mut more_work);
+                                    break 0;
+                                }
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            caph_obs::warn!("h2 reactor AsyncFd readiness failed: {e}");
+                            self.record_epoll_err(clock, &mut more_work);
+                            break 0;
+                        }
+                    }
+                };
+                if ready_count > 0 {
+                    let _ = self.harvest_epoll_events(ready_count, clock.now);
+                }
+            }
+        }
+
+        // 2. Phase A: Drain unified deduplicated FIFO `ready_queue` up to
+        //    `MAX_SLOTS_PER_DRIVE` and `MAX_DRIVE_WALL_TIME`.
+        let phase_a_len = self.ready_queue.len();
+        for _ in 0..phase_a_len {
+            if budget_remaining == 0 || wall_hit {
+                more_work = true;
+                break;
+            }
+            let Some((idx, generation)) = self.pop_ready() else {
+                break;
+            };
+            if self.service_slot_guarded(
+                idx,
+                generation,
+                clock,
+                &mut budget_remaining,
+                &mut tick_tx_bytes,
+            ) {
                 more_work = true;
             }
-        }
-
-        // 3. Adaptive bounded active poll window (`15 us` of `epoll_wait(0)`):
-        //    ONLY when live_slots > 0 && h2_activity_this_tick && no live
-        //    deferred work && tick_tx_bytes < 64 KiB && !shutdown &&
-        //    no_accept_or_timer_due && fresh clock confirms no deadline is due!
-        let h2_activity_this_tick = newly_enrolled > 0 || budget_remaining < MAX_SLOTS_PER_DRIVE;
-        if self.live_count > 0
-            && h2_activity_this_tick
-            && self.deferred.len() == self.stale_deferred
-            && tick_tx_bytes < ACTIVE_POLL_TX_THRESHOLD
-            && !any_shutting_down
-            && no_accept_or_timer_due
-            && !more_work
-            && !wall_hit
-            && budget_remaining > 0
-            && self.epoll_retry_at_ms.is_none()
-            && !self.active_poll_window.is_zero()
-            && self.ingress.borrow().pending.is_empty()
-        {
-            clock = BatchClock::capture(self.epoch);
-            if clock.now_ms < self.earliest_deadline_ms {
-                #[cfg(test)]
-                {
-                    self.active_poll_entered += 1;
-                }
-                let spin_deadline = clock.now + self.active_poll_window;
-                while self.live_count > 0
-                    && self.deferred.len() == self.stale_deferred
-                    && tick_tx_bytes < ACTIVE_POLL_TX_THRESHOLD
-                    && budget_remaining > 0
-                    && !wall_hit
-                    && !more_work
-                    && clock.now_ms < self.earliest_deadline_ms
-                {
-                    if !self.ingress.borrow().pending.is_empty() {
-                        more_work = true;
-                        break;
-                    }
-                    match self.epoll_wait_zero() {
-                        Ok(0) => {
-                            clock = BatchClock::capture(self.epoch);
-                            if clock.now >= spin_deadline {
-                                break;
-                            }
-                            std::hint::spin_loop();
-                        }
-                        Ok(n) => {
-                            clock = BatchClock::capture(self.epoch);
-                            async_fd_armed = false;
-                            self.dispatch_epoll_events(
-                                n,
-                                drive_start,
-                                clock,
-                                &mut budget_remaining,
-                                &mut wall_hit,
-                                &mut tick_tx_bytes,
-                                &mut more_work,
-                            );
-                            clock = BatchClock::capture(self.epoch);
-                            if clock.now >= spin_deadline {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            caph_obs::warn!("h2 reactor active epoll_wait failed: {e}");
-                            self.record_epoll_err(clock, &mut more_work);
-                            break;
-                        }
-                    }
-                }
+            if drive_start.elapsed() >= self.max_drive_wall_time {
+                wall_hit = true;
             }
         }
 
-        // 4. Before sleeping (`!more_work`), ensure Tokio `AsyncFd` has a fresh
+        // 3. Phase B (UNCONDITIONAL): Drain EVERY entry in `FlushBatch` before
+        //    leaving this tick, even if `MAX_DRIVE_WALL_TIME` hit in Phase A!
+        self.drain_flush_batch(clock, &mut tick_tx_bytes);
+
+        // 4. Worker local lazy deadline sweep (header, idle, cache trim, write
+        //    stall, abort flush, and graceful GOAWAY deadlines).
+        let timer_fired = timer_armed.is_some() && timer.as_mut().poll(cx).is_ready();
+        if timer_fired {
+            *timer_armed = None;
+            clock = BatchClock::capture(self.epoch);
+        }
+        if self.live_count > 0 && (timer_fired || clock.now_ms >= self.earliest_deadline_ms) {
+            self.sweep_deadlines(
+                clock,
+                drive_start,
+                &mut budget_remaining,
+                &mut wall_hit,
+                &mut tick_tx_bytes,
+            );
+            // Unconditionally drain any Phase A deferrals created by deadline sweeps.
+            self.drain_flush_batch(clock, &mut tick_tx_bytes);
+        }
+        if let Some(retry_at) = self.epoll_retry_at_ms
+            && self.live_count > 0
+        {
+            if clock.now_ms >= retry_at {
+                more_work = true;
+            } else if retry_at < self.earliest_deadline_ms {
+                self.earliest_deadline_ms = retry_at;
+            }
+        }
+
+        // 5. Before sleeping (`!more_work`), ensure Tokio `AsyncFd` has a fresh
         //    registered waker after observing `epoll_wait(0) == 0` (`no_lost_wakeup`).
+        if self.live_count > 0 && !self.ready_queue.is_empty() {
+            more_work = true;
+        }
+        if self.completions.has_pending() {
+            more_work = true;
+        }
         if self.live_count > 0 && !more_work && !async_fd_armed && self.epoll_retry_at_ms.is_none()
         {
             let mut zero_spins = 0u8;
@@ -2253,13 +3372,9 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                             }
                             Ok(n) => {
                                 drop(guard);
-                                for i in 0..n {
-                                    let ev = self.events[i];
-                                    let (idx, generation) = decode_token(ev.token());
-                                    let readable_or_hup = ev.is_readable() || ev.is_error_or_hup();
-                                    self.enqueue_deferred(idx, generation, readable_or_hup);
+                                if self.harvest_epoll_events(n, clock.now) {
+                                    more_work = true;
                                 }
-                                more_work = true;
                                 break;
                             }
                             Err(e) => {
@@ -2276,32 +3391,6 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
                         break;
                     }
                 }
-            }
-        }
-
-        // 5. Worker local lazy deadline sweep (header, idle, cache trim, write
-        //    stall, abort flush, and graceful GOAWAY deadlines).
-        let timer_fired = timer_armed.is_some() && timer.as_mut().poll(cx).is_ready();
-        if timer_fired {
-            *timer_armed = None;
-            clock = BatchClock::capture(self.epoch);
-        }
-        if self.live_count > 0 && (timer_fired || clock.now_ms >= self.earliest_deadline_ms) {
-            self.sweep_deadlines(
-                clock,
-                drive_start,
-                &mut budget_remaining,
-                &mut wall_hit,
-                &mut tick_tx_bytes,
-            );
-        }
-        if let Some(retry_at) = self.epoll_retry_at_ms
-            && self.live_count > 0
-        {
-            if clock.now_ms >= retry_at {
-                more_work = true;
-            } else if retry_at < self.earliest_deadline_ms {
-                self.earliest_deadline_ms = retry_at;
             }
         }
 
@@ -2327,13 +3416,16 @@ impl<T: H2ReactorTransport> H2Reactor<T> {
             *timer_armed = None;
         }
 
-        if self.live_count > 0 && self.deferred.len() > self.stale_deferred {
+        debug_assert!(self.flush_batch.is_empty());
+        debug_assert!(self.terminal_scratch.is_some());
+
+        if self.live_count > 0 && !self.ready_queue.is_empty() {
             more_work = true;
         }
         if self.live_count == 0 {
             more_work = false;
         }
-        if !self.ingress.borrow().pending.is_empty() {
+        if !self.ingress.borrow().pending.is_empty() || self.completions.has_pending() {
             more_work = true;
         }
         more_work
@@ -2371,6 +3463,8 @@ mod tests {
         runtime::Shared,
     };
 
+    type TxLog = Arc<Mutex<Vec<(usize, usize)>>>;
+
     struct LoopbackMockTransport {
         io: std::net::TcpStream,
         written_to_io: usize,
@@ -2381,6 +3475,8 @@ mod tests {
         block_shutdown_remaining: Arc<AtomicUsize>,
         max_write_chunk: Option<usize>,
         pending_control: bool,
+        tx_log: Option<TxLog>,
+        log_id: usize,
     }
 
     impl LoopbackMockTransport {
@@ -2395,37 +3491,12 @@ mod tests {
                 block_shutdown_remaining: Arc::new(AtomicUsize::new(0)),
                 max_write_chunk: None,
                 pending_control: false,
-            }
-        }
-    }
-
-    impl H2ReactorTransport for LoopbackMockTransport {
-        fn as_raw_fd(&self) -> RawFd {
-            self.io.as_raw_fd()
-        }
-
-        fn try_read_vec(&mut self, dst: &mut Vec<u8>, max_len: usize) -> io::Result<usize> {
-            if max_len == 0 {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            let want = max_len.min(H2_TLS_RECORD_LEN);
-            if dst.capacity() - dst.len() < want {
-                dst.reserve(want);
-            }
-            loop {
-                match caph_sys::recv_spare(self.io.as_raw_fd(), dst) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    other => return other,
-                }
+                tx_log: None,
+                log_id: 0,
             }
         }
 
-        fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let slices = [IoSlice::new(buf)];
-            self.try_write_vectored(&slices)
-        }
-
-        fn try_write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        fn write_vectored_mock(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
             if self
                 .block_writes_remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -2449,6 +3520,11 @@ mod tests {
             };
             self.written_to_io = self.written_to_io.saturating_add(n);
             self.total_written = self.total_written.saturating_add(n);
+            if let Some(log) = &self.tx_log
+                && n > 0
+            {
+                log.lock().unwrap().push((self.log_id, n));
+            }
             if let Some(threshold) = self.flip_rekey_after_written
                 && self.total_written >= threshold
             {
@@ -2456,23 +3532,129 @@ mod tests {
             }
             Ok(n)
         }
+        fn take_written_bytes(&mut self) -> usize {
+            std::mem::take(&mut self.written_to_io)
+        }
+    }
 
-        fn try_flush_control(&mut self) -> io::Result<()> {
-            if !self.pending_control {
-                return Ok(());
-            }
-            if self
-                .block_writes_remaining
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                .is_ok()
-            {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            self.pending_control = false;
-            Ok(())
+    impl H2ReactorTransport for LoopbackMockTransport {
+        fn as_raw_fd(&self) -> RawFd {
+            self.io.as_raw_fd()
         }
 
-        fn try_shutdown(&mut self) -> io::Result<()> {
+        fn has_buffered_plaintext(&self) -> bool {
+            false
+        }
+
+        fn wants_write(&self) -> bool {
+            self.pending_control
+        }
+
+        fn near_rekey_limit(&self) -> bool {
+            self.near_rekey.load(Ordering::Acquire)
+        }
+
+        fn unsent_bytes(&self) -> io::Result<usize> {
+            caph_sys::tcp_notsent_bytes(self.io.as_raw_fd()).map(|n| n as usize)
+        }
+
+        fn try_read_into(
+            &mut self,
+            dst: &mut Vec<u8>,
+            max_len: usize,
+        ) -> io::Result<TransportRead> {
+            if max_len == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            debug_assert!(dst.capacity() - dst.len() >= max_len);
+            loop {
+                match caph_sys::recv_spare(self.io.as_raw_fd(), dst) {
+                    Ok(0) => return Ok(TransportRead::CleanEof),
+                    Ok(n) => return Ok(TransportRead::Bytes(n)),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        fn flush_output_quantum(
+            &mut self,
+            conn: &mut Connection,
+            _gather_slab: &mut GatherSlab,
+            aborted_slow: bool,
+            force_linger_abort: &mut bool,
+        ) -> RawFlushOutcome {
+            conn.seal_terminal();
+            let mut wrote_bytes = self.take_written_bytes();
+            if self.pending_control {
+                if self
+                    .block_writes_remaining
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return RawFlushOutcome::Running {
+                        wrote_bytes,
+                        out_empty: !conn.has_buffered_output(),
+                        flush_pending: true,
+                    };
+                }
+                self.pending_control = false;
+            }
+            let mut flush_pending = false;
+            let mut sent_quantum = 0usize;
+            while conn.has_buffered_output() && sent_quantum < H2_TLS_PLAINTEXT_BATCH {
+                let room = H2_TLS_PLAINTEXT_BATCH - sent_quantum;
+                let write_res = if let Some(inline) = conn.inline_output_slice() {
+                    let take = inline.len().min(room);
+                    self.write_vectored_mock(&[IoSlice::new(&inline[..take])])
+                } else {
+                    let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+                    let (count, _offered) = conn.fill_output_slices_capped(&mut slices, room);
+                    if count == 0 {
+                        break;
+                    }
+                    self.write_vectored_mock(&slices[..count])
+                };
+                match write_res {
+                    Ok(0) => {
+                        wrote_bytes += self.take_written_bytes();
+                        if aborted_slow {
+                            *force_linger_abort = true;
+                        }
+                        return RawFlushOutcome::Done { wrote_bytes };
+                    }
+                    Ok(n) => {
+                        conn.advance_output(n);
+                        sent_quantum += n;
+                        let io_bytes = self.take_written_bytes();
+                        wrote_bytes += io_bytes.max(n);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wrote_bytes += self.take_written_bytes();
+                        flush_pending = true;
+                        break;
+                    }
+                    Err(_) => {
+                        wrote_bytes += self.take_written_bytes();
+                        if aborted_slow {
+                            *force_linger_abort = true;
+                        }
+                        return RawFlushOutcome::Done { wrote_bytes };
+                    }
+                }
+            }
+            let out_empty = !conn.has_buffered_output();
+            if out_empty && !flush_pending && !self.pending_control && conn.is_finished() {
+                return RawFlushOutcome::Done { wrote_bytes };
+            }
+            RawFlushOutcome::Running {
+                wrote_bytes,
+                out_empty,
+                flush_pending,
+            }
+        }
+
+        fn try_shutdown(&mut self, _gather_slab: &mut GatherSlab) -> io::Result<()> {
             if self
                 .block_shutdown_remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -2483,30 +3665,15 @@ mod tests {
             self.io.shutdown(std::net::Shutdown::Write)
         }
 
-        fn near_rekey_limit(&self) -> bool {
-            self.near_rekey.load(Ordering::Acquire)
-        }
-
-        fn has_pending_control(&self) -> bool {
-            self.pending_control
-        }
-
-        fn take_written_bytes(&mut self) -> usize {
-            std::mem::take(&mut self.written_to_io)
-        }
-
-        fn unsent_bytes(&self) -> io::Result<usize> {
-            caph_sys::tcp_notsent_bytes(self.io.as_raw_fd()).map(|n| n as usize)
-        }
-
         fn escalate_to_tokio(
             self,
             core: H2ConnCore,
             admitted: Admitted,
             conn_guard: ConnGuard,
             deadlines: EscalatedDeadlines,
-            initial_event: Option<Event>,
+            initial_events: Vec<Event>,
         ) {
+            debug_assert_eq!(core.conn.terminal_pending_len(), 0);
             if let Ok(tcp) = TcpStream::from_std(self.io) {
                 tokio::spawn(super::super::serve_escalated(
                     core,
@@ -2514,7 +3681,7 @@ mod tests {
                     admitted,
                     conn_guard,
                     deadlines,
-                    initial_event,
+                    initial_events,
                 ));
             }
         }
@@ -2551,18 +3718,20 @@ mod tests {
         (client, server.into_std().unwrap(), peer)
     }
 
-    fn make_enrolled(
+    fn make_enrolled<T>(
         shared: &Arc<Shared>,
-        transport: LoopbackMockTransport,
+        transport: T,
         peer: SocketAddr,
-    ) -> EnrolledH2Conn<LoopbackMockTransport> {
+        tls: bool,
+        sni: Option<String>,
+    ) -> EnrolledH2Conn<T> {
         let caps = Caps {
             total: 512,
             per_client: None,
         };
         let admitted = shared.admission.admit(peer.ip(), caps, false).unwrap();
         let conn_guard = ConnGuard::new(Arc::clone(shared));
-        let info = ConnInfo::new(peer, 8443, false, None).with_local_port(8443);
+        let info = ConnInfo::new(peer, 8443, tls, sni).with_local_port(8443);
         EnrolledH2Conn {
             stream: transport,
             shared: Arc::clone(shared),
@@ -2572,13 +3741,31 @@ mod tests {
         }
     }
 
+    fn make_enrolled_mock(
+        shared: &Arc<Shared>,
+        transport: LoopbackMockTransport,
+        peer: SocketAddr,
+    ) -> EnrolledH2Conn<LoopbackMockTransport> {
+        make_enrolled(shared, transport, peer, false, None)
+    }
+
     fn encode_get_request(enc: &mut Encoder, sid: u32, path: &[u8]) -> Vec<u8> {
+        encode_get_request_host(enc, sid, b"http", b"localhost:8443", path)
+    }
+
+    fn encode_get_request_host(
+        enc: &mut Encoder,
+        sid: u32,
+        scheme: &[u8],
+        authority: &[u8],
+        path: &[u8],
+    ) -> Vec<u8> {
         let mut block = Vec::new();
         enc.encode(
             [
                 (&b":method"[..], &b"GET"[..]),
-                (b":scheme", b"http"),
-                (b":authority", b"localhost:8443"),
+                (b":scheme", scheme),
+                (b":authority", authority),
                 (b":path", path),
             ]
             .into_iter(),
@@ -2608,8 +3795,8 @@ mod tests {
         out
     }
 
-    async fn drive_once(
-        reactor: &mut H2Reactor<LoopbackMockTransport>,
+    async fn drive_once<T: H2ReactorTransport>(
+        reactor: &mut H2ReactorCore<T>,
         timer: &mut Pin<Box<tokio::time::Sleep>>,
         armed: &mut Option<tokio::time::Instant>,
         no_accept_or_timer_due: bool,
@@ -2620,10 +3807,61 @@ mod tests {
         .await
     }
 
+    async fn rustls_h2_pair(
+        host: &str,
+    ) -> (caph_tls::ClientTls<TcpStream>, RawRustlsStream, SocketAddr) {
+        use rustls::{
+            RootCertStore,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
+        };
+
+        let issued =
+            caph_tls::selfsigned::generate(&[host], Duration::from_secs(3600), &[]).unwrap();
+        let cert_chain = vec![CertificateDer::from(issued.cert_der.clone())];
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.key_pkcs8.clone()));
+        let mut server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(issued.cert_der.clone()))
+            .unwrap();
+        let client_cfg = caph_tls::config::client_config(roots, &[b"h2"]).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host_owned = host.to_owned();
+        let client_task = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            tcp.set_nodelay(true).unwrap();
+            caph_tls::stream::connect(tcp, client_cfg, ServerName::try_from(host_owned).unwrap())
+                .await
+                .unwrap()
+        });
+        let (server_tcp, peer) = listener.accept().await.unwrap();
+        server_tcp.set_nodelay(true).unwrap();
+        let server_tls = caph_tls::accept_tcp_with_prefix(server_tcp, &[], Arc::new(server_cfg))
+            .await
+            .unwrap();
+        let client_tls = client_task.await.unwrap();
+        assert!(
+            !server_tls.is_ktls(),
+            "default H2 TLS must use buffered rustls"
+        );
+        let mut raw = server_tls.into_raw_rustls().ok().unwrap().unwrap();
+        raw.set_buffer_limit(Some(H2_TLS_CIPHER_SLAB));
+        let _ = caph_sys::set_tcp_notsent_lowat(raw.as_raw_fd(), H2_TCP_NOTSENT_LOWAT);
+        let _ = raw.take_written_bytes();
+        (client_tls, raw, peer)
+    }
+
     #[test]
     fn token_encoding_and_slot_aba_generation_protection() {
         let tok = encode_token(4095, 0xCAFE_BABE);
         assert_eq!(decode_token(tok), (4095, 0xCAFE_BABE));
+        assert_ne!(tok, EVENTFD_TOKEN);
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2636,16 +3874,14 @@ mod tests {
                 Arc::clone(&calls),
                 b"ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
-            // Enroll slot 0 with gen1, close it, reuse slot 0 with gen2.
             let (_c1, s1, p1) = tcp_pair().await;
             let (idx1, gen1) = reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(s1), p1),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
                     Instant::now(),
                 )
                 .unwrap();
@@ -2656,7 +3892,7 @@ mod tests {
             let (mut c2, s2, p2) = tcp_pair().await;
             let (idx2, gen2) = reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(s2), p2),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
                     Instant::now(),
                 )
                 .unwrap();
@@ -2678,7 +3914,7 @@ mod tests {
             let clock = BatchClock::capture(reactor.epoch);
             let mut budget = 16;
             let mut tx = 0;
-            assert!(!reactor.service_slot_guarded(0, gen1, true, clock, &mut budget, &mut tx));
+            assert!(!reactor.service_slot_guarded(0, gen1, clock, &mut budget, &mut tx));
             assert_eq!(budget, 16);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -2710,7 +3946,7 @@ mod tests {
     }
 
     #[test]
-    fn deduped_fifo_deferred_queue_and_conditional_epollout_arm_disarm() {
+    fn deduped_fifo_ready_queue_and_conditional_epollout_arm_disarm() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2722,8 +3958,7 @@ mod tests {
                 Arc::clone(&calls),
                 b"ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
@@ -2731,17 +3966,17 @@ mod tests {
             let block_writes = Arc::new(AtomicUsize::new(usize::MAX));
             let mut t1 = LoopbackMockTransport::new(s1);
             t1.block_writes_remaining = Arc::clone(&block_writes);
-            let (idx, slot_gen) = reactor
-                .enroll_one(make_enrolled(&shared, t1, p1), Instant::now())
+            let (idx, _slot_gen) = reactor
+                .enroll_one(make_enrolled_mock(&shared, t1, p1), Instant::now())
                 .unwrap();
 
-            // 1. Deduplicated FIFO: enqueueing the same live (idx, slot_gen) 5 times
-            //    must insert only ONE entry in `reactor.deferred`.
+            // 1. Deduplicated FIFO: enqueueing the same live slot 5 times
+            //    must insert only ONE entry in `reactor.ready_queue`.
             for _ in 0..5 {
-                reactor.enqueue_deferred(idx, slot_gen, true);
+                reactor.enqueue_ready(idx, true);
             }
-            assert_eq!(reactor.deferred.len(), 1);
-            assert!(reactor.meta[idx].in_deferred);
+            assert_eq!(reactor.ready_queue.len(), 1);
+            assert!(reactor.meta[idx].in_ready_queue);
 
             // 2. Conditional EPOLLOUT: writes hit WouldBlock during Drive 1 -> arms EPOLLOUT;
             //    unblocking writes on Drive 2 drains completely -> immediately disarms EPOLLOUT!
@@ -2752,20 +3987,20 @@ mod tests {
             write_all(&mut c1, &req).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
 
-            // Drive 1: writes hit injected WouldBlock -> EPOLLOUT armed!
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
-            assert!(
-                reactor.meta[idx].epoll_out_armed,
+            assert_eq!(
+                reactor.meta[idx].epoll_interest,
+                EpollInterest::RwRdhup,
                 "real WouldBlock on write MUST arm EPOLLOUT"
             );
             assert_eq!(reactor.epoll_out_arms, 1);
             assert_eq!(reactor.epoll_out_disarms, 0);
 
-            // Drive 2: socket becomes writable -> drains output and immediately disarms EPOLLOUT!
             block_writes.store(0, Ordering::Release);
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
-            assert!(
-                !reactor.meta[idx].epoll_out_armed,
+            assert_eq!(
+                reactor.meta[idx].epoll_interest,
+                EpollInterest::InRdhup,
                 "draining output MUST disarm EPOLLOUT immediately"
             );
             assert_eq!(reactor.epoll_out_disarms, 1);
@@ -2792,95 +4027,973 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_active_poll_runs_on_low_byte_ticks_and_suppresses_on_bulk_and_idle() {
+    fn active_poll_window_is_zero_and_tdg_groups_pipelined_responses_into_headers_then_data() {
+        assert_eq!(ACTIVE_POLL_WINDOW, Duration::ZERO);
+        assert_eq!(H2_SERVICE_BUDGET, 1);
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async {
-            let calls_small = Arc::new(AtomicUsize::new(0));
-            let shared_small = make_shared(
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
                 "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
-                Arc::clone(&calls_small),
-                b"hi".to_vec(),
+                Arc::clone(&calls),
+                b"2".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
-            // 1. Idle (0 live slots): NEVER enters active poll!
-            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
-            assert_eq!(reactor.active_poll_entered, 0);
-
-            // 2. Low byte active tick (< 64 KiB TX): enters bounded 15 us active poll!
-            let (mut c1, s1, p1) = tcp_pair().await;
-            reactor
+            let (mut client, server, peer) = tcp_pair().await;
+            let (idx, _) = reactor
                 .enroll_one(
-                    make_enrolled(&shared_small, LoopbackMockTransport::new(s1), p1),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
                     Instant::now(),
                 )
                 .unwrap();
+
+            // Send preface + 20 pipelined small GETs in one burst.
             let mut enc = Encoder::new();
-            let mut req = PREFACE.to_vec();
-            frame::settings(&mut req, &[]);
-            req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/small"));
-            write_all(&mut c1, &req).await.unwrap();
+            let mut burst = PREFACE.to_vec();
+            frame::settings(&mut burst, &[]);
+            for i in 0..20u32 {
+                burst.extend_from_slice(&encode_get_request(&mut enc, 1 + i * 2, b"/b"));
+            }
+            write_all(&mut client, &burst).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
-            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+
+            // ONE drive_once: Phase A runs TDG with worker TerminalRun, detaches
+            // scratch, pushes slot to FlushBatch, and Phase B flushes all 20!
+            let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(!more, "idle after Phase B drain must not spin");
+            assert_eq!(calls.load(Ordering::SeqCst), 20);
             assert_eq!(
-                reactor.active_poll_entered, 1,
-                "low byte tick with no pending accept/timer must enter bounded active poll"
+                reactor.phase_b_flushes, 1,
+                "small inline reply must flush in Phase B"
+            );
+            assert!(reactor.flush_batch.is_empty());
+            assert!(
+                reactor.terminal_scratch.is_some(),
+                "worker TerminalRun scratch must always return detached after slot visit"
+            );
+            assert_eq!(
+                reactor.slots[idx]
+                    .as_deref()
+                    .unwrap()
+                    .core
+                    .conn
+                    .terminal_pending_len(),
+                0
             );
 
-            // 3. When accept/timer work is pending (`no_accept_or_timer_due == false`),
-            //    active poll is suppressed!
-            drive_once(&mut reactor, &mut timer, &mut armed, false).await;
-            assert_eq!(reactor.active_poll_entered, 1);
+            let mut buf = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            let frames = loop {
+                assert!(
+                    Instant::now() < dl,
+                    "timed out waiting for 20 grouped responses"
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    read_buf(&mut client, &mut buf),
+                )
+                .await;
+                let parsed = parse_h2_frames(&buf);
+                let data_count = parsed
+                    .iter()
+                    .filter(|(k, flags, _, _)| {
+                        *k == frame::DATA && (*flags & frame::END_STREAM) != 0
+                    })
+                    .count();
+                if data_count == 20 {
+                    break parsed;
+                }
+            };
 
-            // 3b. Unrelated wake with live idle H2 slot (zero H2 activity this tick):
-            //     active poll MUST NOT spin 15 us on plain H1 / accept / heartbeat wakes!
+            // Filter response frames (HEADERS & DATA on odd stream IDs 1..=39)
+            // and verify strict TDG grouped ordering: ALL 20 HEADERS precede
+            // ALL 20 DATA(END_STREAM) in FIFO order (`H1..H20, D1..D20`)!
+            let resp_frames: Vec<(u8, u32)> = frames
+                .iter()
+                .filter(|(k, _, sid, _)| *sid > 0 && (*k == frame::HEADERS || *k == frame::DATA))
+                .map(|(k, _, sid, _)| (*k, *sid))
+                .collect();
+            assert_eq!(resp_frames.len(), 40);
+            // Note: stream 1 may cold-encode via send_dynamic_headers_with_date_plan
+            // (also TDG-eligible!) and streams 3..39 replay via send_indexed_plan_inline;
+            // ALL 20 HEADERS must come before ALL 20 DATA frames!
+            for (pos, &(kind, sid)) in resp_frames[..20].iter().enumerate() {
+                assert_eq!(
+                    kind,
+                    frame::HEADERS,
+                    "first 20 frames must be HEADERS (pos {pos})"
+                );
+                assert_eq!(sid, 1 + (pos as u32) * 2);
+            }
+            for (pos, &(kind, sid)) in resp_frames[20..].iter().enumerate() {
+                assert_eq!(kind, frame::DATA, "last 20 frames must be DATA (pos {pos})");
+                assert_eq!(sid, 1 + (pos as u32) * 2);
+            }
+
+            reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn rsf_phase_b_unconditionally_drains_flush_batch_on_wall_hit_and_skips_stale_generations() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"rsf".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
+            // Force wall_hit immediately after the FIRST Phase A slot!
+            reactor.max_drive_wall_time = Duration::ZERO;
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut c1, s1, p1) = tcp_pair().await;
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let (idx1, gen1) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
+                    Instant::now(),
+                )
+                .unwrap();
+            let (_idx2, _gen2) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc1 = Encoder::new();
+            let mut r1 = PREFACE.to_vec();
+            frame::settings(&mut r1, &[]);
+            r1.extend_from_slice(&encode_get_request(&mut enc1, 1, b"/one"));
+            write_all(&mut c1, &r1).await.unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut r2 = PREFACE.to_vec();
+            frame::settings(&mut r2, &[]);
+            r2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/two"));
+            write_all(&mut c2, &r2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Inject a stale ticket for idx1 with wrong generation into FlushBatch
+            // before driving to verify Phase B skips stale entries cleanly!
+            reactor
+                .flush_batch
+                .entries
+                .push((idx1, gen1.wrapping_add(99)));
+
+            // Drive 1: wall_hit stops Phase A after slot 1, leaving slot 2 in ready_queue,
+            // yet Phase B STILL drains FlushBatch unconditionally!
+            let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(
+                more,
+                "slot 2 deferred by wall_hit must return more_work=true"
+            );
+            assert!(
+                reactor.flush_batch.is_empty(),
+                "Phase B MUST drain FlushBatch unconditionally even when wall_hit occurred"
+            );
+            assert_eq!(reactor.phase_b_flushes, 1);
+            assert_eq!(reactor.stale_flush_skips, 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // Client 1's response MUST ALREADY be on the wire after Drive 1!
+            let mut b1 = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(
+                    Instant::now() < dl,
+                    "slot 1 response stranded in FlushBatch"
+                );
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), read_buf(&mut c1, &mut b1))
+                        .await;
+                if parse_h2_frames(&b1)
+                    .iter()
+                    .any(|(k, _, sid, p)| *k == frame::DATA && *sid == 1 && p == b"rsf")
+                {
+                    break;
+                }
+            }
+
+            // Drive 2 services slot 2 and flushes it in Phase B as well!
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert!(reactor.flush_batch.is_empty());
+
+            let mut b2 = Vec::new();
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < dl2, "slot 2 response missing");
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), read_buf(&mut c2, &mut b2))
+                        .await;
+                if parse_h2_frames(&b2)
+                    .iter()
+                    .any(|(k, _, sid, p)| *k == frame::DATA && *sid == 1 && p == b"rsf")
+                {
+                    break;
+                }
+            }
+
+            reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn strict_32k_input_compaction_bounded_classes_and_idle_shrink() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let shared = make_shared(
+            "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+            Arc::clone(&calls),
+            b"ok".to_vec(),
+        );
+        let peer: SocketAddr = "127.0.0.1:44444".parse().unwrap();
+        let info = ConnInfo::new(peer, 8443, false, None).with_local_port(8443);
+        let mut core = H2ConnCore::new(shared, info, Instant::now());
+
+        // 1. Fresh connection starts at class 0 (`cap == 0`).
+        assert_eq!(core.input.capacity(), 0);
+
+        // 2. First read grows strictly to 8 KiB class.
+        let m1 = core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
+        assert_eq!(core.input.capacity(), 8 * 1024);
+        assert_eq!(m1, 8 * 1024);
+
+        // 3. Partial bytes at end of 8 KiB grow strictly to 16 KiB class.
+        core.input.extend_from_slice(&vec![0xAAu8; 6 * 1024]);
+        let m2 = core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
+        assert_eq!(core.input.capacity(), 16 * 1024);
+        assert_eq!(m2, 10 * 1024);
+
+        // 4. Partial bytes beyond 8 KiB grow strictly to 32 KiB (`H2_INPUT_CAP`).
+        core.input.extend_from_slice(&vec![0xBBu8; 4 * 1024]);
+        let m3 = core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
+        assert_eq!(core.input.capacity(), H2_INPUT_CAP);
+        assert_eq!(m3, H2_INPUT_CAP - 10 * 1024);
+
+        // 5. Simulate repeated cursor advances near the end of the 32 KiB buffer
+        //    (the exact old drive.rs:1972-2002 bug where `input_pos < 16 KiB`
+        //    failed to compact before `reserve(32 KiB)` blew capacity to 64/128 KiB!).
+        core.input.clear();
+        core.input_pos = 0;
+        let tail_payload: Vec<u8> = (0..18_000usize).map(|i| (i % 251) as u8).collect();
+        for round in 0..32u8 {
+            core.input.clear();
+            core.input_pos = 0;
+            // Prefix of 10 KiB (< old 16 KiB threshold) + 18 KiB unconsumed = 28 KiB (spare 4 KiB < 8 KiB).
+            core.input.extend_from_slice(&vec![round; 10 * 1024]);
+            core.input.extend_from_slice(&tail_payload);
+            core.input_pos = 10 * 1024;
+            let max_add = core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
             assert_eq!(
-                reactor.active_poll_entered, 1,
-                "tick with zero H2 activity must not enter 15 us active poll"
+                core.input.capacity(),
+                H2_INPUT_CAP,
+                "capacity must NEVER exceed 32 KiB on round {round}"
+            );
+            assert_eq!(core.input_pos, 0, "must compact prefix BEFORE growing");
+            assert_eq!(core.input.len(), tail_payload.len());
+            assert_eq!(core.unconsumed_input(), tail_payload.as_slice());
+            assert_eq!(max_add, H2_INPUT_CAP - tail_payload.len());
+        }
+
+        // 6. Idle trim shrinks empty buffer cleanly back to class 0 (`cap == 0`).
+        core.input_pos = core.input.len();
+        assert!(core.has_trimmable_caches());
+        core.trim_idle_caches();
+        assert_eq!(core.input.len(), 0);
+        assert_eq!(core.input_pos, 0);
+        assert_eq!(core.input.capacity(), 0);
+    }
+
+    #[test]
+    fn unified_fifo_fairness_rotates_bulk_slots_in_64k_tx_quanta() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'F'; 200 * 1024],
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let tx_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+            let (mut c1, s1, p1) = tcp_pair().await;
+            let mut t1 = LoopbackMockTransport::new(s1);
+            t1.tx_log = Some(Arc::clone(&tx_log));
+            t1.log_id = 1;
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let mut t2 = LoopbackMockTransport::new(s2);
+            t2.tx_log = Some(Arc::clone(&tx_log));
+            t2.log_id = 2;
+
+            reactor
+                .enroll_one(make_enrolled_mock(&shared, t1, p1), Instant::now())
+                .unwrap();
+            reactor
+                .enroll_one(make_enrolled_mock(&shared, t2, p2), Instant::now())
+                .unwrap();
+
+            let mut enc1 = Encoder::new();
+            let mut req1 = PREFACE.to_vec();
+            frame::settings(&mut req1, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut req1, 0, 2 << 20);
+            req1.extend_from_slice(&encode_get_request(&mut enc1, 1, b"/big1"));
+            write_all(&mut c1, &req1).await.unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut req2 = PREFACE.to_vec();
+            frame::settings(&mut req2, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut req2, 0, 2 << 20);
+            req2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/big2"));
+            write_all(&mut c2, &req2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // Drain clients concurrently while driving reactor ticks.
+            let r1 = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut body_len = 0usize;
+                let dl = Instant::now() + Duration::from_secs(3);
+                while body_len < 200 * 1024 {
+                    assert!(Instant::now() < dl);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        read_buf(&mut c1, &mut buf),
+                    )
+                    .await;
+                    body_len = parse_h2_frames(&buf)
+                        .iter()
+                        .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                        .map(|(_, _, _, p)| p.len())
+                        .sum();
+                }
+                body_len
+            });
+            let r2 = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut body_len = 0usize;
+                let dl = Instant::now() + Duration::from_secs(3);
+                while body_len < 200 * 1024 {
+                    assert!(Instant::now() < dl);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        read_buf(&mut c2, &mut buf),
+                    )
+                    .await;
+                    body_len = parse_h2_frames(&buf)
+                        .iter()
+                        .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                        .map(|(_, _, _, p)| p.len())
+                        .sum();
+                }
+                body_len
+            });
+
+            let dl = Instant::now() + Duration::from_secs(3);
+            while !r1.is_finished() || !r2.is_finished() {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(r1.await.unwrap(), 200 * 1024);
+            assert_eq!(r2.await.unwrap(), 200 * 1024);
+
+            // Verify every single write call stayed <= 64 KiB quantum AND the two
+            // bulk connections strictly interleaved turns instead of one hogging!
+            let log = tx_log.lock().unwrap();
+            assert!(!log.is_empty());
+            let mut switches = 0usize;
+            for w in log.windows(2) {
+                if w[0].0 != w[1].0 {
+                    switches += 1;
+                }
+            }
+            for &(_, n) in log.iter() {
+                assert!(
+                    n <= H2_TLS_PLAINTEXT_BATCH,
+                    "single TX write {n} exceeded 64 KiB quantum"
+                );
+            }
+            assert!(
+                switches >= 2,
+                "bulk slots must interleave round robin FIFO turns, got log: {log:?}"
             );
 
             reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
 
-            // 4. Bulk tick (`>= 64 KiB` TX): automatically suppresses active poll!
-            let calls_bulk = Arc::new(AtomicUsize::new(0));
-            let shared_bulk = make_shared(
+    #[test]
+    fn backpressured_epollin_pauses_without_escalation_and_resumes_below_watermark() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
                 "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
-                Arc::clone(&calls_bulk),
-                vec![b'B'; 80 * 1024],
+                Arc::clone(&calls),
+                vec![b'P'; 512 * 1024],
             );
-            let mut bulk_reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            let (mut c2, s2, p2) = tcp_pair().await;
-            bulk_reactor
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, server, peer) = tcp_pair().await;
+            let (idx, _) = reactor
                 .enroll_one(
-                    make_enrolled(&shared_bulk, LoopbackMockTransport::new(s2), p2),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
                     Instant::now(),
                 )
                 .unwrap();
-            let mut enc2 = Encoder::new();
-            let mut req2 = PREFACE.to_vec();
-            frame::settings(&mut req2, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
-            frame::window_update(&mut req2, 0, 1 << 20);
-            req2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/bulk"));
-            write_all(&mut c2, &req2).await.unwrap();
+
+            // Send preface + wide window + 16 requests (8 MiB total) while client
+            // does NOT read so the real loopback TCP send buffer fills to genuine
+            // kernel `EAGAIN` (testing real Linux epoll `OutOnly` EPOLLIN masking!).
+            const INITIAL_REQS: u32 = 16;
+            let mut enc = Encoder::new();
+            let mut burst = PREFACE.to_vec();
+            frame::settings(&mut burst, &[(setting::INITIAL_WINDOW_SIZE, 16 << 20)]);
+            frame::window_update(&mut burst, 0, 16 << 20);
+            for i in 0..INITIAL_REQS {
+                burst.extend_from_slice(&encode_get_request(
+                    &mut enc,
+                    1 + i * 2,
+                    format!("/p{i}").as_bytes(),
+                ));
+            }
+            write_all(&mut client, &burst).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
-            let before = bulk_reactor.active_poll_entered;
-            drive_once(&mut bulk_reactor, &mut timer, &mut armed, true).await;
-            assert_eq!(
-                bulk_reactor.active_poll_entered, before,
-                "bulk tick >= 64 KiB TX must automatically suppress active poll"
+
+            // Drive until real kernel TX returns `WouldBlock` and pauses EPOLLIN (`OutOnly`).
+            let dl_pause = Instant::now() + Duration::from_secs(3);
+            loop {
+                let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                if reactor.meta[idx].rx_paused && !more {
+                    break;
+                }
+                assert!(
+                    Instant::now() < dl_pause,
+                    "expected real kernel TCP backpressure to set rx_paused=true (rx_paused={}, epoll={:?}, more={more}, pending={}, runnable={}, escalations={})",
+                    reactor.meta[idx].rx_paused,
+                    reactor.meta[idx].epoll_interest,
+                    reactor.slots[idx]
+                        .as_deref()
+                        .map_or(0, |s| s.core.conn.pending_output_len()),
+                    reactor.slots[idx]
+                        .as_deref()
+                        .is_some_and(|s| s.core.conn.has_runnable_output()),
+                    reactor.escalations,
+                );
+            }
+            assert_eq!(reactor.live_count(), 1);
+            assert_eq!(reactor.escalations, 0, "backpressure MUST NOT escalate");
+            assert!(reactor.meta[idx].rx_paused);
+            assert_eq!(reactor.meta[idx].epoll_interest, EpollInterest::OutOnly);
+
+            // Client sends an extra request while TX is still kernel-full: because
+            // `OutOnly` masks `EPOLLIN` in real Linux epoll, reactor MUST NOT spin
+            // and MUST NOT escalate!
+            let extra_sid = 1 + INITIAL_REQS * 2;
+            let extra = encode_get_request(&mut enc, extra_sid, b"/p-extra");
+            write_all(&mut client, &extra).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let more2 = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert!(!more2, "unread EPOLLIN while rx_paused must NOT spin");
+            assert_eq!(reactor.live_count(), 1);
+            assert_eq!(reactor.escalations, 0, "EPOLLIN under TX backlog MUST NOT escalate");
+            assert!(reactor.meta[idx].rx_paused);
+            assert_eq!(reactor.meta[idx].epoll_interest, EpollInterest::OutOnly);
+
+            // Now drain from client: kernel TCP send buffer frees up, real `EPOLLOUT`
+            // wakes reactor, TX drains below `INTAKE_RESUME_WATER`, reactor restores
+            // `InRdhup`, reads `extra_sid`, and delivers ALL 17 responses with 0 escalations!
+            let total_expected = (INITIAL_REQS + 1) as usize;
+            let reader = tokio::spawn(async move {
+                let mut rx = Vec::new();
+                let mut parsed_off = 0usize;
+                let mut ended_count = 0usize;
+                let mut saw_extra = false;
+                let dl = Instant::now() + Duration::from_secs(5);
+                loop {
+                    assert!(
+                        Instant::now() < dl,
+                        "timed out waiting for all {total_expected} responses (got {ended_count}, extra={saw_extra})"
+                    );
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        read_buf(&mut client, &mut rx),
+                    )
+                    .await;
+                    while rx.len() - parsed_off >= frame::HEADER_LEN {
+                        let hdr = frame::FrameHeader::parse(
+                            rx[parsed_off..parsed_off + frame::HEADER_LEN]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let end = parsed_off + frame::HEADER_LEN + hdr.length as usize;
+                        if end > rx.len() {
+                            break;
+                        }
+                        if hdr.kind == frame::DATA && hdr.has(frame::END_STREAM) {
+                            ended_count += 1;
+                            if hdr.stream == extra_sid {
+                                saw_extra = true;
+                            }
+                        }
+                        parsed_off = end;
+                    }
+                    if ended_count == total_expected && saw_extra {
+                        return (ended_count, saw_extra);
+                    }
+                }
+            });
+
+            let dl = Instant::now() + Duration::from_secs(5);
+            while !reader.is_finished() {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            let (ended_count, saw_extra) = reader.await.unwrap();
+            assert_eq!(ended_count, total_expected);
+            assert!(saw_extra);
+            assert_eq!(reactor.escalations, 0);
+            assert!(!reactor.meta[idx].rx_paused);
+            assert_eq!(reactor.meta[idx].epoll_interest, EpollInterest::InRdhup);
+            assert_eq!(calls.load(Ordering::SeqCst), total_expected);
+
+            reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn async_static_file_miss_completes_inside_reactor_with_coalescing_gen_and_reset_safety() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-h2-reactor-static-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let payload_a = vec![b'A'; 24 * 1024];
+            let payload_b = b"hello-static-reactor-b".to_vec();
+            std::fs::write(dir.join("a.bin"), &payload_a).unwrap();
+            std::fs::write(dir.join("b.txt"), &payload_b).unwrap();
+
+            let caphfile = format!(
+                "{{\n access_log off\n}}\nhttp://localhost:8443 {{\n files {}\n}}\n",
+                dir.display()
+            );
+            let cfg = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let shared = Shared::new(cfg).unwrap();
+
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            // 1. Cold static miss across TWO concurrent connections requesting `/a.bin`:
+            //    must coalesce into ONE shared FS pool job, wake via eventfd, and answer
+            //    both connections inside H2Reactor with ZERO escalations!
+            let (mut c1, s1, p1) = tcp_pair().await;
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let (idx1, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
+                    Instant::now(),
+                )
+                .unwrap();
+            let (_idx2, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc1 = Encoder::new();
+            let mut r1 = PREFACE.to_vec();
+            frame::settings(&mut r1, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+            frame::window_update(&mut r1, 0, 1 << 20);
+            r1.extend_from_slice(&encode_get_request(&mut enc1, 1, b"/a.bin"));
+            write_all(&mut c1, &r1).await.unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut r2 = PREFACE.to_vec();
+            frame::settings(&mut r2, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+            frame::window_update(&mut r2, 0, 1 << 20);
+            r2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/a.bin"));
+            write_all(&mut c2, &r2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            // First drive submits ONE coalesced FS load for `/a.bin` (0 escalations!).
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(reactor.escalations, 0, "cold static miss MUST NOT escalate");
+            assert_eq!(reactor.live_count(), 2);
+            assert!(
+                reactor.fs_jobs_submitted <= 1,
+                "concurrent cold misses for same path must coalesce (submitted={})",
+                reactor.fs_jobs_submitted
             );
 
-            bulk_reactor.shutdown_drain();
-            assert_eq!(shared_small.connections.load(Ordering::Relaxed), 0);
-            assert_eq!(shared_small.admission.open(), 0);
-            assert_eq!(shared_bulk.connections.load(Ordering::Relaxed), 0);
-            assert_eq!(shared_bulk.admission.open(), 0);
+            // Wait for eventfd wakeup + drain both responses completely.
+            let mut rx1 = Vec::new();
+            let mut rx2 = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(
+                    Instant::now() < dl,
+                    "timed out waiting for async static misses"
+                );
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut c1, &mut rx1))
+                        .await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut c2, &mut rx2))
+                        .await;
+                let body1: Vec<u8> = parse_h2_frames(&rx1)
+                    .into_iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                    .flat_map(|(_, _, _, p)| p)
+                    .collect();
+                let body2: Vec<u8> = parse_h2_frames(&rx2)
+                    .into_iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                    .flat_map(|(_, _, _, p)| p)
+                    .collect();
+                if body1.len() == payload_a.len() && body2.len() == payload_a.len() {
+                    assert_eq!(body1, payload_a);
+                    assert_eq!(body2, payload_a);
+                    break;
+                }
+            }
+            assert_eq!(reactor.escalations, 0);
+
+            // 2. Generation mismatch & stream reset safety:
+            //    Inject a synthetic stale completion for `idx1` with wrong generation
+            //    AND a completion for an already reset stream on `idx1`, verify both
+            //    are discarded cleanly and `idx1` keeps serving `/b.txt`!
+            let wrong_gen = reactor.meta[idx1].generation.wrapping_add(77);
+            let stale_key = StaticLoadKey {
+                cache_key: files::FileCacheKey {
+                    instance: shared.current().instance,
+                    generation: shared.current().generation,
+                    site: 0,
+                    route: 0,
+                },
+                path: Box::from(&b"/stale.txt"[..]),
+                accept_encoding: None,
+            };
+            reactor.pending_static_loads.insert(
+                stale_key.clone(),
+                vec![
+                    StaticWaiter {
+                        slot_idx: idx1,
+                        generation: wrong_gen,
+                        stream_id: 99,
+                        head_only: false,
+                        authority: Box::default(),
+                    },
+                    StaticWaiter {
+                        slot_idx: idx1,
+                        generation: reactor.meta[idx1].generation,
+                        stream_id: 101, // NOT in slot.pending_fs_streams (simulates reset!)
+                        head_only: false,
+                        authority: Box::default(),
+                    },
+                ],
+            );
+            reactor.inflight_fs_waiters += 2;
+            reactor.completions.push(StaticLoadCompletion {
+                key: stale_key,
+                outcome: H2StaticLoadOutcome::FallbackToSlowPath,
+            });
+            let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(
+                reactor.escalations, 0,
+                "stale generation and reset stream completions must be silently discarded"
+            );
+            assert_eq!(reactor.inflight_fs_waiters, 0);
+
+            // Send cold `/b.txt` on stream 3 PLUS immediate RST_STREAM(3) + cold `/b.txt` on stream 5.
+            let mut burst_reset = encode_get_request(&mut enc1, 3, b"/b.txt");
+            frame::rst_stream(&mut burst_reset, 3, caph_http::h2::ErrorCode::Cancel);
+            burst_reset.extend_from_slice(&encode_get_request(&mut enc1, 5, b"/b.txt"));
+            write_all(&mut c1, &burst_reset).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let dl2 = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(
+                    Instant::now() < dl2,
+                    "timed out waiting for stream 5 after reset"
+                );
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(10), read_buf(&mut c1, &mut rx1))
+                        .await;
+                let body5: Vec<u8> = parse_h2_frames(&rx1)
+                    .into_iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 5)
+                    .flat_map(|(_, _, _, p)| p)
+                    .collect();
+                if body5 == payload_b {
+                    break;
+                }
+            }
+            assert_eq!(reactor.escalations, 0);
+            assert!(
+                !parse_h2_frames(&rx1)
+                    .iter()
+                    .any(|(k, _, sid, _)| *k == frame::DATA && *sid == 3),
+                "reset stream 3 must not receive DATA"
+            );
+
+            reactor.shutdown_drain();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn raw_rustls_stream_reactor_end_to_end_tdg_partial_writes_eof_and_escalation_conservation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttps://rustls-reactor.test:8443 {\n module /fast fast\n respond /slow \"escalated-rustls-ok\"\n}\n",
+                Arc::clone(&calls),
+                b"ok".to_vec(),
+            );
+
+            // Part 1: Real TLS 1.3 `RawRustlsStream` + `GatherSlab` inside `H2Reactor`:
+            // pipelined TDG grouping + clean `close_notify` EOF + `try_shutdown`!
+            let mut reactor = H2ReactorCore::<RawRustlsStream>::new_detached(64).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, raw, peer) = rustls_h2_pair("rustls-reactor.test").await;
+            reactor
+                .enroll_one(
+                    make_enrolled(
+                        &shared,
+                        raw,
+                        peer,
+                        true,
+                        Some("rustls-reactor.test".to_owned()),
+                    ),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc = Encoder::new();
+            let mut burst = PREFACE.to_vec();
+            frame::settings(&mut burst, &[]);
+            for i in 0..10u32 {
+                burst.extend_from_slice(&encode_get_request_host(
+                    &mut enc,
+                    1 + i * 2,
+                    b"https",
+                    b"rustls-reactor.test:8443",
+                    b"/fast",
+                ));
+            }
+            write_all(&mut client, &burst).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            let mut rx = Vec::new();
+            let dl = Instant::now() + Duration::from_secs(3);
+            let frames = loop {
+                assert!(Instant::now() < dl, "timed out on RawRustlsStream TDG burst");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(20),
+                    read_buf(&mut client, &mut rx),
+                )
+                .await;
+                let parsed = parse_h2_frames(&rx);
+                if parsed
+                    .iter()
+                    .filter(|(k, flags, _, _)| {
+                        *k == frame::DATA && (*flags & frame::END_STREAM) != 0
+                    })
+                    .count()
+                    == 10
+                {
+                    break parsed;
+                }
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), 10);
+            assert_eq!(reactor.escalations, 0);
+            let resp_kinds: Vec<u8> = frames
+                .iter()
+                .filter(|(k, _, sid, _)| *sid > 0 && (*k == frame::HEADERS || *k == frame::DATA))
+                .map(|(k, _, _, _)| *k)
+                .collect();
+            assert_eq!(resp_kinds.len(), 20);
+            assert!(resp_kinds[..10].iter().all(|&k| k == frame::HEADERS));
+            assert!(resp_kinds[10..].iter().all(|&k| k == frame::DATA));
+
+            // Clean TLS `close_notify` EOF drains GOAWAY and shuts down inside reactor!
+            caph_http::io::shutdown(&mut client).await.unwrap();
+            let dl_eof = Instant::now() + Duration::from_secs(2);
+            while reactor.live_count() > 0 {
+                assert!(Instant::now() < dl_eof, "CleanEof did not close RawRustlsStream slot");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(10),
+                    read_buf(&mut client, &mut rx),
+                )
+                .await;
+            }
+            assert_eq!(reactor.escalations, 0);
+            drop(client);
+
+            // Part 2: Legitimate escalation (`into_tokio_rustls`) with inline `/fast`
+            // output + slow `/slow` + trailing pipelined `/slow` in the SAME TLS burst:
+            // verifies `detach_terminal_scratch()` / `seal_terminal()` and ZERO lost
+            // or duplicated bytes across `slot.input`, `rustls` plaintext, and `OutputQueue`!
+            let (mut client2, raw2, peer2) = rustls_h2_pair("rustls-reactor.test").await;
+            reactor
+                .enroll_one(
+                    make_enrolled(
+                        &shared,
+                        raw2,
+                        peer2,
+                        true,
+                        Some("rustls-reactor.test".to_owned()),
+                    ),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut esc_burst = PREFACE.to_vec();
+            frame::settings(&mut esc_burst, &[]);
+            esc_burst.extend_from_slice(&encode_get_request_host(
+                &mut enc2,
+                1,
+                b"https",
+                b"rustls-reactor.test:8443",
+                b"/fast",
+            ));
+            esc_burst.extend_from_slice(&encode_get_request_host(
+                &mut enc2,
+                3,
+                b"https",
+                b"rustls-reactor.test:8443",
+                b"/slow",
+            ));
+            esc_burst.extend_from_slice(&encode_get_request_host(
+                &mut enc2,
+                5,
+                b"https",
+                b"rustls-reactor.test:8443",
+                b"/slow",
+            ));
+            write_all(&mut client2, &esc_burst).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+            assert_eq!(reactor.live_count(), 0);
+            assert_eq!(reactor.escalations, 1);
+            assert!(
+                reactor.terminal_scratch.is_some(),
+                "escalation must detach TerminalRun scratch back to worker"
+            );
+
+            let mut rx2 = Vec::new();
+            let mut cursor = 0usize;
+            let mut dec = Decoder::new(4096);
+            let mut got1 = Vec::new();
+            let mut got3 = Vec::new();
+            let mut got5 = Vec::new();
+            let dl_esc = Instant::now() + Duration::from_secs(3);
+            while got1 != b"ok" || got3 != b"escalated-rustls-ok" || got5 != b"escalated-rustls-ok"
+            {
+                assert!(Instant::now() < dl_esc, "timed out on escalated RawRustlsStream");
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    read_buf(&mut client2, &mut rx2),
+                )
+                .await;
+                while rx2.len() - cursor >= HEADER_LEN {
+                    let hdr = frame::FrameHeader::parse(
+                        rx2[cursor..cursor + HEADER_LEN].try_into().unwrap(),
+                    );
+                    let total = HEADER_LEN + hdr.length as usize;
+                    if rx2.len() - cursor < total {
+                        break;
+                    }
+                    let payload = &rx2[cursor + HEADER_LEN..cursor + total];
+                    cursor += total;
+                    match hdr.kind {
+                        frame::HEADERS => {
+                            let mut fields = FieldList::default();
+                            dec.decode(payload, 64 * 1024, &mut fields).unwrap();
+                        }
+                        frame::DATA => match hdr.stream {
+                            1 => got1.extend_from_slice(payload),
+                            3 => got3.extend_from_slice(payload),
+                            5 => got5.extend_from_slice(payload),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(got1, b"ok");
+            assert_eq!(got3, b"escalated-rustls-ok");
+            assert_eq!(got5, b"escalated-rustls-ok");
+
+            drop(client2);
+            let dl_close = Instant::now() + Duration::from_secs(2);
+            while shared.connections.load(Ordering::Relaxed) > 0 || shared.admission.open() > 0 {
+                assert!(Instant::now() < dl_close, "escalated RawRustlsStream guards leaked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            reactor.shutdown_drain();
         });
     }
 
@@ -2892,21 +5005,19 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let calls = Arc::new(AtomicUsize::new(0));
-            // `/fast` uses inline module fast path; `/slow` uses `respond` (non fast -> Event::Request -> escalate!)
             let shared = make_shared(
                 "{\n access_log off\n}\nhttp://localhost:8443 {\n module /fast fast\n respond /slow \"escalated-ok\"\n}\n",
                 Arc::clone(&calls),
                 b"fast-ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
             let (mut client, server, peer) = tcp_pair().await;
             reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(server), peer),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
                     Instant::now(),
                 )
                 .unwrap();
@@ -2914,7 +5025,6 @@ mod tests {
             assert_eq!(shared.connections.load(Ordering::Relaxed), 1);
             assert_eq!(shared.admission.open(), 1);
 
-            // Send preface + inline `/fast` (sid 1) + slow `/slow` (sid 3) in ONE burst!
             let mut enc = Encoder::new();
             let mut burst = PREFACE.to_vec();
             frame::settings(&mut burst, &[]);
@@ -2923,18 +5033,13 @@ mod tests {
             write_all(&mut client, &burst).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
 
-            // Reactor serves sid 1 inline, sees Event::Request for sid 3, deregisters
-            // from epoll FIRST, and escalates seamlessly to Tokio Driver!
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             assert_eq!(reactor.live_count(), 0);
             assert_eq!(reactor.escalations, 1);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
-            // Linear guards MUST still be held by the escalated Tokio task!
             assert_eq!(shared.connections.load(Ordering::Relaxed), 1);
             assert_eq!(shared.admission.open(), 1);
 
-            // Both sid 1 (produced in reactor before escalation) and sid 3 (served
-            // by escalated Tokio Driver) arrive intact, plus a subsequent sid 5!
             let mut buf = Vec::new();
             let mut cursor = 0usize;
             let mut dec = Decoder::new(4096);
@@ -2985,7 +5090,6 @@ mod tests {
             assert_eq!(got3, b"escalated-ok");
             assert_eq!(got5, b"escalated-ok");
 
-            // Dropping client closes the escalated Tokio Driver and releases all linear guards to 0!
             drop(client);
             let dl_close = Instant::now() + Duration::from_secs(2);
             while shared.connections.load(Ordering::Relaxed) > 0 || shared.admission.open() > 0 {
@@ -3008,18 +5112,16 @@ mod tests {
                 Arc::clone(&calls),
                 b"ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
-            // 1. near_rekey_limit triggers two step graceful GOAWAY.
             let (mut c1, s1, p1) = tcp_pair().await;
             let near_rekey = Arc::new(AtomicBool::new(false));
             let mut t1 = LoopbackMockTransport::new(s1);
             t1.near_rekey = Arc::clone(&near_rekey);
-            let (idx1, gen1) = reactor
-                .enroll_one(make_enrolled(&shared, t1, p1), Instant::now())
+            let (idx1, _) = reactor
+                .enroll_one(make_enrolled_mock(&shared, t1, p1), Instant::now())
                 .unwrap();
 
             let mut enc = Encoder::new();
@@ -3030,9 +5132,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
 
-            // Flip near_rekey_limit and drive -> server emits graceful GOAWAY!
             near_rekey.store(true, Ordering::Release);
-            reactor.enqueue_deferred(idx1, gen1, false);
+            reactor.enqueue_ready(idx1, false);
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
 
             let mut buf = Vec::new();
@@ -3049,11 +5150,10 @@ mod tests {
                 }
             }
 
-            // 2. Idle timeout closes silent connection and releases guards to 0.
             let (_c2, s2, p2) = tcp_pair().await;
             reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(s2), p2),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
                     Instant::now(),
                 )
                 .unwrap();
@@ -3080,23 +5180,18 @@ mod tests {
                 Arc::clone(&calls),
                 vec![b'X'; 512],
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
             let (mut client, server, peer) = tcp_pair().await;
             reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(server), peer),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
                     Instant::now(),
                 )
                 .unwrap();
 
-            // Send 150 pipelined GETs (> H2_TURN_FRAME_BUDGET = 128) plus an
-            // incomplete 4 byte trailing frame header so `process_input` hits
-            // `0` bytes consumed at the end while a sub-16 KiB tail remains:
-            // all 150 responses MUST flush immediately with ZERO tail stall!
             let mut enc = Encoder::new();
             let mut burst = PREFACE.to_vec();
             frame::settings(&mut burst, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
@@ -3105,7 +5200,6 @@ mod tests {
                 let sid = 1 + i * 2;
                 burst.extend_from_slice(&encode_get_request(&mut enc, sid, b"/burst"));
             }
-            // Append an incomplete 4 byte frame prefix (not a complete frame).
             burst.extend_from_slice(&[0x00, 0x00, 0x10, frame::HEADERS]);
             write_all(&mut client, &burst).await.unwrap();
 
@@ -3152,20 +5246,18 @@ mod tests {
                 Arc::clone(&calls),
                 b"ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
             let (mut client, server, peer) = tcp_pair().await;
             reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(server), peer),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
                     Instant::now(),
                 )
                 .unwrap();
 
-            // Simulate 4 prior epoll errors whose backoff deadline has now expired.
             reactor.epoll_err_streak = MAX_CONSECUTIVE_EPOLL_ERRS;
             reactor.epoll_retry_at_ms = Some(0);
 
@@ -3176,8 +5268,6 @@ mod tests {
             write_all(&mut client, &req).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
 
-            // Expired backoff MUST clear before Step 2, poll epoll, serve the
-            // request, and return `more_work == false` when idle (zero livelock!).
             let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             assert!(
                 reactor.epoll_retry_at_ms.is_none(),
@@ -3200,23 +5290,20 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // 1. Sustained runnable output (2 MiB response): client PING + RST_STREAM
-            //    must be read and serviced instead of starving!
             let calls = Arc::new(AtomicUsize::new(0));
             let shared = make_shared(
                 "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
                 Arc::clone(&calls),
                 vec![b'M'; 2 * 1024 * 1024],
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
             let (mut client, server, peer) = tcp_pair().await;
             let (idx, _) = reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(server), peer),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(server), peer),
                     Instant::now(),
                 )
                 .unwrap();
@@ -3229,7 +5316,6 @@ mod tests {
             write_all(&mut client, &req).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
 
-            // Drive 1 starts streaming; send PING + RST_STREAM(1) while runnable output remains.
             let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             let mut ctrl = Vec::new();
             let opaque = [9, 8, 7, 6, 5, 4, 3, 2];
@@ -3238,7 +5324,6 @@ mod tests {
             write_all(&mut client, &ctrl).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
 
-            // Drive 2 must read PING + RST_STREAM despite runnable_output!
             let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             assert!(
                 !reactor.slots[idx]
@@ -3265,26 +5350,21 @@ mod tests {
             }
             reactor.shutdown_drain();
 
-            // 2. Blocked `try_shutdown()` (WouldBlock) with unread peer bytes/FIN:
-            //    reactor MUST escalate cleanly to Tokio Driver instead of spinning
-            //    on level triggered EPOLLIN/EPOLLRDHUP!
+            // Blocked `try_shutdown()` (WouldBlock) with unread peer bytes escalates cleanly.
             let calls2 = Arc::new(AtomicUsize::new(0));
             let shared2 = make_shared(
                 "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
                 Arc::clone(&calls2),
                 b"ok".to_vec(),
             );
-            let mut reactor2 = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor2.active_poll_window = Duration::ZERO;
+            let mut reactor2 = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let (mut c2, s2, p2) = tcp_pair().await;
             let mut t2 = LoopbackMockTransport::new(s2);
             t2.block_shutdown_remaining = Arc::new(AtomicUsize::new(1));
             reactor2
-                .enroll_one(make_enrolled(&shared2, t2, p2), Instant::now())
+                .enroll_one(make_enrolled_mock(&shared2, t2, p2), Instant::now())
                 .unwrap();
 
-            // Send invalid preface -> connection_error(GOAWAY) -> is_finished() == true ->
-            // flush drains GOAWAY -> try_shutdown() returns WouldBlock -> MUST escalate!
             write_all(&mut c2, b"NOT_AN_HTTP2_PREFACE_EXTRA_UNREAD_BYTES")
                 .await
                 .unwrap();
@@ -3323,10 +5403,8 @@ mod tests {
                 Arc::clone(&calls),
                 b"ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(128).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(128).unwrap();
 
-            // 1. Ceiling millisecond rounding: sub millisecond deadlines ALWAYS round UP.
             let exact = reactor.epoch + Duration::from_millis(50);
             let sub_ms = reactor.epoch + Duration::from_millis(50) + Duration::from_micros(1);
             let near_end = reactor.epoch + Duration::from_millis(50) + Duration::from_micros(999);
@@ -3334,8 +5412,6 @@ mod tests {
             assert_eq!(reactor.instant_to_ms_ceil(sub_ms), 51);
             assert_eq!(reactor.instant_to_ms_ceil(near_end), 51);
 
-            // 2. sweep_deadlines respects shared budget cap and propagates deferred work
-            //    into final `more_work` with zero stranded slots!
             let mut clients = Vec::new();
             let past = reactor.epoch;
             for _ in 0..(MAX_SLOTS_PER_DRIVE + 4) {
@@ -3343,12 +5419,11 @@ mod tests {
                 clients.push(c);
                 let (idx, _) = reactor
                     .enroll_one(
-                        make_enrolled(&shared, LoopbackMockTransport::new(s), p),
+                        make_enrolled_mock(&shared, LoopbackMockTransport::new(s), p),
                         Instant::now(),
                     )
                     .unwrap();
                 let slot = reactor.slots[idx].as_deref_mut().unwrap();
-                // Arm an already expired grace_deadline so every slot needs service in sweep.
                 slot.grace_deadline = Some(past);
                 reactor.update_slot_deadline(idx);
             }
@@ -3359,14 +5434,13 @@ mod tests {
             let more = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             assert!(
                 more,
-                "overflowing sweep_deadlines beyond MAX_SLOTS_PER_DRIVE must defer remaining slots and return more_work=true"
+                "overflowing sweep_deadlines beyond MAX_SLOTS_PER_DRIVE must enqueue remaining slots and return more_work=true"
             );
             assert!(
-                reactor.deferred.len() > reactor.stale_deferred,
-                "excess due slots must be enqueued into deduplicated deferred queue"
+                !reactor.ready_queue.is_empty(),
+                "excess due slots must be enqueued into deduplicated ready_queue"
             );
 
-            // Second drive finishes draining the remaining deferred slots!
             let dl = Instant::now() + Duration::from_secs(2);
             while reactor.live_count() > 0 {
                 assert!(Instant::now() < dl, "deferred sweep slots stranded");
@@ -3392,17 +5466,15 @@ mod tests {
                 Arc::clone(&calls),
                 vec![b'R'; 2048],
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
             let (mut client, server, peer) = tcp_pair().await;
             let mut transport = LoopbackMockTransport::new(server);
-            // Flip near_rekey_limit to true DURING try_write_vectored once 512 bytes are flushed.
             transport.flip_rekey_after_written = Some(512);
             let (idx, _) = reactor
-                .enroll_one(make_enrolled(&shared, transport, peer), Instant::now())
+                .enroll_one(make_enrolled_mock(&shared, transport, peer), Instant::now())
                 .unwrap();
 
             let mut enc = Encoder::new();
@@ -3412,8 +5484,6 @@ mod tests {
             write_all(&mut client, &init).await.unwrap();
             tokio::time::sleep(Duration::from_millis(15)).await;
 
-            // ONE SINGLE drive_once MUST flush the response, observe post flush
-            // near_rekey_limit(), arm grace_deadline, AND emit graceful GOAWAY immediately!
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             assert!(
                 reactor.slots[idx]
@@ -3451,73 +5521,6 @@ mod tests {
     }
 
     #[test]
-    fn backpressured_level_triggered_epollin_escalates_instead_of_spinning() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let shared = make_shared(
-                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
-                Arc::clone(&calls),
-                vec![b'P'; 220 * 1024],
-            );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
-            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
-            let mut armed = None;
-
-            let (mut client, server, peer) = tcp_pair().await;
-            let block_writes = Arc::new(AtomicUsize::new(usize::MAX));
-            let mut transport = LoopbackMockTransport::new(server);
-            transport.block_writes_remaining = Arc::clone(&block_writes);
-            reactor
-                .enroll_one(make_enrolled(&shared, transport, peer), Instant::now())
-                .unwrap();
-
-            // Send preface + wide window + 2 requests (each 220 KiB -> exceeds
-            // INTAKE_PAUSE_WATER = 192 KiB and OUTPUT_HIGH_WATER = 256 KiB while
-            // writes are blocked with WouldBlock!).
-            let mut enc = Encoder::new();
-            let mut burst = PREFACE.to_vec();
-            frame::settings(&mut burst, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
-            frame::window_update(&mut burst, 0, 2 << 20);
-            burst.extend_from_slice(&encode_get_request(&mut enc, 1, b"/p1"));
-            burst.extend_from_slice(&encode_get_request(&mut enc, 3, b"/p2"));
-            write_all(&mut client, &burst).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(15)).await;
-
-            // Drive 1: reads burst, queues >= 192 KiB output, hits WouldBlock on TX,
-            // pauses intake with `buffered_input_ready == true`, arms EPOLLOUT.
-            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
-            assert_eq!(reactor.live_count(), 1);
-
-            // Client sends another frame while output is still blocked: level triggered
-            // EPOLLIN fires, cannot read or write -> reactor MUST escalate cleanly to
-            // edge triggered Tokio Driver instead of spinning at 100% CPU!
-            let extra = encode_get_request(&mut enc, 5, b"/p3");
-            write_all(&mut client, &extra).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(15)).await;
-
-            drive_once(&mut reactor, &mut timer, &mut armed, true).await;
-            assert_eq!(
-                reactor.live_count(),
-                0,
-                "stuck backpressured level triggered EPOLLIN must escalate to Tokio Driver"
-            );
-            assert_eq!(reactor.escalations, 1);
-
-            drop(client);
-            let dl_close = Instant::now() + Duration::from_secs(2);
-            while shared.connections.load(Ordering::Relaxed) > 0 || shared.admission.open() > 0 {
-                assert!(Instant::now() < dl_close, "escalated guards leaked");
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        });
-    }
-
-    #[test]
     fn sweep_deadlines_respects_budget_for_expired_abort_closes() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3530,8 +5533,7 @@ mod tests {
                 Arc::clone(&calls),
                 b"ok".to_vec(),
             );
-            let mut reactor = H2Reactor::<LoopbackMockTransport>::new_detached(64).unwrap();
-            reactor.active_poll_window = Duration::ZERO;
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
             let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
             let mut armed = None;
 
@@ -3540,19 +5542,17 @@ mod tests {
             let now = Instant::now();
             reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(s1), p1),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
                     now,
                 )
                 .unwrap();
             reactor
                 .enroll_one(
-                    make_enrolled(&shared, LoopbackMockTransport::new(s2), p2),
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
                     now,
                 )
                 .unwrap();
 
-            // Mark both slots with already expired abort deadlines (`reactor.epoch`
-            // has ceiled ms == 0, guaranteed <= `clock.now_ms` without sleeping).
             for idx in 0..reactor.slots.len() {
                 if let Some(slot) = reactor.slots[idx].as_deref_mut() {
                     slot.core.mark_aborted_slow(false);
@@ -3561,7 +5561,6 @@ mod tests {
                 }
             }
 
-            // Sweep with budget_remaining = 1: closes strictly 1 slot and defers the 2nd!
             let clock = BatchClock::capture(reactor.epoch);
             let mut budget = 1usize;
             let mut wall_hit = false;
@@ -3580,16 +5579,416 @@ mod tests {
                 "only 1 expired abort close allowed within budget=1"
             );
             assert_eq!(
-                reactor.deferred.len(),
+                reactor.ready_queue.len(),
                 1,
-                "excess expired abort slot must be deferred"
+                "excess expired abort slot must be enqueued in ready_queue"
             );
 
-            // Next drive tick closes the deferred slot cleanly with zero guard leaks.
             drive_once(&mut reactor, &mut timer, &mut armed, true).await;
             assert_eq!(reactor.live_count(), 0);
             assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
             assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn rsf_flush_batch_caps_at_64_slots_and_deduplicates_early_flush() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"hi".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(128).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            const SLOTS: usize = H2_MAX_FLUSH_SLOTS + 6;
+            let mut clients = Vec::with_capacity(SLOTS);
+            for _ in 0..SLOTS {
+                let (mut c, s, p) = tcp_pair().await;
+                reactor
+                    .enroll_one(
+                        make_enrolled_mock(&shared, LoopbackMockTransport::new(s), p),
+                        Instant::now(),
+                    )
+                    .unwrap();
+                let mut enc = Encoder::new();
+                let mut req = PREFACE.to_vec();
+                frame::settings(&mut req, &[]);
+                req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/rsf64"));
+                write_all(&mut c, &req).await.unwrap();
+                clients.push(c);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Verify duplicate push into FlushBatch never exceeds 1 entry per slot.
+            let clock = BatchClock::capture(reactor.epoch);
+            let mut tick_tx = 0usize;
+            let gen0 = reactor.meta[0].generation;
+            reactor.push_flush_batch(0, gen0, clock, &mut tick_tx);
+            reactor.push_flush_batch(0, gen0, clock, &mut tick_tx);
+            assert_eq!(reactor.flush_batch.len(), 1);
+            reactor.drain_flush_batch(clock, &mut tick_tx);
+            assert!(reactor.flush_batch.is_empty());
+
+            // Drive until all 70 slots complete (early FlushBatch drain fires at 64).
+            let dl = Instant::now() + Duration::from_secs(3);
+            while calls.load(Ordering::SeqCst) < SLOTS {
+                assert!(Instant::now() < dl, "not all 70 slots serviced");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                reactor.phase_b_flushes >= SLOTS,
+                "all {SLOTS} small responses must flush via RSF FlushBatch (got {})",
+                reactor.phase_b_flushes
+            );
+            assert!(reactor.flush_batch.is_empty());
+
+            for mut c in clients {
+                let mut rx = Vec::new();
+                let dl_r = Instant::now() + Duration::from_secs(2);
+                loop {
+                    assert!(Instant::now() < dl_r, "missing response on client");
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(50), read_buf(&mut c, &mut rx))
+                            .await;
+                    if parse_h2_frames(&rx).iter().any(|(k, flags, sid, p)| {
+                        *k == frame::DATA
+                            && *sid == 1
+                            && (*flags & frame::END_STREAM) != 0
+                            && p == b"hi"
+                    }) {
+                        break;
+                    }
+                }
+            }
+
+            reactor.shutdown_drain();
+            assert_eq!(shared.connections.load(Ordering::Relaxed), 0);
+            assert_eq!(shared.admission.open(), 0);
+        });
+    }
+
+    #[test]
+    fn raw_rustls_stream_large_response_multi_record_plaintext_and_buffered_escalation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let big_body = vec![b'Z'; 256 * 1024];
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttps://rustls-big.test:8443 {\n module /big fast\n respond /slow \"slow-after-big\"\n}\n",
+                Arc::clone(&calls),
+                big_body.clone(),
+            );
+            let mut reactor = H2ReactorCore::<RawRustlsStream>::new_detached(64).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            let (mut client, raw, peer) = rustls_h2_pair("rustls-big.test").await;
+            let (idx, _) = reactor
+                .enroll_one(
+                    make_enrolled(
+                        &shared,
+                        raw,
+                        peer,
+                        true,
+                        Some("rustls-big.test".to_owned()),
+                    ),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Send preface + wide window + 1 large 256 KiB request (`> 64 KiB` quantum and `> 68 KiB` GatherSlab).
+            let mut enc = Encoder::new();
+            let mut req = PREFACE.to_vec();
+            frame::settings(&mut req, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut req, 0, 2 << 20);
+            req.extend_from_slice(&encode_get_request_host(
+                &mut enc,
+                1,
+                b"https",
+                b"rustls-big.test:8443",
+                b"/big",
+            ));
+            write_all(&mut client, &req).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Read 256 KiB response cleanly across multiple 64 KiB RawRustlsStream + GatherSlab flushes.
+            let mut rx = Vec::new();
+            let mut data_len = 0usize;
+            let mut parsed_off = 0usize;
+            let mut done = false;
+            let dl = Instant::now() + Duration::from_secs(4);
+            while !done {
+                assert!(Instant::now() < dl, "timed out draining 256 KiB RawRustlsStream response");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(20),
+                    read_buf(&mut client, &mut rx),
+                )
+                .await;
+                while rx.len() - parsed_off >= frame::HEADER_LEN {
+                    let hdr = frame::FrameHeader::parse(
+                        rx[parsed_off..parsed_off + frame::HEADER_LEN]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let end = parsed_off + frame::HEADER_LEN + hdr.length as usize;
+                    if end > rx.len() {
+                        break;
+                    }
+                    if hdr.kind == frame::DATA && hdr.stream == 1 {
+                        assert!(
+                            rx[parsed_off + frame::HEADER_LEN..end]
+                                .iter()
+                                .all(|&b| b == b'Z')
+                        );
+                        data_len += hdr.length as usize;
+                        if hdr.has(frame::END_STREAM) {
+                            done = true;
+                        }
+                    }
+                    parsed_off = end;
+                }
+            }
+            assert_eq!(data_len, big_body.len());
+            assert_eq!(reactor.escalations, 0);
+
+            // Now send multiple separate TLS records: one `/big` (fills `OutputQueue`),
+            // followed by `/slow` (triggers escalation while `OutputQueue` AND trailing
+            // `rustls` plaintext records are BOTH non-empty!).
+            let r_big = encode_get_request_host(
+                &mut enc,
+                3,
+                b"https",
+                b"rustls-big.test:8443",
+                b"/big",
+            );
+            let r_slow1 = encode_get_request_host(
+                &mut enc,
+                5,
+                b"https",
+                b"rustls-big.test:8443",
+                b"/slow",
+            );
+            let r_slow2 = encode_get_request_host(
+                &mut enc,
+                7,
+                b"https",
+                b"rustls-big.test:8443",
+                b"/slow",
+            );
+            write_all(&mut client, &r_big).await.unwrap();
+            write_all(&mut client, &r_slow1).await.unwrap();
+            write_all(&mut client, &r_slow2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Ensure `idx` escalates cleanly without losing a single byte across stream 3, 5, 7!
+            let dl_esc = Instant::now() + Duration::from_secs(3);
+            while reactor.live_count() > 0 {
+                assert!(Instant::now() < dl_esc, "expected escalation on /slow");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(reactor.escalations, 1);
+            assert!(!reactor.meta[idx].is_occupied());
+
+            let mut s3_len = 0usize;
+            let mut s5_body = Vec::new();
+            let mut s7_body = Vec::new();
+            let mut s3_done = false;
+            let mut s5_done = false;
+            let mut s7_done = false;
+            let dl_all = Instant::now() + Duration::from_secs(4);
+            while !(s3_done && s5_done && s7_done) {
+                assert!(
+                    Instant::now() < dl_all,
+                    "escalated streams incomplete: s3={s3_len}/{s3_done} s5={s5_done} s7={s7_done}"
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(50),
+                    read_buf(&mut client, &mut rx),
+                )
+                .await;
+                while rx.len() - parsed_off >= frame::HEADER_LEN {
+                    let hdr = frame::FrameHeader::parse(
+                        rx[parsed_off..parsed_off + frame::HEADER_LEN]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let end = parsed_off + frame::HEADER_LEN + hdr.length as usize;
+                    if end > rx.len() {
+                        break;
+                    }
+                    let payload = &rx[parsed_off + frame::HEADER_LEN..end];
+                    if hdr.kind == frame::DATA {
+                        match hdr.stream {
+                            3 => {
+                                assert!(payload.iter().all(|&b| b == b'Z'));
+                                s3_len += payload.len();
+                                if hdr.has(frame::END_STREAM) {
+                                    s3_done = true;
+                                }
+                            }
+                            5 => {
+                                s5_body.extend_from_slice(payload);
+                                if hdr.has(frame::END_STREAM) {
+                                    s5_done = true;
+                                }
+                            }
+                            7 => {
+                                s7_body.extend_from_slice(payload);
+                                if hdr.has(frame::END_STREAM) {
+                                    s7_done = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    parsed_off = end;
+                }
+            }
+            assert_eq!(s3_len, big_body.len());
+            assert_eq!(s5_body, b"slow-after-big");
+            assert_eq!(s7_body, b"slow-after-big");
+
+            drop(client);
+            let dl_close = Instant::now() + Duration::from_secs(2);
+            while shared.connections.load(Ordering::Relaxed) > 0 || shared.admission.open() > 0 {
+                assert!(Instant::now() < dl_close, "escalated rustls guards leaked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn async_static_miss_404_fallback_and_escalation_preserves_pending_fs_streams() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "caph-h2-reactor-static-fb-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("present.txt"), b"present-static-ok").unwrap();
+
+            let caphfile = format!(
+                "{{\n access_log off\n}}\nhttp://localhost:8443 {{\n respond /slow \"slow-sibling-ok\"\n files {}\n}}\n",
+                dir.display()
+            );
+            let cfg = caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap();
+            let shared = Shared::new(cfg).unwrap();
+
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(64).unwrap();
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+
+            // Part 1: Cold miss on `/missing.txt` hits FS pool -> FallbackToSlowPath ->
+            // clean escalation -> 404 response!
+            let (mut c1, s1, p1) = tcp_pair().await;
+            reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc1 = Encoder::new();
+            let mut r1 = PREFACE.to_vec();
+            frame::settings(&mut r1, &[]);
+            r1.extend_from_slice(&encode_get_request(&mut enc1, 1, b"/missing.txt"));
+            write_all(&mut c1, &r1).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let mut rx1 = Vec::new();
+            let dl1 = Instant::now() + Duration::from_secs(3);
+            let mut dec1 = caph_http::hpack::Decoder::new(4096);
+            let mut got_404 = false;
+            while !got_404 {
+                assert!(Instant::now() < dl1, "timed out waiting for escalated 404");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ = tokio::time::timeout(Duration::from_millis(20), read_buf(&mut c1, &mut rx1))
+                    .await;
+                for (k, _, sid, payload) in parse_h2_frames(&rx1) {
+                    if k == frame::HEADERS && sid == 1 {
+                        let mut fields = caph_http::hpack::FieldList::default();
+                        dec1.decode(&payload, 64 * 1024, &mut fields).unwrap();
+                        if fields.iter().next() == Some((&b":status"[..], &b"404"[..])) {
+                            got_404 = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(reactor.escalations, 1);
+            drop(c1);
+
+            // Part 2: Cold static miss `/present.txt` on stream 1 PLUS slow `/slow`
+            // on stream 3 in the SAME burst -> escalation transfers BOTH `PendingFsStream`
+            // (stream 1) and triggering slow event (stream 3) via `initial_events`!
+            let (mut c2, s2, p2) = tcp_pair().await;
+            reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
+                    Instant::now(),
+                )
+                .unwrap();
+            let mut enc2 = Encoder::new();
+            let mut r2 = PREFACE.to_vec();
+            frame::settings(&mut r2, &[]);
+            r2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/present.txt"));
+            r2.extend_from_slice(&encode_get_request(&mut enc2, 3, b"/slow"));
+            write_all(&mut c2, &r2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+
+            let mut rx2 = Vec::new();
+            let dl2 = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(Instant::now() < dl2, "pending FS stream or slow sibling hung after escalation");
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                let _ = tokio::time::timeout(Duration::from_millis(20), read_buf(&mut c2, &mut rx2))
+                    .await;
+                let frames = parse_h2_frames(&rx2);
+                let b1: Vec<u8> = frames
+                    .iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                    .flat_map(|(_, _, _, p)| p.iter().copied())
+                    .collect();
+                let b3: Vec<u8> = frames
+                    .iter()
+                    .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 3)
+                    .flat_map(|(_, _, _, p)| p.iter().copied())
+                    .collect();
+                if b1 == b"present-static-ok" && b3 == b"slow-sibling-ok" {
+                    break;
+                }
+            }
+            assert_eq!(reactor.escalations, 2);
+            drop(c2);
+
+            let dl_close = Instant::now() + Duration::from_secs(2);
+            while shared.connections.load(Ordering::Relaxed) > 0 || shared.admission.open() > 0 {
+                assert!(Instant::now() < dl_close, "escalated static guards leaked");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
         });
     }
 }

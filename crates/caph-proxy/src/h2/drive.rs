@@ -730,17 +730,28 @@ impl RouteMemo {
     }
 
     #[inline]
-    pub(super) fn resolve_with_path_hash(
+    pub(super) fn resolve_with_path_hash<'a>(
         &mut self,
         runtime: &Runtime,
-        info: &ConnInfo,
-        ctx: &WorkerRouteContext<'_>,
+        info: &'a ConnInfo,
+        ctx_slot: &mut Option<WorkerRouteContext<'a>>,
         mut worker_l1: Option<&mut Option<Box<WorkerRouteMemo>>>,
         authority: &[u8],
         path: &[u8],
     ) -> Option<(FastRouteId, u64)> {
+        if !self.multi_route
+            && let Some(hit) = self.lookup_route_l0_with_hash(
+                runtime.instance,
+                runtime.generation,
+                authority,
+                path,
+            )
+        {
+            return Some(hit);
+        }
+        let ctx = *ctx_slot.get_or_insert_with(|| WorkerRouteContext::from_conn(runtime, info));
         let l1_ref = worker_l1.as_deref().and_then(|opt| opt.as_deref());
-        if let Some(hit) = self.lookup_route_with_hash(ctx, l1_ref, authority, path) {
+        if let Some(hit) = self.lookup_route_with_hash(&ctx, l1_ref, authority, path) {
             return Some(hit);
         }
         let site_index = match self.lookup_site(ctx.instance, ctx.generation, authority) {
@@ -777,7 +788,7 @@ impl RouteMemo {
             };
             let path_hash = hash_path(path);
             self.record_route(
-                ctx,
+                &ctx,
                 worker_l1.as_deref_mut(),
                 authority,
                 path,
@@ -799,8 +810,8 @@ impl RouteMemo {
         authority: &[u8],
         path: &[u8],
     ) -> Option<FastRouteId> {
-        let ctx = WorkerRouteContext::from_conn(runtime, info);
-        self.resolve_with_path_hash(runtime, info, &ctx, worker_l1, authority, path)
+        let mut ctx_slot = None;
+        self.resolve_with_path_hash(runtime, info, &mut ctx_slot, worker_l1, authority, path)
             .map(|(id, _)| id)
     }
 }
@@ -2036,7 +2047,7 @@ impl H2ConnCore {
         let used = if fast_allowed {
             let runtime = &self.runtime;
             let info = &self.info;
-            let route_ctx = WorkerRouteContext::from_conn(runtime, info);
+            let mut route_ctx: Option<WorkerRouteContext<'_>> = None;
             let http2_cfg = runtime.config.global.http2;
             let alt_svc_val = info
                 .alt_svc
@@ -2066,7 +2077,7 @@ impl H2ConnCore {
                     let Some((route_id, path_hash)) = route_memo.resolve_with_path_hash(
                         runtime,
                         info,
-                        &route_ctx,
+                        &mut route_ctx,
                         worker_route_memo.as_deref_mut(),
                         req.authority,
                         req.path,

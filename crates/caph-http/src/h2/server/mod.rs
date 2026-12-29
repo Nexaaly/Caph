@@ -494,10 +494,15 @@ impl OutputQueue {
     /// would otherwise grow to accommodate `needed` additional bytes.
     #[inline]
     fn prepare_inline_for_write(&mut self, needed: usize) {
-        let cap = self.inline.capacity();
-        if cap - self.inline.len() >= needed {
+        if self.inline.capacity() - self.inline.len() >= needed {
             return;
         }
+        self.prepare_inline_for_write_slow(needed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_inline_for_write_slow(&mut self, needed: usize) {
         if self.inline_head > 0 {
             let min_keep = self.live_inline_len().saturating_add(needed);
             self.compact_inline_prefix_with_min_keep(min_keep);

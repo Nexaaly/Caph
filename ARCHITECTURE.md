@@ -263,8 +263,10 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    `Flowing` stages up to `H2_TLS_PLAINTEXT_BATCH = 64 KiB` with 16 KiB record aligned backward `IoSlice`
    trimming; on `WouldBlock` or residual `wants_write()`, the slot transitions to `Blocked` and stages `0`
    new plaintext while existing ciphertext drains first; once pending ciphertext drains cleanly, the slot
-   transitions to `Recovering` and probes with one `16 KiB` TLS record, returning immediately to `Flowing`
-   when that probe flushes cleanly with zero `WouldBlock` or returning to `Blocked` if it stalls again)
+   transitions to `Recovering` and immediately resumes the full fair `H2_TLS_PLAINTEXT_BATCH = 64 KiB`
+   quantum so recovered connections never suffer asymmetric tail starvation against `Flowing` peers,
+   returning immediately to `Flowing` on a clean flush with zero `WouldBlock` or returning to `Blocked` if
+   it stalls again)
    followed by `flush_ciphertext(&mut gather_slab)` on `RawRustlsStream`, which coalesces tiny fragmented
    bursts up to `4 KiB` in `GatherSlab` and sends multi record bulk ciphertext directly via zero copy
    nonblocking `sendmsg`, or direct single slice and vectored sends on `RawKtlsStream`. In Phase B,

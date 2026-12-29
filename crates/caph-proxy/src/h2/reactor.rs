@@ -180,9 +180,10 @@ enum TransportRead {
     ControlProgress,
 }
 
-/// Per slot adaptive transmit credit state machine bounding userspace TLS
-/// ciphertext buildup under socket backpressure without affecting uncongested
-/// flows (`baseline-h2` stays permanently in [`Self::Flowing`]).
+/// Per slot adaptive transmit credit state machine enforcing strict
+/// ciphertext first draining under socket backpressure without penalizing
+/// recovered connections (`baseline-h2` stays permanently in
+/// [`Self::Flowing`]; Proof #30 `8f80eda89c1c-75criqwk`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TxCreditState {
     /// Normal uncongested flow: stage up to `H2_TLS_PLAINTEXT_BATCH` (`64 KiB`).
@@ -193,29 +194,32 @@ pub(super) enum TxCreditState {
     /// ciphertext drains cleanly (`!wants_write()`), transition to
     /// [`Self::Recovering`].
     Blocked,
-    /// Pending ciphertext drained after backpressure: probe with `1` TLS
-    /// record (`H2_TLS_RECORD_LEN = 16 KiB` plaintext quantum). A clean flush
-    /// with zero `WouldBlock` returns immediately to [`Self::Flowing`]; any
-    /// stall returns to [`Self::Blocked`].
+    /// Residual ciphertext finished draining after backpressure
+    /// (`!wants_write()`): resume with the full fair `H2_TLS_PLAINTEXT_BATCH`
+    /// (`64 KiB`) quantum so recovered connections never suffer asymmetric
+    /// tail starvation against `Flowing` peers. A clean flush with zero
+    /// `WouldBlock` returns immediately to [`Self::Flowing`]; any stall
+    /// returns to [`Self::Blocked`].
     Recovering,
 }
 
 impl TxCreditState {
     /// Maximum plaintext bytes allowed to be staged on a TX visit when
     /// `wants_write` reflects whether residual ciphertext or TLS control
-    /// records are queued in the transport.
+    /// records are queued in the transport (`txCredit _ true = 0`,
+    /// `txCredit 0 false = 65536`, `txCredit 2 false = 65536`).
     #[inline]
     pub(super) const fn plaintext_quantum(self, wants_write: bool) -> usize {
         if wants_write {
             return 0;
         }
         match self {
-            Self::Flowing => H2_TLS_PLAINTEXT_BATCH,
-            Self::Blocked | Self::Recovering => H2_TLS_RECORD_LEN,
+            Self::Flowing | Self::Recovering => H2_TLS_PLAINTEXT_BATCH,
+            Self::Blocked => 0,
         }
     }
 
-    /// Advances credit state after attempting to drain pre-existing pending
+    /// Advances credit state after attempting to drain pre existing pending
     /// ciphertext or TLS control records (`wants_write()` was `true`).
     #[inline]
     pub(super) fn on_drain_existing(&mut self, still_wants_write: bool, would_block: bool) {
@@ -227,7 +231,7 @@ impl TxCreditState {
     }
 
     /// Prepares credit state before staging new plaintext when `!wants_write()`
-    /// and returns the bounded plaintext quantum for this TX turn.
+    /// and returns the fair bounded plaintext quantum for this TX turn.
     #[inline]
     pub(super) fn enter_stage_phase(&mut self) -> usize {
         if *self == Self::Blocked {
@@ -247,7 +251,7 @@ impl TxCreditState {
     ) {
         if still_wants_write || would_block {
             *self = Self::Blocked;
-        } else if staged_plaintext > 0 {
+        } else if staged_plaintext > 0 || *self == Self::Recovering {
             *self = Self::Flowing;
         }
     }
@@ -362,11 +366,11 @@ const _: () = assert!(H2_REACTOR_INTAKE_RESUME < H2_REACTOR_INTAKE_CAP);
 const _: () = assert!(H2_REACTOR_INTAKE_CAP <= caph_http::h2::server::INTAKE_PAUSE_WATER);
 
 /// Batches plaintext HTTP/2 frames into [`RawRustlsStream`] up to the slot's
-/// adaptive [`TxCreditState`] quantum (`64 KiB` in `Flowing`, `0` while pending
-/// ciphertext drains in `Blocked`, `16 KiB` single record probe in `Recovering`)
-/// and flushes encrypted ciphertext (zero copy `sendmsg` for bulk multi record
-/// ciphertext, worker local `GatherSlab` for tiny `<= 4 KiB` fragments,
-/// strictly bounded at `H2_TLS_CIPHER_SLAB`).
+/// adaptive [`TxCreditState`] quantum (`64 KiB` in `Flowing` and `Recovering`
+/// once `!wants_write()`, and strictly `0` while pending ciphertext drains in
+/// `Blocked`) and flushes encrypted ciphertext (zero copy `sendmsg` for bulk
+/// multi record ciphertext, worker local `GatherSlab` for tiny `<= 4 KiB`
+/// fragments, strictly bounded at `H2_TLS_CIPHER_SLAB`).
 fn flush_output_raw_rustls(
     conn: &mut Connection,
     stream: &mut RawRustlsStream,
@@ -8186,6 +8190,7 @@ mod tests {
         credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, true, true);
         assert_eq!(credit, TxCreditState::Blocked);
         assert_eq!(credit.plaintext_quantum(true), 0);
+        assert_eq!(credit.plaintext_quantum(false), 0);
 
         // Partial drain while Blocked stays Blocked (0 new plaintext staged).
         credit.on_drain_existing(true, false);
@@ -8193,28 +8198,41 @@ mod tests {
         credit.on_drain_existing(true, true);
         assert_eq!(credit, TxCreditState::Blocked);
 
-        // Clean drain of residual ciphertext transitions Blocked -> Recovering (16 KiB probe).
+        // Clean drain of residual ciphertext transitions Blocked -> Recovering
+        // with full fair 64 KiB quantum (`txCredit 2 false = 65536`, zero 16 KiB penalty)
+        // while still staging 0 whenever wants_write() is true.
         credit.on_drain_existing(false, false);
         assert_eq!(credit, TxCreditState::Recovering);
-        assert_eq!(credit.plaintext_quantum(false), H2_TLS_RECORD_LEN);
-        assert_eq!(credit.enter_stage_phase(), H2_TLS_RECORD_LEN);
+        assert_eq!(credit.plaintext_quantum(true), 0);
+        assert_eq!(credit.plaintext_quantum(false), H2_TLS_PLAINTEXT_BATCH);
+        assert_eq!(credit.enter_stage_phase(), H2_TLS_PLAINTEXT_BATCH);
 
-        // Stall during 16 KiB probe returns Recovering -> Blocked.
-        credit.on_flush_result(H2_TLS_RECORD_LEN, true, true);
+        // Stall during Recovering flush returns Recovering -> Blocked.
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, true, true);
         assert_eq!(credit, TxCreditState::Blocked);
 
-        // Clean drain + clean 16 KiB probe returns immediately to Flowing (64 KiB).
-        credit.on_drain_existing(false, false);
+        // Direct enter_stage_phase from Blocked (e.g. kTLS without control bytes)
+        // transitions Blocked -> Recovering and yields fair 64 KiB quantum.
+        assert_eq!(credit.enter_stage_phase(), H2_TLS_PLAINTEXT_BATCH);
         assert_eq!(credit, TxCreditState::Recovering);
-        assert_eq!(credit.enter_stage_phase(), H2_TLS_RECORD_LEN);
-        credit.on_flush_result(H2_TLS_RECORD_LEN, false, false);
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, false, false);
         assert_eq!(credit, TxCreditState::Flowing);
         assert_eq!(credit.plaintext_quantum(false), H2_TLS_PLAINTEXT_BATCH);
 
+        // Clean drain with 0 remaining buffered plaintext (staged_plaintext == 0)
+        // also returns Recovering -> Flowing instead of lingering in Recovering.
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, true, true);
+        assert_eq!(credit, TxCreditState::Blocked);
+        credit.on_drain_existing(false, false);
+        assert_eq!(credit, TxCreditState::Recovering);
+        credit.on_flush_result(0, false, false);
+        assert_eq!(credit, TxCreditState::Flowing);
+
         // 2. End to end H2ReactorCore check: Blocked drains existing wants_write FIRST
-        //    with 0 new plaintext staged, probes strictly <= 16 KiB in Recovering,
-        //    arms EPOLLOUT on stall with zero missed wakeups, and returns to 64 KiB
-        //    in Flowing once the probe succeeds.
+        //    with 0 new plaintext staged, resumes fair 64 KiB quantum in Recovering
+        //    once residual ciphertext clears (matching Flowing peers with zero 4x
+        //    tail penalty), arms EPOLLOUT on stall with zero missed wakeups, and
+        //    returns immediately to Flowing on clean flush.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -8294,7 +8312,7 @@ mod tests {
             }
 
             // Visit 2: pending_control drains cleanly -> transitions Blocked -> Recovering
-            // and probes strictly 1 TLS record (`16 KiB`), then returns to Flowing!
+            // and stages full fair 64 KiB quantum (`H2_TLS_PLAINTEXT_BATCH`), returning to Flowing!
             tx_log.lock().unwrap().clear();
             let action2 = {
                 let slot = reactor.slots[idx].as_deref_mut().unwrap();
@@ -8307,15 +8325,15 @@ mod tests {
                     &mut tick_tx,
                 )
             };
-            let sent_probe: usize = tx_log.lock().unwrap().iter().map(|&(_, n)| n).sum();
+            let sent_recovered: usize = tx_log.lock().unwrap().iter().map(|&(_, n)| n).sum();
             assert_eq!(
-                sent_probe, H2_TLS_RECORD_LEN,
-                "Recovering probe MUST stage strictly 1 TLS record (16 KiB)"
+                sent_recovered, H2_TLS_PLAINTEXT_BATCH,
+                "Recovering slot with drained ciphertext MUST receive full fair 64 KiB quantum"
             );
             assert_eq!(
                 reactor.slots[idx].as_deref().unwrap().tx_credit,
                 TxCreditState::Flowing,
-                "clean 16 KiB probe must return immediately to Flowing"
+                "clean Recovering flush must return immediately to Flowing"
             );
             assert!(matches!(
                 action2,
@@ -8326,7 +8344,7 @@ mod tests {
                 }
             ));
 
-            // Visit 3: Back in Flowing -> stages full 64 KiB quantum!
+            // Visit 3: Back in Flowing -> stages equal full 64 KiB quantum!
             tx_log.lock().unwrap().clear();
             let _ = {
                 let slot = reactor.slots[idx].as_deref_mut().unwrap();
@@ -8342,7 +8360,7 @@ mod tests {
             let sent_flowing: usize = tx_log.lock().unwrap().iter().map(|&(_, n)| n).sum();
             assert_eq!(
                 sent_flowing, H2_TLS_PLAINTEXT_BATCH,
-                "recovered Flowing slot must immediately resume full 64 KiB quantum"
+                "recovered Flowing slot must continue full 64 KiB quantum"
             );
 
             // Drain remaining bytes cleanly through the reactor with zero missed wakeups.
@@ -8378,7 +8396,79 @@ mod tests {
             assert_eq!(reader.await.unwrap(), 180 * 1024);
             reactor.shutdown_drain();
 
-            // 3. Baseline style pure inline (< 16 KiB) stays permanently in Flowing.
+            // 3. Peer fairness check: a Recovering peer whose residual ciphertext
+            //    just finished draining receives the exact same 64 KiB quantum as
+            //    an uncongested Flowing peer (eliminating 4x tail unfairness).
+            let mut reactor_fair =
+                H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (_c1, s1, p1) = tcp_pair().await;
+            let (_c2, s2, p2) = tcp_pair().await;
+            let fair_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+            let mut t1 = LoopbackMockTransport::new(s1);
+            t1.tx_log = Some(Arc::clone(&fair_log));
+            t1.log_id = 1;
+            let mut t2 = LoopbackMockTransport::new(s2);
+            t2.tx_log = Some(Arc::clone(&fair_log));
+            t2.log_id = 2;
+            let (idx1, _) = reactor_fair
+                .enroll_one(make_enrolled_mock(&shared, t1, p1), now)
+                .unwrap();
+            let (idx2, _) = reactor_fair
+                .enroll_one(make_enrolled_mock(&shared, t2, p2), now)
+                .unwrap();
+            for slot_idx in [idx1, idx2] {
+                let slot = reactor_fair.slots[slot_idx].as_deref_mut().unwrap();
+                slot.core.input.extend_from_slice(&req);
+                let _ = slot.core.process_input_with_grace(now, false);
+                slot.core.conn.flush_batched();
+            }
+            // Put slot 2 into Blocked with drained residual ciphertext ready to recover.
+            reactor_fair.slots[idx2].as_deref_mut().unwrap().tx_credit = TxCreditState::Blocked;
+            reactor_fair.slots[idx2]
+                .as_deref_mut()
+                .unwrap()
+                .stream
+                .pending_control = true;
+
+            let fair_clock = BatchClock::capture(reactor_fair.epoch);
+            let mut fair_tx = 0usize;
+            for slot_idx in [idx1, idx2] {
+                let slot = reactor_fair.slots[slot_idx].as_deref_mut().unwrap();
+                let _ = H2ReactorCore::<LoopbackMockTransport>::flush_slot_and_finalize(
+                    slot,
+                    &mut reactor_fair.gather_slab,
+                    false,
+                    0,
+                    fair_clock,
+                    &mut fair_tx,
+                );
+            }
+            let sent1: usize = fair_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(id, _)| id == 1)
+                .map(|&(_, n)| n)
+                .sum();
+            let sent2: usize = fair_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(id, _)| id == 2)
+                .map(|&(_, n)| n)
+                .sum();
+            assert_eq!(sent1, H2_TLS_PLAINTEXT_BATCH);
+            assert_eq!(
+                sent2, H2_TLS_PLAINTEXT_BATCH,
+                "Recovering peer must receive identical 64 KiB quantum to Flowing peer"
+            );
+            assert_eq!(
+                reactor_fair.slots[idx2].as_deref().unwrap().tx_credit,
+                TxCreditState::Flowing
+            );
+            reactor_fair.shutdown_drain();
+
+            // 4. Baseline style pure inline (< 16 KiB) stays permanently in Flowing.
             let calls_base = Arc::new(AtomicUsize::new(0));
             let shared_base = make_shared(
                 "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",

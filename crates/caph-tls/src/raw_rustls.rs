@@ -800,9 +800,9 @@ impl RawRustlsStream {
     /// buffer.
     ///
     /// Rejects application plaintext after local `close_notify` has been queued,
-    /// surfaces any latched transport write error first, and returns `Ok(0)`
-    /// without touching TLS control state when `bufs` contains no non empty
-    /// slices or `rustls`'s buffer limit is full.
+    /// surfaces any latched transport write error first, returns `Ok(0)` without
+    /// touching TLS control state when `bufs` contains no non empty slices, and
+    /// returns `Ok(0)` when `rustls`'s buffer limit is full.
     pub fn write_plaintext_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         self.take_pending_write_err()?;
         if self.close_sent {

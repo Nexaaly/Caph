@@ -58,9 +58,11 @@ impl Connection {
         self.block.clear();
         self.encoder.encode(fields, &mut self.block);
         let max_frame = self.peer_max_frame;
+        let wire = self.headers_wire_from_block_bound(self.block.len());
         let block = &self.block;
-        self.out
-            .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
+        self.out.inline_write_hint(wire, |out| {
+            frame::headers(out, id, block, end_stream, max_frame)
+        });
         self.trace.record(
             "tx HEADERS stream={a} status={b}",
             u64::from(id),
@@ -244,7 +246,8 @@ impl Connection {
 
     pub(super) fn write_data_frames_end_stream(&mut self, stream_id: u32, payload: &[u8]) {
         let max_frame = self.peer_max_frame.max(1);
-        self.out.inline_write(|out| {
+        let wire = self.data_wire_len(payload.len());
+        self.out.inline_write_hint(wire, |out| {
             let mut chunks = payload.chunks(max_frame).peekable();
             while let Some(chunk) = chunks.next() {
                 frame::data(out, stream_id, chunk, chunks.peek().is_none());
@@ -310,9 +313,11 @@ impl Connection {
             None
         };
         let max_frame = self.peer_max_frame;
+        let wire = self.headers_wire_from_block_bound(self.block.len());
         let block = &self.block;
-        self.out
-            .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
+        self.out.inline_write_hint(wire, |out| {
+            frame::headers(out, id, block, end_stream, max_frame)
+        });
         self.trace.record(
             "tx HEADERS stream={a} status={b}",
             u64::from(id),
@@ -350,15 +355,18 @@ impl Connection {
         };
         let max_frame = self.peer_max_frame.max(1);
         if self.block.len() <= max_frame && payload.len() <= max_frame {
-            let block = &self.block;
-            self.out.append_terminal_response(id, payload, |out| {
-                frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, id);
-                out.extend_from_slice(block);
-            });
-        } else {
+            let header_wire = frame::HEADER_LEN + self.block.len();
             let block = &self.block;
             self.out
-                .inline_write(|out| frame::headers(out, id, block, false, max_frame));
+                .append_terminal_response(id, header_wire, payload, |out| {
+                    frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, id);
+                    out.extend_from_slice(block);
+                });
+        } else {
+            let wire = self.headers_wire_from_block_bound(self.block.len());
+            let block = &self.block;
+            self.out
+                .inline_write_hint(wire, |out| frame::headers(out, id, block, false, max_frame));
             self.write_data_frames_end_stream(id, payload);
         }
         self.trace.record(
@@ -377,8 +385,10 @@ impl Connection {
     ) {
         let block = plan.as_bytes();
         let max_frame = self.peer_max_frame;
-        self.out
-            .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
+        let wire = self.headers_wire_from_block_bound(block.len());
+        self.out.inline_write_hint(wire, |out| {
+            frame::headers(out, id, block, end_stream, max_frame)
+        });
         self.trace.record(
             "tx HEADERS stream={a} plan={b}",
             u64::from(id),
@@ -394,8 +404,9 @@ impl Connection {
             return false;
         }
         let max_frame = self.peer_max_frame;
+        let wire = frame::HEADER_LEN + 2 + origin.len() + alt_svc.len();
         let mut queued = false;
-        self.out.inline_write(|out| {
+        self.out.inline_write_hint(wire, |out| {
             queued = frame::altsvc(out, origin, alt_svc, max_frame);
         });
         if queued {
@@ -431,20 +442,23 @@ impl Connection {
         let total_len = update_len.saturating_add(blocks_len);
         let max_frame = self.peer_max_frame.max(1);
         if total_len <= max_frame && payload.len() <= max_frame {
+            let header_wire = frame::HEADER_LEN + total_len;
             let update_slice = &self.block;
-            self.out.append_terminal_response(id, payload, |out| {
-                frame::write_header(out, total_len, frame::HEADERS, frame::END_HEADERS, id);
-                if update_len > 0 {
-                    out.extend_from_slice(update_slice);
-                }
-                for block in blocks {
-                    out.extend_from_slice(block);
-                }
-            });
+            self.out
+                .append_terminal_response(id, header_wire, payload, |out| {
+                    frame::write_header(out, total_len, frame::HEADERS, frame::END_HEADERS, id);
+                    if update_len > 0 {
+                        out.extend_from_slice(update_slice);
+                    }
+                    for block in blocks {
+                        out.extend_from_slice(block);
+                    }
+                });
         } else {
             if total_len <= max_frame {
+                let header_wire = frame::HEADER_LEN + total_len;
                 let update_slice = &self.block;
-                self.out.inline_write(|out| {
+                self.out.inline_write_hint(header_wire, |out| {
                     frame::write_header(out, total_len, frame::HEADERS, frame::END_HEADERS, id);
                     if update_len > 0 {
                         out.extend_from_slice(update_slice);
@@ -458,9 +472,11 @@ impl Connection {
                 for block in blocks {
                     self.block.extend_from_slice(block);
                 }
+                let wire = self.headers_wire_from_block_bound(self.block.len());
                 let block = &self.block;
-                self.out
-                    .inline_write(|out| frame::headers(out, id, block, false, max_frame));
+                self.out.inline_write_hint(wire, |out| {
+                    frame::headers(out, id, block, false, max_frame)
+                });
             }
             self.write_data_frames_end_stream(id, payload);
         }
@@ -484,8 +500,9 @@ impl Connection {
         let max_frame = self.peer_max_frame;
         if total_len <= max_frame {
             let flags = frame::END_HEADERS | if end_stream { frame::END_STREAM } else { 0 };
+            let header_wire = frame::HEADER_LEN + total_len;
             let update_slice = &self.block;
-            self.out.inline_write(|out| {
+            self.out.inline_write_hint(header_wire, |out| {
                 frame::write_header(out, total_len, frame::HEADERS, flags, id);
                 if update_len > 0 {
                     out.extend_from_slice(update_slice);
@@ -499,9 +516,11 @@ impl Connection {
             for block in blocks {
                 self.block.extend_from_slice(block);
             }
+            let wire = self.headers_wire_from_block_bound(self.block.len());
             let block = &self.block;
-            self.out
-                .inline_write(|out| frame::headers(out, id, block, end_stream, max_frame));
+            self.out.inline_write_hint(wire, |out| {
+                frame::headers(out, id, block, end_stream, max_frame)
+            });
         }
         self.trace.record(
             "tx HEADERS stream={a} preencoded={b}",
@@ -811,7 +830,7 @@ impl Connection {
                                 let chunk_done = seg_end == slice_len;
                                 let last = chunk_done && stream.pending.len() == 1;
                                 let end_here = last && matches!(stream.end, Some(End::Plain));
-                                self.out.inline_write(|out| {
+                                self.out.inline_write_hint(frame::HEADER_LEN + n, |out| {
                                     frame::data(out, id, &buf[seg_start..seg_end], end_here);
                                 });
                                 if chunk_done {
@@ -930,8 +949,15 @@ impl Connection {
                                 if let Some(End::Trailers(fields)) = stream.end.take() {
                                     self.block.clear();
                                     self.encoder.encode(fields.iter(), &mut self.block);
+                                    let wire = self.block.len().saturating_add(
+                                        self.block
+                                            .len()
+                                            .max(1)
+                                            .div_ceil(max_frame)
+                                            .saturating_mul(frame::HEADER_LEN),
+                                    );
                                     let block = &self.block;
-                                    self.out.inline_write(|out| {
+                                    self.out.inline_write_hint(wire, |out| {
                                         frame::headers(out, id, block, true, max_frame)
                                     });
                                     finished = true;

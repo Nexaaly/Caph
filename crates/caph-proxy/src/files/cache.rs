@@ -2812,8 +2812,12 @@ pub(super) struct FastLookupResult {
 }
 
 /// Maximum cached static body length copied directly into HTTP/2's contiguous
-/// inline output buffer inside `FRONT_CACHE.with` with zero `Arc::clone`.
-pub(crate) const H2_INLINE_BODY_MAX: usize = 4096;
+/// inline output buffer inside `FRONT_CACHE.with` with zero `Arc::clone`
+/// (`256 B`, matching `caph_http::h2::server::TERMINAL_BODY_MAX` so small
+/// responses keep terminal DATA grouping while larger cached static files stay
+/// zero copy `SharedDataRun` segments and keep `OutputQueue::inline` compact).
+pub(crate) const H2_INLINE_BODY_MAX: usize = 256;
+const _: () = assert!(H2_INLINE_BODY_MAX == caph_http::h2::server::TERMINAL_BODY_MAX);
 
 #[inline]
 fn project_front_hit_inline<P>(
@@ -4524,17 +4528,26 @@ mod h2_gold_tests {
     }
 
     #[test]
-    fn fast_plan_inline_avoids_body_arc_clone_up_to_4k_and_clones_only_on_fallback_or_large() {
+    fn fast_plan_inline_avoids_body_arc_clone_up_to_256b_and_shares_larger_bodies_zero_copy() {
         let dir = std::env::temp_dir().join(format!("caph-inline-body-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
+        assert_eq!(H2_INLINE_BODY_MAX, 256);
+        assert_eq!(H2_INLINE_BODY_MAX, caph_http::h2::server::TERMINAL_BODY_MAX);
+
         let small_bytes = vec![b'S'; H2_INLINE_BODY_MAX];
-        let large_bytes = vec![b'L'; H2_INLINE_BODY_MAX + 1];
+        let boundary_bytes = vec![b'B'; H2_INLINE_BODY_MAX + 1];
+        let medium_735 = vec![b'M'; 735];
+        let medium_3899 = vec![b'L'; 3899];
         let small_file = dir.join("small.bin");
-        let large_file = dir.join("large.bin");
+        let boundary_file = dir.join("boundary.bin");
+        let medium_735_file = dir.join("m735.bin");
+        let medium_3899_file = dir.join("m3899.bin");
         std::fs::write(&small_file, &small_bytes).unwrap();
-        std::fs::write(&large_file, &large_bytes).unwrap();
+        std::fs::write(&boundary_file, &boundary_bytes).unwrap();
+        std::fs::write(&medium_735_file, &medium_735).unwrap();
+        std::fs::write(&medium_3899_file, &medium_3899).unwrap();
 
         let key = FileCacheKey {
             instance: 702,
@@ -4548,7 +4561,9 @@ mod h2_gold_tests {
 
         for (path, file, body, seq) in [
             (&b"/small.bin"[..], &small_file, &small_bytes, 1u64),
-            (&b"/large.bin"[..], &large_file, &large_bytes, 3u64),
+            (&b"/boundary.bin"[..], &boundary_file, &boundary_bytes, 3u64),
+            (&b"/m735.bin"[..], &medium_735_file, &medium_735, 5u64),
+            (&b"/m3899.bin"[..], &medium_3899_file, &medium_3899, 7u64),
         ] {
             let id = FileIdentity::from_metadata(&std::fs::metadata(file).unwrap()).unwrap();
             let validators = Validators::from_identity(&id);
@@ -4572,41 +4587,37 @@ mod h2_gold_tests {
             update_cache(&cache, key, path, &loaded, &[], &[], None);
         }
 
-        let q_small = FastStaticQuery {
+        let make_query = |path: &'static [u8]| FastStaticQuery {
             key,
-            path: b"/small.bin",
+            path,
             head_only: false,
             can_stream: true,
             accept_encoding: None,
             encode: None,
             rules: &[],
         };
-        let q_large = FastStaticQuery {
-            key,
-            path: b"/large.bin",
-            head_only: false,
-            can_stream: true,
-            accept_encoding: None,
-            encode: None,
-            rules: &[],
-        };
+        let q_small = make_query(b"/small.bin");
+        let q_boundary = make_query(b"/boundary.bin");
+        let q_735 = make_query(b"/m735.bin");
+        let q_3899 = make_query(b"/m3899.bin");
 
         let now = t0 + Duration::from_millis(10);
         // Warm FRONT_CACHE and capture baseline Arc handles to inspect refcounts.
         let base_small = super::super::try_fast_static_hit(&q_small, now).expect("warm small");
-        let base_large = super::super::try_fast_static_hit(&q_large, now).expect("warm large");
+        let base_boundary =
+            super::super::try_fast_static_hit(&q_boundary, now).expect("warm boundary");
+        let base_735 = super::super::try_fast_static_hit(&q_735, now).expect("warm 735");
+        let base_3899 = super::super::try_fast_static_hit(&q_3899, now).expect("warm 3899");
         let small_head_base = base_small.heads_strong_count();
         let small_body_base = Arc::strong_count(base_small.body.as_ref().unwrap());
-        let large_head_base = base_large.heads_strong_count();
-        let large_body_base = Arc::strong_count(base_large.body.as_ref().unwrap());
 
-        // 1. Small body (exact 4096 B) inlined inside FRONT_CACHE.with:
-        //    ZERO Arc::clone on BOTH heads and body!
+        // 1. Small body (exact 256 B == H2_INLINE_BODY_MAX) inlined inside
+        //    FRONT_CACHE.with: ZERO Arc::clone on BOTH heads and body!
         let mut observed_len = 0usize;
         let inlined = q_small.try_fast_plan_inline::<u32>(now, |hid, len, inline_body| {
             assert_eq!(hid, base_small.head_id());
             assert_eq!(len, H2_INLINE_BODY_MAX as u64);
-            let slice = inline_body.expect("4096 B body must be inline eligible");
+            let slice = inline_body.expect("256 B body must be inline eligible");
             assert_eq!(slice, small_bytes.as_slice());
             observed_len = slice.len();
             assert_eq!(
@@ -4657,37 +4668,49 @@ mod h2_gold_tests {
             small_body_base
         );
 
-        // 3. Large body (4097 B > H2_INLINE_BODY_MAX): `inline_body` is None,
-        //    returns Planned with cloned Arc<[u8]> (heads still uncloned).
-        let large_hit = q_large.try_fast_plan_inline(now, |hid, len, inline_body| {
-            assert_eq!(hid, base_large.head_id());
-            assert_eq!(len, (H2_INLINE_BODY_MAX + 1) as u64);
-            assert!(
-                inline_body.is_none(),
-                "4097 B body must stay zero copy shared"
-            );
-            Some(Some(88u32))
-        });
-        match large_hit {
-            Some(Some(FastStaticPlanHit::Planned {
-                plan,
-                body,
-                body_len,
-            })) => {
-                assert_eq!(plan, 88);
-                assert_eq!(body_len, (H2_INLINE_BODY_MAX + 1) as u64);
-                assert_eq!(base_large.heads_strong_count(), large_head_base);
-                assert_eq!(
-                    Arc::strong_count(base_large.body.as_ref().unwrap()),
-                    large_body_base + 1
+        // 3. Bodies > 256 B (257 B, 735 B, 3899 B): `inline_body` is None,
+        //    returning Planned with zero copy Arc<[u8]> (heads still uncloned).
+        for (q, base, expected_bytes, tag) in [
+            (&q_boundary, &base_boundary, &boundary_bytes, 88u32),
+            (&q_735, &base_735, &medium_735, 89u32),
+            (&q_3899, &base_3899, &medium_3899, 90u32),
+        ] {
+            let head_base = base.heads_strong_count();
+            let body_base = Arc::strong_count(base.body.as_ref().unwrap());
+            let shared_hit = q.try_fast_plan_inline(now, |hid, len, inline_body| {
+                assert_eq!(hid, base.head_id());
+                assert_eq!(len, expected_bytes.len() as u64);
+                assert!(
+                    inline_body.is_none(),
+                    "{} B body must stay zero copy shared",
+                    expected_bytes.len()
                 );
-                assert_eq!(body.as_deref(), Some(large_bytes.as_slice()));
+                Some(Some(tag))
+            });
+            match shared_hit {
+                Some(Some(FastStaticPlanHit::Planned {
+                    plan,
+                    body,
+                    body_len,
+                })) => {
+                    assert_eq!(plan, tag);
+                    assert_eq!(body_len, expected_bytes.len() as u64);
+                    assert_eq!(base.heads_strong_count(), head_base);
+                    assert_eq!(
+                        Arc::strong_count(base.body.as_ref().unwrap()),
+                        body_base + 1
+                    );
+                    assert_eq!(body.as_deref(), Some(expected_bytes.as_slice()));
+                }
+                _ => panic!("expected Planned for > 256 B body"),
             }
-            _ => panic!("expected Planned for > 4 KiB body"),
+            assert_eq!(Arc::strong_count(base.body.as_ref().unwrap()), body_base);
         }
 
         drop(base_small);
-        drop(base_large);
+        drop(base_boundary);
+        drop(base_735);
+        drop(base_3899);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

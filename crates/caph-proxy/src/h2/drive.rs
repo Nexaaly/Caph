@@ -5,6 +5,7 @@
 //! worker `H2Reactor` ([`super::reactor`]).
 
 use std::{
+    cell::RefCell,
     io::IoSlice,
     panic::Location,
     sync::Arc,
@@ -60,6 +61,11 @@ pub(super) const H2_INPUT_CAP: usize = 32 * 1024;
 /// Desired contiguous spare capacity before reading into per connection `input`,
 /// triggering prefix compaction strictly before any size class growth.
 pub(super) const H2_INPUT_DESIRED_SPARE: usize = 8 * 1024;
+/// Maximum unconsumed RX tail length detached from a loaned `8 KiB` worker
+/// scratch buffer into an exact sized per connection buffer so the worker's
+/// `8 KiB` scratch returns immediately without `8 KiB` per connection retention
+/// or allocator churn on small partial frames or paused `HEADERS`.
+pub(super) const H2_RX_TAIL_DETACH_MAX: usize = 1024;
 const _: () = assert!(H2_TLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(H2_KTLS_PLAINTEXT_BATCH.is_multiple_of(H2_TLS_RECORD_LEN));
 const _: () = assert!(
@@ -78,8 +84,8 @@ const _: () = assert!(KTLS_OUTPUT_IOV_LIMIT == caph_http::h2::server::OUTPUT_IOV
 /// path without inflating the caller stack frame on single slice bursts.
 pub(super) const H2_TLS_COALESCE_LIMIT: usize = 512;
 /// Idle duration with zero active streams and zero buffered or pending output
-/// after which connection local `RouteMemoL1`, `StaticPlanCache`, and empty
-/// receive buffer heap allocations are released.
+/// after which connection local `StaticPlanCache` and empty receive buffer
+/// heap allocations are released.
 pub(super) const IDLE_CACHE_TRIM: Duration = Duration::from_secs(2);
 /// Bounded cooperative TX quantum budget per bulk reactor slot visit (`1`
 /// `64 KiB` quantum per visit before rotating to the tail of `ready_queue`
@@ -121,15 +127,20 @@ pub(super) const MAX_ALTSVC_ORIGINS: usize = 16;
 pub(super) const MAX_MEMO_AUTH: usize = 128;
 /// Maximum canonical path length cached in [`RouteMemo`].
 pub(super) const MAX_MEMO_PATH: usize = 128;
-/// Set count for lazily allocated L1 associative [`RouteMemo`] (`16 x 4 = 64` slots).
+/// Set count for worker owned L1 associative [`WorkerRouteMemo`] (`16 x 4 = 64` slots).
 pub(super) const ROUTE_L1_SETS: usize = 16;
-/// Ways per set in [`RouteMemoL1`].
+/// Ways per set in [`WorkerRouteMemo`].
 pub(super) const ROUTE_L1_WAYS: usize = 4;
-/// Set count for lazily allocated connection local static [`IndexedFieldPlan`]
-/// cache (`16 x 4 = 64` slots).
+/// Set count for lazily allocated connection local static plan cache (`16 x 4 = 64` slots).
 pub(super) const STATIC_PLAN_SETS: usize = 16;
 /// Ways per set in [`StaticPlanCache`].
 pub(super) const STATIC_PLAN_WAYS: usize = 4;
+/// Maximum HPACK indexed field block byte length stored per compact
+/// [`StaticPlanCache`] slot (`22 B` holds 11 to 22 indexed header fields per
+/// static response while packing each 4 way set into an exact `128 B` two
+/// cache line footprint; longer blocks fall back transparently to live dynamic
+/// encoding with identical wire output).
+pub(super) const COMPACT_STATIC_PLAN_BYTES: usize = 22;
 /// Maximum raw `accept-encoding` header value length cached in [`CodingKeyMemo`].
 const MAX_MEMO_ACCEPT_ENCODING: usize = 64;
 
@@ -173,9 +184,72 @@ pub(super) enum FastRouteId {
     Module { site: usize, route: usize },
 }
 
+const WORKER_ROUTE_FLAG_TLS: u8 = 1 << 0;
+const WORKER_ROUTE_FLAG_TRUSTED: u8 = 1 << 1;
+const WORKER_ROUTE_FLAG_HAS_SNI: u8 = 1 << 2;
+
+/// Complete immutable connection routing context enforced for exact equality on
+/// worker shared [`WorkerRouteMemo`] lookups and insertions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorkerRouteContext<'a> {
+    pub(super) instance: u64,
+    pub(super) generation: u64,
+    pub(super) port: u16,
+    pub(super) local_port: u16,
+    pub(super) tls: bool,
+    pub(super) trusted: bool,
+    pub(super) sni: Option<&'a [u8]>,
+}
+
+impl<'a> WorkerRouteContext<'a> {
+    #[inline]
+    pub(super) fn from_conn(runtime: &Runtime, info: &'a ConnInfo) -> Self {
+        Self {
+            instance: runtime.instance,
+            generation: runtime.generation,
+            port: info.port,
+            local_port: info.local_port,
+            tls: info.tls,
+            trusted: runtime.config.global.trusts(info.peer),
+            sni: info.sni.as_deref().map(str::as_bytes),
+        }
+    }
+
+    #[inline]
+    const fn flags(&self) -> u8 {
+        let mut f = 0u8;
+        if self.tls {
+            f |= WORKER_ROUTE_FLAG_TLS;
+        }
+        if self.trusted {
+            f |= WORKER_ROUTE_FLAG_TRUSTED;
+        }
+        if self.sni.is_some() {
+            f |= WORKER_ROUTE_FLAG_HAS_SNI;
+        }
+        f
+    }
+}
+
 #[inline]
-fn route_memo_hash_with_path_hash(authority: &[u8], path_hash: u64) -> u64 {
+fn worker_route_memo_hash(
+    port: u16,
+    local_port: u16,
+    flags: u8,
+    sni: &[u8],
+    authority: &[u8],
+    path_hash: u64,
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let ctx_word = (u64::from(port) << 24) | (u64::from(local_port) << 8) | u64::from(flags);
+    h ^= ctx_word;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in sni {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0100_0000_01b3);
     for &b in authority {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -187,18 +261,26 @@ fn route_memo_hash_with_path_hash(authority: &[u8], path_hash: u64) -> u64 {
 }
 
 #[derive(Clone, Copy)]
-struct RouteMemoL1Tag {
+struct WorkerRouteMemoTag {
     hash: u64,
     path_hash: u64,
+    port: u16,
+    local_port: u16,
+    flags: u8,
+    sni_len: u8,
     auth_len: u8,
     path_len: u8,
     route_id: FastRouteId,
 }
 
-impl RouteMemoL1Tag {
+impl WorkerRouteMemoTag {
     const EMPTY: Self = Self {
         hash: 0,
         path_hash: 0,
+        port: 0,
+        local_port: 0,
+        flags: 0,
+        sni_len: 0,
         auth_len: 0,
         path_len: 0,
         route_id: FastRouteId::Static { site: 0, route: 0 },
@@ -206,53 +288,60 @@ impl RouteMemoL1Tag {
 }
 
 #[derive(Clone, Copy)]
-struct RouteMemoL1Key {
+struct WorkerRouteMemoKey {
+    sni: [u8; MAX_MEMO_AUTH],
     auth: [u8; MAX_MEMO_AUTH],
     path: [u8; MAX_MEMO_PATH],
 }
 
-impl RouteMemoL1Key {
+impl WorkerRouteMemoKey {
     const EMPTY: Self = Self {
+        sni: [0; MAX_MEMO_AUTH],
         auth: [0; MAX_MEMO_AUTH],
         path: [0; MAX_MEMO_PATH],
     };
 }
 
 #[derive(Clone, Copy)]
-struct RouteMemoL1Set {
-    tags: [RouteMemoL1Tag; ROUTE_L1_WAYS],
-    keys: [RouteMemoL1Key; ROUTE_L1_WAYS],
+struct WorkerRouteMemoSet {
+    tags: [WorkerRouteMemoTag; ROUTE_L1_WAYS],
+    keys: [WorkerRouteMemoKey; ROUTE_L1_WAYS],
     next_victim: u8,
 }
 
-impl RouteMemoL1Set {
+impl WorkerRouteMemoSet {
     const EMPTY: Self = Self {
-        tags: [RouteMemoL1Tag::EMPTY; ROUTE_L1_WAYS],
-        keys: [RouteMemoL1Key::EMPTY; ROUTE_L1_WAYS],
+        tags: [WorkerRouteMemoTag::EMPTY; ROUTE_L1_WAYS],
+        keys: [WorkerRouteMemoKey::EMPTY; ROUTE_L1_WAYS],
         next_victim: 0,
     };
 }
 
-/// Lazily allocated 16x4 (64 slot) associative L1 route cache behind [`RouteMemo`]'s
-/// inline L0 slot, invalidated whenever `instance` or `generation` changes.
-pub(super) struct RouteMemoL1 {
+/// Worker owned 16x4 (64 slot) associative L1 route cache shared across all
+/// HTTP/2 connections on one worker thread with zero cross worker locks or
+/// atomics.
+///
+/// Enforces exact context equality on `(instance, generation, port, local_port,
+/// tls, trusted, sni, authority, path)` and resets cleanly whenever `instance`
+/// or `generation` changes. Never caches response bytes, headers, or bodies.
+pub(super) struct WorkerRouteMemo {
     instance: u64,
     generation: u64,
-    sets: [RouteMemoL1Set; ROUTE_L1_SETS],
+    sets: [WorkerRouteMemoSet; ROUTE_L1_SETS],
 }
 
-impl RouteMemoL1 {
+impl WorkerRouteMemo {
     #[cold]
     #[inline(never)]
-    fn new_boxed(instance: u64, generation: u64) -> Box<Self> {
+    pub(super) fn new_boxed(instance: u64, generation: u64) -> Box<Self> {
         Box::new(Self {
             instance,
             generation,
-            sets: [RouteMemoL1Set::EMPTY; ROUTE_L1_SETS],
+            sets: [WorkerRouteMemoSet::EMPTY; ROUTE_L1_SETS],
         })
     }
 
-    fn reset(&mut self, instance: u64, generation: u64) {
+    pub(super) fn reset(&mut self, instance: u64, generation: u64) {
         self.instance = instance;
         self.generation = generation;
         for set in &mut self.sets {
@@ -265,25 +354,43 @@ impl RouteMemoL1 {
     }
 
     #[inline]
-    fn lookup(&self, authority: &[u8], path: &[u8]) -> Option<(FastRouteId, u64)> {
+    pub(super) fn lookup(
+        &self,
+        ctx: &WorkerRouteContext<'_>,
+        authority: &[u8],
+        path: &[u8],
+    ) -> Option<(FastRouteId, u64)> {
+        if self.instance != ctx.instance || self.generation != ctx.generation {
+            return None;
+        }
+        let sni = ctx.sni.unwrap_or(&[]);
         if authority.is_empty()
             || authority.len() > MAX_MEMO_AUTH
             || path.is_empty()
             || path.len() > MAX_MEMO_PATH
+            || sni.len() > MAX_MEMO_AUTH
         {
             return None;
         }
+        let flags = ctx.flags();
         let path_hash = hash_path(path);
-        let hash = route_memo_hash_with_path_hash(authority, path_hash);
+        let hash =
+            worker_route_memo_hash(ctx.port, ctx.local_port, flags, sni, authority, path_hash);
         let set = &self.sets[(hash as usize) & (ROUTE_L1_SETS - 1)];
+        let sni_len = sni.len() as u8;
         let auth_len = authority.len() as u8;
         let path_len = path.len() as u8;
         for way in 0..ROUTE_L1_WAYS {
             let tag = &set.tags[way];
             if tag.auth_len == auth_len
                 && tag.path_len == path_len
+                && tag.sni_len == sni_len
+                && tag.port == ctx.port
+                && tag.local_port == ctx.local_port
+                && tag.flags == flags
                 && tag.hash == hash
                 && tag.path_hash == path_hash
+                && &set.keys[way].sni[..sni.len()] == sni
                 && &set.keys[way].auth[..authority.len()] == authority
                 && &set.keys[way].path[..path.len()] == path
             {
@@ -293,9 +400,31 @@ impl RouteMemoL1 {
         None
     }
 
-    fn insert(&mut self, authority: &[u8], path: &[u8], path_hash: u64, route_id: FastRouteId) {
-        let hash = route_memo_hash_with_path_hash(authority, path_hash);
+    pub(super) fn insert(
+        &mut self,
+        ctx: &WorkerRouteContext<'_>,
+        authority: &[u8],
+        path: &[u8],
+        path_hash: u64,
+        route_id: FastRouteId,
+    ) {
+        let sni = ctx.sni.unwrap_or(&[]);
+        if authority.is_empty()
+            || authority.len() > MAX_MEMO_AUTH
+            || path.is_empty()
+            || path.len() > MAX_MEMO_PATH
+            || sni.len() > MAX_MEMO_AUTH
+        {
+            return;
+        }
+        if self.instance != ctx.instance || self.generation != ctx.generation {
+            self.reset(ctx.instance, ctx.generation);
+        }
+        let flags = ctx.flags();
+        let hash =
+            worker_route_memo_hash(ctx.port, ctx.local_port, flags, sni, authority, path_hash);
         let set = &mut self.sets[(hash as usize) & (ROUTE_L1_SETS - 1)];
+        let sni_len = sni.len() as u8;
         let auth_len = authority.len() as u8;
         let path_len = path.len() as u8;
         let mut empty_way = None;
@@ -309,8 +438,13 @@ impl RouteMemoL1 {
             }
             if tag.auth_len == auth_len
                 && tag.path_len == path_len
+                && tag.sni_len == sni_len
+                && tag.port == ctx.port
+                && tag.local_port == ctx.local_port
+                && tag.flags == flags
                 && tag.hash == hash
                 && tag.path_hash == path_hash
+                && &set.keys[way].sni[..sni.len()] == sni
                 && &set.keys[way].auth[..authority.len()] == authority
                 && &set.keys[way].path[..path.len()] == path
             {
@@ -326,28 +460,49 @@ impl RouteMemoL1 {
                 victim
             }
         };
-        set.tags[target] = RouteMemoL1Tag {
+        set.tags[target] = WorkerRouteMemoTag {
             hash,
             path_hash,
+            port: ctx.port,
+            local_port: ctx.local_port,
+            flags,
+            sni_len,
             auth_len,
             path_len,
             route_id,
         };
+        set.keys[target].sni[..sni.len()].copy_from_slice(sni);
         set.keys[target].auth[..authority.len()].copy_from_slice(authority);
         set.keys[target].path[..path.len()].copy_from_slice(path);
     }
 }
 
-/// Instance and generation tagged connection local route and site memo:
-/// inline 1 slot L0 used directly on single URI connections (like `baseline-h2`,
-/// zero hashing and zero heap allocation), backed by a lazily allocated `16x4`
-/// (64 slot) associative L1 cache checked FIRST once allocated so rotating
-/// static URIs skip redundant L0 misses and reuse the exact `hash_path(path)`
-/// tag directly in `StaticFrontCache::get_with_lease`.
+thread_local! {
+    /// Worker local associative L1 route cache for Tokio `Driver` connections
+    /// (zero per connection heap allocation and zero cross worker locks).
+    static TOKIO_WORKER_ROUTE_MEMO: RefCell<Option<Box<WorkerRouteMemo>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with a mutable borrow of this worker thread's [`WorkerRouteMemo`]
+/// slot for Tokio `Driver` paths, falling back cleanly to `None` if already
+/// borrowed reentrantly.
+#[inline]
+pub(super) fn with_tokio_worker_route_memo<R>(
+    f: impl FnOnce(Option<&mut Option<Box<WorkerRouteMemo>>>) -> R,
+) -> R {
+    TOKIO_WORKER_ROUTE_MEMO.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => f(Some(&mut *guard)),
+        Err(_) => f(None),
+    })
+}
+
+/// Instance and generation tagged connection local inline 1 slot L0 route and
+/// site memo (`0 B` heap per connection).
 ///
-/// Strictly verifies exact `instance`, `generation`, `authority`, and `path`
-/// byte equality before reusing a resolved `(site, route)` index and NEVER
-/// caches response bytes, headers, or bodies.
+/// Single URI connections (like `baseline-h2`) stay strictly in inline L0 with
+/// zero hashing and zero heap allocation; rotating multi URI connections
+/// (`multi_route == true`) consult the worker owned [`WorkerRouteMemo`] L1
+/// FIRST while keeping L0 untouched as a fallback.
 pub(super) struct RouteMemo {
     site_instance: u64,
     site_gen: u64,
@@ -362,7 +517,10 @@ pub(super) struct RouteMemo {
     route_path: [u8; MAX_MEMO_PATH],
     route_path_hash: u64,
     route_id: FastRouteId,
-    pub(super) l1: Option<Box<RouteMemoL1>>,
+    /// True once this connection observed more than one distinct route within
+    /// the current `(instance, generation)`, causing lookups to probe the
+    /// worker owned [`WorkerRouteMemo`] first instead of missing L0 repeatedly.
+    multi_route: bool,
 }
 
 impl RouteMemo {
@@ -381,7 +539,7 @@ impl RouteMemo {
             route_path: [0; MAX_MEMO_PATH],
             route_path_hash: 0,
             route_id: FastRouteId::Static { site: 0, route: 0 },
-            l1: None,
+            multi_route: false,
         }
     }
 
@@ -389,18 +547,13 @@ impl RouteMemo {
         self.site_auth_len = 0;
         self.route_auth_len = 0;
         self.route_path_len = 0;
-        self.l1 = None;
+        self.multi_route = false;
     }
 
+    #[cfg(test)]
     #[inline]
-    pub(super) fn has_l1(&self) -> bool {
-        self.l1.is_some()
-    }
-
-    /// Drops the lazily allocated 16x4 associative L1 table while keeping the
-    /// inline 1 slot L0 cache intact.
-    pub(super) fn clear_l1(&mut self) {
-        self.l1 = None;
+    pub(super) fn is_multi_route(&self) -> bool {
+        self.multi_route
     }
 
     #[inline]
@@ -439,52 +592,42 @@ impl RouteMemo {
             .map(|(id, _)| id)
     }
 
-    #[cfg(test)]
-    pub(super) fn lookup_l1_only(
-        &self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-    ) -> Option<FastRouteId> {
-        self.l1
-            .as_deref()
-            .filter(|l1| l1.instance == instance && l1.generation == generation)
-            .and_then(|l1| l1.lookup(authority, path))
-            .map(|(id, _)| id)
-    }
-
     #[inline]
     pub(super) fn lookup_route_with_hash(
-        &self,
-        instance: u64,
-        generation: u64,
+        &mut self,
+        ctx: &WorkerRouteContext<'_>,
+        worker_l1: Option<&WorkerRouteMemo>,
         authority: &[u8],
         path: &[u8],
     ) -> Option<(FastRouteId, u64)> {
-        if let Some(l1) = self.l1.as_deref()
-            && l1.instance == instance
-            && l1.generation == generation
-        {
-            if let Some(hit) = l1.lookup(authority, path) {
+        if self.multi_route {
+            if let Some(l1) = worker_l1
+                && let Some(hit) = l1.lookup(ctx, authority, path)
+            {
                 return Some(hit);
             }
-            return self.lookup_route_l0_with_hash(instance, generation, authority, path);
+            return self.lookup_route_l0_with_hash(ctx.instance, ctx.generation, authority, path);
         }
-        self.lookup_route_l0_with_hash(instance, generation, authority, path)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn lookup_route(
-        &self,
-        instance: u64,
-        generation: u64,
-        authority: &[u8],
-        path: &[u8],
-    ) -> Option<FastRouteId> {
-        self.lookup_route_with_hash(instance, generation, authority, path)
-            .map(|(id, _)| id)
+        if let Some(hit) =
+            self.lookup_route_l0_with_hash(ctx.instance, ctx.generation, authority, path)
+        {
+            return Some(hit);
+        }
+        if let Some(l1) = worker_l1
+            && let Some((id, path_hash)) = l1.lookup(ctx, authority, path)
+        {
+            let l0_has_other = self.route_auth_len != 0
+                && self.route_path_len != 0
+                && self.route_instance == ctx.instance
+                && self.route_gen == ctx.generation;
+            if l0_has_other {
+                self.multi_route = true;
+            } else if authority.len() <= MAX_MEMO_AUTH && path.len() <= MAX_MEMO_PATH {
+                self.record_route_l0(ctx.instance, ctx.generation, authority, path, path_hash, id);
+            }
+            return Some((id, path_hash));
+        }
+        None
     }
 
     #[inline]
@@ -535,8 +678,8 @@ impl RouteMemo {
     #[inline]
     pub(super) fn record_route(
         &mut self,
-        instance: u64,
-        generation: u64,
+        ctx: &WorkerRouteContext<'_>,
+        worker_l1: Option<&mut Option<Box<WorkerRouteMemo>>>,
         authority: &[u8],
         path: &[u8],
         path_hash: u64,
@@ -549,26 +692,41 @@ impl RouteMemo {
         {
             return;
         }
-        if let Some(l1) = self.l1.as_deref_mut() {
-            if l1.instance != instance || l1.generation != generation {
-                l1.reset(instance, generation);
-            }
-            l1.insert(authority, path, path_hash, id);
-        } else if self.route_auth_len != 0
+        let l0_same_gen = self.route_auth_len != 0
             && self.route_path_len != 0
-            && self.route_instance == instance
-            && self.route_gen == generation
-        {
-            // Promote the displaced L0 entry alongside the new distinct route
-            // so single URI connections never allocate L1.
-            let mut l1 = RouteMemoL1::new_boxed(instance, generation);
-            let prev_auth = &self.route_auth[..usize::from(self.route_auth_len)];
-            let prev_path = &self.route_path[..usize::from(self.route_path_len)];
-            l1.insert(prev_auth, prev_path, self.route_path_hash, self.route_id);
-            l1.insert(authority, path, path_hash, id);
-            self.l1 = Some(l1);
+            && self.route_instance == ctx.instance
+            && self.route_gen == ctx.generation;
+        if let Some(worker_slot) = worker_l1 {
+            if let Some(l1) = worker_slot.as_deref_mut() {
+                if l0_same_gen {
+                    self.multi_route = true;
+                }
+                l1.insert(ctx, authority, path, path_hash, id);
+            } else if l0_same_gen {
+                // First multi URI miss on this worker: allocate ONE shared
+                // `WorkerRouteMemo` lazily and seed both the displaced L0
+                // entry and the newly resolved route so single URI workers
+                // (like `baseline-h2`) never allocate L1 at all.
+                self.multi_route = true;
+                let mut l1 = WorkerRouteMemo::new_boxed(ctx.instance, ctx.generation);
+                let prev_auth = &self.route_auth[..usize::from(self.route_auth_len)];
+                let prev_path = &self.route_path[..usize::from(self.route_path_len)];
+                l1.insert(
+                    ctx,
+                    prev_auth,
+                    prev_path,
+                    self.route_path_hash,
+                    self.route_id,
+                );
+                l1.insert(ctx, authority, path, path_hash, id);
+                *worker_slot = Some(l1);
+            }
+        } else if l0_same_gen {
+            self.multi_route = true;
         }
-        self.record_route_l0(instance, generation, authority, path, path_hash, id);
+        if !self.multi_route || !l0_same_gen {
+            self.record_route_l0(ctx.instance, ctx.generation, authority, path, path_hash, id);
+        }
     }
 
     #[inline]
@@ -576,19 +734,20 @@ impl RouteMemo {
         &mut self,
         runtime: &Runtime,
         info: &ConnInfo,
+        ctx: &WorkerRouteContext<'_>,
+        mut worker_l1: Option<&mut Option<Box<WorkerRouteMemo>>>,
         authority: &[u8],
         path: &[u8],
     ) -> Option<(FastRouteId, u64)> {
-        let instance = runtime.instance;
-        let generation = runtime.generation;
-        if let Some(hit) = self.lookup_route_with_hash(instance, generation, authority, path) {
+        let l1_ref = worker_l1.as_deref().and_then(|opt| opt.as_deref());
+        if let Some(hit) = self.lookup_route_with_hash(ctx, l1_ref, authority, path) {
             return Some(hit);
         }
-        let site_index = match self.lookup_site(instance, generation, authority) {
+        let site_index = match self.lookup_site(ctx.instance, ctx.generation, authority) {
             Some(idx) => idx,
             None => {
                 let idx = resolve_fast_site_slow(runtime, info, authority)?;
-                self.record_site(instance, generation, authority, idx);
+                self.record_site(ctx.instance, ctx.generation, authority, idx);
                 idx
             }
         };
@@ -617,7 +776,14 @@ impl RouteMemo {
                 | Handler::Redirect { .. } => return None,
             };
             let path_hash = hash_path(path);
-            self.record_route(instance, generation, authority, path, path_hash, id);
+            self.record_route(
+                ctx,
+                worker_l1.as_deref_mut(),
+                authority,
+                path,
+                path_hash,
+                id,
+            );
             return Some((id, path_hash));
         }
         None
@@ -629,10 +795,12 @@ impl RouteMemo {
         &mut self,
         runtime: &Runtime,
         info: &ConnInfo,
+        worker_l1: Option<&mut Option<Box<WorkerRouteMemo>>>,
         authority: &[u8],
         path: &[u8],
     ) -> Option<FastRouteId> {
-        self.resolve_with_path_hash(runtime, info, authority, path)
+        let ctx = WorkerRouteContext::from_conn(runtime, info);
+        self.resolve_with_path_hash(runtime, info, &ctx, worker_l1, authority, path)
             .map(|(id, _)| id)
     }
 }
@@ -781,49 +949,91 @@ pub(super) struct ModulePlanSlot {
     plan: IndexedFieldPlan,
 }
 
-#[derive(Clone, Copy)]
-struct StaticPlanSlot {
-    head_id: u64,
-    include_content_length: bool,
-    has_alt_svc_header: bool,
-    plan: Option<IndexedFieldPlan>,
+const PLAN_META_INCLUDE_CL: u8 = 0x80;
+const PLAN_META_ALT_SVC: u8 = 0x40;
+const PLAN_META_LEN_MASK: u8 = 0x3F;
+const PLAN_META_FLAGS_MASK: u8 = PLAN_META_INCLUDE_CL | PLAN_META_ALT_SVC;
+
+/// Compact validated HPACK indexed field block returned by
+/// [`StaticPlanCache::lookup`] after verifying the parent cache's hoisted
+/// `(encoder_id, table_epoch, date_epoch)` anchor against the live encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompactStaticPlan {
+    len: u8,
+    bytes: [u8; COMPACT_STATIC_PLAN_BYTES],
 }
 
-impl StaticPlanSlot {
-    const EMPTY: Self = Self {
-        head_id: 0,
-        include_content_length: false,
-        has_alt_svc_header: false,
-        plan: None,
-    };
+impl CompactStaticPlan {
+    #[inline]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct StaticPlanSet {
-    ways: [StaticPlanSlot; STATIC_PLAN_WAYS],
+    head_ids: [u64; STATIC_PLAN_WAYS],
+    meta: [u8; STATIC_PLAN_WAYS],
     next_victim: u8,
+    _pad: [u8; 3],
+    bytes: [[u8; COMPACT_STATIC_PLAN_BYTES]; STATIC_PLAN_WAYS],
 }
 
 impl StaticPlanSet {
     const EMPTY: Self = Self {
-        ways: [StaticPlanSlot::EMPTY; STATIC_PLAN_WAYS],
+        head_ids: [0; STATIC_PLAN_WAYS],
+        meta: [0; STATIC_PLAN_WAYS],
         next_victim: 0,
+        _pad: [0; 3],
+        bytes: [[0; COMPACT_STATIC_PLAN_BYTES]; STATIC_PLAN_WAYS],
     };
 }
 
-/// Lazily allocated 16x4 (64 slot) set associative connection local cache for
-/// static file [`IndexedFieldPlan`] replays.
+/// Lazily allocated compact 16x4 (64 slot) set associative connection local
+/// cache for static file indexed HPACK replays.
+///
+/// Hoists connection wide epoch metadata (`encoder_id`, `table_epoch`,
+/// `date_epoch`) out of all 64 slots into ONE parent `anchor` (`IndexedFieldPlan`)
+/// and packs each 4 way set into an exact `128 B` (2 cache line) SoA block,
+/// shrinking per connection storage from `5,760 B` down to `2,120 B` (`-63.2%`)
+/// while invalidating all slots cleanly whenever any hoisted epoch changes.
 pub(super) struct StaticPlanCache {
+    anchor: Option<IndexedFieldPlan>,
     sets: [StaticPlanSet; STATIC_PLAN_SETS],
 }
+
+const _: () = assert!(std::mem::size_of::<StaticPlanSet>() == 128);
+const _: () = assert!(std::mem::size_of::<StaticPlanCache>() == 2120);
 
 impl StaticPlanCache {
     #[cold]
     #[inline(never)]
     pub(super) fn new_boxed() -> Box<Self> {
         Box::new(Self {
+            anchor: None,
             sets: [StaticPlanSet::EMPTY; STATIC_PLAN_SETS],
         })
+    }
+
+    #[inline]
+    fn clear_slots(&mut self) {
+        for set in &mut self.sets {
+            set.meta = [0; STATIC_PLAN_WAYS];
+            set.next_victim = 0;
+        }
+    }
+
+    #[inline]
+    const fn pack_flags(include_content_length: bool, has_alt_svc_header: bool) -> u8 {
+        let mut flags = 0u8;
+        if include_content_length {
+            flags |= PLAN_META_INCLUDE_CL;
+        }
+        if has_alt_svc_header {
+            flags |= PLAN_META_ALT_SVC;
+        }
+        flags
     }
 
     #[inline]
@@ -843,18 +1053,28 @@ impl StaticPlanCache {
         include_content_length: bool,
         has_alt_svc_header: bool,
         date_epoch: i64,
-        is_valid: impl Fn(&IndexedFieldPlan) -> bool,
-    ) -> Option<IndexedFieldPlan> {
+        is_valid: impl FnOnce(&IndexedFieldPlan) -> bool,
+    ) -> Option<CompactStaticPlan> {
+        if head_id == 0 {
+            return None;
+        }
+        let anchor = self.anchor.as_ref()?;
+        if anchor.date_epoch() != Some(date_epoch) || !is_valid(anchor) {
+            return None;
+        }
+        let want_flags = Self::pack_flags(include_content_length, has_alt_svc_header);
         let set = &self.sets[Self::set_index(head_id)];
-        for slot in &set.ways {
-            if slot.head_id == head_id
-                && slot.include_content_length == include_content_length
-                && slot.has_alt_svc_header == has_alt_svc_header
-                && let Some(plan) = slot.plan
-                && plan.date_epoch() == Some(date_epoch)
-                && is_valid(&plan)
+        for way in 0..STATIC_PLAN_WAYS {
+            let meta = set.meta[way];
+            let len = meta & PLAN_META_LEN_MASK;
+            if len != 0
+                && set.head_ids[way] == head_id
+                && (meta & PLAN_META_FLAGS_MASK) == want_flags
             {
-                return Some(plan);
+                return Some(CompactStaticPlan {
+                    len,
+                    bytes: set.bytes[way],
+                });
             }
         }
         None
@@ -867,20 +1087,38 @@ impl StaticPlanCache {
         has_alt_svc_header: bool,
         plan: IndexedFieldPlan,
     ) {
+        let same_epoch = self.anchor.as_ref().is_some_and(|a| {
+            a.encoder_id() == plan.encoder_id()
+                && a.table_epoch() == plan.table_epoch()
+                && a.date_epoch() == plan.date_epoch()
+        });
+        if !same_epoch {
+            self.clear_slots();
+            self.anchor = Some(plan);
+        }
+        let plan_bytes = plan.as_bytes();
+        if head_id == 0
+            || plan.date_epoch().is_none()
+            || plan_bytes.is_empty()
+            || plan_bytes.len() > COMPACT_STATIC_PLAN_BYTES
+        {
+            return;
+        }
+        let want_flags = Self::pack_flags(include_content_length, has_alt_svc_header);
         let set = &mut self.sets[Self::set_index(head_id)];
         let mut empty_way = None;
-        for (way, slot) in set.ways.iter_mut().enumerate() {
-            if slot.plan.is_none() {
+        for way in 0..STATIC_PLAN_WAYS {
+            let meta = set.meta[way];
+            let len = meta & PLAN_META_LEN_MASK;
+            if len == 0 {
                 if empty_way.is_none() {
                     empty_way = Some(way);
                 }
                 continue;
             }
-            if slot.head_id == head_id
-                && slot.include_content_length == include_content_length
-                && slot.has_alt_svc_header == has_alt_svc_header
-            {
-                slot.plan = Some(plan);
+            if set.head_ids[way] == head_id && (meta & PLAN_META_FLAGS_MASK) == want_flags {
+                set.meta[way] = want_flags | (plan_bytes.len() as u8);
+                set.bytes[way][..plan_bytes.len()].copy_from_slice(plan_bytes);
                 return;
             }
         }
@@ -892,12 +1130,9 @@ impl StaticPlanCache {
                 victim
             }
         };
-        set.ways[target] = StaticPlanSlot {
-            head_id,
-            include_content_length,
-            has_alt_svc_header,
-            plan: Some(plan),
-        };
+        set.head_ids[target] = head_id;
+        set.meta[target] = want_flags | (plan_bytes.len() as u8);
+        set.bytes[target][..plan_bytes.len()].copy_from_slice(plan_bytes);
     }
 }
 
@@ -1386,6 +1621,85 @@ impl H2ConnCore {
         cap_limit.saturating_sub(self.input.len())
     }
 
+    /// Temporarily borrows the worker's reusable `8 KiB` RX scratch into
+    /// `self.input` when `self.input` holds no `8 KiB` buffer yet (either empty
+    /// with `0 B` capacity or carrying a tiny detached tail `<= H2_RX_TAIL_DETACH_MAX`).
+    /// Returns `true` when `scratch` was loaned into `self.input`.
+    #[inline]
+    pub(super) fn borrow_worker_rx_scratch(&mut self, scratch: &mut Vec<u8>) -> bool {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        }
+        if self.input.is_empty() && self.input.capacity() == 0 {
+            if scratch.capacity() != H2_INPUT_DESIRED_SPARE {
+                *scratch = Vec::with_capacity(H2_INPUT_DESIRED_SPARE);
+            }
+            debug_assert!(scratch.is_empty());
+            std::mem::swap(&mut self.input, scratch);
+            self.input_pos = 0;
+            return true;
+        }
+        let rem_len = self.input.len().saturating_sub(self.input_pos);
+        if rem_len > 0
+            && rem_len <= H2_RX_TAIL_DETACH_MAX
+            && self.input.capacity() < H2_INPUT_DESIRED_SPARE
+        {
+            if scratch.capacity() != H2_INPUT_DESIRED_SPARE {
+                *scratch = Vec::with_capacity(H2_INPUT_DESIRED_SPARE);
+            }
+            debug_assert!(scratch.is_empty());
+            scratch.extend_from_slice(&self.input[self.input_pos..]);
+            self.input = std::mem::take(scratch);
+            self.input_pos = 0;
+            return true;
+        }
+        false
+    }
+
+    /// Releases the worker's `8 KiB` RX scratch at the end of an RX turn while
+    /// preserving exact unconsumed byte conservation (`consumed ++ suffix == stream`):
+    ///
+    /// * When all bytes were consumed (`input_pos == input.len()`), returns an
+    ///   `8 KiB` buffer cleanly to `scratch` (or drops an oversized empty
+    ///   buffer), leaving `self.input` at `0 B` capacity.
+    /// * When unconsumed bytes remain (`input_pos < input.len()`), small tails
+    ///   `<= H2_RX_TAIL_DETACH_MAX` detach cleanly into an exact sized buffer
+    ///   so `scratch` returns to the worker immediately, while larger tails
+    ///   compact in place cleanly strictly within `H2_INPUT_CAP` (`32 KiB`).
+    #[inline]
+    pub(super) fn release_worker_rx_scratch(&mut self, scratch: &mut Vec<u8>, loaned: bool) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+            if self.input.capacity() == H2_INPUT_DESIRED_SPARE
+                && scratch.capacity() != H2_INPUT_DESIRED_SPARE
+            {
+                scratch.clear();
+                std::mem::swap(&mut self.input, scratch);
+                self.input = Vec::new();
+            } else if self.input.capacity() > 0 {
+                self.input = Vec::new();
+            }
+            return;
+        }
+        let rem_len = self.input.len() - self.input_pos;
+        if loaned
+            && rem_len <= H2_RX_TAIL_DETACH_MAX
+            && self.input.capacity() == H2_INPUT_DESIRED_SPARE
+            && scratch.capacity() != H2_INPUT_DESIRED_SPARE
+        {
+            let tail = self.input[self.input_pos..].to_vec();
+            self.input.clear();
+            scratch.clear();
+            std::mem::swap(&mut self.input, scratch);
+            self.input = tail;
+            self.input_pos = 0;
+        } else {
+            self.compact_input();
+        }
+    }
+
     /// Shrinks an idle empty receive buffer cleanly back to size class `0`.
     #[inline]
     pub(super) fn shrink_idle_input(&mut self) {
@@ -1405,14 +1719,12 @@ impl H2ConnCore {
 
     #[inline]
     pub(super) fn has_trimmable_caches(&self) -> bool {
-        self.route_memo.has_l1()
-            || self.static_plans.is_some()
+        self.static_plans.is_some()
             || (self.input_pos == self.input.len() && self.input.capacity() > 0)
     }
 
     #[inline]
     pub(super) fn trim_idle_caches(&mut self) {
-        self.route_memo.clear_l1();
         self.static_plans = None;
         self.shrink_idle_input();
         self.idle_cache_armed = false;
@@ -1681,20 +1993,25 @@ impl H2ConnCore {
     }
 
     /// Decodes complete frames from `&self.input[self.input_pos..]` using the
-    /// inline static and module fast paths when eligible, advancing
+    /// inline static and module fast paths when eligible (borrowing this
+    /// worker thread's [`WorkerRouteMemo`] for Tokio `Driver` paths), advancing
     /// `self.input_pos` and returning the exact number of bytes consumed.
     pub(super) fn process_input_with_grace(&mut self, now: Instant, grace_active: bool) -> usize {
-        self.process_input_with_grace_and_misses_capped(
-            now,
-            grace_active,
-            None,
-            caph_http::h2::server::INTAKE_PAUSE_WATER,
-        )
+        with_tokio_worker_route_memo(|worker_l1| {
+            self.process_input_with_grace_and_misses_capped(
+                now,
+                grace_active,
+                None,
+                worker_l1,
+                caph_http::h2::server::INTAKE_PAUSE_WATER,
+            )
+        })
     }
 
     /// Like [`Self::process_input_with_grace`], additionally recording any fast
-    /// validated `serveFiles` cache misses into `static_misses` and capping
-    /// proactive new `HEADERS` intake at `intake_pause_water` (clamped to
+    /// validated `serveFiles` cache misses into `static_misses`, accepting a
+    /// worker owned [`WorkerRouteMemo`] slot, and capping proactive new
+    /// `HEADERS` intake at `intake_pause_water` (clamped to
     /// `<= INTAKE_PAUSE_WATER`) so [`super::reactor::H2Reactor`] keeps
     /// materialized `OutputQueue` depth aligned to its TX quantum.
     pub(super) fn process_input_with_grace_and_misses_capped(
@@ -1702,6 +2019,7 @@ impl H2ConnCore {
         now: Instant,
         grace_active: bool,
         mut static_misses: Option<&mut Vec<StaticCacheMiss>>,
+        mut worker_route_memo: Option<&mut Option<Box<WorkerRouteMemo>>>,
         intake_pause_water: usize,
     ) -> usize {
         let intake_cap = intake_pause_water.min(caph_http::h2::server::INTAKE_PAUSE_WATER);
@@ -1718,6 +2036,7 @@ impl H2ConnCore {
         let used = if fast_allowed {
             let runtime = &self.runtime;
             let info = &self.info;
+            let route_ctx = WorkerRouteContext::from_conn(runtime, info);
             let http2_cfg = runtime.config.global.http2;
             let alt_svc_val = info
                 .alt_svc
@@ -1744,9 +2063,14 @@ impl H2ConnCore {
             let mut batch_scratch: Option<PooledModuleScratch> = None;
             self.conn
                 .recv_with_fast_path_capped(unconsumed, now, intake_cap, |req, resp| {
-                    let Some((route_id, path_hash)) =
-                        route_memo.resolve_with_path_hash(runtime, info, req.authority, req.path)
-                    else {
+                    let Some((route_id, path_hash)) = route_memo.resolve_with_path_hash(
+                        runtime,
+                        info,
+                        &route_ctx,
+                        worker_route_memo.as_deref_mut(),
+                        req.authority,
+                        req.path,
+                    ) else {
                         return;
                     };
                     match route_id {
@@ -1794,13 +2118,12 @@ impl H2ConnCore {
                                         include_cl,
                                         has_alt_svc_hdr,
                                         date_epoch,
-                                        |p| resp.is_plan_valid(p),
+                                        |anchor| resp.is_plan_valid(anchor),
                                     )?;
-                                    if let Some(slice) = inline_body {
-                                        let body_opt = (!slice.is_empty()).then_some(slice);
-                                        if resp.send_indexed_plan_inline(&plan, body_opt) {
-                                            return Some(None);
-                                        }
+                                    if let Some(slice) = inline_body
+                                        && resp.send_preencoded_inline(&[plan.as_bytes()], slice)
+                                    {
+                                        return Some(None);
                                     }
                                     Some(Some(plan))
                                 },
@@ -1836,7 +2159,7 @@ impl H2ConnCore {
                             let sent = match plan_outcome {
                                 None => true,
                                 Some(files::FastStaticPlanHit::Planned { plan, body, .. }) => {
-                                    resp.send_indexed_plan_shared(&plan, body)
+                                    resp.send_preencoded(&[plan.as_bytes()], body)
                                 }
                                 Some(files::FastStaticPlanHit::Full(mut hit)) => {
                                     let body = (!head_only).then(|| hit.body.take()).flatten();
@@ -1852,20 +2175,22 @@ impl H2ConnCore {
                                             include_cl,
                                             has_alt_svc_hdr,
                                             date_epoch,
-                                            |p| resp.is_plan_valid(p),
+                                            |anchor| resp.is_plan_valid(anchor),
                                         )
                                     });
 
                                     if let Some(plan) = cached_plan {
                                         let inlined = match body.as_deref() {
-                                            None => resp.send_indexed_plan_inline(&plan, None),
+                                            None => {
+                                                resp.send_preencoded_inline(&[plan.as_bytes()], &[])
+                                            }
                                             Some(slice)
                                                 if slice.len()
                                                     <= files::FastStaticQuery::H2_INLINE_BODY_MAX =>
                                             {
-                                                resp.send_indexed_plan_inline(
-                                                    &plan,
-                                                    (!slice.is_empty()).then_some(slice),
+                                                resp.send_preencoded_inline(
+                                                    &[plan.as_bytes()],
+                                                    slice,
                                                 )
                                             }
                                             Some(_) => false,
@@ -1873,7 +2198,7 @@ impl H2ConnCore {
                                         if inlined {
                                             true
                                         } else {
-                                            resp.send_indexed_plan_shared(&plan, body)
+                                            resp.send_preencoded(&[plan.as_bytes()], body)
                                         }
                                     } else if let Some(fields) =
                                         hit.h2_fields(include_cl, alt_svc_header)

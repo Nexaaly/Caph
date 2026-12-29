@@ -5344,3 +5344,557 @@ fn junk_floods_emit_goaway_as_final_frame_with_no_trailing_acks_or_window_update
     assert_eq!(last_data.header.kind, frame::GOAWAY);
     assert_eq!(goaway_code(&data_frames), Some(ErrorCode::EnhanceYourCalm));
 }
+
+#[test]
+fn output_queue_compact_bounds_pipelined_static_h2_inline_memory() {
+    assert_eq!(
+        std::mem::size_of::<OutputQueue>(),
+        88,
+        "OutputQueue must not grow in struct size"
+    );
+
+    let bodies: [Arc<[u8]>; 4] = [735usize, 3899, 11_340, 16_384].map(|len| {
+        let v: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+        Arc::from(v)
+    });
+
+    let mut q = OutputQueue::new();
+    assert_eq!(q.inline.capacity(), INLINE_INITIAL_CAP);
+    q.assert_invariants();
+
+    let mut expected = Vec::new();
+    let mut observed = Vec::new();
+    let steps = [16_384usize, 777, 4096, 13, 16_393];
+    let mut step_idx = 0usize;
+
+    // Seed 8 in flight segmented responses first so `segments` never empties
+    // and `inline_segments` stays > 0 across all 2000 steady state responses.
+    let push_resp = |q: &mut OutputQueue, expected: &mut Vec<u8>, seq: usize| {
+        let sid = (seq as u32) * 2 + 1;
+        let hdr: Vec<u8> = (0..62)
+            .map(|i| ((seq.wrapping_mul(17) + i * 3) & 0xff) as u8)
+            .collect();
+        q.inline_write_hint(hdr.len(), |out| out.extend_from_slice(&hdr));
+        expected.extend_from_slice(&hdr);
+
+        let body = Arc::clone(&bodies[seq % bodies.len()]);
+        q.push_shared_data_run(sid, Arc::clone(&body), 0, body.len(), 16_384, true);
+        frame::data(expected, sid, &body, true);
+    };
+
+    for seq in 0..8 {
+        push_resp(&mut q, &mut expected, seq);
+        q.assert_invariants();
+    }
+
+    for seq in 8..2008 {
+        push_resp(&mut q, &mut expected, seq);
+        q.assert_invariants();
+        assert_eq!(
+            q.inline.capacity(),
+            INLINE_INITIAL_CAP,
+            "pipelined static-h2 HEADERS must compact in place without growing past 4 KiB (seq={seq})"
+        );
+
+        // Drain roughly one response worth of wire bytes while keeping the queue
+        // continuously non empty in segmented mode.
+        let target_drain = (bodies[(seq - 8) % bodies.len()].len() + 62 + HEADER_LEN)
+            .min(q.pending_len().saturating_sub(128));
+        let mut drained = 0usize;
+        while drained < target_drain {
+            let cap = (target_drain - drained).min(steps[step_idx % steps.len()]);
+            step_idx += 1;
+            let mut iov = [IoSlice::new(&[]); 16];
+            let (n, got) = q.fill_slices_capped(&mut iov, cap);
+            assert!(n > 0 && got > 0);
+            for s in &iov[..n] {
+                observed.extend_from_slice(s);
+            }
+            q.advance(got);
+            q.assert_invariants();
+            drained += got;
+        }
+    }
+
+    // Drain remaining tail completely.
+    while q.pending_len() > 0 {
+        let mut iov = [IoSlice::new(&[]); 16];
+        let (n, got) = q.fill_slices_capped(&mut iov, 16_384);
+        assert!(n > 0 && got > 0);
+        for s in &iov[..n] {
+            observed.extend_from_slice(s);
+        }
+        q.advance(got);
+        q.assert_invariants();
+    }
+
+    assert_eq!(observed, expected);
+    assert_eq!(q.inline.capacity(), INLINE_INITIAL_CAP);
+    assert!(q.inline.is_empty());
+    assert_eq!(q.inline_head, 0);
+    assert_eq!(q.inline_segments, 0);
+}
+
+#[test]
+fn output_queue_clears_inline_when_only_shared_remains_and_compacts_before_growth() {
+    // 1. When inline_segments drops to 0 while SharedDataRun still sits in segments,
+    //    inline must clear and reset inline_head to 0 immediately.
+    let shared: Arc<[u8]> = Arc::from(vec![b'B'; 4096]);
+    let mut q = OutputQueue::new();
+    q.inline_write_hint(600, |out| out.extend_from_slice(&[b'H'; 600]));
+    q.push_shared_data_run(1, Arc::clone(&shared), 0, shared.len(), 16_384, true);
+    q.assert_invariants();
+    assert_eq!(q.inline_segments, 1);
+
+    // Advance past all 600 inline bytes plus 4 bytes into the 9B DATA header.
+    q.advance(604);
+    q.assert_invariants();
+    assert_eq!(q.inline_segments, 0);
+    assert!(
+        q.inline.is_empty(),
+        "inline vec must clear immediately when only SharedDataRun remains"
+    );
+    assert_eq!(q.inline_head, 0);
+    assert_eq!(q.pending_len(), 5 + 4096);
+
+    // Next inline write behind the active SharedDataRun starts fresh at offset 0.
+    q.inline_write_hint(40, |out| out.extend_from_slice(&[b'T'; 40]));
+    q.assert_invariants();
+    assert_eq!(q.inline_segments, 1);
+    assert_eq!(q.inline_head, 0);
+    assert_eq!(q.inline.len(), 40);
+
+    // Drain remaining SharedDataRun + trailing inline and check exact wire bytes.
+    let mut got = Vec::new();
+    while q.pending_len() > 0 {
+        let mut iov = [IoSlice::new(&[]); 8];
+        let (n, bytes) = q.fill_slices_capped(&mut iov, 1024);
+        for s in &iov[..n] {
+            got.extend_from_slice(s);
+        }
+        q.advance(bytes);
+        q.assert_invariants();
+    }
+    let mut expect_tail = Vec::new();
+    frame::data(&mut expect_tail, 1, &shared, true);
+    let mut full_tail = expect_tail[4..].to_vec();
+    full_tail.extend_from_slice(&[b'T'; 40]);
+    assert_eq!(got, full_tail);
+
+    // 2. Pure inline pre growth compaction reclaims dead prefix instead of reallocating.
+    let mut pq = OutputQueue::new();
+    let initial_cap = pq.inline.capacity();
+    assert_eq!(initial_cap, INLINE_INITIAL_CAP);
+    let first: Vec<u8> = (0..4000).map(|i| (i % 251) as u8).collect();
+    pq.inline_write_hint(first.len(), |out| out.extend_from_slice(&first));
+    pq.advance(3500);
+    pq.assert_invariants();
+    assert_eq!(pq.inline_head, 3500);
+    assert_eq!(pq.live_inline_len(), 500);
+
+    // Writing 1000 B exceeds remaining tail spare (96 B) but fits easily after compacting.
+    let second: Vec<u8> = (0..1000).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    pq.inline_write_hint(second.len(), |out| out.extend_from_slice(&second));
+    pq.assert_invariants();
+    assert_eq!(
+        pq.inline.capacity(),
+        initial_cap,
+        "pure inline pre growth compaction must avoid reallocation"
+    );
+    assert_eq!(pq.inline_head, 0);
+    let mut expected_pq = first[3500..].to_vec();
+    expected_pq.extend_from_slice(&second);
+    assert_eq!(pq.inline_slice(), Some(expected_pq.as_slice()));
+
+    // 3. Anti thrash growth when genuine live bytes exceed 75% of capacity.
+    let mut gq = OutputQueue::new();
+    gq.inline_write_hint(4064, |out| out.resize(4064, 0x33));
+    gq.advance(64);
+    gq.assert_invariants();
+    assert_eq!(gq.live_inline_len(), 4000);
+    gq.inline_write_hint(62, |out| out.extend_from_slice(&[0x44; 62]));
+    gq.assert_invariants();
+    assert!(
+        gq.inline.capacity() >= 8 * 1024,
+        "high occupancy live working set must grow once to avoid repeated O(N^2) compactions"
+    );
+    assert_eq!(gq.pending_len(), 4062);
+}
+
+#[test]
+fn output_queue_hysteresis_shrink_preserves_baseline_and_streaming_stability() {
+    // Part A: baseline-h2 steady state (< 4 KiB pure inline + TerminalRun) never
+    // reallocates, compacts, or shrinks across 500 ticks.
+    let mut bq = OutputQueue::new();
+    bq.attach_terminal_scratch(Box::new(TerminalRun::new()));
+    let base_ptr = bq.inline.as_ptr();
+    let base_cap = bq.inline.capacity();
+    assert_eq!(base_cap, INLINE_INITIAL_CAP);
+
+    for tick in 0..500u32 {
+        for j in 0..32u32 {
+            let sid = tick * 64 + j * 2 + 1;
+            bq.append_terminal_response(sid, HEADER_LEN + 12, b"hello world!", |out| {
+                frame::write_header(out, 12, frame::HEADERS, frame::END_HEADERS, sid);
+                out.extend_from_slice(&[0x88; 12]);
+            });
+        }
+        bq.seal_terminal();
+        bq.assert_invariants();
+        let pending = bq.pending_len();
+        assert!(pending < INLINE_INITIAL_CAP);
+        bq.advance(pending);
+        bq.assert_invariants();
+        assert_eq!(bq.inline.capacity(), base_cap);
+        assert_eq!(
+            bq.inline.as_ptr(),
+            base_ptr,
+            "baseline-h2 must never reallocate or shrink inline buffer on tick {tick}"
+        );
+    }
+
+    // Part B: active large owned streaming (> INLINE_SHRINK_THRESHOLD each turn)
+    // resets streak and never thrashes the allocator.
+    let mut sq = OutputQueue::new();
+    for _ in 0..20 {
+        sq.inline_write_hint(64 * 1024, |out| out.resize(out.len() + 64 * 1024, 0xaa));
+        let cap_after_write = sq.inline.capacity();
+        assert!(cap_after_write >= 64 * 1024);
+        sq.advance(64 * 1024);
+        sq.assert_invariants();
+        assert!(
+            sq.inline.capacity() >= 64 * 1024,
+            "active large owned streaming must not shrink on every empty drain"
+        );
+    }
+
+    // Part C: transient spike shrinks cleanly to INLINE_SHRINK_TARGET after
+    // INLINE_SHRINK_HYSTERESIS low water empty drains.
+    let mut tq = OutputQueue::new();
+    tq.inline_write_hint(64 * 1024, |out| out.resize(out.len() + 64 * 1024, 0xbb));
+    assert!(tq.inline.capacity() >= 64 * 1024);
+    tq.advance(64 * 1024); // empty drain #1
+    tq.assert_invariants();
+    assert!(tq.inline.capacity() >= 64 * 1024);
+
+    for step in 2..INLINE_SHRINK_HYSTERESIS {
+        tq.inline_write_hint(128, |out| out.extend_from_slice(&[0xcc; 128]));
+        tq.advance(128);
+        tq.assert_invariants();
+        assert!(
+            tq.inline.capacity() > INLINE_SHRINK_THRESHOLD,
+            "must wait full hysteresis before shrinking (step={step})"
+        );
+    }
+    tq.inline_write_hint(128, |out| out.extend_from_slice(&[0xcc; 128]));
+    tq.advance(128); // empty drain #INLINE_SHRINK_HYSTERESIS
+    tq.assert_invariants();
+    assert_eq!(
+        tq.inline.capacity(),
+        INLINE_SHRINK_TARGET,
+        "oversized inline buffer must shrink to INLINE_SHRINK_TARGET after hysteresis"
+    );
+
+    // Part D: transient spike followed by continuous segmented low water traffic
+    // (inline_segments stays > 0) also shrinks cleanly without data loss.
+    let mut mq = OutputQueue::new();
+    let mut m_expected = Vec::new();
+    let mut m_observed = Vec::new();
+    let spike = vec![0x5a; 64 * 1024];
+    mq.inline_write_hint(spike.len(), |out| out.extend_from_slice(&spike));
+    m_expected.extend_from_slice(&spike);
+    let shared: Arc<[u8]> = Arc::from(vec![0x7c; 1024]);
+    mq.push_shared_data_run(1, Arc::clone(&shared), 0, shared.len(), 16_384, true);
+    frame::data(&mut m_expected, 1, &shared, true);
+
+    // Keep at least one inline + shared pair live while streaming small 64 B headers
+    // across enough traffic to pass hysteresis compactions.
+    let drain_prefix = |mq: &mut OutputQueue, observed: &mut Vec<u8>, bytes: usize| {
+        let mut rem = bytes;
+        while rem > 0 {
+            let mut iov = [IoSlice::new(&[]); 8];
+            let (n, got) = mq.fill_slices_capped(&mut iov, rem);
+            assert!(n > 0 && got > 0);
+            for s in &iov[..n] {
+                observed.extend_from_slice(s);
+            }
+            mq.advance(got);
+            mq.assert_invariants();
+            rem -= got;
+        }
+    };
+
+    for i in 0..1600u32 {
+        let sid = i * 2 + 3;
+        let hdr = [(i & 0xff) as u8; 64];
+        mq.inline_write_hint(hdr.len(), |out| out.extend_from_slice(&hdr));
+        m_expected.extend_from_slice(&hdr);
+        mq.push_shared_data_run(sid, Arc::clone(&shared), 0, shared.len(), 16_384, true);
+        frame::data(&mut m_expected, sid, &shared, true);
+        if i == 0 {
+            drain_prefix(
+                &mut mq,
+                &mut m_observed,
+                spike.len() + HEADER_LEN + shared.len(),
+            );
+        } else {
+            drain_prefix(
+                &mut mq,
+                &mut m_observed,
+                hdr.len() + HEADER_LEN + shared.len(),
+            );
+        }
+    }
+    assert_eq!(
+        mq.inline.capacity(),
+        INLINE_SHRINK_TARGET,
+        "continuous segmented low water traffic must shrink oversized inline buffer"
+    );
+    let rem = mq.pending_len();
+    drain_prefix(&mut mq, &mut m_observed, rem);
+    assert_eq!(m_observed, m_expected);
+}
+
+#[test]
+fn shared_bodies_above_256_interleave_cleanly_with_terminal_grouping() {
+    let mut cli = Client::new();
+    let _ = cli.output();
+    // Widen stream and connection flow control windows so all responses emit directly.
+    cli.frame(frame::SETTINGS, 0, 0, &[0, 4, 0x00, 0x10, 0x00, 0x00]);
+    cli.frame(frame::WINDOW_UPDATE, 0, 0, &(1024 * 1024u32).to_be_bytes());
+    let _ = cli.output();
+
+    cli.conn
+        .attach_terminal_scratch(Box::new(TerminalRun::new()));
+
+    let fields = [(&b"content-type"[..], &b"application/octet-stream"[..])];
+    let mut warm_plan = None;
+    let date_epoch = Some(1_760_000_000i64);
+    let header_bound =
+        crate::hpack::estimate_response_block_upper_bound(200, fields.into_iter(), true);
+
+    // Warm an IndexedFieldPlan via send_dynamic_shared_with_date_hint_bound.
+    let make_get = |cli: &mut Client, sid: u32, path: &'static str| {
+        let mut wire = Vec::new();
+        let blk = cli.block(&get_fields(path));
+        frame::headers(&mut wire, sid, &blk, true, 16_384);
+        wire
+    };
+    for sid in [1u32, 3, 5, 7, 9] {
+        let req = make_get(&mut cli, sid, "/warm");
+        cli.conn.recv_with_fast_path(&req, cli.now, |_req, resp| {
+            assert!(resp.send_dynamic_shared_with_date_hint_bound(
+                200,
+                fields.into_iter(),
+                date_epoch,
+                AdmissionHint::StableRepresentation,
+                header_bound,
+                None,
+                &mut warm_plan,
+            ));
+        });
+        for frame in cli.output() {
+            if frame.header.kind == frame::HEADERS {
+                let _ = cli.fields(&frame.payload);
+            }
+        }
+    }
+    let plan = warm_plan.expect("warm IndexedFieldPlan");
+
+    let body_12 = b"twelve-bytes";
+    let body_256 = vec![b'A'; TERMINAL_BODY_MAX];
+    let shared_257: Arc<[u8]> = Arc::from(vec![b'B'; TERMINAL_BODY_MAX + 1]);
+    let shared_735: Arc<[u8]> =
+        Arc::from((0..735usize).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let shared_3899: Arc<[u8]> = Arc::from(
+        (0..3899usize)
+            .map(|i| ((i * 7) % 251) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let body_200 = vec![b'C'; 200];
+
+    // Streams 11 and 13 (<= 256 B) group inside TerminalRun: H11, H13 in inline, D11, D13 in terminal.
+    let mut batch1 = Vec::new();
+    batch1.extend_from_slice(&make_get(&mut cli, 11, "/b12"));
+    batch1.extend_from_slice(&make_get(&mut cli, 13, "/b256"));
+    cli.conn
+        .recv_with_fast_path(&batch1, cli.now, |req, resp| match req.stream_id {
+            11 => assert!(resp.send_indexed_plan_inline(&plan, Some(body_12))),
+            13 => assert!(resp.send_indexed_plan_inline(&plan, Some(&body_256))),
+            other => panic!("unexpected stream {other}"),
+        });
+    assert_eq!(
+        cli.conn.terminal_pending_len(),
+        (HEADER_LEN + body_12.len()) + (HEADER_LEN + body_256.len()),
+        "bodies <= 256 B must stay grouped in TerminalRun"
+    );
+
+    // Streams 15 (257 B), 17 (735 B), 19 (3899 B) use zero copy shared bodies (> 256 B),
+    // sealing the prior TerminalRun cleanly, followed by stream 21 (200 B dynamic inline).
+    let mut batch2 = Vec::new();
+    batch2.extend_from_slice(&make_get(&mut cli, 15, "/b257"));
+    batch2.extend_from_slice(&make_get(&mut cli, 17, "/b735"));
+    batch2.extend_from_slice(&make_get(&mut cli, 19, "/b3899"));
+    batch2.extend_from_slice(&make_get(&mut cli, 21, "/b200"));
+    cli.conn
+        .recv_with_fast_path(&batch2, cli.now, |req, resp| match req.stream_id {
+            15 => assert!(resp.send_indexed_plan_shared(&plan, Some(Arc::clone(&shared_257)))),
+            17 => assert!(resp.send_indexed_plan_shared(&plan, Some(Arc::clone(&shared_735)))),
+            19 => {
+                let mut next_plan = None;
+                assert!(resp.send_dynamic_shared_with_date_hint_bound(
+                    200,
+                    fields.into_iter(),
+                    date_epoch,
+                    AdmissionHint::StableRepresentation,
+                    header_bound,
+                    Some(Arc::clone(&shared_3899)),
+                    &mut next_plan,
+                ));
+            }
+            21 => {
+                let mut next_plan = None;
+                assert!(resp.send_dynamic_headers_with_date_plan(
+                    200,
+                    fields.into_iter(),
+                    date_epoch,
+                    Some(&body_200),
+                    &mut next_plan,
+                ));
+            }
+            other => panic!("unexpected stream {other}"),
+        });
+
+    cli.conn.out.assert_invariants();
+    assert_eq!(cli.conn.terminal_pending_len(), 0);
+    assert_eq!(Arc::strong_count(&shared_257), 2);
+    assert_eq!(Arc::strong_count(&shared_735), 2);
+    assert_eq!(Arc::strong_count(&shared_3899), 2);
+    assert!(
+        cli.conn.out.inline.capacity() <= INLINE_INITIAL_CAP && cli.conn.out.inline.len() < 1024,
+        "shared bodies > 256 B (257 + 735 + 3899 B) must never be copied into OutputQueue::inline (len={}, cap={})",
+        cli.conn.out.inline.len(),
+        cli.conn.out.inline.capacity()
+    );
+
+    // Drain via fill_output_slices_capped at misaligned steps and verify zero copy pointers.
+    let mut raw_wire = Vec::new();
+    let mut saw_shared_ptr = [false; 3];
+    let shared_ranges = [
+        (shared_257.as_ptr() as usize, shared_257.len()),
+        (shared_735.as_ptr() as usize, shared_735.len()),
+        (shared_3899.as_ptr() as usize, shared_3899.len()),
+    ];
+    let drain_steps = [13usize, 512, 4096];
+    let mut idx = 0usize;
+    while cli.conn.has_buffered_output() {
+        let mut iov = [IoSlice::new(&[]); 16];
+        let (n, got) = cli
+            .conn
+            .fill_output_slices_capped(&mut iov, drain_steps[idx % drain_steps.len()]);
+        idx += 1;
+        assert!(n > 0 && got > 0);
+        for s in &iov[..n] {
+            let p = s.as_ptr() as usize;
+            for (slot, &(base, len)) in shared_ranges.iter().enumerate() {
+                if p >= base && p + s.len() <= base + len {
+                    saw_shared_ptr[slot] = true;
+                }
+            }
+            raw_wire.extend_from_slice(s);
+        }
+        cli.conn.advance_output(got);
+        cli.conn.out.assert_invariants();
+    }
+    assert!(
+        saw_shared_ptr.iter().all(|&b| b),
+        "all shared bodies (257 B, 735 B, 3899 B) must be served zero copy from Arc<[u8]>"
+    );
+    assert_eq!(Arc::strong_count(&shared_257), 1);
+    assert_eq!(Arc::strong_count(&shared_735), 1);
+    assert_eq!(Arc::strong_count(&shared_3899), 1);
+
+    let mut frames = Vec::new();
+    let mut rest = &raw_wire[..];
+    while rest.len() >= HEADER_LEN {
+        let header = FrameHeader::parse(rest[..HEADER_LEN].try_into().unwrap());
+        let end = HEADER_LEN + header.length as usize;
+        frames.push(Frame {
+            header,
+            payload: rest[HEADER_LEN..end].to_vec(),
+        });
+        rest = &rest[end..];
+    }
+    assert!(rest.is_empty());
+    // Decode every HEADERS block in wire order to verify HPACK synchronization.
+    for frame in &frames {
+        if frame.header.kind == frame::HEADERS {
+            let decoded = cli.fields(&frame.payload);
+            assert!(decoded.iter().any(|(n, v)| n == ":status" && v == "200"));
+        }
+    }
+    // Expected order: H11, H13, D11, D13 (grouped), then H15, D15, H17, D17, H19, D19, H21, D21.
+    let summary: Vec<(u8, u32, usize)> = frames
+        .iter()
+        .map(|f| (f.header.kind, f.header.stream, f.payload.len()))
+        .collect();
+    assert_eq!(summary.len(), 12);
+    assert_eq!(summary[0].0, frame::HEADERS);
+    assert_eq!(summary[0].1, 11);
+    assert_eq!(summary[1].0, frame::HEADERS);
+    assert_eq!(summary[1].1, 13);
+    assert_eq!(summary[2], (frame::DATA, 11, 12));
+    assert_eq!(summary[3], (frame::DATA, 13, 256));
+    assert_eq!(summary[4].0, frame::HEADERS);
+    assert_eq!(summary[4].1, 15);
+    assert_eq!(summary[5], (frame::DATA, 15, 257));
+    assert_eq!(summary[6].0, frame::HEADERS);
+    assert_eq!(summary[6].1, 17);
+    assert_eq!(summary[7], (frame::DATA, 17, 735));
+    assert_eq!(summary[8].0, frame::HEADERS);
+    assert_eq!(summary[8].1, 19);
+    assert_eq!(summary[9], (frame::DATA, 19, 3899));
+    assert_eq!(summary[10].0, frame::HEADERS);
+    assert_eq!(summary[10].1, 21);
+    assert_eq!(summary[11], (frame::DATA, 21, 200));
+    assert_eq!(frames[2].payload, body_12);
+    assert_eq!(frames[3].payload, body_256);
+    assert_eq!(frames[5].payload, &shared_257[..]);
+    assert_eq!(frames[7].payload, &shared_735[..]);
+    assert_eq!(frames[9].payload, &shared_3899[..]);
+    assert_eq!(frames[11].payload, body_200);
+
+    // After returning to pure inline mode, TerminalRun grouping resumes immediately.
+    let mut batch3 = Vec::new();
+    batch3.extend_from_slice(&make_get(&mut cli, 23, "/r1"));
+    batch3.extend_from_slice(&make_get(&mut cli, 25, "/r2"));
+    cli.conn
+        .recv_with_fast_path(&batch3, cli.now, |req, resp| match req.stream_id {
+            23 | 25 => assert!(resp.send_indexed_plan_inline(&plan, Some(body_12))),
+            other => panic!("unexpected stream {other}"),
+        });
+    assert_eq!(
+        cli.conn.terminal_pending_len(),
+        2 * (HEADER_LEN + body_12.len())
+    );
+    let scratch = cli.conn.detach_terminal_scratch().unwrap();
+    assert!(scratch.is_empty());
+    let resumed = cli.output();
+    assert_eq!(resumed.len(), 4);
+    assert_eq!(
+        (resumed[0].header.kind, resumed[0].header.stream),
+        (frame::HEADERS, 23)
+    );
+    assert_eq!(
+        (resumed[1].header.kind, resumed[1].header.stream),
+        (frame::HEADERS, 25)
+    );
+    assert_eq!(
+        (resumed[2].header.kind, resumed[2].header.stream),
+        (frame::DATA, 23)
+    );
+    assert_eq!(
+        (resumed[3].header.kind, resumed[3].header.stream),
+        (frame::DATA, 25)
+    );
+}

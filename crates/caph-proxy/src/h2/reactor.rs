@@ -69,9 +69,10 @@ use tokio::io::unix::AsyncFd;
 
 use super::drive::{
     ABORT_FLUSH, EscalatedDeadlines, H2_INPUT_CAP, H2_INPUT_DESIRED_SPARE,
-    H2_KTLS_TCP_NOTSENT_LOWAT, H2_SERVICE_BUDGET, H2_TCP_NOTSENT_LOWAT, H2_TLS_BUFFER_LIMIT,
-    H2_TLS_PLAINTEXT_BATCH, H2_TLS_RECORD_LEN, H2ConnCore, KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE,
-    StallNotsent, StallPoll, StaticCacheMiss, plan_backward_trim, report_connection_failure,
+    H2_KTLS_TCP_NOTSENT_LOWAT, H2_RX_TAIL_DETACH_MAX, H2_SERVICE_BUDGET, H2_TCP_NOTSENT_LOWAT,
+    H2_TLS_BUFFER_LIMIT, H2_TLS_PLAINTEXT_BATCH, H2_TLS_RECORD_LEN, H2ConnCore,
+    KTLS_OUTPUT_IOV_LIMIT, SHUTDOWN_GRACE, StallNotsent, StallPoll, StaticCacheMiss,
+    WorkerRouteMemo, plan_backward_trim, report_connection_failure,
 };
 use crate::{
     admission::Admitted,
@@ -179,7 +180,84 @@ enum TransportRead {
     ControlProgress,
 }
 
-/// Result of flushing at most one `64 KiB` TX quantum on a reactor transport.
+/// Per slot adaptive transmit credit state machine enforcing strict
+/// ciphertext first draining under socket backpressure without penalizing
+/// recovered connections (`baseline-h2` stays permanently in
+/// [`Self::Flowing`]; Proof #30 `8f80eda89c1c-75criqwk`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TxCreditState {
+    /// Normal uncongested flow: stage up to `H2_TLS_PLAINTEXT_BATCH` (`64 KiB`).
+    Flowing,
+    /// Socket hit `WouldBlock` or returned with residual ciphertext
+    /// (`wants_write() == true`). Stage `0` new plaintext while `wants_write()`
+    /// stays true (always draining existing ciphertext first); once pending
+    /// ciphertext drains cleanly (`!wants_write()`), transition to
+    /// [`Self::Recovering`].
+    Blocked,
+    /// Residual ciphertext finished draining after backpressure
+    /// (`!wants_write()`): resume with the full fair `H2_TLS_PLAINTEXT_BATCH`
+    /// (`64 KiB`) quantum so recovered connections never suffer asymmetric
+    /// tail starvation against `Flowing` peers. A clean flush with zero
+    /// `WouldBlock` returns immediately to [`Self::Flowing`]; any stall
+    /// returns to [`Self::Blocked`].
+    Recovering,
+}
+
+impl TxCreditState {
+    /// Maximum plaintext bytes allowed to be staged on a TX visit when
+    /// `wants_write` reflects whether residual ciphertext or TLS control
+    /// records are queued in the transport (`txCredit _ true = 0`,
+    /// `txCredit 0 false = 65536`, `txCredit 2 false = 65536`).
+    #[inline]
+    pub(super) const fn plaintext_quantum(self, wants_write: bool) -> usize {
+        if wants_write {
+            return 0;
+        }
+        match self {
+            Self::Flowing | Self::Recovering => H2_TLS_PLAINTEXT_BATCH,
+            Self::Blocked => 0,
+        }
+    }
+
+    /// Advances credit state after attempting to drain pre existing pending
+    /// ciphertext or TLS control records (`wants_write()` was `true`).
+    #[inline]
+    pub(super) fn on_drain_existing(&mut self, still_wants_write: bool, would_block: bool) {
+        if still_wants_write || would_block {
+            *self = Self::Blocked;
+        } else if *self == Self::Blocked {
+            *self = Self::Recovering;
+        }
+    }
+
+    /// Prepares credit state before staging new plaintext when `!wants_write()`
+    /// and returns the fair bounded plaintext quantum for this TX turn.
+    #[inline]
+    pub(super) fn enter_stage_phase(&mut self) -> usize {
+        if *self == Self::Blocked {
+            *self = Self::Recovering;
+        }
+        self.plaintext_quantum(false)
+    }
+
+    /// Advances credit state after staging `staged_plaintext` bytes and
+    /// flushing ciphertext to the socket.
+    #[inline]
+    pub(super) fn on_flush_result(
+        &mut self,
+        staged_plaintext: usize,
+        still_wants_write: bool,
+        would_block: bool,
+    ) {
+        if still_wants_write || would_block {
+            *self = Self::Blocked;
+        } else if staged_plaintext > 0 || *self == Self::Recovering {
+            *self = Self::Flowing;
+        }
+    }
+}
+
+/// Result of flushing at most one adaptive TX quantum on a reactor transport.
 enum RawFlushOutcome {
     Done {
         wrote_bytes: usize,
@@ -222,6 +300,7 @@ trait H2ReactorTransport: Unpin + 'static {
         &mut self,
         conn: &mut Connection,
         gather_slab: &mut GatherSlab,
+        tx_credit: &mut TxCreditState,
         aborted_slow: bool,
         force_linger_abort: &mut bool,
     ) -> RawFlushOutcome;
@@ -286,14 +365,17 @@ const H2_REACTOR_INTAKE_RESUME: usize = H2_TLS_PLAINTEXT_BATCH;
 const _: () = assert!(H2_REACTOR_INTAKE_RESUME < H2_REACTOR_INTAKE_CAP);
 const _: () = assert!(H2_REACTOR_INTAKE_CAP <= caph_http::h2::server::INTAKE_PAUSE_WATER);
 
-/// Batches up to [`H2_TLS_PLAINTEXT_BATCH`] (`64 KiB`) plaintext HTTP/2 frames
-/// into [`RawRustlsStream`] and flushes encrypted ciphertext (zero copy
-/// `sendmsg` for bulk multi record ciphertext, worker local `GatherSlab` for
-/// tiny `<= 4 KiB` fragments, strictly bounded at `H2_TLS_CIPHER_SLAB`).
+/// Batches plaintext HTTP/2 frames into [`RawRustlsStream`] up to the slot's
+/// adaptive [`TxCreditState`] quantum (`64 KiB` in `Flowing` and `Recovering`
+/// once `!wants_write()`, and strictly `0` while pending ciphertext drains in
+/// `Blocked`) and flushes encrypted ciphertext (zero copy `sendmsg` for bulk
+/// multi record ciphertext, worker local `GatherSlab` for tiny `<= 4 KiB`
+/// fragments, strictly bounded at `H2_TLS_CIPHER_SLAB`).
 fn flush_output_raw_rustls(
     conn: &mut Connection,
     stream: &mut RawRustlsStream,
     gather_slab: &mut GatherSlab,
+    tx_credit: &mut TxCreditState,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
 ) -> RawFlushOutcome {
@@ -302,12 +384,15 @@ fn flush_output_raw_rustls(
 
     // Drain any residual ciphertext or queued TLS control reply (e.g. KeyUpdate)
     // FIRST before encrypting additional plaintext so ciphertext stays bounded
-    // within `H2_TLS_CIPHER_SLAB` (`68 KiB`).
+    // within `H2_TLS_CIPHER_SLAB` (`68 KiB`) and backpressured slots stage `0`
+    // new plaintext while `stream.wants_write()` remains true.
     if stream.wants_write() {
         match stream.flush_ciphertext(gather_slab) {
             Ok(_) => {
                 wrote_bytes += stream.take_written_bytes();
-                if stream.wants_write() {
+                let still_wants_write = stream.wants_write();
+                tx_credit.on_drain_existing(still_wants_write, false);
+                if still_wants_write {
                     return RawFlushOutcome::Running {
                         wrote_bytes,
                         out_empty: !conn.has_buffered_output(),
@@ -317,6 +402,7 @@ fn flush_output_raw_rustls(
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 wrote_bytes += stream.take_written_bytes();
+                tx_credit.on_drain_existing(stream.wants_write(), true);
                 return RawFlushOutcome::Running {
                     wrote_bytes,
                     out_empty: !conn.has_buffered_output(),
@@ -334,26 +420,29 @@ fn flush_output_raw_rustls(
     }
 
     let mut staged_plaintext = 0usize;
-    while conn.has_buffered_output() && staged_plaintext < H2_TLS_PLAINTEXT_BATCH {
-        let room = H2_TLS_PLAINTEXT_BATCH - staged_plaintext;
-        let write_res = if let Some(inline) = conn.inline_output_slice() {
-            let send_len = inline.len().min(room);
-            stream.write_plaintext(&inline[..send_len])
-        } else {
-            stage_segmented_raw_rustls_once(conn, stream, room)
-        };
-        match write_res {
-            Ok(0) => break,
-            Ok(n) => {
-                conn.advance_output(n);
-                staged_plaintext += n;
-            }
-            Err(_) => {
-                wrote_bytes += stream.take_written_bytes();
-                if aborted_slow {
-                    *force_linger_abort = true;
+    if conn.has_buffered_output() {
+        let quantum = tx_credit.enter_stage_phase();
+        while conn.has_buffered_output() && staged_plaintext < quantum {
+            let room = quantum - staged_plaintext;
+            let write_res = if let Some(inline) = conn.inline_output_slice() {
+                let send_len = inline.len().min(room);
+                stream.write_plaintext(&inline[..send_len])
+            } else {
+                stage_segmented_raw_rustls_once(conn, stream, room)
+            };
+            match write_res {
+                Ok(0) => break,
+                Ok(n) => {
+                    conn.advance_output(n);
+                    staged_plaintext += n;
                 }
-                return RawFlushOutcome::Done { wrote_bytes };
+                Err(_) => {
+                    wrote_bytes += stream.take_written_bytes();
+                    if aborted_slow {
+                        *force_linger_abort = true;
+                    }
+                    return RawFlushOutcome::Done { wrote_bytes };
+                }
             }
         }
     }
@@ -380,6 +469,8 @@ fn flush_output_raw_rustls(
             }
         }
     }
+
+    tx_credit.on_flush_result(staged_plaintext, stream.wants_write(), flush_pending);
 
     let out_empty = !conn.has_buffered_output();
     if out_empty && !flush_pending && !stream.wants_write() && conn.is_finished() {
@@ -471,10 +562,18 @@ impl H2ReactorTransport for RawRustlsStream {
         &mut self,
         conn: &mut Connection,
         gather_slab: &mut GatherSlab,
+        tx_credit: &mut TxCreditState,
         aborted_slow: bool,
         force_linger_abort: &mut bool,
     ) -> RawFlushOutcome {
-        flush_output_raw_rustls(conn, self, gather_slab, aborted_slow, force_linger_abort)
+        flush_output_raw_rustls(
+            conn,
+            self,
+            gather_slab,
+            tx_credit,
+            aborted_slow,
+            force_linger_abort,
+        )
     }
 
     #[inline]
@@ -539,11 +638,12 @@ fn write_segmented_raw_ktls_once(
     stream.try_write_vectored(&slices[..count])
 }
 
-/// Bounded `64 KiB` quantum nonblocking kTLS TX flush (`CAPH_KTLS=1` opt in)
+/// Bounded adaptive quantum nonblocking kTLS TX flush (`CAPH_KTLS=1` opt in)
 /// with zero `allow_tail_hold`.
 fn flush_output_raw_ktls(
     conn: &mut Connection,
     stream: &mut RawKtlsStream,
+    tx_credit: &mut TxCreditState,
     aborted_slow: bool,
     force_linger_abort: &mut bool,
 ) -> RawFlushOutcome {
@@ -554,9 +654,11 @@ fn flush_output_raw_ktls(
         match stream.try_flush_control() {
             Ok(()) => {
                 wrote_bytes += stream.take_written_bytes();
+                tx_credit.on_drain_existing(false, false);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 wrote_bytes += stream.take_written_bytes();
+                tx_credit.on_drain_existing(true, true);
                 return RawFlushOutcome::Running {
                     wrote_bytes,
                     out_empty: !conn.has_buffered_output(),
@@ -575,45 +677,50 @@ fn flush_output_raw_ktls(
 
     let mut flush_pending = false;
     let mut sent_plaintext = 0usize;
-    while conn.has_buffered_output() && sent_plaintext < H2_TLS_PLAINTEXT_BATCH {
-        let room = H2_TLS_PLAINTEXT_BATCH - sent_plaintext;
-        let write_res = if let Some(inline) = conn.inline_output_slice() {
-            let mut send_len = inline.len().min(room);
-            if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
-                send_len -= send_len % H2_TLS_RECORD_LEN;
-            }
-            stream.try_write(&inline[..send_len])
-        } else {
-            write_segmented_raw_ktls_once(conn, stream, room)
-        };
-        match write_res {
-            Ok(0) => {
-                wrote_bytes += stream.take_written_bytes();
-                if aborted_slow {
-                    *force_linger_abort = true;
+    if conn.has_buffered_output() {
+        let quantum = tx_credit.enter_stage_phase();
+        while conn.has_buffered_output() && sent_plaintext < quantum {
+            let room = quantum - sent_plaintext;
+            let write_res = if let Some(inline) = conn.inline_output_slice() {
+                let mut send_len = inline.len().min(room);
+                if inline.len() > send_len && send_len >= H2_TLS_RECORD_LEN {
+                    send_len -= send_len % H2_TLS_RECORD_LEN;
                 }
-                return RawFlushOutcome::Done { wrote_bytes };
-            }
-            Ok(n) => {
-                conn.advance_output(n);
-                sent_plaintext += n;
-                let io_bytes = stream.take_written_bytes();
-                wrote_bytes += io_bytes.max(n);
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                wrote_bytes += stream.take_written_bytes();
-                flush_pending = true;
-                break;
-            }
-            Err(_) => {
-                wrote_bytes += stream.take_written_bytes();
-                if aborted_slow {
-                    *force_linger_abort = true;
+                stream.try_write(&inline[..send_len])
+            } else {
+                write_segmented_raw_ktls_once(conn, stream, room)
+            };
+            match write_res {
+                Ok(0) => {
+                    wrote_bytes += stream.take_written_bytes();
+                    if aborted_slow {
+                        *force_linger_abort = true;
+                    }
+                    return RawFlushOutcome::Done { wrote_bytes };
                 }
-                return RawFlushOutcome::Done { wrote_bytes };
+                Ok(n) => {
+                    conn.advance_output(n);
+                    sent_plaintext += n;
+                    let io_bytes = stream.take_written_bytes();
+                    wrote_bytes += io_bytes.max(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    wrote_bytes += stream.take_written_bytes();
+                    flush_pending = true;
+                    break;
+                }
+                Err(_) => {
+                    wrote_bytes += stream.take_written_bytes();
+                    if aborted_slow {
+                        *force_linger_abort = true;
+                    }
+                    return RawFlushOutcome::Done { wrote_bytes };
+                }
             }
         }
     }
+
+    tx_credit.on_flush_result(sent_plaintext, stream.has_pending_control(), flush_pending);
 
     let out_empty = !conn.has_buffered_output();
     if out_empty && !flush_pending && !stream.has_pending_control() && conn.is_finished() {
@@ -669,10 +776,11 @@ impl H2ReactorTransport for RawKtlsStream {
         &mut self,
         conn: &mut Connection,
         _gather_slab: &mut GatherSlab,
+        tx_credit: &mut TxCreditState,
         aborted_slow: bool,
         force_linger_abort: &mut bool,
     ) -> RawFlushOutcome {
-        flush_output_raw_ktls(conn, self, aborted_slow, force_linger_abort)
+        flush_output_raw_ktls(conn, self, tx_credit, aborted_slow, force_linger_abort)
     }
 
     #[inline]
@@ -778,16 +886,25 @@ impl H2ReactorTransport for H2Stream {
         &mut self,
         conn: &mut Connection,
         gather_slab: &mut GatherSlab,
+        tx_credit: &mut TxCreditState,
         aborted_slow: bool,
         force_linger_abort: &mut bool,
     ) -> RawFlushOutcome {
         match self {
-            Self::Rustls(s) => {
-                s.flush_output_quantum(conn, gather_slab, aborted_slow, force_linger_abort)
-            }
-            Self::Ktls(s) => {
-                s.flush_output_quantum(conn, gather_slab, aborted_slow, force_linger_abort)
-            }
+            Self::Rustls(s) => s.flush_output_quantum(
+                conn,
+                gather_slab,
+                tx_credit,
+                aborted_slow,
+                force_linger_abort,
+            ),
+            Self::Ktls(s) => s.flush_output_quantum(
+                conn,
+                gather_slab,
+                tx_credit,
+                aborted_slow,
+                force_linger_abort,
+            ),
         }
     }
 
@@ -1044,6 +1161,7 @@ struct H2ConnSlot<T> {
     abort_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
     pending_fs_streams: Vec<PendingFsStream>,
+    tx_credit: TxCreditState,
 }
 
 impl<T: H2ReactorTransport> H2ConnSlot<T> {
@@ -1305,6 +1423,12 @@ struct H2ReactorCore<T: H2ReactorTransport = H2Stream> {
     gather_slab: GatherSlab,
     /// ONE reusable `2048 B` TDG scratch per worker reactor.
     terminal_scratch: Option<Box<TerminalRun>>,
+    /// ONE reusable `8 KiB` RX input scratch loaned per slot RX visit so idle
+    /// and cleanly consumed connections retain `0 B` receive buffer capacity.
+    rx_input_scratch: Vec<u8>,
+    /// ONE lazily allocated worker owned 16x4 associative L1 route cache
+    /// shared across all connections on this worker with zero locks/atomics.
+    worker_route_memo: Option<Box<WorkerRouteMemo>>,
     /// Coalesced in flight async static file loads keyed by `(route, path, ae)`.
     pending_static_loads: HashMap<Arc<StaticLoadKey>, Vec<StaticWaiter>>,
     /// Completed static file FS loads awaiting bounded waiter application.
@@ -1380,6 +1504,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             flush_batch: FlushBatch::new(),
             gather_slab: GatherSlab::new(),
             terminal_scratch: Some(Box::new(TerminalRun::new())),
+            rx_input_scratch: Vec::with_capacity(H2_INPUT_DESIRED_SPARE),
+            worker_route_memo: None,
             pending_static_loads: HashMap::new(),
             pending_fs_completions: VecDeque::new(),
             inflight_fs_waiters: 0,
@@ -1581,6 +1707,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             abort_deadline: None,
             write_deadline: None,
             pending_fs_streams: Vec::new(),
+            tx_credit: TxCreditState::Flowing,
         });
         let next_deadline_ms = slot
             .next_deadline()
@@ -2462,6 +2589,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             let (wrote_bytes, out_empty, flush_pending) = match slot.stream.flush_output_quantum(
                 &mut slot.core.conn,
                 gather_slab,
+                &mut slot.tx_credit,
                 slot.core.aborted_slow,
                 &mut slot.core.force_linger_abort,
             ) {
@@ -2895,19 +3023,27 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 if self.terminal_scratch.is_none() {
                     self.terminal_scratch = Some(Box::new(TerminalRun::new()));
                 }
+                self.rx_input_scratch.clear();
+                if self.rx_input_scratch.capacity() != H2_INPUT_DESIRED_SPARE {
+                    self.rx_input_scratch = Vec::with_capacity(H2_INPUT_DESIRED_SPARE);
+                }
                 self.scratch_static_misses.clear();
                 false
             }
         }
     }
 
-    /// Runs bounded Phase A RX drain with the worker's `TerminalRun` scratch
-    /// attached so pipelined small responses group into `H1..Hn, D1..Dn`, then
-    /// unconditionally seals & detaches `TerminalRun` back to the worker.
-    /// Returns `Err(())` if the transport encountered a fatal read error.
+    /// Runs bounded Phase A RX drain with the worker's `TerminalRun` scratch,
+    /// `8 KiB` RX input scratch, and worker owned `WorkerRouteMemo` attached,
+    /// then unconditionally releases `rx_input_scratch` (leaving `slot.core.input`
+    /// at `0 B` capacity whenever fully consumed or retaining exact unconsumed
+    /// suffixes `<= H2_INPUT_CAP`) and seals/detaches `TerminalRun` back to the
+    /// worker. Returns `Err(())` if the transport encountered a fatal read error.
     fn run_bounded_rx_phase_a(
         slot: &mut H2ConnSlot<T>,
         terminal_scratch: &mut Option<Box<TerminalRun>>,
+        rx_input_scratch: &mut Vec<u8>,
+        worker_route_memo: &mut Option<Box<WorkerRouteMemo>>,
         static_misses: &mut Vec<StaticCacheMiss>,
         clock: BatchClock,
         allow_socket_read: bool,
@@ -2918,6 +3054,12 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             let prev = slot.core.conn.attach_terminal_scratch(scratch);
             debug_assert!(prev.is_none());
         }
+        let mut loaned_rx_scratch = if slot.core.input.is_empty() && slot.core.input.capacity() == 0
+        {
+            slot.core.borrow_worker_rx_scratch(rx_input_scratch)
+        } else {
+            false
+        };
 
         let mut rx_bytes = 0usize;
         let mut rx_reads = 0usize;
@@ -2947,6 +3089,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     clock.now,
                     grace_active,
                     Some(static_misses),
+                    Some(worker_route_memo),
                     H2_REACTOR_INTAKE_CAP,
                 );
                 if used == 0 {
@@ -2971,7 +3114,19 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             if !allow_socket_read && !slot.stream.has_buffered_plaintext() && !local_eof_ready {
                 break;
             }
-            let max_add = slot.core.prepare_input_for_read(H2_INPUT_DESIRED_SPARE);
+            if !loaned_rx_scratch && slot.core.input.capacity() < H2_INPUT_DESIRED_SPARE {
+                loaned_rx_scratch = slot.core.borrow_worker_rx_scratch(rx_input_scratch);
+            }
+            let desired_spare = if loaned_rx_scratch
+                && slot.core.input.capacity() == H2_INPUT_DESIRED_SPARE
+                && slot.core.input.len().saturating_sub(slot.core.input_pos)
+                    <= H2_RX_TAIL_DETACH_MAX
+            {
+                H2_INPUT_DESIRED_SPARE / 2
+            } else {
+                H2_INPUT_DESIRED_SPARE
+            };
+            let max_add = slot.core.prepare_input_for_read(desired_spare);
             if max_add == 0 && !(local_eof_ready && !slot.stream.has_buffered_plaintext()) {
                 break;
             }
@@ -2983,6 +3138,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                         clock.now,
                         grace_active,
                         Some(static_misses),
+                        Some(worker_route_memo),
                         H2_REACTOR_INTAKE_CAP,
                     );
                     if used == 0
@@ -3036,6 +3192,12 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 }
             }
         }
+
+        // Unconditionally return the worker's `8 KiB` RX scratch when all bytes
+        // were consumed (leaving `slot.core.input` at `0 B` capacity) or retain
+        // the exact unconsumed byte suffix strictly within `H2_INPUT_CAP`.
+        slot.core
+            .release_worker_rx_scratch(rx_input_scratch, loaned_rx_scratch);
 
         // Unconditionally seal and detach the worker's `TerminalRun` scratch
         // BEFORE leaving the RX scope.
@@ -3198,16 +3360,17 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
             let had_tx = slot.stream.wants_write()
                 || slot.core.conn.has_buffered_output()
                 || slot.core.conn.has_runnable_output();
-            // When only a small tail (< 64 KiB) remains from a prior response
-            // and more requests are already buffered/readable (with zero
-            // pending TLS ciphertext), top up `conn.out` to a full 64 KiB
-            // quantum BEFORE flushing so every bulk TX fires full 16 KiB TLS
-            // records instead of tiny tail stub sends.
+            // When only a small tail (< active TX quantum) remains from a prior
+            // response and more requests are already buffered/readable (with zero
+            // pending TLS ciphertext and non blocked TX credits), top up
+            // `conn.out` to the active quantum BEFORE flushing so uncongested
+            // bulk TX fires full 16 KiB TLS records without tiny tail stub sends.
             let can_top_up = had_tx
                 && !was_rx_paused
                 && !slot.stream.wants_write()
+                && slot.tx_credit != TxCreditState::Blocked
                 && !slot.core.conn.has_runnable_output()
-                && slot.core.conn.pending_output_len() < H2_TLS_PLAINTEXT_BATCH
+                && slot.core.conn.pending_output_len() < slot.tx_credit.plaintext_quantum(false)
                 && (ev_readable_or_hup
                     || slot.stream.has_buffered_plaintext()
                     || slot.has_pending_local_eof()
@@ -3226,9 +3389,9 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
 
         if !had_pending_tx || top_up_rx_before_tx {
             // Request arrival (baseline-h2 + fresh static-h2 bursts) and sub
-            // 64 KiB tail top up path: bounded RX drain with `TerminalRun`
+            // quantum tail top up path: bounded RX drain with `TerminalRun`
             // scratch attached -> TDG -> RSF Phase A defer (fresh only) or
-            // immediate `64 KiB` TX quantum.
+            // immediate adaptive TX quantum.
             let allow_sock = !had_pending_tx || ev_readable_or_hup;
             let rx_res = {
                 let slot = self.slots[idx]
@@ -3237,6 +3400,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                 Self::run_bounded_rx_phase_a(
                     slot,
                     &mut self.terminal_scratch,
+                    &mut self.rx_input_scratch,
+                    &mut self.worker_route_memo,
                     &mut self.scratch_static_misses,
                     clock,
                     allow_sock,
@@ -3270,6 +3435,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     && pending_len < H2_TLS_RECORD_LEN
                     && slot.core.conn.inline_output_slice().is_some()
                     && !slot.stream.wants_write()
+                    && slot.tx_credit != TxCreditState::Blocked
                     && !slot.core.closing
                     && !slot.core.aborted_slow
                     && !slot.core.eof
@@ -3379,6 +3545,8 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                     Self::run_bounded_rx_phase_a(
                         slot,
                         &mut self.terminal_scratch,
+                        &mut self.rx_input_scratch,
+                        &mut self.worker_route_memo,
                         &mut self.scratch_static_misses,
                         clock,
                         allow_socket_read,
@@ -3416,6 +3584,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
                         && pending_len < H2_TLS_RECORD_LEN
                         && slot.core.conn.inline_output_slice().is_some()
                         && !slot.stream.wants_write()
+                        && slot.tx_credit != TxCreditState::Blocked
                         && !slot.core.conn.has_runnable_output();
                     if defer_small {
                         let requeue_rx = slot.core.conn.wants_read()
@@ -3928,6 +4097,7 @@ impl<T: H2ReactorTransport> H2ReactorCore<T> {
 
         debug_assert!(self.flush_batch.is_empty());
         debug_assert!(self.terminal_scratch.is_some());
+        debug_assert!(self.rx_input_scratch.is_empty());
 
         if self.live_count > 0
             && (!self.ready_queue.is_empty() || !self.pending_fs_completions.is_empty())
@@ -4105,6 +4275,7 @@ mod tests {
             &mut self,
             conn: &mut Connection,
             _gather_slab: &mut GatherSlab,
+            tx_credit: &mut TxCreditState,
             aborted_slow: bool,
             force_linger_abort: &mut bool,
         ) -> RawFlushOutcome {
@@ -4116,6 +4287,7 @@ mod tests {
                     .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                     .is_ok()
                 {
+                    tx_credit.on_drain_existing(true, true);
                     return RawFlushOutcome::Running {
                         wrote_bytes,
                         out_empty: !conn.has_buffered_output(),
@@ -4123,50 +4295,55 @@ mod tests {
                     };
                 }
                 self.pending_control = false;
+                tx_credit.on_drain_existing(false, false);
             }
             let mut flush_pending = false;
             let mut sent_quantum = 0usize;
-            while conn.has_buffered_output() && sent_quantum < H2_TLS_PLAINTEXT_BATCH {
-                let room = H2_TLS_PLAINTEXT_BATCH - sent_quantum;
-                let write_res = if let Some(inline) = conn.inline_output_slice() {
-                    let take = inline.len().min(room);
-                    self.write_vectored_mock(&[IoSlice::new(&inline[..take])])
-                } else {
-                    let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
-                    let (count, _offered) = conn.fill_output_slices_capped(&mut slices, room);
-                    if count == 0 {
-                        break;
-                    }
-                    self.write_vectored_mock(&slices[..count])
-                };
-                match write_res {
-                    Ok(0) => {
-                        wrote_bytes += self.take_written_bytes();
-                        if aborted_slow {
-                            *force_linger_abort = true;
+            if conn.has_buffered_output() {
+                let quantum = tx_credit.enter_stage_phase();
+                while conn.has_buffered_output() && sent_quantum < quantum {
+                    let room = quantum - sent_quantum;
+                    let write_res = if let Some(inline) = conn.inline_output_slice() {
+                        let take = inline.len().min(room);
+                        self.write_vectored_mock(&[IoSlice::new(&inline[..take])])
+                    } else {
+                        let mut slices = [IoSlice::new(&[]); KTLS_OUTPUT_IOV_LIMIT];
+                        let (count, _offered) = conn.fill_output_slices_capped(&mut slices, room);
+                        if count == 0 {
+                            break;
                         }
-                        return RawFlushOutcome::Done { wrote_bytes };
-                    }
-                    Ok(n) => {
-                        conn.advance_output(n);
-                        sent_quantum += n;
-                        let io_bytes = self.take_written_bytes();
-                        wrote_bytes += io_bytes.max(n);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        wrote_bytes += self.take_written_bytes();
-                        flush_pending = true;
-                        break;
-                    }
-                    Err(_) => {
-                        wrote_bytes += self.take_written_bytes();
-                        if aborted_slow {
-                            *force_linger_abort = true;
+                        self.write_vectored_mock(&slices[..count])
+                    };
+                    match write_res {
+                        Ok(0) => {
+                            wrote_bytes += self.take_written_bytes();
+                            if aborted_slow {
+                                *force_linger_abort = true;
+                            }
+                            return RawFlushOutcome::Done { wrote_bytes };
                         }
-                        return RawFlushOutcome::Done { wrote_bytes };
+                        Ok(n) => {
+                            conn.advance_output(n);
+                            sent_quantum += n;
+                            let io_bytes = self.take_written_bytes();
+                            wrote_bytes += io_bytes.max(n);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            wrote_bytes += self.take_written_bytes();
+                            flush_pending = true;
+                            break;
+                        }
+                        Err(_) => {
+                            wrote_bytes += self.take_written_bytes();
+                            if aborted_slow {
+                                *force_linger_abort = true;
+                            }
+                            return RawFlushOutcome::Done { wrote_bytes };
+                        }
                     }
                 }
             }
+            tx_credit.on_flush_result(sent_quantum, self.pending_control, flush_pending);
             let out_empty = !conn.has_buffered_output();
             if out_empty && !flush_pending && !self.pending_control && conn.is_finished() {
                 return RawFlushOutcome::Done { wrote_bytes };
@@ -6545,6 +6722,7 @@ mod tests {
                 abort_deadline: None,
                 write_deadline: None,
                 pending_fs_streams: Vec::new(),
+                tx_credit: TxCreditState::Flowing,
             };
 
             // 1. Stalled socket + pending output reaching H2_REACTOR_INTAKE_CAP
@@ -7164,6 +7342,7 @@ mod tests {
                 abort_deadline: None,
                 write_deadline: None,
                 pending_fs_streams: Vec::new(),
+                tx_credit: TxCreditState::Flowing,
             };
 
             let mut enc = Encoder::new();
@@ -7991,6 +8170,632 @@ mod tests {
                 "closing slot must not escalate a grace_deadline"
             );
             drop(client);
+            reactor.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn adaptive_tx_credit_state_machine_and_reactor_backpressure_recovery() {
+        // 1. Exhaustive unit check of pure TxCreditState transitions.
+        let mut credit = TxCreditState::Flowing;
+        assert_eq!(credit.plaintext_quantum(false), H2_TLS_PLAINTEXT_BATCH);
+        assert_eq!(credit.plaintext_quantum(true), 0);
+
+        // Clean flush in Flowing stays Flowing (`baseline-h2` fast path).
+        assert_eq!(credit.enter_stage_phase(), H2_TLS_PLAINTEXT_BATCH);
+        credit.on_flush_result(128, false, false);
+        assert_eq!(credit, TxCreditState::Flowing);
+
+        // WouldBlock or residual wants_write transitions Flowing -> Blocked.
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, true, true);
+        assert_eq!(credit, TxCreditState::Blocked);
+        assert_eq!(credit.plaintext_quantum(true), 0);
+        assert_eq!(credit.plaintext_quantum(false), 0);
+
+        // Partial drain while Blocked stays Blocked (0 new plaintext staged).
+        credit.on_drain_existing(true, false);
+        assert_eq!(credit, TxCreditState::Blocked);
+        credit.on_drain_existing(true, true);
+        assert_eq!(credit, TxCreditState::Blocked);
+
+        // Clean drain of residual ciphertext transitions Blocked -> Recovering
+        // with full fair 64 KiB quantum (`txCredit 2 false = 65536`, zero 16 KiB penalty)
+        // while still staging 0 whenever wants_write() is true.
+        credit.on_drain_existing(false, false);
+        assert_eq!(credit, TxCreditState::Recovering);
+        assert_eq!(credit.plaintext_quantum(true), 0);
+        assert_eq!(credit.plaintext_quantum(false), H2_TLS_PLAINTEXT_BATCH);
+        assert_eq!(credit.enter_stage_phase(), H2_TLS_PLAINTEXT_BATCH);
+
+        // Stall during Recovering flush returns Recovering -> Blocked.
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, true, true);
+        assert_eq!(credit, TxCreditState::Blocked);
+
+        // Direct enter_stage_phase from Blocked (e.g. kTLS without control bytes)
+        // transitions Blocked -> Recovering and yields fair 64 KiB quantum.
+        assert_eq!(credit.enter_stage_phase(), H2_TLS_PLAINTEXT_BATCH);
+        assert_eq!(credit, TxCreditState::Recovering);
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, false, false);
+        assert_eq!(credit, TxCreditState::Flowing);
+        assert_eq!(credit.plaintext_quantum(false), H2_TLS_PLAINTEXT_BATCH);
+
+        // Clean drain with 0 remaining buffered plaintext (staged_plaintext == 0)
+        // also returns Recovering -> Flowing instead of lingering in Recovering.
+        credit.on_flush_result(H2_TLS_PLAINTEXT_BATCH, true, true);
+        assert_eq!(credit, TxCreditState::Blocked);
+        credit.on_drain_existing(false, false);
+        assert_eq!(credit, TxCreditState::Recovering);
+        credit.on_flush_result(0, false, false);
+        assert_eq!(credit, TxCreditState::Flowing);
+
+        // 2. End to end H2ReactorCore check: Blocked drains existing wants_write FIRST
+        //    with 0 new plaintext staged, resumes fair 64 KiB quantum in Recovering
+        //    once residual ciphertext clears (matching Flowing peers with zero 4x
+        //    tail penalty), arms EPOLLOUT on stall with zero missed wakeups, and
+        //    returns immediately to Flowing on clean flush.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                vec![b'T'; 180 * 1024],
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut client, server, peer) = tcp_pair().await;
+            let tx_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+            let mut transport = LoopbackMockTransport::new(server);
+            let block_writes = Arc::clone(&transport.block_writes_remaining);
+            transport.tx_log = Some(Arc::clone(&tx_log));
+            transport.log_id = 1;
+            let (idx, _) = reactor
+                .enroll_one(make_enrolled_mock(&shared, transport, peer), Instant::now())
+                .unwrap();
+
+            let mut enc = Encoder::new();
+            let mut req = PREFACE.to_vec();
+            frame::settings(&mut req, &[(setting::INITIAL_WINDOW_SIZE, 2 << 20)]);
+            frame::window_update(&mut req, 0, 2 << 20);
+            req.extend_from_slice(&encode_get_request(&mut enc, 1, b"/credit"));
+
+            let now = Instant::now();
+            {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                slot.core.input.extend_from_slice(&req);
+                let _ = slot.core.process_input_with_grace(now, false);
+                slot.core.conn.flush_batched();
+                assert_eq!(slot.tx_credit, TxCreditState::Flowing);
+                // Simulate residual TLS ciphertext (`pending_control == true`) blocked on WouldBlock.
+                slot.stream.pending_control = true;
+                block_writes.store(1, Ordering::Release);
+            }
+
+            let clock = BatchClock::capture(reactor.epoch);
+            let mut tick_tx = 0usize;
+            let pending_before = reactor.slots[idx]
+                .as_deref()
+                .unwrap()
+                .core
+                .conn
+                .pending_output_len();
+
+            // Visit 1: pending_control hits WouldBlock -> 0 plaintext staged, Blocked, EPOLLOUT armed!
+            let action1 = {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                H2ReactorCore::<LoopbackMockTransport>::flush_slot_and_finalize(
+                    slot,
+                    &mut reactor.gather_slab,
+                    false,
+                    0,
+                    clock,
+                    &mut tick_tx,
+                )
+            };
+            assert!(matches!(
+                action1,
+                PostSlotAction::Keep {
+                    need_epoll_out: true,
+                    ..
+                }
+            ));
+            {
+                let slot = reactor.slots[idx].as_deref().unwrap();
+                assert_eq!(slot.tx_credit, TxCreditState::Blocked);
+                assert_eq!(
+                    slot.core.conn.pending_output_len(),
+                    pending_before,
+                    "Blocked visit with wants_write() == true MUST stage 0 new plaintext"
+                );
+            }
+
+            // Visit 2: pending_control drains cleanly -> transitions Blocked -> Recovering
+            // and stages full fair 64 KiB quantum (`H2_TLS_PLAINTEXT_BATCH`), returning to Flowing!
+            tx_log.lock().unwrap().clear();
+            let action2 = {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                H2ReactorCore::<LoopbackMockTransport>::flush_slot_and_finalize(
+                    slot,
+                    &mut reactor.gather_slab,
+                    false,
+                    0,
+                    clock,
+                    &mut tick_tx,
+                )
+            };
+            let sent_recovered: usize = tx_log.lock().unwrap().iter().map(|&(_, n)| n).sum();
+            assert_eq!(
+                sent_recovered, H2_TLS_PLAINTEXT_BATCH,
+                "Recovering slot with drained ciphertext MUST receive full fair 64 KiB quantum"
+            );
+            assert_eq!(
+                reactor.slots[idx].as_deref().unwrap().tx_credit,
+                TxCreditState::Flowing,
+                "clean Recovering flush must return immediately to Flowing"
+            );
+            assert!(matches!(
+                action2,
+                PostSlotAction::Keep {
+                    need_epoll_out: false,
+                    requeue: true,
+                    ..
+                }
+            ));
+
+            // Visit 3: Back in Flowing -> stages equal full 64 KiB quantum!
+            tx_log.lock().unwrap().clear();
+            let _ = {
+                let slot = reactor.slots[idx].as_deref_mut().unwrap();
+                H2ReactorCore::<LoopbackMockTransport>::flush_slot_and_finalize(
+                    slot,
+                    &mut reactor.gather_slab,
+                    false,
+                    0,
+                    clock,
+                    &mut tick_tx,
+                )
+            };
+            let sent_flowing: usize = tx_log.lock().unwrap().iter().map(|&(_, n)| n).sum();
+            assert_eq!(
+                sent_flowing, H2_TLS_PLAINTEXT_BATCH,
+                "recovered Flowing slot must continue full 64 KiB quantum"
+            );
+
+            // Drain remaining bytes cleanly through the reactor with zero missed wakeups.
+            let reader = tokio::spawn(async move {
+                let mut rx = Vec::new();
+                let dl = Instant::now() + Duration::from_secs(3);
+                loop {
+                    assert!(Instant::now() < dl);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        read_buf(&mut client, &mut rx),
+                    )
+                    .await;
+                    let data_len: usize = parse_h2_frames(&rx)
+                        .iter()
+                        .filter(|(k, _, sid, _)| *k == frame::DATA && *sid == 1)
+                        .map(|(_, _, _, p)| p.len())
+                        .sum();
+                    if data_len == 180 * 1024 {
+                        return data_len;
+                    }
+                }
+            });
+            reactor.enqueue_ready(idx, false);
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let dl = Instant::now() + Duration::from_secs(3);
+            while !reader.is_finished() {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(reader.await.unwrap(), 180 * 1024);
+            reactor.shutdown_drain();
+
+            // 3. Peer fairness check: a Recovering peer whose residual ciphertext
+            //    just finished draining receives the exact same 64 KiB quantum as
+            //    an uncongested Flowing peer (eliminating 4x tail unfairness).
+            let mut reactor_fair =
+                H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (_c1, s1, p1) = tcp_pair().await;
+            let (_c2, s2, p2) = tcp_pair().await;
+            let fair_log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+            let mut t1 = LoopbackMockTransport::new(s1);
+            t1.tx_log = Some(Arc::clone(&fair_log));
+            t1.log_id = 1;
+            let mut t2 = LoopbackMockTransport::new(s2);
+            t2.tx_log = Some(Arc::clone(&fair_log));
+            t2.log_id = 2;
+            let (idx1, _) = reactor_fair
+                .enroll_one(make_enrolled_mock(&shared, t1, p1), now)
+                .unwrap();
+            let (idx2, _) = reactor_fair
+                .enroll_one(make_enrolled_mock(&shared, t2, p2), now)
+                .unwrap();
+            for slot_idx in [idx1, idx2] {
+                let slot = reactor_fair.slots[slot_idx].as_deref_mut().unwrap();
+                slot.core.input.extend_from_slice(&req);
+                let _ = slot.core.process_input_with_grace(now, false);
+                slot.core.conn.flush_batched();
+            }
+            // Put slot 2 into Blocked with drained residual ciphertext ready to recover.
+            reactor_fair.slots[idx2].as_deref_mut().unwrap().tx_credit = TxCreditState::Blocked;
+            reactor_fair.slots[idx2]
+                .as_deref_mut()
+                .unwrap()
+                .stream
+                .pending_control = true;
+
+            let fair_clock = BatchClock::capture(reactor_fair.epoch);
+            let mut fair_tx = 0usize;
+            for slot_idx in [idx1, idx2] {
+                let slot = reactor_fair.slots[slot_idx].as_deref_mut().unwrap();
+                let _ = H2ReactorCore::<LoopbackMockTransport>::flush_slot_and_finalize(
+                    slot,
+                    &mut reactor_fair.gather_slab,
+                    false,
+                    0,
+                    fair_clock,
+                    &mut fair_tx,
+                );
+            }
+            let sent1: usize = fair_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(id, _)| id == 1)
+                .map(|&(_, n)| n)
+                .sum();
+            let sent2: usize = fair_log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(id, _)| id == 2)
+                .map(|&(_, n)| n)
+                .sum();
+            assert_eq!(sent1, H2_TLS_PLAINTEXT_BATCH);
+            assert_eq!(
+                sent2, H2_TLS_PLAINTEXT_BATCH,
+                "Recovering peer must receive identical 64 KiB quantum to Flowing peer"
+            );
+            assert_eq!(
+                reactor_fair.slots[idx2].as_deref().unwrap().tx_credit,
+                TxCreditState::Flowing
+            );
+            reactor_fair.shutdown_drain();
+
+            // 4. Baseline style pure inline (< 16 KiB) stays permanently in Flowing.
+            let calls_base = Arc::new(AtomicUsize::new(0));
+            let shared_base = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls_base),
+                b"Hello, World!".to_vec(),
+            );
+            let mut reactor_base =
+                H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            let (mut c_base, s_base, p_base) = tcp_pair().await;
+            let (idx_b, _) = reactor_base
+                .enroll_one(
+                    make_enrolled_mock(&shared_base, LoopbackMockTransport::new(s_base), p_base),
+                    Instant::now(),
+                )
+                .unwrap();
+            let mut enc_b = Encoder::new();
+            let mut req_b = PREFACE.to_vec();
+            frame::settings(&mut req_b, &[]);
+            req_b.extend_from_slice(&encode_get_request(&mut enc_b, 1, b"/plaintext"));
+            write_all(&mut c_base, &req_b).await.unwrap();
+            let mut rx_b = Vec::new();
+            let dl_b = Instant::now() + Duration::from_secs(2);
+            while calls_base.load(Ordering::SeqCst) == 0 || rx_b.is_empty() {
+                assert!(Instant::now() < dl_b);
+                let _ = drive_once(&mut reactor_base, &mut timer, &mut armed, true).await;
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(10),
+                    read_buf(&mut c_base, &mut rx_b),
+                )
+                .await;
+            }
+            assert_eq!(
+                reactor_base.slots[idx_b].as_deref().unwrap().tx_credit,
+                TxCreditState::Flowing,
+                "baseline style inline responses must stay permanently in Flowing"
+            );
+            reactor_base.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn worker_rx_scratch_loan_return_partial_tails_and_escalation_conservation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"rx-ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            assert_eq!(reactor.rx_input_scratch.capacity(), H2_INPUT_DESIRED_SPARE);
+
+            // 1. Cleanly consumed frames across 2 slots share the single worker
+            //    `8 KiB` scratch and leave EVERY slot's `core.input.capacity() == 0`!
+            let (mut c1, s1, p1) = tcp_pair().await;
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let (idx1, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
+                    Instant::now(),
+                )
+                .unwrap();
+            let (idx2, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            let mut enc1 = Encoder::new();
+            let mut init1 = PREFACE.to_vec();
+            frame::settings(&mut init1, &[]);
+            init1.extend_from_slice(&encode_get_request(&mut enc1, 1, b"/one"));
+            write_all(&mut c1, &init1).await.unwrap();
+
+            let mut enc2 = Encoder::new();
+            let mut init2 = PREFACE.to_vec();
+            frame::settings(&mut init2, &[]);
+            init2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/two"));
+            write_all(&mut c2, &init2).await.unwrap();
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let dl = Instant::now() + Duration::from_secs(2);
+            while calls.load(Ordering::SeqCst) < 2 {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                reactor.slots[idx1]
+                    .as_deref()
+                    .unwrap()
+                    .core
+                    .input
+                    .capacity(),
+                0,
+                "slot 1 must return 8 KiB scratch and retain 0 B capacity after clean RX"
+            );
+            assert_eq!(
+                reactor.slots[idx2]
+                    .as_deref()
+                    .unwrap()
+                    .core
+                    .input
+                    .capacity(),
+                0,
+                "slot 2 must return 8 KiB scratch and retain 0 B capacity after clean RX"
+            );
+            assert!(reactor.rx_input_scratch.is_empty());
+            assert_eq!(reactor.rx_input_scratch.capacity(), H2_INPUT_DESIRED_SPARE);
+
+            // 2. Partial frame split across multiple small boundaries (1 B, 5 B
+            //    mid 9B frame header, mid payload): retains exact unconsumed tail
+            //    while immediately returning the worker's 8 KiB scratch, then drops
+            //    back to 0 B capacity once the frame finishes!
+            let full_req = encode_get_request(&mut enc1, 3, b"/split-frame");
+            assert!(full_req.len() > 11);
+            for split_points in [&[1usize, 5, 9][..], &[4, 10][..]] {
+                let sid = if split_points[0] == 1 { 3u32 } else { 5u32 };
+                let frame_bytes = if sid == 3 {
+                    full_req.clone()
+                } else {
+                    encode_get_request(&mut enc1, sid, b"/split-two")
+                };
+                let before_calls = calls.load(Ordering::SeqCst);
+                let mut pos = 0usize;
+                for &cut in split_points {
+                    write_all(&mut c1, &frame_bytes[pos..cut]).await.unwrap();
+                    pos = cut;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                    let slot = reactor.slots[idx1].as_deref().unwrap();
+                    assert_eq!(
+                        slot.core.unconsumed_input(),
+                        &frame_bytes[..cut],
+                        "partial tail at cut={cut} must equal exact unread prefix"
+                    );
+                    assert!(
+                        slot.core.input.capacity() <= H2_INPUT_CAP,
+                        "retained tail capacity must stay strictly <= H2_INPUT_CAP"
+                    );
+                    assert_eq!(
+                        reactor.rx_input_scratch.capacity(),
+                        H2_INPUT_DESIRED_SPARE,
+                        "worker 8 KiB scratch must be returned immediately for small tails"
+                    );
+                }
+                write_all(&mut c1, &frame_bytes[pos..]).await.unwrap();
+                let dl_split = Instant::now() + Duration::from_secs(2);
+                while calls.load(Ordering::SeqCst) == before_calls {
+                    assert!(Instant::now() < dl_split);
+                    let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                    tokio::task::yield_now().await;
+                }
+                let slot = reactor.slots[idx1].as_deref().unwrap();
+                assert_eq!(
+                    slot.core.input.capacity(),
+                    0,
+                    "slot input must return to 0 B capacity as soon as partial frame finishes"
+                );
+                assert_eq!(reactor.rx_input_scratch.capacity(), H2_INPUT_DESIRED_SPARE);
+            }
+
+            // 3. Escalation conservation: send a slow path POST (triggers escalation)
+            //    followed immediately by the first 5 bytes of a pipelined GET frame,
+            //    then send the remaining bytes after escalation to Tokio Driver!
+            let post_req = {
+                let mut blk = Vec::new();
+                enc2.encode(
+                    [
+                        (&b":method"[..], &b"POST"[..]),
+                        (&b":scheme"[..], &b"http"[..]),
+                        (&b":authority"[..], &b"localhost"[..]),
+                        (&b":path"[..], &b"/slow-post"[..]),
+                    ]
+                    .into_iter(),
+                    &mut blk,
+                );
+                let mut out = Vec::new();
+                frame::headers(&mut out, 3, &blk, true, 16_384);
+                out
+            };
+            let pipelined_get = encode_get_request(&mut enc2, 5, b"/after-escalate");
+            let mut esc_wire = post_req;
+            esc_wire.extend_from_slice(&pipelined_get[..5]);
+            write_all(&mut c2, &esc_wire).await.unwrap();
+            let dl_esc = Instant::now() + Duration::from_secs(2);
+            while reactor.escalations == 0 {
+                assert!(Instant::now() < dl_esc);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(reactor.rx_input_scratch.is_empty());
+            assert_eq!(reactor.rx_input_scratch.capacity(), H2_INPUT_DESIRED_SPARE);
+            // Send the remaining suffix of stream 5 to the escalated Tokio Driver!
+            write_all(&mut c2, &pipelined_get[5..]).await.unwrap();
+            let mut rx2 = Vec::new();
+            let dl_tok = Instant::now() + Duration::from_secs(3);
+            loop {
+                assert!(Instant::now() < dl_tok);
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(50), read_buf(&mut c2, &mut rx2))
+                        .await;
+                let has_s5 = parse_h2_frames(&rx2).iter().any(|(k, f, sid, _)| {
+                    *k == frame::DATA && (*f & frame::END_STREAM) != 0 && *sid == 5
+                });
+                if has_s5 {
+                    break;
+                }
+            }
+            assert!(
+                parse_h2_frames(&rx2)
+                    .iter()
+                    .any(|(k, f, sid, p)| *k == frame::DATA
+                        && (*f & frame::END_STREAM) != 0
+                        && *sid == 5
+                        && p == b"rx-ok"),
+                "escalated Tokio Driver must receive exact partial frame tail for stream 5"
+            );
+
+            drop(c1);
+            drop(c2);
+            reactor.shutdown_drain();
+        });
+    }
+
+    #[test]
+    fn worker_route_memo_shared_across_reactor_slots_with_zero_per_conn_l1() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let shared = make_shared(
+                "{\n access_log off\n}\nhttp://localhost:8443 {\n module fast\n}\n",
+                Arc::clone(&calls),
+                b"route-ok".to_vec(),
+            );
+            let mut reactor = H2ReactorCore::<LoopbackMockTransport>::new_detached(16).unwrap();
+            assert!(reactor.worker_route_memo.is_none());
+
+            let (mut c1, s1, p1) = tcp_pair().await;
+            let (mut c2, s2, p2) = tcp_pair().await;
+            let (idx1, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s1), p1),
+                    Instant::now(),
+                )
+                .unwrap();
+            let (idx2, _) = reactor
+                .enroll_one(
+                    make_enrolled_mock(&shared, LoopbackMockTransport::new(s2), p2),
+                    Instant::now(),
+                )
+                .unwrap();
+
+            // Single URI on slot 1 stays in per conn L0 -> worker_route_memo stays None!
+            let mut enc1 = Encoder::new();
+            let mut w1 = PREFACE.to_vec();
+            frame::settings(&mut w1, &[]);
+            w1.extend_from_slice(&encode_get_request(&mut enc1, 1, b"/u0"));
+            write_all(&mut c1, &w1).await.unwrap();
+
+            let mut timer = Box::pin(tokio::time::sleep_until(tokio::time::Instant::now()));
+            let mut armed = None;
+            let dl = Instant::now() + Duration::from_secs(2);
+            while calls.load(Ordering::SeqCst) < 1 {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                reactor.worker_route_memo.is_none(),
+                "single URI traffic must never allocate WorkerRouteMemo"
+            );
+
+            // Second distinct URI on slot 1 promotes to ONE shared WorkerRouteMemo on reactor!
+            write_all(&mut c1, &encode_get_request(&mut enc1, 3, b"/u1"))
+                .await
+                .unwrap();
+            while calls.load(Ordering::SeqCst) < 2 {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                reactor.worker_route_memo.is_some(),
+                "rotating URIs must populate shared worker owned WorkerRouteMemo"
+            );
+            assert!(
+                reactor.slots[idx1]
+                    .as_deref()
+                    .unwrap()
+                    .core
+                    .route_memo
+                    .is_multi_route()
+            );
+
+            // Slot 2 sends the exact same rotating URIs and hits the worker owned memo!
+            let mut enc2 = Encoder::new();
+            let mut w2 = PREFACE.to_vec();
+            frame::settings(&mut w2, &[]);
+            w2.extend_from_slice(&encode_get_request(&mut enc2, 1, b"/u0"));
+            w2.extend_from_slice(&encode_get_request(&mut enc2, 3, b"/u1"));
+            write_all(&mut c2, &w2).await.unwrap();
+            while calls.load(Ordering::SeqCst) < 4 {
+                assert!(Instant::now() < dl);
+                let _ = drive_once(&mut reactor, &mut timer, &mut armed, true).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                reactor.slots[idx2]
+                    .as_deref()
+                    .unwrap()
+                    .core
+                    .route_memo
+                    .is_multi_route()
+            );
+
+            drop(c1);
+            drop(c2);
             reactor.shutdown_drain();
         });
     }

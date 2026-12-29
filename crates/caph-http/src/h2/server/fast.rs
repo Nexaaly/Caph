@@ -657,10 +657,12 @@ impl<'a> FastH2Responder<'a> {
         let max_frame = self.conn.peer_max_frame;
         let sid = self.stream_id;
         if block.len() <= max_frame && payload.len() <= max_frame {
-            self.conn.out.append_terminal_response(sid, payload, |out| {
-                frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, sid);
-                out.extend_from_slice(block);
-            });
+            self.conn
+                .out
+                .append_terminal_response(sid, headers_wire, payload, |out| {
+                    frame::write_header(out, block.len(), frame::HEADERS, frame::END_HEADERS, sid);
+                    out.extend_from_slice(block);
+                });
             self.conn.trace.record(
                 "tx HEADERS stream={a} plan={b}",
                 u64::from(sid),

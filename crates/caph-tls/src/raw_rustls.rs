@@ -17,7 +17,7 @@ use tokio::net::TcpStream as TokioTcpStream;
 
 use crate::{
     ktls::ServerTcpTls,
-    stream::{RawServerTlsParts, ServerTls, write_vectored_coalesced},
+    stream::{RawServerTlsParts, ServerTls},
 };
 
 /// Per worker reusable ciphertext gather slab size (`68 KiB = 69,632 B`),
@@ -788,9 +788,21 @@ impl RawRustlsStream {
         Ok(n)
     }
 
-    /// Coalesces and encrypts vectored plaintext slices into `rustls`'s bounded
-    /// outgoing record buffer using full 16 KiB TLS records without per-call
-    /// heap allocation or socket writes.
+    /// Encrypts vectored plaintext slices directly through
+    /// `rustls::Writer::write_vectored` into `rustls`'s bounded outgoing record
+    /// buffer without intermediate plaintext staging copies or socket writes,
+    /// keeping a direct single slice fast path for pure inline HTTP/2 writes.
+    ///
+    /// Note: `rustls 0.23.45`'s `Writer::write_vectored` collects multi slice
+    /// inputs into a short lived `Vec<&[u8]>` (freed before returning). This
+    /// documented exception trades that tiny temporary descriptor list to
+    /// eliminate copying up to 16 KiB of payload per TLS record into a staging
+    /// buffer.
+    ///
+    /// Rejects application plaintext after local `close_notify` has been queued,
+    /// surfaces any latched transport write error first, returns `Ok(0)` without
+    /// touching TLS control state when `bufs` contains no non empty slices, and
+    /// returns `Ok(0)` when `rustls`'s buffer limit is full.
     pub fn write_plaintext_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         self.take_pending_write_err()?;
         if self.close_sent {
@@ -799,7 +811,21 @@ impl RawRustlsStream {
                 "cannot write plaintext after TLS close_notify",
             ));
         }
-        let n = write_vectored_coalesced(&mut self.conn.writer(), bufs)?;
+        let n = match bufs {
+            [] => return Ok(0),
+            [only] => {
+                if only.is_empty() {
+                    return Ok(0);
+                }
+                self.conn.writer().write(only)?
+            }
+            _ => {
+                if bufs.iter().all(|b| b.is_empty()) {
+                    return Ok(0);
+                }
+                self.conn.writer().write_vectored(bufs)?
+            }
+        };
         if n > 0 {
             self.app_data_unflushed = true;
         }
@@ -1606,6 +1632,297 @@ mod tests {
                 .try_shutdown(&mut slab)
                 .expect_err("try_shutdown must surface latched WriteZero");
             assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        });
+    }
+
+    const STATIC_H2_SLICE_LENS: [usize; 14] = [
+        62, 9, 735, 62, 9, 3899, 62, 9, 11_340, 62, 9, 16_384, 9, 16_384,
+    ];
+
+    fn make_fragmented_static_h2_chunks() -> (Vec<Vec<u8>>, Vec<u8>) {
+        let mut chunks = Vec::with_capacity(STATIC_H2_SLICE_LENS.len());
+        let mut expected = Vec::new();
+        let mut cursor = 0usize;
+        for &len in &STATIC_H2_SLICE_LENS {
+            let mut chunk = Vec::with_capacity(len);
+            for _ in 0..len {
+                let b = ((cursor.wrapping_mul(41) + 19) % 251) as u8;
+                chunk.push(b);
+                expected.push(b);
+                cursor += 1;
+            }
+            chunks.push(chunk);
+        }
+        (chunks, expected)
+    }
+
+    fn parse_tls_record_lengths(wire: &[u8]) -> Vec<(u8, usize, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < wire.len() {
+            assert!(
+                wire.len() - pos >= 5,
+                "truncated TLS record header at offset {pos}"
+            );
+            let content_type = wire[pos];
+            assert_eq!(wire[pos + 1], 0x03);
+            assert_eq!(wire[pos + 2], 0x03);
+            let payload_len = u16::from_be_bytes([wire[pos + 3], wire[pos + 4]]) as usize;
+            let total_len = 5 + payload_len;
+            assert!(
+                pos + total_len <= wire.len(),
+                "truncated TLS record payload at offset {pos}"
+            );
+            out.push((content_type, payload_len, total_len));
+            pos += total_len;
+        }
+        out
+    }
+
+    #[test]
+    fn write_plaintext_vectored_coalesces_fragmented_static_h2_slices_into_full_tls_records() {
+        block_on(async {
+            let (mut raw, mut cli) = raw_pair().await;
+            let mut slab = GatherSlab::new();
+            // Flush post handshake NewSessionTicket records before measuring app data records.
+            if raw.wants_write() {
+                let _ = raw.flush_ciphertext(&mut slab).unwrap();
+            }
+            assert!(!raw.wants_write());
+
+            let (chunks, expected) = make_fragmented_static_h2_chunks();
+            assert_eq!(expected.len(), 49_035);
+            let slices: Vec<IoSlice<'_>> = chunks.iter().map(|c| IoSlice::new(c)).collect();
+
+            let n = raw.write_plaintext_vectored(&slices).unwrap();
+            assert_eq!(n, expected.len());
+            assert!(raw.app_data_unflushed);
+            assert!(raw.wants_write());
+
+            let mut wire = Vec::new();
+            while raw.conn.wants_write() {
+                let wrote = raw.conn.write_tls(&mut wire).unwrap();
+                assert!(wrote > 0);
+            }
+            let records = parse_tls_record_lengths(&wire);
+            let payload_lens: Vec<usize> = records.iter().map(|&(_, p, _)| p).collect();
+            assert_eq!(
+                payload_lens,
+                vec![16_401, 16_401, 16_284],
+                "14 fragmented static-h2 slices must coalesce into full TLS 1.3 records"
+            );
+            for &(ct, _payload_len, total_len) in &records {
+                assert_eq!(ct, 0x17, "TLS 1.3 encrypted record content type");
+                assert!(
+                    total_len <= 16_406,
+                    "TLS record wire size bounded at 16406 B"
+                );
+            }
+
+            // Forward the exact captured ciphertext records over the socket and verify
+            // bit identical decryption on the real peer.
+            let expected_len = expected.len();
+            let reader = tokio::spawn(async move { read_exact_vec(&mut cli, expected_len).await });
+            let mut sent = 0usize;
+            while sent < wire.len() {
+                match raw.io.write(&wire[sent..]) {
+                    Ok(k) if k > 0 => sent += k,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    other => panic!("unexpected raw socket write result: {other:?}"),
+                }
+            }
+            let decrypted = reader.await.unwrap().unwrap();
+            assert_eq!(decrypted, expected);
+        });
+    }
+
+    #[test]
+    fn write_plaintext_vectored_tight_buffer_limits_conserve_every_byte_across_mid_header_splits() {
+        block_on(async {
+            let (chunks, expected) = make_fragmented_static_h2_chunks();
+            let limits = [
+                5usize, 9, 13, 61, 62, 63, 71, 800, 4096, 16_384, 16_406, 20_000,
+            ];
+            let mut saw_mid_header_split = false;
+            let mut saw_buffer_full_zero = false;
+
+            for limit in limits {
+                let (mut raw, mut cli) = raw_pair().await;
+                let mut slab = GatherSlab::new();
+                if raw.wants_write() {
+                    let _ = raw.flush_ciphertext(&mut slab).unwrap();
+                }
+                raw.set_buffer_limit(Some(limit));
+
+                let expected_len = expected.len();
+                let reader =
+                    tokio::spawn(async move { read_exact_vec(&mut cli, expected_len).await });
+
+                let mut slice_idx = 0usize;
+                let mut slice_off = 0usize;
+                let mut total_written = 0usize;
+                let mut checked_full_once = false;
+
+                while slice_idx < chunks.len() || raw.wants_write() {
+                    if slice_idx < chunks.len() {
+                        let mut rem_slices = Vec::with_capacity(chunks.len() - slice_idx);
+                        rem_slices.push(IoSlice::new(&chunks[slice_idx][slice_off..]));
+                        for chunk in &chunks[slice_idx + 1..] {
+                            rem_slices.push(IoSlice::new(chunk));
+                        }
+                        let rem_total: usize = rem_slices.iter().map(|s| s.len()).sum();
+                        let n = raw.write_plaintext_vectored(&rem_slices).unwrap();
+                        assert!(n <= rem_total);
+                        if n == 0 {
+                            saw_buffer_full_zero = true;
+                        } else {
+                            total_written += n;
+                            let mut advance = n;
+                            while advance > 0 {
+                                let avail = chunks[slice_idx].len() - slice_off;
+                                if advance < avail {
+                                    slice_off += advance;
+                                    if chunks[slice_idx].len() == 9
+                                        && slice_off > 0
+                                        && slice_off < 9
+                                    {
+                                        saw_mid_header_split = true;
+                                    }
+                                    advance = 0;
+                                } else {
+                                    advance -= avail;
+                                    slice_idx += 1;
+                                    slice_off = 0;
+                                }
+                            }
+                        }
+
+                        // While ciphertext sits unflushed at or above the buffer limit,
+                        // a retry without flushing must return Ok(0) without losing bytes.
+                        if !checked_full_once && slice_idx < chunks.len() && raw.wants_write() {
+                            let mut probe_slices = Vec::with_capacity(chunks.len() - slice_idx);
+                            probe_slices.push(IoSlice::new(&chunks[slice_idx][slice_off..]));
+                            for chunk in &chunks[slice_idx + 1..] {
+                                probe_slices.push(IoSlice::new(chunk));
+                            }
+                            let probe = raw.write_plaintext_vectored(&probe_slices).unwrap();
+                            if probe == 0 {
+                                saw_buffer_full_zero = true;
+                                checked_full_once = true;
+                            } else {
+                                total_written += probe;
+                                let mut advance = probe;
+                                while advance > 0 {
+                                    let avail = chunks[slice_idx].len() - slice_off;
+                                    if advance < avail {
+                                        slice_off += advance;
+                                        advance = 0;
+                                    } else {
+                                        advance -= avail;
+                                        slice_idx += 1;
+                                        slice_off = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if raw.wants_write() {
+                        match raw.flush_ciphertext(&mut slab) {
+                            Ok(_) => {}
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                            Err(e) => panic!("unexpected flush error for limit={limit}: {e}"),
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    total_written, expected_len,
+                    "written plaintext total mismatch for limit={limit}"
+                );
+                let decrypted = reader.await.unwrap().unwrap();
+                assert_eq!(
+                    decrypted, expected,
+                    "decrypted bytes mismatch for buffer_limit={limit}"
+                );
+            }
+
+            assert!(
+                saw_mid_header_split,
+                "tight buffer limits must exercise mid 9B header splits"
+            );
+            assert!(
+                saw_buffer_full_zero,
+                "tight buffer limits must exercise Ok(0) buffer full retries"
+            );
+        });
+    }
+
+    #[test]
+    fn write_plaintext_vectored_preserves_single_slice_empty_error_and_close_semantics() {
+        block_on(async {
+            let (mut raw, mut cli) = raw_pair().await;
+            let mut slab = GatherSlab::new();
+            if raw.wants_write() {
+                let _ = raw.flush_ciphertext(&mut slab).unwrap();
+            }
+            assert!(!raw.wants_write());
+            assert!(!raw.app_data_unflushed);
+
+            // Empty slice variants return Ok(0) and leave TLS state untouched.
+            assert_eq!(raw.write_plaintext_vectored(&[]).unwrap(), 0);
+            assert_eq!(
+                raw.write_plaintext_vectored(&[IoSlice::new(&[])]).unwrap(),
+                0
+            );
+            assert_eq!(
+                raw.write_plaintext_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+                    .unwrap(),
+                0
+            );
+            assert!(!raw.app_data_unflushed);
+            assert!(!raw.wants_write());
+
+            // Single slice fast path works cleanly and decrypts bit identically.
+            let msg = b"baseline-h2-single-slice";
+            assert_eq!(
+                raw.write_plaintext_vectored(&[IoSlice::new(msg)]).unwrap(),
+                msg.len()
+            );
+            assert!(raw.app_data_unflushed);
+            raw.flush_ciphertext(&mut slab).unwrap();
+            assert_eq!(read_exact_vec(&mut cli, msg.len()).await.unwrap(), msg);
+
+            // Latched transport write error surfaces immediately before encrypting
+            // (including for all empty multi slice calls).
+            raw.pending_write_err = Some(io::ErrorKind::WriteZero);
+            let err = raw
+                .write_plaintext_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+                .expect_err("latched pending_write_err must fail even on empty multi slice");
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            raw.pending_write_err = Some(io::ErrorKind::WriteZero);
+            let err = raw
+                .write_plaintext_vectored(&[IoSlice::new(b"a"), IoSlice::new(b"b")])
+                .expect_err("latched pending_write_err must fail write_plaintext_vectored");
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+            assert!(!raw.wants_write());
+
+            // Writing after local close_notify returns BrokenPipe (including all empty slices).
+            raw.try_shutdown(&mut slab).unwrap();
+            let err = raw
+                .write_plaintext_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+                .expect_err("empty multi slice write after close_notify must fail");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            let err = raw
+                .write_plaintext_vectored(&[IoSlice::new(b"after"), IoSlice::new(b"close")])
+                .expect_err("write after close_notify must fail");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            let tail = read_to_end_vec(&mut cli).await.unwrap();
+            assert!(tail.is_empty());
         });
     }
 }

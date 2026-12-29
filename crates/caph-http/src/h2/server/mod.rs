@@ -369,9 +369,29 @@ impl Default for TerminalRun {
     }
 }
 
+/// Initial capacity of [`OutputQueue::inline`] (`4 KiB`).
+///
+/// Sized so steady state `baseline-h2` pipelines and `static-h2` `HEADERS`
+/// bursts fit in one 4 KiB page with zero reallocations while capping idle and
+/// steady state memory across 1024 connections to `4 MiB`.
+const INLINE_INITIAL_CAP: usize = 4 * 1024;
+/// Capacity above which [`OutputQueue::inline`] becomes eligible for
+/// hysteresis shrinking once its live working set drops back down.
+const INLINE_SHRINK_THRESHOLD: usize = 16 * 1024;
+/// Target capacity after hysteresis shrinking a bloated [`OutputQueue::inline`]
+/// buffer (`8 KiB`).
+const INLINE_SHRINK_TARGET: usize = 8 * 1024;
+/// Consecutive low water empty drains or compactions required before shrinking
+/// an oversized [`OutputQueue::inline`] buffer, preventing allocator thrash on
+/// connections streaming large owned chunks while reclaiming transient spikes.
+const INLINE_SHRINK_HYSTERESIS: u8 = 4;
+/// Default headroom hint for [`OutputQueue::inline_write`] callers that emit
+/// small control or header frames without passing an explicit byte bound.
+const INLINE_DEFAULT_WRITE_HINT: usize = 256;
+
 /// Two-class HTTP/2 output queue:
 /// - **Pure-inline fast mode** (`segments.is_empty()`): all pending bytes sit
-///   contiguously in `&inline[inline_offset..]`, keeping tiny-response paths
+///   contiguously in `&inline[inline_head..]`, keeping tiny-response paths
 ///   (`baseline-h2`) zero-overhead. When a [`TerminalRun`] scratch is attached,
 ///   small final `DATA(END_STREAM)` frames stage in `terminal` while `HEADERS`
 ///   go into `inline`, sealing contiguously onto `inline` at any barrier.
@@ -381,22 +401,118 @@ impl Default for TerminalRun {
 #[derive(Debug)]
 pub(super) struct OutputQueue {
     inline: Vec<u8>,
-    inline_offset: usize,
+    inline_head: usize,
     segments: VecDeque<OutputSegment>,
     segmented_len: usize,
-    inline_segments: usize,
     terminal: Option<Box<TerminalRun>>,
+    inline_segments: u32,
+    inline_shrink_streak: u8,
 }
 
 impl OutputQueue {
     fn new() -> Self {
         Self {
-            inline: Vec::with_capacity(16 * 1024),
-            inline_offset: 0,
+            inline: Vec::with_capacity(INLINE_INITIAL_CAP),
+            inline_head: 0,
             segments: VecDeque::new(),
             segmented_len: 0,
-            inline_segments: 0,
             terminal: None,
+            inline_segments: 0,
+            inline_shrink_streak: 0,
+        }
+    }
+
+    #[inline]
+    fn live_inline_len(&self) -> usize {
+        self.inline.len() - self.inline_head
+    }
+
+    #[inline]
+    fn on_inline_empty(&mut self) {
+        self.on_inline_empty_with_min_keep(0);
+    }
+
+    #[inline]
+    fn on_inline_empty_with_min_keep(&mut self, min_keep: usize) {
+        if self.inline.capacity() <= INLINE_SHRINK_THRESHOLD {
+            self.inline_shrink_streak = 0;
+            return;
+        }
+        self.maybe_shrink_low_water(min_keep);
+    }
+
+    #[inline]
+    fn maybe_shrink_low_water(&mut self, min_keep: usize) {
+        if self.inline.capacity() <= INLINE_SHRINK_THRESHOLD {
+            self.inline_shrink_streak = 0;
+            return;
+        }
+        if min_keep > INLINE_SHRINK_TARGET {
+            if min_keep > INLINE_SHRINK_THRESHOLD {
+                self.inline_shrink_streak = 0;
+            }
+            return;
+        }
+        self.inline_shrink_streak = self.inline_shrink_streak.saturating_add(1);
+        if self.inline_shrink_streak >= INLINE_SHRINK_HYSTERESIS {
+            self.inline.shrink_to(INLINE_SHRINK_TARGET);
+            self.inline_shrink_streak = 0;
+        }
+    }
+
+    /// Shifts live bytes `[inline_head..inline.len()]` to offset `0` in
+    /// `self.inline` and adjusts all live `OutputSegment::Inline` bounds by
+    /// `-inline_head`.
+    fn compact_inline_prefix_with_min_keep(&mut self, min_keep: usize) {
+        let shift = self.inline_head;
+        if shift == 0 {
+            return;
+        }
+        let live = self.inline.len() - shift;
+        if live == 0 {
+            self.inline.clear();
+            self.inline_head = 0;
+            debug_assert_eq!(self.inline_segments, 0);
+            self.on_inline_empty_with_min_keep(min_keep);
+            return;
+        }
+        self.inline.copy_within(shift.., 0);
+        self.inline.truncate(live);
+        self.inline_head = 0;
+        if self.inline_segments > 0 {
+            for seg in &mut self.segments {
+                if let OutputSegment::Inline { start, end } = seg {
+                    *start -= shift;
+                    *end -= shift;
+                }
+            }
+        }
+        self.maybe_shrink_low_water(min_keep);
+    }
+
+    /// Reclaims dead leading bytes `[0..inline_head)` before `self.inline`
+    /// would otherwise grow to accommodate `needed` additional bytes.
+    #[inline]
+    fn prepare_inline_for_write(&mut self, needed: usize) {
+        if self.inline.capacity() - self.inline.len() >= needed {
+            return;
+        }
+        self.prepare_inline_for_write_slow(needed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_inline_for_write_slow(&mut self, needed: usize) {
+        if self.inline_head > 0 {
+            let min_keep = self.live_inline_len().saturating_add(needed);
+            self.compact_inline_prefix_with_min_keep(min_keep);
+            let live = self.inline.len();
+            let new_cap = self.inline.capacity();
+            // Prevent repeated compaction thrash when the genuine live inline
+            // working set already occupies more than 75% of capacity.
+            if new_cap < OUTPUT_HIGH_WATER && live > new_cap - (new_cap / 4) {
+                self.inline.reserve(new_cap / 2);
+            }
         }
     }
 
@@ -409,20 +525,29 @@ impl OutputQueue {
     /// and clears the staging run. Idempotent and O(1) when empty or unattached.
     #[inline]
     pub(super) fn seal_terminal(&mut self) {
-        let Some(run) = self.terminal.as_mut() else {
-            return;
+        let needed = match self.terminal.as_ref() {
+            Some(run) if !run.bytes.is_empty() => run.bytes.len(),
+            Some(run) => {
+                debug_assert_eq!(run.frames, 0);
+                return;
+            }
+            None => return,
         };
-        if run.bytes.is_empty() {
-            debug_assert_eq!(run.frames, 0);
-            return;
-        }
         debug_assert!(
             self.segments.is_empty(),
             "terminal run is only ever populated in pure-inline mode"
         );
+        self.prepare_inline_for_write(needed);
+        let run = self
+            .terminal
+            .as_mut()
+            .expect("terminal scratch checked Some");
         self.inline.extend_from_slice(&run.bytes);
         run.bytes.clear();
         run.frames = 0;
+        if self.inline_shrink_streak != 0 && self.live_inline_len() > INLINE_SHRINK_THRESHOLD {
+            self.inline_shrink_streak = 0;
+        }
     }
 
     #[inline]
@@ -445,7 +570,7 @@ impl OutputQueue {
     #[inline]
     pub(super) fn pending_len(&self) -> usize {
         let base = if self.segments.is_empty() {
-            self.inline.len() - self.inline_offset
+            self.inline.len() - self.inline_head
         } else {
             self.segmented_len
         };
@@ -461,11 +586,12 @@ impl OutputQueue {
     /// `self.terminal` (sealing any prior run first if `frames >= 128` or
     /// `terminal.bytes.len() + 9 + body.len() > 2048`), producing grouped
     /// `H1..Hn, D1..Dn` ordering on the wire. Otherwise seals any active run
-    /// first and emits both frames contiguously via `inline_write`.
+    /// first and emits both frames contiguously via `inline_write_hint`.
     #[inline]
     pub(super) fn append_terminal_response(
         &mut self,
         stream_id: u32,
+        header_wire_hint: usize,
         body: &[u8],
         write_headers: impl FnOnce(&mut Vec<u8>),
     ) {
@@ -476,7 +602,7 @@ impl OutputQueue {
             && body.len() <= TERMINAL_BODY_MAX
             && data_wire <= TERMINAL_RUN_MAX_BYTES;
         if !can_group {
-            self.inline_write(|out| {
+            self.inline_write_hint(header_wire_hint.saturating_add(data_wire), |out| {
                 write_headers(out);
                 frame::write_header(out, body.len(), frame::DATA, frame::END_STREAM, stream_id);
                 out.extend_from_slice(body);
@@ -489,7 +615,11 @@ impl OutputQueue {
         {
             self.seal_terminal();
         }
+        self.prepare_inline_for_write(header_wire_hint);
         write_headers(&mut self.inline);
+        if self.inline_shrink_streak != 0 && self.live_inline_len() > INLINE_SHRINK_THRESHOLD {
+            self.inline_shrink_streak = 0;
+        }
         let run = self
             .terminal
             .as_mut()
@@ -507,9 +637,18 @@ impl OutputQueue {
 
     #[inline]
     pub(super) fn inline_write(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        self.inline_write_hint(INLINE_DEFAULT_WRITE_HINT, write);
+    }
+
+    #[inline]
+    pub(super) fn inline_write_hint(&mut self, needed: usize, write: impl FnOnce(&mut Vec<u8>)) {
         self.seal_terminal();
+        self.prepare_inline_for_write(needed);
         if self.segments.is_empty() {
             write(&mut self.inline);
+            if self.inline_shrink_streak != 0 && self.live_inline_len() > INLINE_SHRINK_THRESHOLD {
+                self.inline_shrink_streak = 0;
+            }
             return;
         }
         let start = self.inline.len();
@@ -529,6 +668,9 @@ impl OutputQueue {
             self.inline_segments += 1;
         }
         self.segmented_len += added;
+        if self.inline_shrink_streak != 0 && self.live_inline_len() > INLINE_SHRINK_THRESHOLD {
+            self.inline_shrink_streak = 0;
+        }
     }
 
     /// Appends one or more `DATA` frames covering `&data[start..end]` (with
@@ -552,19 +694,22 @@ impl OutputQueue {
         }
         let max_frame = max_frame.max(1);
         if self.segments.is_empty() {
-            if self.inline_offset < self.inline.len() {
+            if self.inline_head < self.inline.len() {
                 self.segments.push_back(OutputSegment::Inline {
-                    start: self.inline_offset,
+                    start: self.inline_head,
                     end: self.inline.len(),
                 });
-                self.segmented_len = self.inline.len() - self.inline_offset;
+                self.segmented_len = self.inline.len() - self.inline_head;
                 self.inline_segments = 1;
-                self.inline_offset = 0;
             } else {
+                let had_inline = !self.inline.is_empty();
                 self.inline.clear();
-                self.inline_offset = 0;
+                self.inline_head = 0;
                 self.segmented_len = 0;
                 self.inline_segments = 0;
+                if had_inline {
+                    self.on_inline_empty();
+                }
             }
         }
         let frames = total.div_ceil(max_frame);
@@ -594,10 +739,10 @@ impl OutputQueue {
     fn linearize_mut(&mut self) -> &mut Vec<u8> {
         self.seal_terminal();
         if self.segments.is_empty() {
-            if self.inline_offset > 0 {
-                self.inline.copy_within(self.inline_offset.., 0);
-                self.inline.truncate(self.inline.len() - self.inline_offset);
-                self.inline_offset = 0;
+            if self.inline_head > 0 {
+                self.inline.copy_within(self.inline_head.., 0);
+                self.inline.truncate(self.inline.len() - self.inline_head);
+                self.inline_head = 0;
             }
             return &mut self.inline;
         }
@@ -637,16 +782,17 @@ impl OutputQueue {
             }
         }
         self.inline = flat;
-        self.inline_offset = 0;
+        self.inline_head = 0;
         self.segmented_len = 0;
         self.inline_segments = 0;
+        self.inline_shrink_streak = 0;
         &mut self.inline
     }
 
     #[inline]
     fn front_slice(&self) -> &[u8] {
         if self.segments.is_empty() {
-            let inline = &self.inline[self.inline_offset..];
+            let inline = &self.inline[self.inline_head..];
             if !inline.is_empty() {
                 return inline;
             }
@@ -690,7 +836,7 @@ impl OutputQueue {
             return None;
         }
         if self.segments.is_empty() {
-            let slice = &self.inline[self.inline_offset..];
+            let slice = &self.inline[self.inline_head..];
             (!slice.is_empty()).then_some(slice)
         } else if self.segments.len() == 1
             && let Some(OutputSegment::Inline { start, end }) = self.segments.front()
@@ -725,7 +871,7 @@ impl OutputQueue {
         if self.segments.is_empty() {
             let mut count = 0usize;
             let mut total = 0usize;
-            let slice = &self.inline[self.inline_offset..];
+            let slice = &self.inline[self.inline_head..];
             if !slice.is_empty() {
                 let take = slice.len().min(max_bytes);
                 dst[count] = IoSlice::new(&slice[..take]);
@@ -815,10 +961,24 @@ impl OutputQueue {
     fn advance(&mut self, n: usize) {
         self.seal_terminal();
         if self.segments.is_empty() {
-            self.inline_offset = self.inline_offset.saturating_add(n).min(self.inline.len());
-            self.compact_pure_inline();
+            let had_inline = self.inline_head < self.inline.len();
+            self.inline_head = self.inline_head.saturating_add(n).min(self.inline.len());
+            if self.inline_head == self.inline.len() {
+                self.inline.clear();
+                self.inline_head = 0;
+                if had_inline {
+                    self.on_inline_empty();
+                }
+            } else if self.inline.capacity() > INLINE_SHRINK_THRESHOLD
+                && self.inline_head >= INLINE_SHRINK_THRESHOLD
+                && self.live_inline_len() <= INLINE_SHRINK_TARGET
+            {
+                let live = self.live_inline_len();
+                self.compact_inline_prefix_with_min_keep(live);
+            }
             return;
         }
+        let had_inline = !self.inline.is_empty();
         let mut rem = n.min(self.segmented_len);
         self.segmented_len -= rem;
         while rem > 0 {
@@ -827,10 +987,12 @@ impl OutputQueue {
                     let avail = *end - *start;
                     if rem < avail {
                         *start += rem;
+                        self.inline_head = *start;
                         rem = 0;
                         false
                     } else {
                         rem -= avail;
+                        self.inline_head = *end;
                         self.inline_segments -= 1;
                         true
                     }
@@ -883,54 +1045,105 @@ impl OutputQueue {
         }
         if self.segments.is_empty() {
             self.inline.clear();
-            self.inline_offset = 0;
+            self.inline_head = 0;
             self.segmented_len = 0;
             self.inline_segments = 0;
+            if had_inline {
+                self.on_inline_empty();
+            }
             return;
         }
         if self.inline_segments == 0 {
             self.inline.clear();
+            self.inline_head = 0;
+            if had_inline {
+                self.on_inline_empty();
+            }
             return;
         }
         if self.segments.len() == 1
             && let Some(&OutputSegment::Inline { start, end }) = self.segments.front()
             && end == self.inline.len()
         {
+            debug_assert_eq!(start, self.inline_head);
             self.segments.clear();
-            self.inline_offset = start;
+            self.inline_head = start;
             self.segmented_len = 0;
             self.inline_segments = 0;
-            self.compact_pure_inline();
+            if self.inline_head == self.inline.len() {
+                self.inline.clear();
+                self.inline_head = 0;
+                if had_inline {
+                    self.on_inline_empty();
+                }
+            } else if self.inline.capacity() > INLINE_SHRINK_THRESHOLD
+                && self.inline_head >= INLINE_SHRINK_THRESHOLD
+                && self.live_inline_len() <= INLINE_SHRINK_TARGET
+            {
+                let live = self.live_inline_len();
+                self.compact_inline_prefix_with_min_keep(live);
+            }
             return;
         }
-        if self.inline.len() >= OUTPUT_HIGH_WATER / 2
-            && let Some(first_start) = self.segments.iter().find_map(|seg| match seg {
-                &OutputSegment::Inline { start, .. } => Some(start),
-                OutputSegment::SharedDataRun { .. } => None,
-            })
-            && first_start >= OUTPUT_HIGH_WATER / 2
+        if self.inline.capacity() > INLINE_SHRINK_THRESHOLD
+            && self.inline_head >= INLINE_SHRINK_THRESHOLD
+            && self.live_inline_len() <= INLINE_SHRINK_TARGET
         {
-            self.inline.copy_within(first_start.., 0);
-            self.inline.truncate(self.inline.len() - first_start);
-            for seg in &mut self.segments {
-                if let OutputSegment::Inline { start, end } = seg {
-                    *start -= first_start;
-                    *end -= first_start;
-                }
-            }
+            let live = self.live_inline_len();
+            self.compact_inline_prefix_with_min_keep(live);
         }
     }
 
-    fn compact_pure_inline(&mut self) {
-        if self.inline_offset == self.inline.len() {
-            self.inline.clear();
-            self.inline_offset = 0;
-        } else if self.inline_offset >= OUTPUT_HIGH_WATER / 2
-            || (self.inline_offset >= 64 * 1024 && self.inline_offset >= self.inline.len() / 2)
-        {
-            self.inline.copy_within(self.inline_offset.., 0);
-            self.inline.truncate(self.inline.len() - self.inline_offset);
-            self.inline_offset = 0;
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        assert!(self.inline_head <= self.inline.len());
+        if self.segments.is_empty() {
+            assert_eq!(self.inline_segments, 0);
+            assert_eq!(self.segmented_len, 0);
+            return;
+        }
+        assert_eq!(self.terminal_len(), 0);
+        let mut count = 0u32;
+        let mut total = 0usize;
+        let mut prev_end = self.inline_head;
+        for seg in &self.segments {
+            match seg {
+                OutputSegment::Inline { start, end } => {
+                    assert_eq!(*start, prev_end, "inline segments must stay contiguous");
+                    assert!(*start < *end, "inline segment must be non-empty");
+                    prev_end = *end;
+                    total += *end - *start;
+                    count += 1;
+                }
+                OutputSegment::SharedDataRun {
+                    payload_pos,
+                    frame_end,
+                    payload_end,
+                    max_frame,
+                    hdr_pos,
+                    ..
+                } => {
+                    assert!(*payload_pos < *frame_end && *frame_end <= *payload_end);
+                    assert!(usize::from(*hdr_pos) <= HEADER_LEN);
+                    let cur_wire =
+                        (HEADER_LEN - usize::from(*hdr_pos)) + (*frame_end - *payload_pos);
+                    let tail = *payload_end - *frame_end;
+                    let tail_frames = if tail == 0 {
+                        0
+                    } else {
+                        tail.div_ceil(*max_frame)
+                    };
+                    total += cur_wire + tail + tail_frames * HEADER_LEN;
+                }
+            }
+        }
+        assert_eq!(count, self.inline_segments);
+        assert_eq!(total, self.segmented_len);
+        if self.inline_segments == 0 {
+            assert!(self.inline.is_empty());
+            assert_eq!(self.inline_head, 0);
+        } else {
+            assert_eq!(prev_end, self.inline.len());
         }
     }
 }

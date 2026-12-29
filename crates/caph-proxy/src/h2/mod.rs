@@ -5027,8 +5027,8 @@ mod tests {
             for &hid in &ids {
                 let hit = cache.lookup(hid, true, false, epoch1, |_| true);
                 assert_eq!(
-                    hit,
-                    Some(plan_e1),
+                    hit.as_ref().map(CompactStaticPlan::as_bytes),
+                    Some(plan_e1.as_bytes()),
                     "stride={stride} head_id={hid} must hit 16x4 cache with zero evictions"
                 );
                 // Mismatched include_cl, alt_svc, epoch, or validity callback must miss.
@@ -5037,15 +5037,33 @@ mod tests {
                 assert!(cache.lookup(hid, true, false, epoch2, |_| true).is_none());
                 assert!(cache.lookup(hid, true, false, epoch1, |_| false).is_none());
             }
-            // In place epoch refresh overwrites with zero sibling evictions.
+            // Hoisted epoch refresh clears stale epoch1 entries cleanly and
+            // refills all 64 slots at epoch2 with zero sibling evictions.
             for &hid in &ids {
                 cache.insert(hid, true, false, plan_e2);
             }
             for &hid in &ids {
                 assert_eq!(
-                    cache.lookup(hid, true, false, epoch2, |_| true),
-                    Some(plan_e2),
-                    "stride={stride} in place epoch refresh for head_id={hid} must not evict siblings"
+                    cache
+                        .lookup(hid, true, false, epoch2, |_| true)
+                        .as_ref()
+                        .map(CompactStaticPlan::as_bytes),
+                    Some(plan_e2.as_bytes()),
+                    "stride={stride} epoch refresh for head_id={hid} must not evict siblings"
+                );
+            }
+            // In place same epoch overwrite preserves all 64 sibling slots.
+            for &hid in &ids {
+                cache.insert(hid, true, false, plan_e2);
+            }
+            for &hid in &ids {
+                assert_eq!(
+                    cache
+                        .lookup(hid, true, false, epoch2, |_| true)
+                        .as_ref()
+                        .map(CompactStaticPlan::as_bytes),
+                    Some(plan_e2.as_bytes()),
+                    "stride={stride} same epoch overwrite for head_id={hid} must not evict siblings"
                 );
             }
         }
@@ -5074,8 +5092,11 @@ mod tests {
         }
         for &hid in &full_64_1024 {
             assert_eq!(
-                cache_full.lookup(hid, false, true, epoch1, |_| true),
-                Some(plan_e1),
+                cache_full
+                    .lookup(hid, false, true, epoch1, |_| true)
+                    .as_ref()
+                    .map(CompactStaticPlan::as_bytes),
+                Some(plan_e1.as_bytes()),
                 "stride=1024 full 64 slot head_id={hid} must hit with zero evictions"
             );
         }
@@ -5084,15 +5105,19 @@ mod tests {
         }
         for &hid in &full_64_1024 {
             assert_eq!(
-                cache_full.lookup(hid, false, true, epoch2, |_| true),
-                Some(plan_e2),
+                cache_full
+                    .lookup(hid, false, true, epoch2, |_| true)
+                    .as_ref()
+                    .map(CompactStaticPlan::as_bytes),
+                Some(plan_e2.as_bytes()),
                 "stride=1024 full 64 slot epoch refresh head_id={hid} must not evict siblings"
             );
         }
     }
 
     #[test]
-    fn route_memo_l0_plus_l1_caches_rotating_static_uris_and_invalidates_on_gen_or_instance() {
+    fn route_memo_l0_plus_worker_l1_caches_rotating_static_uris_and_invalidates_on_gen_or_instance()
+    {
         let dir = std::env::temp_dir().join(format!("caph-h2-route-l1-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -5115,109 +5140,141 @@ mod tests {
             false,
             None,
         );
+        let ctx_a = WorkerRouteContext::from_conn(&rt_a, &info);
+        let ctx_b = WorkerRouteContext::from_conn(&rt_b, &info);
+        let mut worker_l1: Option<Box<WorkerRouteMemo>> = None;
         let mut memo = RouteMemo::new();
 
-        // 1. Single-URI repeated hits (like `baseline-h2`) stay strictly in L0
-        //    and NEVER allocate L1 (`memo.l1.is_none()`).
+        // 1. Single URI repeated hits (like `baseline-h2`) stay strictly in L0
+        //    and NEVER allocate `WorkerRouteMemo` (`worker_l1.is_none()`).
         for _ in 0..8 {
-            let id = memo.resolve(&rt_a, &info, b"static.test", b"/file-00.js");
+            let id = memo.resolve(
+                &rt_a,
+                &info,
+                Some(&mut worker_l1),
+                b"static.test",
+                b"/file-00.js",
+            );
             assert_eq!(id, Some(FastRouteId::Static { site: 0, route: 0 }));
             assert!(
-                memo.l1.is_none(),
-                "single-URI connection must never allocate RouteMemoL1"
+                worker_l1.is_none(),
+                "single URI connection must never allocate WorkerRouteMemo"
             );
+            assert!(!memo.is_multi_route());
         }
 
-        // 2. Warmup across 24 rotating static URIs populates lazy 16x4 L1;
-        //    a full rotation afterwards gets 100% L1 hits (even though L0 misses
-        //    every rotating URI!).
+        // 2. Warmup across 24 rotating static URIs populates ONE worker owned
+        //    16x4 L1; a full rotation afterwards gets 100% L1 hits on BOTH the
+        //    originating connection AND a second connection on the same worker!
         let uris: Vec<Vec<u8>> = (0..24)
             .map(|i| format!("/file-{i:02}.js").into_bytes())
             .collect();
         for uri in &uris {
-            let id = memo.resolve(&rt_a, &info, b"static.test", uri);
+            let id = memo.resolve(&rt_a, &info, Some(&mut worker_l1), b"static.test", uri);
             assert_eq!(id, Some(FastRouteId::Static { site: 0, route: 0 }));
         }
-        assert!(memo.l1.is_some(), "rotating URIs must allocate L1 lazily");
+        assert!(
+            worker_l1.is_some(),
+            "rotating URIs must allocate WorkerRouteMemo lazily on the worker"
+        );
+        assert!(memo.is_multi_route());
 
+        let mut second_conn_memo = RouteMemo::new();
         for uri in &uris {
             assert_eq!(
-                memo.lookup_l1_only(rt_a.instance, rt_a.generation, b"static.test", uri),
+                worker_l1
+                    .as_deref()
+                    .and_then(|l1| l1.lookup(&ctx_a, b"static.test", uri))
+                    .map(|(id, _)| id),
                 Some(FastRouteId::Static { site: 0, route: 0 }),
-                "rotating URI {:?} must hit L1 with zero evictions after warmup",
+                "rotating URI {:?} must hit WorkerRouteMemo with zero evictions after warmup",
                 String::from_utf8_lossy(uri)
             );
-            // Lookup via `lookup_route` hits L1 directly WITHOUT overwriting L0.
             assert_eq!(
-                memo.lookup_route(rt_a.instance, rt_a.generation, b"static.test", uri),
+                memo.lookup_route_with_hash(&ctx_a, worker_l1.as_deref(), b"static.test", uri)
+                    .map(|(id, _)| id),
+                Some(FastRouteId::Static { site: 0, route: 0 })
+            );
+            // Second connection hits worker L1 immediately without slow routing.
+            assert_eq!(
+                second_conn_memo
+                    .lookup_route_with_hash(&ctx_a, worker_l1.as_deref(), b"static.test", uri)
+                    .map(|(id, _)| id),
                 Some(FastRouteId::Static { site: 0, route: 0 })
             );
             assert_eq!(
-                memo.lookup_route_l0(rt_a.instance, rt_a.generation, b"static.test", &uris[23]),
+                memo.lookup_route_l0(rt_a.instance, rt_a.generation, b"static.test", &uris[0]),
                 Some(FastRouteId::Static { site: 0, route: 0 }),
-                "L1 hit must leave inline L0 slot untouched"
+                "worker L1 hit must leave inline L0 slot untouched"
             );
         }
 
-        // 3. Changing `generation` immediately invalidates both L0 and L1.
-        let next_gen = rt_a.generation.wrapping_add(1);
+        // 3. Changing `generation` immediately invalidates both L0 and worker L1.
+        let mut ctx_next_gen = ctx_a;
+        ctx_next_gen.generation = rt_a.generation.wrapping_add(1);
         for uri in &uris {
             assert!(
-                memo.lookup_route_l0(rt_a.instance, next_gen, b"static.test", uri)
+                memo.lookup_route_l0(rt_a.instance, ctx_next_gen.generation, b"static.test", uri)
                     .is_none()
             );
             assert!(
-                memo.lookup_l1_only(rt_a.instance, next_gen, b"static.test", uri)
+                worker_l1
+                    .as_deref()
+                    .and_then(|l1| l1.lookup(&ctx_next_gen, b"static.test", uri))
                     .is_none()
             );
             assert!(
-                memo.lookup_route(rt_a.instance, next_gen, b"static.test", uri)
-                    .is_none()
+                memo.lookup_route_with_hash(
+                    &ctx_next_gen,
+                    worker_l1.as_deref(),
+                    b"static.test",
+                    uri
+                )
+                .is_none()
             );
         }
 
         // 4. Changing `instance` (even with the same `generation`) immediately
-        //    invalidates both L0 and L1.
+        //    invalidates both L0 and worker L1.
         for uri in &uris {
             assert!(
                 memo.lookup_route_l0(rt_b.instance, rt_a.generation, b"static.test", uri)
                     .is_none()
             );
             assert!(
-                memo.lookup_l1_only(rt_b.instance, rt_a.generation, b"static.test", uri)
+                worker_l1
+                    .as_deref()
+                    .and_then(|l1| l1.lookup(&ctx_b, b"static.test", uri))
                     .is_none()
             );
             assert!(
-                memo.lookup_route(rt_b.instance, rt_a.generation, b"static.test", uri)
+                memo.lookup_route_with_hash(&ctx_b, worker_l1.as_deref(), b"static.test", uri)
                     .is_none()
             );
         }
 
-        // 5. Re-resolving against `rt_b` resets L1 in place and caches cleanly for `rt_b`.
+        // 5. Re resolving against `rt_b` resets worker L1 in place and caches cleanly for `rt_b`.
         assert_eq!(
-            memo.resolve(&rt_b, &info, b"static.test", &uris[0]),
+            memo.resolve(&rt_b, &info, Some(&mut worker_l1), b"static.test", &uris[0]),
             Some(FastRouteId::Static { site: 0, route: 0 })
         );
         assert!(
-            memo.lookup_l1_only(rt_b.instance, rt_b.generation, b"static.test", &uris[1])
+            worker_l1
+                .as_deref()
+                .and_then(|l1| l1.lookup(&ctx_b, b"static.test", &uris[1]))
                 .is_none(),
             "stale entries from previous instance must be cleared on reset"
         );
         assert_eq!(
-            memo.lookup_l1_only(rt_b.instance, rt_b.generation, b"static.test", &uris[0]),
+            worker_l1
+                .as_deref()
+                .and_then(|l1| l1.lookup(&ctx_b, b"static.test", &uris[0]))
+                .map(|(id, _)| id),
             Some(FastRouteId::Static { site: 0, route: 0 })
         );
 
-        memo.clear_l1();
-        assert!(!memo.has_l1());
-        assert_eq!(
-            memo.lookup_route_l0(rt_b.instance, rt_b.generation, b"static.test", &uris[0]),
-            Some(FastRouteId::Static { site: 0, route: 0 }),
-            "clear_l1 must preserve inline L0 slot"
-        );
-
         memo.invalidate();
-        assert!(memo.l1.is_none());
+        assert!(!memo.is_multi_route());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5785,7 +5842,7 @@ mod tests {
             assert!(driver.poll(&mut cx).is_pending());
 
             // Phase 1: Warm static file cache and H2 fast path caches
-            // (`route_memo.l1` and `static_plans`) with rotating static URIs.
+            // (`static_plans` and worker owned `WorkerRouteMemo`) with rotating static URIs.
             let mut next_sid = 1u32;
             for _ in 0..4 {
                 let mut batch = Vec::new();
@@ -5803,8 +5860,8 @@ mod tests {
                 }
             }
             assert!(
-                driver.route_memo.has_l1(),
-                "rotating static URIs must populate RouteMemoL1"
+                driver.route_memo.is_multi_route(),
+                "rotating static URIs must mark multi route and use worker owned L1"
             );
             assert!(
                 driver.static_plans.is_some(),
@@ -5812,7 +5869,7 @@ mod tests {
             );
 
             // Phase 2: Keep sending active rotating bursts every 80ms across
-            // 400ms (> 300ms trim delay): warm L1 + StaticPlanCache MUST stay
+            // 400ms (> 300ms trim delay): warm StaticPlanCache MUST stay
             // intact throughout active traffic.
             for _ in 0..5 {
                 tokio::time::sleep(Duration::from_millis(80)).await;
@@ -5824,10 +5881,6 @@ mod tests {
                 peer.push_input(&batch);
                 assert!(driver.poll(&mut cx).is_pending());
                 assert!(
-                    driver.route_memo.has_l1(),
-                    "active rotating bursts must retain RouteMemoL1"
-                );
-                assert!(
                     driver.static_plans.is_some(),
                     "active rotating bursts must retain StaticPlanCache"
                 );
@@ -5835,8 +5888,9 @@ mod tests {
             }
 
             // Phase 3: Sit idle past the 300ms trim delay (still well before
-            // the 600ms idle connection timeout): both L1 and StaticPlanCache
-            // must be freed while the connection stays open and L0 stays warm.
+            // the 600ms idle connection timeout): StaticPlanCache and empty
+            // receive buffer must be freed while the connection stays open and
+            // inline L0 stays warm.
             tokio::time::sleep(Duration::from_millis(360)).await;
             assert!(
                 driver.poll(&mut cx).is_pending(),
@@ -5844,25 +5898,26 @@ mod tests {
             );
             assert!(!driver.closing);
             assert!(
-                !driver.route_memo.has_l1(),
-                "idle connection must free RouteMemoL1"
-            );
-            assert!(
                 driver.static_plans.is_none(),
                 "idle connection must free StaticPlanCache"
+            );
+            assert_eq!(
+                driver.input.capacity(),
+                0,
+                "idle connection must release empty receive buffer capacity"
             );
             assert_eq!(
                 driver.route_memo.lookup_route_l0(
                     driver.runtime.instance,
                     driver.runtime.generation,
                     b"app.test",
-                    b"/d.txt"
+                    b"/a.txt"
                 ),
                 Some(FastRouteId::Static { site: 0, route: 0 }),
                 "idle trim must preserve inline L0 slot"
             );
 
-            // Phase 4: Subsequent rotating traffic transparently rewarms both caches.
+            // Phase 4: Subsequent rotating traffic transparently rewarms StaticPlanCache.
             for _ in 0..2 {
                 let mut batch = Vec::new();
                 for p in paths {
@@ -5872,7 +5927,6 @@ mod tests {
                 peer.push_input(&batch);
                 assert!(driver.poll(&mut cx).is_pending());
             }
-            assert!(driver.route_memo.has_l1());
             assert!(driver.static_plans.is_some());
 
             let _ = std::fs::remove_dir_all(&dir);
@@ -5892,7 +5946,7 @@ mod tests {
             l0_survived_trim: bool,
             finished_at: Instant,
             idle_wakes: usize,
-            l1_at_exit: bool,
+            input_cap_at_exit: usize,
             static_plans_at_exit: bool,
         }
 
@@ -5915,7 +5969,7 @@ mod tests {
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                 let this = self.get_mut();
                 let res = this.driver.poll(cx);
-                if this.driver.route_memo.has_l1() && this.driver.static_plans.is_some() {
+                if this.driver.route_memo.is_multi_route() && this.driver.static_plans.is_some() {
                     this.warmed.store(true, Ordering::Release);
                 }
                 if this.driver.idle_cache_armed {
@@ -5928,7 +5982,7 @@ mod tests {
                 if this.watching_idle.load(Ordering::Acquire) {
                     this.idle_wakes += 1;
                     if this.trimmed_at.is_none()
-                        && !this.driver.route_memo.has_l1()
+                        && this.driver.input.capacity() == 0
                         && this.driver.static_plans.is_none()
                     {
                         this.trimmed_at = Some(Instant::now());
@@ -5940,7 +5994,7 @@ mod tests {
                                 this.driver.runtime.instance,
                                 this.driver.runtime.generation,
                                 b"app.test",
-                                b"/d.txt",
+                                b"/a.txt",
                             )
                             .is_some();
                     }
@@ -5956,7 +6010,7 @@ mod tests {
                         l0_survived_trim: this.l0_survived_trim,
                         finished_at: Instant::now(),
                         idle_wakes: this.idle_wakes,
-                        l1_at_exit: this.driver.route_memo.has_l1(),
+                        input_cap_at_exit: this.driver.input.capacity(),
                         static_plans_at_exit: this.driver.static_plans.is_some(),
                     }),
                 }
@@ -6289,7 +6343,8 @@ mod tests {
                 !obs0.armed_before_trim,
                 "Duration::ZERO must never arm separate pre idle cache trim"
             );
-            assert!(!obs0.l1_at_exit && !obs0.static_plans_at_exit);
+            assert_eq!(obs0.input_cap_at_exit, 0);
+            assert!(!obs0.static_plans_at_exit);
             let (_, goaway0) = parse_written_stats(&peer0.written());
             assert_eq!(
                 goaway0,
@@ -7953,28 +8008,25 @@ mod tests {
             assert_eq!(strip_date(&responses[&3].0), strip_date(&responses[&11].0));
             assert_eq!(responses[&11].1, body_5k);
 
-            // Shrink peer initial stream window to 2048 B (< 4096 B) so inline
-            // static write declines and falls back cleanly to shared Arc<[u8]>
-            // queuing until WINDOW_UPDATE arrives!
+            // Shrink peer initial stream window to 128 B (< 256 B == H2_INLINE_BODY_MAX)
+            // so inline static write declines and falls back cleanly to shared
+            // Arc<[u8]> queuing until WINDOW_UPDATE arrives!
             let mut wire3 = Vec::new();
-            frame::settings(&mut wire3, &[(setting::INITIAL_WINDOW_SIZE, 2048)]);
+            frame::settings(&mut wire3, &[(setting::INITIAL_WINDOW_SIZE, 128)]);
             wire3.extend_from_slice(&encode_req(&mut enc, 13, b"/small.js"));
             peer.push_input(&wire3);
             let dl3 = Instant::now() + Duration::from_secs(3);
             loop {
                 drain(&peer, &mut cursor, &mut dec, &mut responses);
-                if responses
-                    .get(&13)
-                    .is_some_and(|r| r.1.len() == 2048 && !r.2)
-                {
+                if responses.get(&13).is_some_and(|r| r.1.len() == 128 && !r.2) {
                     break;
                 }
-                assert!(Instant::now() < dl3, "timed out waiting for first 2048 B");
+                assert!(Instant::now() < dl3, "timed out waiting for first 128 B");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
 
             let mut wu = Vec::new();
-            frame::window_update(&mut wu, 13, 2048);
+            frame::window_update(&mut wu, 13, 128);
             peer.push_input(&wu);
             let dl4 = Instant::now() + Duration::from_secs(3);
             loop {
@@ -8416,36 +8468,68 @@ mod tests {
         cm.invalidate();
         assert_eq!(cm.lookup(1, 2, 0, None), None);
 
-        // RouteMemo: once L1 is allocated for rotating paths, L1 resolves both
-        // paths with exact `hash_path(path)` without clobbering L0!
+        // RouteMemo + WorkerRouteMemo: once worker L1 is allocated for rotating
+        // paths, L1 resolves both paths with exact `hash_path(path)` without
+        // clobbering inline L0!
+        let ctx_g3 = WorkerRouteContext {
+            instance: 7,
+            generation: 3,
+            port: 8443,
+            local_port: 8443,
+            tls: true,
+            trusted: false,
+            sni: Some(b"cdn.test"),
+        };
+        let mut ctx_g4 = ctx_g3;
+        ctx_g4.generation = 4;
+        let mut worker_l1: Option<Box<WorkerRouteMemo>> = None;
         let mut rm = RouteMemo::new();
         let h_a = hash_path(b"/a.js");
         let h_b = hash_path(b"/b.css");
         let id_a = FastRouteId::Static { site: 0, route: 0 };
         let id_b = FastRouteId::Static { site: 0, route: 1 };
-        rm.record_route(7, 3, b"cdn.test", b"/a.js", h_a, id_a);
-        assert!(!rm.has_l1(), "single URI stays in inline L0");
+        rm.record_route(
+            &ctx_g3,
+            Some(&mut worker_l1),
+            b"cdn.test",
+            b"/a.js",
+            h_a,
+            id_a,
+        );
+        assert!(worker_l1.is_none(), "single URI stays in inline L0");
+        assert!(!rm.is_multi_route());
         assert_eq!(
-            rm.lookup_route_with_hash(7, 3, b"cdn.test", b"/a.js"),
+            rm.lookup_route_with_hash(&ctx_g3, worker_l1.as_deref(), b"cdn.test", b"/a.js"),
             Some((id_a, h_a))
         );
-        rm.record_route(7, 3, b"cdn.test", b"/b.css", h_b, id_b);
+        rm.record_route(
+            &ctx_g3,
+            Some(&mut worker_l1),
+            b"cdn.test",
+            b"/b.css",
+            h_b,
+            id_b,
+        );
         assert!(
-            rm.has_l1(),
-            "second distinct URI promotes to associative L1"
+            worker_l1.is_some(),
+            "second distinct URI promotes to worker owned associative L1"
         );
+        assert!(rm.is_multi_route());
         assert_eq!(
-            rm.lookup_route_with_hash(7, 3, b"cdn.test", b"/a.js"),
+            rm.lookup_route_with_hash(&ctx_g3, worker_l1.as_deref(), b"cdn.test", b"/a.js"),
             Some((id_a, h_a))
         );
         assert_eq!(
-            rm.lookup_route_with_hash(7, 3, b"cdn.test", b"/b.css"),
+            rm.lookup_route_with_hash(&ctx_g3, worker_l1.as_deref(), b"cdn.test", b"/b.css"),
             Some((id_b, h_b))
         );
-        // Generation bump invalidates both L0 and L1 cleanly.
-        assert_eq!(rm.lookup_route_with_hash(7, 4, b"cdn.test", b"/a.js"), None);
+        // Generation bump invalidates both L0 and worker L1 cleanly.
         assert_eq!(
-            rm.lookup_route_with_hash(7, 4, b"cdn.test", b"/b.css"),
+            rm.lookup_route_with_hash(&ctx_g4, worker_l1.as_deref(), b"cdn.test", b"/a.js"),
+            None
+        );
+        assert_eq!(
+            rm.lookup_route_with_hash(&ctx_g4, worker_l1.as_deref(), b"cdn.test", b"/b.css"),
             None
         );
     }
@@ -8687,5 +8771,604 @@ mod tests {
                 st.flush_calls_while_wants_write
             );
         });
+    }
+
+    #[test]
+    fn h2_inline_body_max_256_keeps_output_queue_compact_and_preserves_tdg() {
+        use caph_http::hpack::{Decoder, FieldList};
+
+        assert_eq!(files::FastStaticQuery::H2_INLINE_BODY_MAX, 256);
+        assert_eq!(
+            files::FastStaticQuery::H2_INLINE_BODY_MAX,
+            caph_http::h2::server::TERMINAL_BODY_MAX
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("caph-h2-inline256-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let body_256: Vec<u8> = (0..256).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let body_257: Vec<u8> = (0..257).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+        let body_735: Vec<u8> = (0..735).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let body_3899: Vec<u8> = (0..3899).map(|i| ((i * 17 + 9) % 251) as u8).collect();
+        std::fs::write(dir.join("b256.bin"), &body_256).unwrap();
+        std::fs::write(dir.join("b257.bin"), &body_257).unwrap();
+        std::fs::write(dir.join("b735.bin"), &body_735).unwrap();
+        std::fs::write(dir.join("b3899.bin"), &body_3899).unwrap();
+
+        let caphfile = format!(
+            "{{\n  access_log off\n}}\nhttp://compact.test:8080 {{\n  files {}\n}}\n",
+            dir.display()
+        );
+        let server =
+            Server::new(caph_config::load_str("Caphfile", &caphfile, &|_| None).unwrap()).unwrap();
+        let now = Instant::now();
+
+        block_on(async {
+            let (io, peer) = mock_stream(None);
+            let info = ConnInfo::new(
+                "127.0.0.1:12450".parse::<SocketAddr>().unwrap(),
+                8080,
+                false,
+                None,
+            );
+            let guard = ConnGuard::new(Arc::clone(&server));
+            let driver_task = tokio::spawn(serve(Arc::clone(&server), io, info.clone(), guard));
+
+            let mut enc = Encoder::new();
+            let encode_req = |enc: &mut Encoder, sid: u32, path: &[u8]| {
+                let mut blk = Vec::new();
+                enc.encode(
+                    [
+                        (&b":method"[..], &b"GET"[..]),
+                        (&b":scheme"[..], &b"http"[..]),
+                        (&b":authority"[..], &b"compact.test"[..]),
+                        (&b":path"[..], path),
+                    ]
+                    .into_iter(),
+                    &mut blk,
+                );
+                let mut out = Vec::new();
+                frame::headers(&mut out, sid, &blk, true, 16_384);
+                out
+            };
+
+            // Warm FILE_CACHE + FRONT_CACHE through Driver.
+            let mut warm_wire = PREFACE.to_vec();
+            frame::settings(&mut warm_wire, &[]);
+            for (i, path) in [
+                &b"/b256.bin"[..],
+                &b"/b257.bin"[..],
+                &b"/b735.bin"[..],
+                &b"/b3899.bin"[..],
+            ]
+            .iter()
+            .enumerate()
+            {
+                warm_wire.extend_from_slice(&encode_req(&mut enc, 1 + (i as u32) * 2, path));
+            }
+            peer.push_input(&warm_wire);
+            let dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                let ended = parse_frames(&peer.written())
+                    .iter()
+                    .filter(|(k, f, _, _)| *k == frame::DATA && (*f & frame::END_STREAM) != 0)
+                    .count();
+                if ended >= 4 {
+                    break;
+                }
+                assert!(Instant::now() < dl, "timed out warming files");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            peer.close_input();
+            tokio::time::timeout(Duration::from_secs(2), driver_task)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Now inspect OutputQueue mode directly on a fresh H2ConnCore!
+            let mut core = H2ConnCore::new(Arc::clone(&server), info, now);
+            let mut worker_l1: Option<Box<WorkerRouteMemo>> = None;
+            let mut enc2 = Encoder::new();
+            let mut dec = Decoder::new(4096);
+            let mut preface = PREFACE.to_vec();
+            frame::settings(&mut preface, &[(setting::INITIAL_WINDOW_SIZE, 1 << 20)]);
+            frame::window_update(&mut preface, 0, 1 << 20);
+            core.input.extend_from_slice(&preface);
+            let _ = core.process_input_with_grace_and_misses_capped(
+                now,
+                false,
+                None,
+                Some(&mut worker_l1),
+                caph_http::h2::server::INTAKE_PAUSE_WATER,
+            );
+            let n = core.conn.pending_output_len();
+            core.conn.advance_output(n);
+
+            // Warm StaticPlanCache for all 4 files first.
+            let mut sid = 1u32;
+            for _ in 0..2 {
+                for path in [
+                    &b"/b256.bin"[..],
+                    &b"/b257.bin"[..],
+                    &b"/b735.bin"[..],
+                    &b"/b3899.bin"[..],
+                ] {
+                    core.input
+                        .extend_from_slice(&encode_req(&mut enc2, sid, path));
+                    sid += 2;
+                    let _ = core.process_input_with_grace_and_misses_capped(
+                        now,
+                        false,
+                        None,
+                        Some(&mut worker_l1),
+                        caph_http::h2::server::INTAKE_PAUSE_WATER,
+                    );
+                    let mut out = Vec::new();
+                    loop {
+                        let advanced = {
+                            let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
+                            let cnt = core.conn.fill_output_slices(&mut slices);
+                            if cnt == 0 {
+                                0
+                            } else {
+                                let mut n = 0usize;
+                                for s in &slices[..cnt] {
+                                    out.extend_from_slice(s);
+                                    n += s.len();
+                                }
+                                n
+                            }
+                        };
+                        if advanced == 0 {
+                            break;
+                        }
+                        core.conn.advance_output(advanced);
+                    }
+                    for (k, _, _, p) in parse_frames(&out) {
+                        if k == frame::HEADERS {
+                            let mut list = FieldList::default();
+                            dec.decode(&p, 64 * 1024, &mut list).unwrap();
+                        }
+                    }
+                }
+            }
+            assert!(core.static_plans.is_some());
+
+            // 1. 256 B body (== H2_INLINE_BODY_MAX) stays pure contiguous inline!
+            core.input
+                .extend_from_slice(&encode_req(&mut enc2, sid, b"/b256.bin"));
+            sid += 2;
+            let _ = core.process_input_with_grace_and_misses_capped(
+                now,
+                false,
+                None,
+                Some(&mut worker_l1),
+                caph_http::h2::server::INTAKE_PAUSE_WATER,
+            );
+            assert!(
+                core.conn.inline_output_slice().is_some(),
+                "256 B cached body must stay inline (contiguous OutputQueue::inline)"
+            );
+            let pending = core.conn.pending_output_len();
+            let raw_256 = core.conn.inline_output_slice().unwrap().to_vec();
+            core.conn.advance_output(pending);
+            let mut got_256 = Vec::new();
+            for (k, _, _, p) in parse_frames(&raw_256) {
+                if k == frame::HEADERS {
+                    let mut list = FieldList::default();
+                    dec.decode(&p, 64 * 1024, &mut list).unwrap();
+                } else if k == frame::DATA {
+                    got_256.extend_from_slice(&p);
+                }
+            }
+            assert_eq!(got_256, body_256);
+
+            // 2. 257 B, 735 B, and 3899 B cached bodies MUST use zero copy
+            //    SharedDataRun segments (`inline_output_slice().is_none()`)!
+            for (path, expected) in [
+                (&b"/b257.bin"[..], &body_257),
+                (&b"/b735.bin"[..], &body_735),
+                (&b"/b3899.bin"[..], &body_3899),
+            ] {
+                core.input
+                    .extend_from_slice(&encode_req(&mut enc2, sid, path));
+                sid += 2;
+                let _ = core.process_input_with_grace_and_misses_capped(
+                    now,
+                    false,
+                    None,
+                    Some(&mut worker_l1),
+                    caph_http::h2::server::INTAKE_PAUSE_WATER,
+                );
+                assert!(
+                    core.conn.inline_output_slice().is_none(),
+                    "{} B cached body must use segmented SharedDataRun instead of copying into inline",
+                    expected.len()
+                );
+                let mut wire = Vec::new();
+                loop {
+                    let adv = {
+                        let mut slices = [IoSlice::new(&[]); OUTPUT_IOV_LIMIT];
+                        let cnt = core.conn.fill_output_slices(&mut slices);
+                        if cnt == 0 {
+                            0
+                        } else {
+                            let mut n = 0usize;
+                            for s in &slices[..cnt] {
+                                wire.extend_from_slice(s);
+                                n += s.len();
+                            }
+                            n
+                        }
+                    };
+                    if adv == 0 {
+                        break;
+                    }
+                    core.conn.advance_output(adv);
+                }
+                let mut got = Vec::new();
+                for (k, _, _, p) in parse_frames(&wire) {
+                    if k == frame::HEADERS {
+                        let mut list = FieldList::default();
+                        dec.decode(&p, 64 * 1024, &mut list).unwrap();
+                    } else if k == frame::DATA {
+                        got.extend_from_slice(&p);
+                    }
+                }
+                assert_eq!(got, *expected);
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_route_memo_exact_context_isolation_collision_and_size_bounds() {
+        use caph_files::front::hash_path;
+
+        // Per connection RouteMemo owns ZERO 19.6 KiB heap L1 table.
+        assert!(
+            std::mem::size_of::<RouteMemo>() <= 480,
+            "per connection RouteMemo must stay compact inline L0 only, got {} B",
+            std::mem::size_of::<RouteMemo>()
+        );
+
+        let base_ctx = WorkerRouteContext {
+            instance: 10,
+            generation: 3,
+            port: 8443,
+            local_port: 8443,
+            tls: true,
+            trusted: false,
+            sni: Some(b"cdn.example"),
+        };
+        let mut memo = WorkerRouteMemo::new_boxed(base_ctx.instance, base_ctx.generation);
+        let p = b"/assets/app.js";
+        let ph = hash_path(p);
+        let id0 = FastRouteId::Static { site: 0, route: 0 };
+        let id1 = FastRouteId::Static { site: 1, route: 2 };
+        memo.insert(&base_ctx, b"cdn.example:8443", p, ph, id0);
+        assert_eq!(
+            memo.lookup(&base_ctx, b"cdn.example:8443", p),
+            Some((id0, ph))
+        );
+
+        // Every single context field mismatch MUST miss!
+        let mismatches = [
+            WorkerRouteContext {
+                instance: 11,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                generation: 4,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                port: 443,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                local_port: 9443,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                tls: false,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                trusted: true,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                sni: None,
+                ..base_ctx
+            },
+            WorkerRouteContext {
+                sni: Some(b"other.example"),
+                ..base_ctx
+            },
+        ];
+        for (i, ctx) in mismatches.iter().enumerate() {
+            assert!(
+                memo.lookup(ctx, b"cdn.example:8443", p).is_none(),
+                "context mismatch case {i} ({ctx:?}) MUST NOT hit cached entry"
+            );
+        }
+        assert!(memo.lookup(&base_ctx, b"other.example:8443", p).is_none());
+        assert!(
+            memo.lookup(&base_ctx, b"cdn.example:8443", b"/assets/other.js")
+                .is_none()
+        );
+
+        // Distinct SNI / port / trusted entries coexist cleanly without clobbering.
+        let alt_ctx = WorkerRouteContext {
+            port: 443,
+            local_port: 443,
+            sni: Some(b"other.example"),
+            ..base_ctx
+        };
+        memo.insert(&alt_ctx, b"other.example", p, ph, id1);
+        assert_eq!(
+            memo.lookup(&base_ctx, b"cdn.example:8443", p),
+            Some((id0, ph))
+        );
+        assert_eq!(memo.lookup(&alt_ctx, b"other.example", p), Some((id1, ph)));
+
+        // Overlength authority, path, or SNI (> 128 B) and empty keys stay fail closed.
+        let long_129 = vec![b'a'; MAX_MEMO_AUTH + 1];
+        let long_sni_ctx = WorkerRouteContext {
+            sni: Some(&long_129),
+            ..base_ctx
+        };
+        memo.insert(&long_sni_ctx, b"cdn.example", p, ph, id0);
+        assert!(memo.lookup(&long_sni_ctx, b"cdn.example", p).is_none());
+        memo.insert(&base_ctx, &long_129, p, ph, id0);
+        assert!(memo.lookup(&base_ctx, &long_129, p).is_none());
+        memo.insert(
+            &base_ctx,
+            b"cdn.example",
+            &long_129,
+            hash_path(&long_129),
+            id0,
+        );
+        assert!(memo.lookup(&base_ctx, b"cdn.example", &long_129).is_none());
+        assert!(memo.lookup(&base_ctx, b"", p).is_none());
+        assert!(memo.lookup(&base_ctx, b"cdn.example", b"").is_none());
+
+        // Round robin eviction under heavy collisions (> 64 distinct keys) stays sound:
+        // every hit MUST match the exact route_id recorded for that exact path.
+        for i in 0..200usize {
+            let path = format!("/stress/item/{i:04}.js").into_bytes();
+            let rid = FastRouteId::Static {
+                site: i % 3,
+                route: i,
+            };
+            memo.insert(&base_ctx, b"cdn.example:8443", &path, hash_path(&path), rid);
+            assert_eq!(
+                memo.lookup(&base_ctx, b"cdn.example:8443", &path),
+                Some((rid, hash_path(&path)))
+            );
+        }
+        for i in 0..200usize {
+            let path = format!("/stress/item/{i:04}.js").into_bytes();
+            let expected = FastRouteId::Static {
+                site: i % 3,
+                route: i,
+            };
+            if let Some((got, got_hash)) = memo.lookup(&base_ctx, b"cdn.example:8443", &path) {
+                assert_eq!(
+                    got, expected,
+                    "WorkerRouteMemo returned wrong route for item {i}"
+                );
+                assert_eq!(got_hash, hash_path(&path));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_static_plan_cache_hoisted_epoch_invalidation_and_hpack_equivalence() {
+        use caph_http::hpack::{Decoder, FieldList};
+
+        assert_eq!(std::mem::size_of::<StaticPlanCache>(), 2120);
+
+        let mut conn_a = Connection::new(Config::default());
+        let mut conn_b = Connection::new(Config::default());
+        let mut init = PREFACE.to_vec();
+        frame::settings(&mut init, &[]);
+        assert_eq!(conn_a.recv(&init, Instant::now()), init.len());
+        assert_eq!(conn_b.recv(&init, Instant::now()), init.len());
+        conn_a.output().clear();
+        conn_b.output().clear();
+
+        type HeaderPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+        let mut dec_a = Decoder::new(4096);
+        let decode_last_headers = |conn: &mut Connection, dec: &mut Decoder| -> HeaderPairs {
+            let wire = std::mem::take(conn.output());
+            let mut decoded = Vec::new();
+            for (k, _, _, p) in parse_frames(&wire) {
+                if k == frame::HEADERS {
+                    let mut list = FieldList::default();
+                    dec.decode(&p, 64 * 1024, &mut list).unwrap();
+                    decoded = list.iter().map(|(n, v)| (n.to_vec(), v.to_vec())).collect();
+                }
+            }
+            decoded
+        };
+
+        let epoch1 = 1_760_100_001i64;
+        let epoch2 = 1_760_100_002i64;
+        let fields_1 = [
+            (&b"content-type"[..], &b"application/javascript"[..]),
+            (b"content-length", b"735"),
+            (b"etag", b"\"v1-etag-0001\""),
+            (b"cache-control", b"public, max-age=3600"),
+        ];
+        let fields_2 = [
+            (&b"content-type"[..], &b"text/css"[..]),
+            (b"content-length", b"3899"),
+            (b"etag", b"\"v1-etag-0002\""),
+            (b"cache-control", b"public, max-age=3600"),
+        ];
+
+        let mut sid = 1u32;
+        let warm = |conn: &mut Connection,
+                    dec: &mut Decoder,
+                    sid: &mut u32,
+                    fields: &[(&[u8], &[u8])],
+                    epoch: i64|
+         -> (IndexedFieldPlan, HeaderPairs) {
+            let mut captured = None;
+            let mut expected_hdrs = Vec::new();
+            for _ in 0..4 {
+                let wire = get_request_frame(*sid, "/s");
+                *sid += 2;
+                conn.recv_with_fast_path(&wire, Instant::now(), |_req, resp| {
+                    let mut p = None;
+                    assert!(resp.send_dynamic_shared_with_date_hint(
+                        200,
+                        fields.iter().copied(),
+                        Some(epoch),
+                        AdmissionHint::StableRepresentation,
+                        None,
+                        &mut p,
+                    ));
+                    if p.is_some() {
+                        captured = p;
+                    }
+                });
+                expected_hdrs = decode_last_headers(conn, dec);
+                if captured.is_some() {
+                    break;
+                }
+            }
+            (captured.expect("warm plan"), expected_hdrs)
+        };
+
+        // 1. Warm dynamic table for both representations on conn_a at epoch1.
+        //    Inserting fields_2 bumps table_epoch, verifying that inserting a
+        //    newer table_epoch plan invalidates older table_epoch slots cleanly,
+        //    and re-capturing fields_1 at the steady table_epoch lets BOTH slots
+        //    coexist and replay bit identically to live dynamic HPACK!
+        let (plan_1_stale, _) = warm(&mut conn_a, &mut dec_a, &mut sid, &fields_1, epoch1);
+        let (plan_2_e1, expected_2_e1) = warm(&mut conn_a, &mut dec_a, &mut sid, &fields_2, epoch1);
+        assert_ne!(plan_1_stale.table_epoch(), plan_2_e1.table_epoch());
+        let mut cache = StaticPlanCache::new_boxed();
+        cache.insert(101, true, false, plan_1_stale);
+        cache.insert(102, true, false, plan_2_e1);
+        assert!(
+            cache.lookup(101, true, false, epoch1, |_| true).is_none(),
+            "hoisted table_epoch advance must clear stale earlier table_epoch slots"
+        );
+        let (plan_1_e1, expected_1_e1) = warm(&mut conn_a, &mut dec_a, &mut sid, &fields_1, epoch1);
+        assert_eq!(plan_1_e1.table_epoch(), plan_2_e1.table_epoch());
+        cache.insert(101, true, false, plan_1_e1);
+
+        for (hid, expected) in [(101u64, &expected_1_e1), (102u64, &expected_2_e1)] {
+            let wire = get_request_frame(sid, "/s");
+            sid += 2;
+            let mut replayed = false;
+            conn_a.recv_with_fast_path(&wire, Instant::now(), |_req, resp| {
+                let compact = cache
+                    .lookup(hid, true, false, epoch1, |anchor| {
+                        resp.is_plan_valid(anchor)
+                    })
+                    .expect("compact plan hit");
+                replayed = resp.send_preencoded_inline(&[compact.as_bytes()], &[]);
+            });
+            assert!(replayed);
+            let actual = decode_last_headers(&mut conn_a, &mut dec_a);
+            assert_eq!(
+                actual, *expected,
+                "compact plan replay for head_id={hid} must decode bit identically to live dynamic HPACK"
+            );
+        }
+
+        // 2. Cross connection encoder_id check MUST reject conn_a's cache on conn_b!
+        let wire_b = get_request_frame(1, "/s");
+        let mut valid_on_b = true;
+        conn_b.recv_with_fast_path(&wire_b, Instant::now(), |_req, resp| {
+            valid_on_b = cache
+                .lookup(101, true, false, epoch1, |anchor| {
+                    resp.is_plan_valid(anchor)
+                })
+                .is_some();
+        });
+        assert!(
+            !valid_on_b,
+            "hoisted encoder_id must reject plans on another connection"
+        );
+
+        // 3. Date tick (epoch1 -> epoch2) invalidates ALL slots cleanly on lookup
+        //    and clears stale epoch1 sibling slots when epoch2 is inserted!
+        let wire_tick = get_request_frame(sid, "/s");
+        sid += 2;
+        let mut hit_after_tick = true;
+        conn_a.recv_with_fast_path(&wire_tick, Instant::now(), |_req, resp| {
+            hit_after_tick = cache
+                .lookup(101, true, false, epoch2, |anchor| {
+                    resp.is_plan_valid(anchor)
+                })
+                .is_some();
+        });
+        assert!(
+            !hit_after_tick,
+            "hoisted date_epoch must invalidate on second tick"
+        );
+        let _ = decode_last_headers(&mut conn_a, &mut dec_a);
+
+        let (plan_1_e2, expected_1_e2) = warm(&mut conn_a, &mut dec_a, &mut sid, &fields_1, epoch2);
+        cache.insert(101, true, false, plan_1_e2);
+        // Sibling head_id 102 from epoch1 MUST have been cleared when anchor moved to epoch2!
+        assert!(cache.lookup(102, true, false, epoch1, |_| true).is_none());
+        assert!(cache.lookup(102, true, false, epoch2, |_| true).is_none());
+        let wire_e2 = get_request_frame(sid, "/s");
+        sid += 2;
+        let mut replayed_e2 = false;
+        conn_a.recv_with_fast_path(&wire_e2, Instant::now(), |_req, resp| {
+            let compact = cache
+                .lookup(101, true, false, epoch2, |anchor| {
+                    resp.is_plan_valid(anchor)
+                })
+                .expect("epoch2 hit");
+            replayed_e2 = resp.send_preencoded_inline(&[compact.as_bytes()], &[]);
+        });
+        assert!(replayed_e2);
+        assert_eq!(decode_last_headers(&mut conn_a, &mut dec_a), expected_1_e2);
+
+        // 4. Dynamic table eviction / mutation bumps `table_epoch` -> hoisted anchor
+        //    invalidates immediately without corrupting HPACK decoder lockstep!
+        for k in 0..80usize {
+            let wire_evict = get_request_frame(sid, "/s");
+            sid += 2;
+            let val = format!("dynamic-eviction-value-{k:04}-padding-0123456789abcdef");
+            conn_a.recv_with_fast_path(&wire_evict, Instant::now(), |_req, resp| {
+                let mut p = None;
+                let extra = [(&b"x-evict"[..], val.as_bytes())];
+                assert!(resp.send_dynamic_shared_with_date_hint(
+                    200,
+                    extra.iter().copied(),
+                    Some(epoch2),
+                    AdmissionHint::StableRepresentation,
+                    None,
+                    &mut p,
+                ));
+            });
+            let _ = decode_last_headers(&mut conn_a, &mut dec_a);
+        }
+        let wire_post_evict = get_request_frame(sid, "/s");
+        let mut hit_after_evict = true;
+        conn_a.recv_with_fast_path(&wire_post_evict, Instant::now(), |_req, resp| {
+            hit_after_evict = cache
+                .lookup(101, true, false, epoch2, |anchor| {
+                    resp.is_plan_valid(anchor)
+                })
+                .is_some();
+        });
+        assert!(
+            !hit_after_evict,
+            "hoisted table_epoch anchor must reject stale plans after dynamic table eviction"
+        );
     }
 }

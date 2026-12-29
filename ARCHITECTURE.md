@@ -253,10 +253,11 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    `H2_REACTOR_INTAKE_CAP = 128 KiB` caps via `Connection::recv_with_fast_path_capped`) while always
    continuing to drain unread `rustls` plaintext (`has_buffered_plaintext()`) and locally observed TLS
    `close_notify` (`peer_closed()`) so pipelined small responses group into `H1..Hn, D1..Dn` via `Terminal
-   DATA Grouping` (`TDG`), then unconditionally returns `rx_input_scratch` back to the worker whenever all
-   bytes were consumed (leaving `slot.core.input` at `0 B` capacity on cleanly consumed connections while
-   retaining exact unconsumed tails strictly within `H2_INPUT_CAP = 32 KiB` whenever partial frames or paused
-   `HEADERS` remain) and seals and detaches `TerminalRun` back to the worker before leaving the slot; pure
+   DATA Grouping` (`TDG`), then returns `rx_input_scratch` back to the worker whenever all bytes were
+   consumed and capacity stayed at `8 KiB` (dropping any loaned buffer that grew to `16 KiB` or `32 KiB`
+   so the worker replenishes a fresh `8 KiB` scratch on demand without retaining oversized storage, leaving
+   `slot.core.input` at `0 B` capacity on cleanly consumed connections while retaining exact unconsumed
+   tails strictly within `H2_INPUT_CAP = 32 KiB` whenever partial frames or paused `HEADERS` remain) and seals and detaches `TerminalRun` back to the worker before leaving the slot; pure
    inline output below `16 KiB` with no segmented `SharedDataRun`, no pending ciphertext, and non blocked TX
    credits pushes `(slot_idx, generation)` into `FlushBatch` (draining early on the sixteenth entry), whereas
    larger or segmented output flushes immediately under per slot adaptive transmit credits (`TxCreditState`:
@@ -279,7 +280,8 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    record `2f9431250935-ecn65u7j`), and RX scratch suffix conservation plus adaptive TX credit bounds
    (Proof #30, record `8f80eda89c1c-75criqwk`) are verified via `nxmath` `lean_check` (Lean 4.36.0) rather
    than inside `verification/src/proofs.rs`. Per connection receive buffers obey a strict `32 KiB` ceiling
-   (`H2_INPUT_CAP = 32 KiB`) across bounded size classes `0`, `8 KiB`, `16 KiB`, and `32 KiB`, compacting
+   (`H2_INPUT_CAP = 32 KiB`) across bounded growth size classes `0`, `8 KiB`, `16 KiB`, and `32 KiB` (plus
+   exact sized detached tails of `1` to `1024 B` when releasing the worker scratch), compacting
    consumed prefixes (`copy_within`) before growing and shrinking idle empty buffers back to `0`.
    Backpressure stays inside `H2Reactor` without escalation: when TCP TX hits `WouldBlock` at or above
    `H2_REACTOR_INTAKE_CAP` (`128 KiB`, aligned with bounded RX intake), the slot masks `EPOLLIN` cleanly
@@ -305,8 +307,9 @@ ALPN picks `h2` on TLS ports (`server.rs::handshake_then_serve`); there is no cl
    guards seamlessly to Tokio `Driver` (`caph-proxy/src/h2/mod.rs::serve_escalated`, which also cancels
    incomplete request bodies when `core.eof` was already observed) with zero byte loss or duplicate frames.
    All wire rules live in `caph-http/src/h2/server/` (sans IO: bytes in, events and bytes out).
-   `OutputQueue::inline` starts at `4 KiB` (`INLINE_INITIAL_CAP`), clears immediately whenever
-   `inline_segments == 0`, compacts live prefix bytes ahead of any capacity growth across both pure inline
+   `OutputQueue::inline` starts at `4 KiB` (`INLINE_INITIAL_CAP`), clears immediately whenever draining the
+   final inline descriptor leaves `inline_segments == 0` in segmented mode (and whenever a pure inline queue
+   drains completely), compacts live prefix bytes ahead of any capacity growth across both pure inline
    and segmented modes (guarded by a 75% occupancy threshold to prevent thrash), and applies bounded
    hysteresis shrinking above `16 KiB` back to `8 KiB` so transient bursts reclaim memory without thrashing
    small inline traffic or active large streams. On escalated or fallback Tokio `Driver` connections,

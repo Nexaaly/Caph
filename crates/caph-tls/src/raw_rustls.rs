@@ -790,12 +790,19 @@ impl RawRustlsStream {
 
     /// Encrypts vectored plaintext slices directly through
     /// `rustls::Writer::write_vectored` into `rustls`'s bounded outgoing record
-    /// buffer without intermediate staging copies or socket writes, keeping a
-    /// direct single slice fast path for pure inline HTTP/2 writes.
+    /// buffer without intermediate plaintext staging copies or socket writes,
+    /// keeping a direct single slice fast path for pure inline HTTP/2 writes.
+    ///
+    /// Note: `rustls 0.23.45`'s `Writer::write_vectored` collects multi slice
+    /// inputs into a short lived `Vec<&[u8]>` (freed before returning). This
+    /// documented exception trades that tiny temporary descriptor list to
+    /// eliminate copying up to 16 KiB of payload per TLS record into a staging
+    /// buffer.
     ///
     /// Rejects application plaintext after local `close_notify` has been queued,
     /// surfaces any latched transport write error first, and returns `Ok(0)`
-    /// when `bufs` has no plaintext bytes or `rustls`'s buffer limit is full.
+    /// without touching TLS control state when `bufs` contains no non empty
+    /// slices or `rustls`'s buffer limit is full.
     pub fn write_plaintext_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
         self.take_pending_write_err()?;
         if self.close_sent {
@@ -812,7 +819,12 @@ impl RawRustlsStream {
                 }
                 self.conn.writer().write(only)?
             }
-            _ => self.conn.writer().write_vectored(bufs)?,
+            _ => {
+                if bufs.iter().all(|b| b.is_empty()) {
+                    return Ok(0);
+                }
+                self.conn.writer().write_vectored(bufs)?
+            }
         };
         if n > 0 {
             self.app_data_unflushed = true;
@@ -1885,7 +1897,13 @@ mod tests {
             raw.flush_ciphertext(&mut slab).unwrap();
             assert_eq!(read_exact_vec(&mut cli, msg.len()).await.unwrap(), msg);
 
-            // Latched transport write error surfaces immediately before encrypting.
+            // Latched transport write error surfaces immediately before encrypting
+            // (including for all empty multi slice calls).
+            raw.pending_write_err = Some(io::ErrorKind::WriteZero);
+            let err = raw
+                .write_plaintext_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+                .expect_err("latched pending_write_err must fail even on empty multi slice");
+            assert_eq!(err.kind(), io::ErrorKind::WriteZero);
             raw.pending_write_err = Some(io::ErrorKind::WriteZero);
             let err = raw
                 .write_plaintext_vectored(&[IoSlice::new(b"a"), IoSlice::new(b"b")])
@@ -1893,8 +1911,12 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::WriteZero);
             assert!(!raw.wants_write());
 
-            // Writing after local close_notify returns BrokenPipe.
+            // Writing after local close_notify returns BrokenPipe (including all empty slices).
             raw.try_shutdown(&mut slab).unwrap();
+            let err = raw
+                .write_plaintext_vectored(&[IoSlice::new(&[]), IoSlice::new(&[])])
+                .expect_err("empty multi slice write after close_notify must fail");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
             let err = raw
                 .write_plaintext_vectored(&[IoSlice::new(b"after"), IoSlice::new(b"close")])
                 .expect_err("write after close_notify must fail");
